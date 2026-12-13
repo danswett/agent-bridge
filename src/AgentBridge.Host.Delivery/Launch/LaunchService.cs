@@ -49,6 +49,8 @@ public interface ISessionLauncher
     // #5650: that request's own fleet launch started this exact process (never a resume of it).
     bool LaunchedBy(Guid request, string session, SessionProcess? process) => false;
     bool IsAgentLaunched(string session, SessionProcess? process) => IsFleetWorker(session, process);
+    // Launched once by this host, as this very process: never resumed, and no coordinator role.
+    bool LaunchedOnce(string session, SessionProcess? process) => false;
     bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => false;
     bool RecoveryHeld(string session, SessionProcess? process) => false;
     bool WasFleetLaunched(string session) => false;
@@ -930,6 +932,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool IsFleetWorker(string session, SessionProcess? process) => provenance.IsFleetWorker(session, process);
     public bool LaunchedBy(Guid request, string session, SessionProcess? process) => provenance.LaunchedBy(request, session, process);
     public bool IsAgentLaunched(string session, SessionProcess? process) => provenance.IsAgentLaunched(session, process);
+    public bool LaunchedOnce(string session, SessionProcess? process) => provenance.LaunchedOnce(session, process);
     public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => provenance.HoldRecoveryTree(session, process, pending);
     public bool RecoveryHeld(string session, SessionProcess? process) => provenance.RecoveryHeld(session, process);
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);

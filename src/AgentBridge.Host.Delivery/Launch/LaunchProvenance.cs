@@ -179,6 +179,17 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // One record for the session, bound to this process, with no coordinator role and depth 0: a new launch here, never a resume. A resume
+    // of a session this host knew adds a record (records are kept); one of a session it never knew records depth 1 (DepthKept).
+    public bool LaunchedOnce(string session, SessionProcess? process)
+    {
+        lock (gate)
+        {
+            var mine = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
+            return !unavailable && process is { Id: > 0, StartedAt: not null } && mine is [{ Role: null, Depth: 0 } only] && only.Process == process;
+        }
+    }
+
     public bool IsAgentLaunched(string session, SessionProcess? process)
     {
         lock (gate) { return Contains(session, process) && origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))

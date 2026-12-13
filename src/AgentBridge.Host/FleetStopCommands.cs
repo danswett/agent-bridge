@@ -21,6 +21,18 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     // Owner, Dec 13 (Phase 1 is grantless): an end by launch record whose --target is another host of this account is sent there (G10).
     internal Func<string?, bool>? IsRemote { get; init; }
     internal Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? RemoteEnd { get; init; }
+    // Whether the session's latest launched request record is an agent's Home Assistant payload request (owner ruling A, Dec 13).
+    internal Func<string, bool>? AgentRequested { get; init; }
+    // A card press writes no record and a pipe launch's is its own; only an agent's HA payload request is left. Records keep a session 24 hours.
+    internal static bool HaAgentRequest(Core.Launch.LaunchRequestStore? requests, string session)
+    {
+        try
+        {
+            return requests?.All().Where(r => r.State == Core.Launch.LaunchRequestState.Launched && string.Equals(r.Session, session, StringComparison.OrdinalIgnoreCase))
+                .MaxBy(r => r.ChangedAt) is { } record && AgentPipeLaunch.LaunchIdOfRecord(record.Id) is null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
+    }
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
     internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session) => EndWhenIdleRequest(requests, session) is not null;
     // The id of the session's latest launched request record when that record says end-when-idle; null otherwise or unreadable.
@@ -248,7 +260,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 target = found;
                 if (Machine() is { } machine) { return machine; }
                 if (Placed(found.Session, rootExited).Denied is { } placed) { return placed; }
-                try { if (!sessions.IsFleetWorker(found)) { return "scope"; } }
+                // Owner ruling A (Dec 13): a reader an agent launched through Home Assistant has no fleet record; only the Chief ends one, and
+                // only one this host launched once as this very process (never resumed, no coordinator role). Other rules below still apply.
+                try { if (!sessions.IsFleetWorker(found) && !(AgentRequested?.Invoke(found.Session) == true && sessions.LaunchedOnce(found) && Chief())) { return "scope"; } }
                 catch (InvalidOperationException) { return "scope"; }
                 // Phase 1 is grantless (owner, Dec 13): a standing worker (#6860) is ended by the agent whose launch started this very process,
                 // or by the Chief, with no flag; any other agent is refused. A lead is never a fleet worker, so only a person ends one.
@@ -306,6 +320,8 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             if (!prepared.Usable || denial is not null) { return Refused(denial ?? FleetGrantLaunch.StoreReason(prepared.Problem)); }
             recoverySession = source.GetForStop(target!.Session);
             recovery = recoverySession is { } observed && StopService.Recoverable(observed);
+            // A Home Assistant reader (admitted with no fleet record) has no recovery hold: an errored or unresponding one is a person's to end.
+            if (recovery && byRecord && !sessions.IsFleetWorker(target!)) { return Refused("scope"); }
             var heldBefore = false;
             bool Dispatch(int pid, DateTimeOffset at, bool rootExited)
             {

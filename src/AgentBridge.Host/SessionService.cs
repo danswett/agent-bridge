@@ -166,6 +166,8 @@ public sealed class SessionService
     internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
         && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
     internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
+    internal bool LaunchedOnce(Fleet.Grants.StopTarget target) => launcher?.LaunchedOnce(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal bool HoldRecoveryTree(Fleet.Grants.StopTarget target, bool pending) => launcher?.HoldRecoveryTree(target.Session,

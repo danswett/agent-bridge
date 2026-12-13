@@ -1220,7 +1220,8 @@ async Task<int> ServeAsync(HostHandover handover)
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper,
                 oneShot: session => FleetStopCommands.EndsWhenIdle(grantRequests, session))
-                { IsRemote = remoteLaunch.IsRemote, RemoteEnd = (caller, input) => remoteLaunch.SendEndAsync(caller, input, CancellationToken.None) };
+                { IsRemote = remoteLaunch.IsRemote, RemoteEnd = (caller, input) => remoteLaunch.SendEndAsync(caller, input, CancellationToken.None),
+                  AgentRequested = session => FleetStopCommands.HaAgentRequest(grantRequests, session) };
             // Serve fleet.end from another host of this account, gated by the same lite kill as remote launch.
             service.FleetRemoteEnd = new FleetRemoteEnd(fleetStop, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteMode);
             var endWhenIdle = new EndWhenIdleService(source, session =>

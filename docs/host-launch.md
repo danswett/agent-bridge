@@ -197,7 +197,10 @@ session on this host (owner, Nov 16 on #2741), except a standing worker (#6860, 
 `--end-when-idle`). Phase 1 is grantless (owner, Dec 13): a standing worker is ended, with no flag, by the agent
 whose launch started that very process (its terminal `session.launch` audit row names the caller, the session and the
 process) or by the Chief; any other agent is refused `standing`. A lead is never a fleet worker, so only a person ends
-one. It cannot end its own session.
+one. It cannot end its own session. A reader an agent launched through Home Assistant has no fleet record; the Chief alone ends one
+(owner ruling, Dec 13), and only when its latest launch request record is an agent's Home Assistant payload request (a card press
+writes none; records name a session for 24 hours) and this host launched it once as its current process (never resumed, no
+coordinator role), under the same rules otherwise.
 
 Work is never ended over: the host reads git in the session's folder, once per request, and refuses with
 `policy` on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit

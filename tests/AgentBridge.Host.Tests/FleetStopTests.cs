@@ -1076,11 +1076,12 @@ public sealed partial class FleetStopTests : IDisposable
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     int pendingReads;
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
-        StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null) => new(Folder, key, () => "123", Device, credentials,
+        StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null,
+        Func<string, bool>? agentRequested = null) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
         unpushed: _ => { pendingReads++; return pending; }, stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null, oneShot: oneShot ?? (_ => true))
-        { IsRemote = remote is null ? null : target => target is not null && target != Device, RemoteEnd = remote };
+        { IsRemote = remote is null ? null : target => target is not null && target != Device, RemoteEnd = remote, AgentRequested = agentRequested };
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null) => handler.HandleAsync(caller,
         JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id), ProtocolJson.Options));
     // N4 (#6860): a worker is standing unless its retained launch request record says end-when-idle.
@@ -1179,6 +1180,63 @@ public sealed partial class FleetStopTests : IDisposable
         var receipt = await EndByRecord(Caller(_ => who == "chief" ? "chief" : null));
         Assert.Equal((ends ? "ended" : "refused", ends ? null : "standing", ends ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
         Assert.Equal(ends ? 1 : 0, OverrideRows().Count(r => r.Outcome == "attempted" && r.Target == id));
+    }
+
+    // Owner ruling A (Dec 13): a reader an agent launched through Home Assistant (no fleet record) is ended only by the Chief, and only when
+    // its latest launch record is an agent's HA request and this host launched it once as this very process.
+    [Theory]
+    [InlineData("chief", true, true, "ended")]
+    [InlineData("quality", true, true, "scope")]
+    [InlineData("chief", false, true, "scope")]
+    [InlineData("chief", true, false, "scope")]
+    [InlineData("chief hung", true, true, "scope")]  // no recovery hold for an HA reader: an errored or unresponding one is a person's
+    public async Task The_chief_ends_a_reader_an_agent_launched_through_home_assistant_and_nothing_else_does(string role, bool requested, bool once, string outcome)
+    {
+        ChiefRole();
+        if (role == "chief hung") { Hung(); role = "chief"; }
+        var handler = Provenance((_, _) => false, oneShot: _ => false, agentRequested: _ => requested, launcher: new Worker((_, _) => false)
+            { Role = s => s == caller.Session ? role : null, SessionRole = s => s == caller.Session ? "lead" : null, Once = (_, process) => once && process is { Id: 700 } });
+        var receipt = await EndByRecord(handler);
+        Assert.Equal((outcome == "ended" ? "ended" : "refused", outcome == "ended" ? null : outcome, outcome == "ended" ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+
+    // LaunchedOnce on the real record: a new launch here (depth 0, one record) only; a resume of a session this host never knew (depth 1, as
+    // DepthKept gives it), a resume of one it knew (a second record), a coordinator, or another process are not.
+    [Theory]
+    [InlineData("new", true)]
+    [InlineData("resume of an unknown session", false)]
+    [InlineData("resume of a known session", false)]
+    [InlineData("coordinator", false)]
+    [InlineData("another process", false)]
+    public void Launched_once_is_a_new_launch_bound_to_this_process_and_never_a_resume(string kind, bool once)
+    {
+        var record = new LaunchProvenance(Path.Combine(Folder, "once.json"), _ => { });
+        var process = new SessionProcess(700, started);
+        var first = Guid.NewGuid();
+        record.Preparing(first, id, role: kind == "coordinator" ? "chief" : null, depth: kind == "resume of an unknown session" ? record.DepthKept(id) : 0);
+        record.Bound(first, id, kind == "resume of a known session" ? new SessionProcess(600, started.AddMinutes(-5)) : process);
+        if (kind == "resume of a known session")
+        {
+            var resumed = Guid.NewGuid();
+            record.Preparing(resumed, id, depth: record.DepthKept(id));
+            record.Bound(resumed, id, process);
+        }
+        Assert.Equal(once, record.LaunchedOnce(id, kind == "another process" ? new SessionProcess(701, started) : process));
+    }
+
+    [Fact]
+    public void Only_an_agents_home_assistant_request_record_names_a_reader_never_a_pipe_launch_or_no_record()
+    {
+        var requests = AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(Folder, requestClock).Store!;
+        requests.Enqueue("ha-7158-reader", "launch");
+        Assert.True(requests.Begin("ha-7158-reader") && requests.Launched("ha-7158-reader", id));
+        Assert.True(FleetStopCommands.HaAgentRequest(requests, id));
+        Assert.False(FleetStopCommands.HaAgentRequest(requests, Guid.NewGuid().ToString()));
+        var pipe = "pipe-" + Guid.NewGuid().ToString("D");
+        requestClock.Advance(TimeSpan.FromSeconds(1));
+        requests.Enqueue(pipe, "launch");
+        Assert.True(requests.Begin(pipe) && requests.Launched(pipe, id));
+        Assert.False(FleetStopCommands.HaAgentRequest(requests, id));
     }
 
     [Fact]
@@ -1665,6 +1723,8 @@ public sealed partial class FleetStopTests : IDisposable
         public string? SessionRoleOf(string session, SessionProcess? process) => process is { Id: 100 } ? SessionRole(session) : null;
         public bool Available => false;
         public bool IsFleetWorker(string session, SessionProcess? process) => fleetWorker(session, process);
+        public Func<string, SessionProcess?, bool> Once { get; init; } = (_, _) => false;
+        public bool LaunchedOnce(string session, SessionProcess? process) => Once(session, process);
         public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => fleetWorker(session, process);
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default) => throw new NotSupportedException();
