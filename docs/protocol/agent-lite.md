@@ -87,6 +87,14 @@ way; the roster's
 the race but does not close it: a change after the fresh read and before the
 delivering host acts is not detected here. Unknown,
 ambiguous, incomplete, unverified or malformed matches never send.
+
+**By role (R2, [#6866](https://github.com/danswett/agent-bridge/issues/6866)).** `--role <catalog role>` in place of
+`--session-id` sends to that role's seat holder: each `fleet.find` names the role (`{ "role": "<name>" }`), the host
+reads the holder's full session ID from the relay's role seat store and finds it as by that ID, and the fresh re-check
+asks the seat again, so a seat that moves to another session, or is vacated, before delivery refuses `targetChanged`
+and sends nothing. A role with no holder, or a seat the host cannot read, refuses `noRoleHolder` before any send. A
+role never combines with `--session-id` or `--session`. The put itself is not yet fenced by the seat at the relay
+(`roleId`/`epoch`, `roleSendV1`); that is the next slice, so a seat change after the fresh read is not detected here.
 Every invocation writes exactly one JSON line, including failures, using the
 four CLI outcomes above with `code` and `request` fields. Failures before send
 are `refused`; a lost or invalid send reply is `unconfirmed`. Invalid arguments
