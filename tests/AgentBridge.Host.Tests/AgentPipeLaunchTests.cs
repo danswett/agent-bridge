@@ -275,6 +275,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal("failed", terminal.State);
     }
 
+    // The seat role is never in the launch request's JSON: a fleet launch restores it from its parsed input, so it reaches the launcher.
+    [Fact]
+    public async Task A_seat_role_reaches_the_launcher_through_the_fleet_pipe_and_never_through_the_wire_request()
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key, grantOnly: true);
+        LaunchRequest? seen = null;
+        launcher.BeforeTerminal = (r, _, _) => seen = r;
+        var input = GrantBody(grant).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { DisplayRole = "builder", SeatRole = "lane-native" };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        Assert.Equal(("lane-native", "builder"), (seen?.SeatRole, seen?.SeatClass));
+        Assert.False(JsonSerializer.SerializeToElement(seen, ProtocolJson.Options).TryGetProperty("seatRole", out _));
+        Assert.Null(JsonSerializer.Deserialize<LaunchRequest>("{\"request\":\"" + request + "\",\"seatRole\":\"x\"}", ProtocolJson.Options)!.SeatRole);
+    }
+
     [Fact]
     public async Task Launch_status_reads_a_started_launch_and_keeps_it_for_the_retention_window()
     {

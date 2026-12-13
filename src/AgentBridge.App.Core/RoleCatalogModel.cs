@@ -16,6 +16,8 @@ public sealed class RoleCatalogModel(HostConnection host)
     const string Template = """{ "kind": "builder", "models": [ { "model": "" } ] }""";
     static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
     readonly List<(string Name, string Text)> drafts = [];
+    // Changed since the host's catalog was last read or saved (#7004): a quit would lose it.
+    public bool HasDraft { get; private set; }
     bool read; // Save replaces the whole catalog, so it is sent only over one this page has read (unread is not empty).
 
     public bool Available => host.Can(HostOps.Capability);
@@ -35,6 +37,7 @@ public sealed class RoleCatalogModel(HostConnection host)
         if (!LaunchProtocol.IsRole(name) || drafts.Any(d => d.Name == name))
         { Notice = "A role class name is letters, digits and hyphens, at most 64, and not one already listed."; return false; }
         drafts.Add((name, Template));
+        HasDraft = true;
         Selected = name;
         Notice = null;
         return true;
@@ -43,12 +46,12 @@ public sealed class RoleCatalogModel(HostConnection host)
     public void Edit(string name, string text)
     {
         var at = drafts.FindIndex(d => d.Name == name);
-        if (at >= 0) { drafts[at] = (name, text); }
+        if (at >= 0 && drafts[at].Text != text) { drafts[at] = (name, text); HasDraft = true; }
     }
 
     public void Remove(string name)
     {
-        drafts.RemoveAll(d => d.Name == name);
+        if (drafts.RemoveAll(d => d.Name == name) > 0) { HasDraft = true; }
         Select(Selected);
     }
 
@@ -75,6 +78,7 @@ public sealed class RoleCatalogModel(HostConnection host)
             var roles = reply.GetProperty("roles").EnumerateObject().Select(p => (p.Name, JsonSerializer.Serialize(p.Value, Indented))).ToList();
             drafts.Clear();
             drafts.AddRange(roles);
+            HasDraft = false;
             read = true;
             Select(Selected);
             Notice = reply.TryGetProperty("problem", out var problem) && problem.ValueKind == JsonValueKind.String

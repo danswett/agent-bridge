@@ -88,8 +88,10 @@ public sealed partial class AgentAuditLog
         this.maxBytes = maxBytes;
     }
 
-    int unauditedHa;
+    int unauditedHa, unauditedPerson;
     internal int PendingUnauditedHa => Volatile.Read(ref unauditedHa);
+    // Every unaudited action awaiting its audit_write_failed row, HA's and a person's stop alike.
+    internal int PendingUnaudited => Volatile.Read(ref unauditedHa) + Volatile.Read(ref unauditedPerson);
 
     // A host diagnostic line through this log's own sink (host.log on a host), for a caller that holds only the audit log.
     internal void Say(string line) => log(line);
@@ -98,9 +100,15 @@ public sealed partial class AgentAuditLog
     // design/ha-gate-counters.md). The event goes to the host diagnostic log, never to the audit file that just failed, and an
     // in-memory count that the next successful write flushes into the audit as one audit_write_failed row. Only a closed action
     // kind and a sanitized session id are logged: no answer text, no token, no request body.
-    internal void RecordUnauditedHa(string kind, string? session)
+    internal void RecordUnauditedHa(string kind, string? session) => RecordUnaudited(ref unauditedHa, kind, session);
+
+    // Owner decision (A), Dec 12: a person's stop is performed although its audit cannot be read or written, recorded as HA's is,
+    // and flushed as its own audit_write_failed row (principal person:client), which the gate counts the same way.
+    internal void RecordUnauditedPerson(string kind, string? session) => RecordUnaudited(ref unauditedPerson, kind, session);
+
+    void RecordUnaudited(ref int counter, string kind, string? session)
     {
-        Interlocked.Increment(ref unauditedHa);
+        Interlocked.Increment(ref counter);
         var id = new string((session ?? "").Where(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-').Take(64).ToArray());
         log($"audit_write_failed kind={kind} session={(id.Length == 0 ? "unknown" : id)} at={time.GetUtcNow().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture)}");
     }
@@ -113,12 +121,17 @@ public sealed partial class AgentAuditLog
         var written = AppendCore(entry, text, retryableLock, onFailure);
         lock (gate)
         {
-            var count = Volatile.Read(ref unauditedHa);
-            if (written && count > 0
-                && AppendCore(new AgentAuditEntry("local", Guid.NewGuid().ToString(), "ha:connector", [], "audit_write_failed", count.ToString(CultureInfo.InvariantCulture), "recorded")))
-            { Interlocked.Add(ref unauditedHa, -count); }
+            if (written) { Flush(ref unauditedHa, "ha:connector"); Flush(ref unauditedPerson, "person:client"); }
         }
         return written;
+    }
+
+    // Under gate: one audit_write_failed row per principal for its pending count, taken off only once written.
+    void Flush(ref int counter, string principal)
+    {
+        var count = Volatile.Read(ref counter);
+        if (count > 0 && AppendCore(new AgentAuditEntry("local", Guid.NewGuid().ToString(), principal, [], "audit_write_failed", count.ToString(CultureInfo.InvariantCulture), "recorded")))
+        { Interlocked.Add(ref counter, -count); }
     }
 
     bool AppendCore(AgentAuditEntry entry, string? text = null, bool retryableLock = false, Action? onFailure = null)

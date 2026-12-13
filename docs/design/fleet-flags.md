@@ -1,6 +1,6 @@
 # Fleet flags (#6873)
 
-**Status: slices 1a and 1b (record, person-only set, host enforcement, host-to-host propagation).** Owner ruling on #6873: the fleet-wide messaging off switch becomes a
+**Status: slices 1a, 1b and 2 (record, person-only set, host enforcement, host-to-host propagation, the app control and each host's read).** Owner ruling on #6873: the fleet-wide messaging off switch becomes a
 fleet flag the owner flips in the app, honoured by every host. It replaces the fleet tools' GitHub variables `FLEET_MESSENGER` (messaging
 off) and `FLEET_RELAY_MSG` (relay transport off), kept as two named fields. It fails closed, and "on" never lifts a local kill.
 
@@ -41,7 +41,19 @@ Received records are not forwarded as such, but each host pushes its own current
 of connected hosts ends on the same, greatest record; a host that was offline learns it from any peer that has it. A received record
 never touches LiteKill: "on" lifts only a flag-caused off, and "off" applies to the next check of every gate.
 
+## The app and each host's read (slice 2)
+Settings > Fleet flags in the Windows app sets both fields through `fleet.flags.set` on this machine's pipe (the app is the
+uncredentialed person caller); the switches start from what this host reads. Below them, one line per machine the app shows: what
+that host's own hello says, `machine.fleetFlags` = `{state, version, messaging, relay, origin?}` (`FleetFlagsRead`), read afresh from
+its record for each hello and each 10 s `hello.changed` look, so a change (a set, a peer's record applied, a record turned
+unreadable) is told to every channel that asked, through the relay for other machines. `state` is `set`, `unset` (no record ever:
+both on, version 0) or `unreadable` (both off, version 0); the app shows a switch on only for `set`/`unset` and `on`, so a
+fail-closed or unknown read shows off. It is never inferred from what was sent: a host that has not taken the record yet still says
+its older version. A host from before slice 2 says nothing and shows "does not say"; a machine not connected shows what it last said,
+marked so. The field is additive (older clients ignore it) and versioned by the record's `version`, not a capability.
+The Apple apps do not show it yet.
+
 ## Rollout
-Slice 2 adds the app control and per-host confirmation.
+Slice 2 (the app control and each host's read) has shipped; the fleet tools still read their GitHub variables.
 The fleet tools keep their `FLEET_MESSENGER`/`FLEET_RELAY_MSG` gates until every caller reads the flag; `FleetMessenger.psm1` and
 `FleetRelay.ps1` are deleted only after that.

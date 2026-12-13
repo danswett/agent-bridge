@@ -151,12 +151,18 @@ public class AutoArmWorkflowTests
 
     const string Oid = "1234567890abcdef1234567890abcdef12345678";
     const string CleanRefusal = "GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)";
+    const string StackedRefusal = "gh: Auto-merge is not supported for stacked pull requests.";
+    const string UnstableRefusal = "gh: Pull request Pull request is in unstable status";
 
     [Theory]
     [InlineData("false", "CLEAN", true, "", "", "merge", true, "#7 merged at " + Oid)]
     [InlineData("false", "BLOCKED", true, "", "", "enable", true, "#7 armed at " + Oid)]
     [InlineData("false", "UNKNOWN", true, CleanRefusal, "", "enable merge", true, "#7 merged at " + Oid)]
+    [InlineData("false", "UNSTABLE", true, "", "", "merge", true, "#7 merged at " + Oid)]
+    [InlineData("false", "UNKNOWN", true, UnstableRefusal, "", "enable merge", true, "#7 merged at " + Oid)]
+    [InlineData("true", "UNSTABLE", false, "", "", "disable", true, "disarmed at " + Oid)]
     [InlineData("false", "BLOCKED", true, "GraphQL: Resource not accessible by integration", "", "enable", false, "could not be armed")]
+    [InlineData("false", "BLOCKED", true, StackedRefusal, "", "enable", true, "#7 not armed at " + Oid + ": GitHub does not auto-merge a stacked pull request")]
     [InlineData("true", "BLOCKED", true, "", "", "", true, "")]
     [InlineData("false", "CLEAN", true, "", "GraphQL: Head branch was modified", "merge", true, "::warning::#7 not merged at " + Oid)]
     [InlineData("true", "CLEAN", false, "", "", "disable", true, "disarmed at " + Oid)]

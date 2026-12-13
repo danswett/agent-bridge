@@ -171,7 +171,10 @@ class's, an unknown class or an unavailable catalog refuses `bad-argument` (CLI 
 problem on stderr; an MCP tool error) with no host call. A stated effort or context fills a field
 the class leaves unset. The class is not sent: it is not the worker `role` (`launch.workerMcp`),
 not `coordinatorRole`, records no launch role and grants nothing; admission above is unchanged.
-`--role` cannot be combined with `--json`. Handover limits and the brief are not applied here.
+`--role` cannot be combined with `--json`. Handover limits are not applied here. The class's
+`brief` (#6071, N9) is the launched session's prompt, followed by a blank line and the caller's own
+prompt when one is given; together they must fit the prompt limit, or the launch refuses the same
+way with no host call. The brief is the person's text and grants nothing.
 
 ## Fleet-wide state and succession
 

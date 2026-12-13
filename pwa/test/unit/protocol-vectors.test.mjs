@@ -168,7 +168,7 @@ const READS = {
   MachineLoadCpu: { read: (j) => loadReaders.readMachineLoadCpu(j), exact: true },
   MachineLoadMemory: { read: (j) => loadReaders.readMachineLoadMemory(j), exact: true },
   UnattributedLoad: { read: (j) => loadReaders.readUnattributedLoad(j), exact: true },
-  MachineInfo: { read: (j) => readHello({ protocol: 1, machine: j, capabilities: [] }).machine, unread: ['role'] },
+  MachineInfo: { read: (j) => readHello({ protocol: 1, machine: j, capabilities: [] }).machine, unread: ['role', 'fleetFlags'] },
   HelloResult: { read: readHello },
   ToolCall: { read: readTool },
   Option: { read: (j) => readQuestion({ fields: [{ name: 'f', type: 'choice', options: [j] }] }).fields[0].options[0] ?? null },
@@ -552,6 +552,7 @@ const NOT_REPLAYED = {
   RelayMessageExpiredRetention: 'local typed relay result; no PWA typed relay client yet (#5566)',
   RelayMessageUnavailable: 'local typed relay result; no PWA typed relay client yet (#5566)',
   RelayMessageRefused: 'local typed relay result; no PWA typed relay client yet (#5566)',
+  FleetFlagsRead: 'each host\'s fleet flags read, shown in the Windows app only; the PWA view is a follow-up (#6873)',
 };
 
 // ---- the replay ----

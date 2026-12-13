@@ -164,6 +164,28 @@ public sealed class McpServerTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // #6071 (N9): the class's brief goes ahead of the prompt; a brief and prompt over the limit together never connect.
+    [Fact]
+    public async Task A_role_brief_goes_ahead_of_the_prompt_and_too_long_together_reaches_nothing()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "mcp-role-brief-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "reviewer": { "kind": "reviewer", "models": [ { "model": "gpt-6.1-sol" } ], "brief": "Read it whole." } } } }""");
+            var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+            var connects = 0;
+            var tooLong = new string('a', LaunchProtocol.MaxPrompt - 4);
+            var replies = await RunInAsync(() => { connects++; return With(conn)(); }, folder,
+                Call(1, "launch_agent_session", $$"""{"agent":"claude","workspace":"App","role":"reviewer","prompt":"{{tooLong}}"}"""),
+                Call(2, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","prompt":"PR 42"}"""));
+            Assert.Contains("role brief and prompt together are over", (string?)replies[0]["result"]!["content"]![0]!["text"]);
+            Assert.Equal("Read it whole.\n\nPR 42", (string?)conn.Data.Single()!["prompt"]);
+            Assert.Equal(1, connects);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     [Theory]
     [InlineData("list_agent_sessions", """{"include":"all"}""")]
     [InlineData("read_agent_session", "{}")]

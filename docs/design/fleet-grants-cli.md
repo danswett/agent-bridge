@@ -55,7 +55,9 @@ receiver-side launch admission, trust and uncertainty handling remain unchanged.
 
 For an Error or Not responding session, recovery requires both a person-issued
 grant and the host's exact-process launch record (fleet origin or explicit persisted
-agent origin). Credential depth alone is not origin evidence: a person resuming a session
+agent origin). Phase 1 (#6381; Chief S52, Dec 12 2026): the all-zero grant may also recover a fleet worker
+on that launch record alone, under the same record-backed checks (standing, `--chief-override`, unpushed work);
+its tree is held in the launch record only (`LaunchProvenance` `RecoveryPending`), there being no grant counters. Credential depth alone is not origin evidence: a person resuming a session
 without a record keeps conservative depth one but cannot recover it as agent-started.
 Resumes preserve only proven origin; older non-fleet records without that evidence refuse.
 The host holds the discovered tree before asking it to exit, waits at most 12 seconds,
