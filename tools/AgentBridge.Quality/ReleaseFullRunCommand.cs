@@ -70,5 +70,5 @@ static class ReleaseFullRunCommand
         }
     }
 
-    internal static string? Tested(string? title) => Regex.Match(title ?? "", @"\AFull ([0-9a-f]{40})\z") is { Success: true } m ? m.Groups[1].Value : null;
+    internal static string? Tested(string? title) => Regex.Match(title ?? "", @"\AFull (\S+)\z") is { Success: true } m ? m.Groups[1].Value : null;
 }
