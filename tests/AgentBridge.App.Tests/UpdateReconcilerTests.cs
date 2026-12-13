@@ -234,6 +234,10 @@ public sealed class UpdateReconcilerTests : IDisposable
 
         Assert.Equal((null, null), (HandoffNow, TransactionNow));
         Assert.True(File.Exists(IntentFile));
+        // Once the helper is gone, no-handoff reconciliation clears what was held.
+        var intents = new WriterIntent(root, time);
+        Assert.Null(Locked(held => intents.Clear(held, intents.Read()!, (_, _) => false)));
+        Assert.False(File.Exists(IntentFile));
     }
 
     [Theory]
