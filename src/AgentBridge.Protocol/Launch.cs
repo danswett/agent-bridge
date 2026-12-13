@@ -115,8 +115,8 @@ public static partial class LaunchProtocol
         };
     }
 
-    // endWhenIdle is only recorded for now (#5650); S13 acts on it (docs/design/native-launcher.md 4.6), which never ends a
-    // lead or a resumed session. Kept out of Check so request records stored before this rule still load.
+    // endWhenIdle: the host's EndWhenIdleService acts on it when agents.endWhenIdle.enabled is on (#5650 parity slice; the full policy is S13,
+    // docs/design/native-launcher.md 4.6). It never ends a lead or a resumed session. Kept out of Check so request records stored before this rule still load.
     public static string? CheckEndWhenIdle(LaunchRequest launch)
     {
         if (launch.EndWhenIdle != true) { return null; }
