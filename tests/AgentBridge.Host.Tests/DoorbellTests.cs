@@ -274,6 +274,29 @@ public sealed class DoorbellTests : IDisposable
     }
 
     [Fact]
+    public void A_ring_parked_at_a_typable_prompt_retires_after_ten_then_thirty_minutes_so_the_doorbell_rings_again()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        Assert.Equal("rung", ringer.Ring(target, ++position));
+        DoorbellLane Unknown() => new(false, true, true, null, time.GetUtcNow()); // the transcript cannot say whether it was taken
+        time.Advance(TimeSpan.FromMinutes(10) - TimeSpan.FromTicks(1));
+        Assert.Equal("doorbell-parked", ringer.Check(target, Unknown()));
+        time.Advance(TimeSpan.FromTicks(1));
+        Assert.Equal("doorbell-parked", ringer.Check(target, Unknown() with { Idle = false }));
+        Assert.Equal("doorbell-parked", ringer.Check(target, Unknown() with { ComposerEmpty = null }));
+        Assert.Equal("park-timeout", ringer.Check(target, Unknown()));
+        Assert.Equal(("ring-retired", "lane-clear"), (journal.Rings(S)[0].State, journal.Rings(S)[0].Reason));
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+        Assert.Equal("rung", ringer.Ring(target, ++position));
+        time.Advance(TimeSpan.FromMinutes(10));
+        Assert.Equal("doorbell-parked", ringer.Check(target, Unknown()));
+        time.Advance(TimeSpan.FromMinutes(20));
+        Assert.Equal("park-timeout", ringer.Check(target, Unknown()));
+        Assert.Equal(2, composer.Typed.Count);
+    }
+
+    [Fact]
     public void After_a_hundred_rings_a_reused_tag_is_not_settled_by_an_older_entry_and_a_proven_end_retires_the_ring()
     {
         using var journal = Journal(); var (store, ringer) = Open(journal);
