@@ -273,4 +273,107 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(1, RecoveryRecord.RecoverySteps);
         Assert.Equal((next, (long?)2), Active());
     }
+
+    // A lock capability that is not held now, by this thread, for this root: disposed, another root's, or another thread's.
+    T WithBadLock<T>(string kind, Func<WriterIntent.PackageLock, T> act)
+    {
+        switch (kind)
+        {
+            case "disposed":
+            {
+                var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!;
+                held.Dispose();
+                return act(held);
+            }
+            case "other-root":
+            {
+                using var held = new WriterIntent(Directory.CreateDirectory(Path.Combine(temp, "other-root")).FullName, recoveryTime).Lock(TimeSpan.FromSeconds(5))!;
+                return act(held);
+            }
+            default:
+            {
+                WriterIntent.PackageLock? held = null;
+                using var taken = new ManualResetEventSlim();
+                using var release = new ManualResetEventSlim();
+                var owner = new Thread(() => { held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5)); taken.Set(); release.Wait(); held!.Dispose(); });
+                owner.Start();
+                Assert.True(taken.Wait(TimeSpan.FromSeconds(5)));
+                try { return act(held!); }
+                finally { release.Set(); owner.Join(); }
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("disposed", 0)]
+    [InlineData("other-root", 0)]
+    [InlineData("other-thread", 0)]
+    [InlineData("disposed", 1)]
+    [InlineData("other-root", 1)]
+    [InlineData("other-thread", 1)]
+    public void A_lock_not_held_here_and_now_runs_no_recovery_step(string kind, int stepsDone)
+    {
+        var (_, next, recovering) = FailedSwitch();
+        if (stepsDone == 1)
+        {
+            using var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!;
+            new UpdateTransaction(Root, recoveryTime).Advance(held, recovering, recovering with { RecoverySteps = 1 });
+        }
+        var before = RecoveryRecord;
+        var hosts = new Hosts();
+
+        var refused = WithBadLock(kind, held => Assert.Throws<InvalidOperationException>(() =>
+            new UpdateReconciler(Root, recoveryTime).ContinueRecovery(held, hosts.Actions)));
+
+        Assert.Equal("package-lock-not-held", refused.Message);
+        Assert.Equal((0, 0, 0), (hosts.Stops, hosts.Starts, hosts.Accounts));
+        Assert.Equal(before, RecoveryRecord);
+        Assert.Equal((next, (long?)2), Active());
+    }
+
+    [Fact]
+    public void Every_reconciler_entry_refuses_a_lock_that_is_not_held()
+    {
+        var (_, _, recovering) = FailedSwitch();
+        var reconciler = new UpdateReconciler(Root, recoveryTime);
+        var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!;
+        held.Dispose();
+
+        Assert.Throws<InvalidOperationException>(() => reconciler.Reconcile(held));
+        Assert.Throws<InvalidOperationException>(() => reconciler.CompleteAbort(held, new(RecoveryTxn, 2)));
+        Assert.Throws<InvalidOperationException>(() => reconciler.BeginRecovery(held, TimeSpan.FromSeconds(20)));
+
+        Assert.Equal(recovering, RecoveryRecord);
+    }
+
+    // Reads the fake clock until armed; the first read after arming still sees the budget, every later one is past it.
+    sealed class CrossingClock(FakeTimeProvider inner) : TimeProvider
+    {
+        public int Armed;
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (Armed == 0) { return inner.GetUtcNow(); }
+            if (Armed == 1) { Armed = 2; return inner.GetUtcNow(); }
+            return inner.GetUtcNow() + WriterIntent.UpdateBudget;
+        }
+    }
+
+    [Fact]
+    public void A_final_journal_write_that_crosses_the_deadline_ends_terminal_not_recovered()
+    {
+        FailedSwitch();
+        var clock = new CrossingClock(recoveryTime);
+        var accounts = 0;
+        // Accounting finishes in budget (the post-step check still sees it); the clock then crosses during the final
+        // journal write, so only the check after the loop can catch it.
+        var actions = new UpdateReconciler.RecoveryActions(_ => true, _ => true, _ => { accounts++; clock.Armed = 1; });
+
+        string outcome;
+        using (var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!)
+        { outcome = new UpdateReconciler(Root, clock).ContinueRecovery(held, actions); }
+
+        Assert.Equal("failed-recovery", outcome);
+        var record = RecoveryRecord;
+        Assert.Equal((UpdateTransaction.Phase.FailedRecovery, 4, 1), (record.Phase, record.RecoverySteps, accounts));
+    }
 }

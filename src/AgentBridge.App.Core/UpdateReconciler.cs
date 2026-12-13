@@ -18,6 +18,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
     // durable) or unreadable. Everything but aborted changes nothing; the caller holds and re-probes.
     public string Reconcile(WriterIntent.PackageLock held)
     {
+        Held(held);
         var handoffs = new BaselineHandoff(root, time);
         var transactions = new UpdateTransaction(root, time);
         BaselineHandoff.Record? handoff;
@@ -61,6 +62,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
     // why nothing was cleared.
     public string CompleteAbort(WriterIntent.PackageLock held, AbortAcknowledgment acknowledgment, Func<int, long, bool>? alive = null)
     {
+        Held(held);
         var handoffs = new BaselineHandoff(root, time);
         var transactions = new UpdateTransaction(root, time);
         BaselineHandoff.Record? handoff;
@@ -110,6 +112,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
     // another transaction or generation) or why nothing changed.
     public string BeginRecovery(WriterIntent.PackageLock held, TimeSpan rollbackReserve, CandidateFailure? failed = null)
     {
+        Held(held);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(rollbackReserve, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(rollbackReserve, WriterIntent.UpdateBudget);
         var transactions = new UpdateTransaction(root, time);
@@ -148,6 +151,9 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
     // previous slot: restoring legacy comes with its own slice), failed-recovery, or why nothing changed.
     public string ContinueRecovery(WriterIntent.PackageLock held, RecoveryActions actions)
     {
+        // Before reading or acting on anything: a step's effect (a stop, a publication) cannot be undone by a lock
+        // error found afterwards.
+        Held(held);
         var transactions = new UpdateTransaction(root, time);
         var pointers = new SlotPointer(root);
         UpdateTransaction.Record? record;
@@ -216,5 +222,12 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         // The last journal write can itself cross the deadline: this pass then ends terminal, not recovered.
         if (accounted && time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
         return "recovered";
+    }
+
+    // The package lock, held now by this thread for this root: the same invariant as the other package-locked records.
+    void Held(WriterIntent.PackageLock held)
+    {
+        if (held.Owner != Thread.CurrentThread || !string.Equals(held.Root, root, StringComparison.OrdinalIgnoreCase))
+        { throw new InvalidOperationException("package-lock-not-held"); }
     }
 }
