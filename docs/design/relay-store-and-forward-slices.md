@@ -298,8 +298,8 @@ the target is offline; absence of live presence cannot itself refuse a known tar
 O1 decision (Engineering, Dec 12, accepted with amendments): the capsule plaintext
 (version 1) is the sender's signed lite envelope (`LiteProfile.Seal`, the same
 principal, credential tag, request and data hash as a direct send), followed by the UTF-8 text
-(`RelayMessageEvidence`). The receiving host verifies it on every pull, so at
-acceptance, drain and restart alike. The signing key comes only from the account's pinned own-peer record for the
+(`RelayMessageEvidence`). The receiving host verifies it on every pull from the relay, so whenever the relay
+offers it again, also after a restart. The signing key comes only from the account's pinned own-peer record for the
 sender host (`OwnPeers`), never from live presence; an unpinned or cleared host fails
 closed and the capsule stays queued unopened. Once the lane holds an item it types
 only while its sender host stays pinned: drain requires the exact key it verified

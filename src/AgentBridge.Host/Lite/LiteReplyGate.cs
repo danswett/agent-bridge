@@ -73,8 +73,7 @@ public static class LiteComposition
         if (gate is not null)
         {
             // O1 (amendment a): a relay item also needs its sender host still pinned in this account's own-peer record.
-            var pinned = new OwnLitePeers(new OwnPeers(folder, modeOn, account));
-            Func<DeliveryQueueItem, bool> trusted = item => modeOn() && fenceSettings().RemoteEnabled && RelayMessageEvidence.SenderPinned(pinned, item.Sender.Id);
+            var trusted = RelayTrust(modeOn, () => fenceSettings().RemoteEnabled, new OwnLitePeers(new OwnPeers(folder, modeOn, account)));
             var recovery = RecoveryFence(source, targetFence, account, trusted);
             var adverts = new InboxReaderAdverts(source);
             MailboxReader? reader = null;
@@ -187,6 +186,12 @@ public static class LiteComposition
         public CopilotInput Input = new(path); public JsonlMark Seen = JsonlMark.Of(path, 0);
         public long? Pasted; public JsonlMark? Mark;
     }
+
+    // The relay trust a held relay item needs at drain and after a restart (RecoveryFence's relayTrusted): messaging on, remote
+    // messaging enabled, and its sender host still pinned in this account's own-peer record (O1 amendment a). The saved item names
+    // only the sender principal, so after a restart the host must still be pinned; the exact verified key is checked at drain.
+    internal static Func<DeliveryQueueItem, bool> RelayTrust(Func<bool> modeOn, Func<bool> remoteEnabled, ILitePeers? pinned) =>
+        item => modeOn() && remoteEnabled() && RelayMessageEvidence.SenderPinned(pinned, item.Sender.Id);
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<DeliveryQueueItem, bool>? relayTrusted = null, bool admission = false) => saved =>
