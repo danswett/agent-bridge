@@ -21,6 +21,8 @@ public sealed partial class SlotPreparationTests
     }
 
     UpdateTransaction.Record? Transaction => new UpdateTransaction(Root, commitTime).Read();
+    static readonly UpdateObserver.Identity Acknowledger = new(41, 410);
+    static bool Running(int pid, long started) => new UpdateObserver.Identity(pid, started) == Acknowledger;
 
     [Fact]
     public void The_committer_publishes_the_record_then_the_pointer_at_the_transactions_generation()
@@ -36,8 +38,8 @@ public sealed partial class SlotPreparationTests
             // Acknowledged while the record is durable and the old pointer still stands.
             Assert.Equal(record, Transaction);
             Assert.Equal(1, new SlotPointer(Root).Generation());
-            return true;
-        });
+            return Acknowledger;
+        }, Running);
 
         Assert.Null(refusal);
         var committed = Transaction!;
@@ -51,7 +53,7 @@ public sealed partial class SlotPreparationTests
     public void A_first_commit_records_legacy_as_the_previous_target()
     {
         var next = PointerTarget("new");
-        Assert.Null(new UpdateCommitter(Root, commitTime).Commit(Admitted(next, 1, null), _ => true));
+        Assert.Null(new UpdateCommitter(Root, commitTime).Commit(Admitted(next, 1, null), _ => Acknowledger, Running));
         Assert.Null(Transaction!.Previous);
         Assert.Equal(1, new SlotPointer(Root).Generation());
     }
@@ -59,6 +61,8 @@ public sealed partial class SlotPreparationTests
     [Theory]
     [InlineData("unacknowledged", "observer-not-acknowledged")]
     [InlineData("deadline", "update-deadline-passed")]
+    [InlineData("slow-acknowledgment", "writer-deadline-passed")]
+    [InlineData("observer-died", "observer-gone")]
     [InlineData("broken-slot", "pointer-publication-failed")]
     public void Without_the_commit_point_the_record_is_aborting_and_the_old_pointer_stands(string failure, string refusal)
     {
@@ -71,8 +75,9 @@ public sealed partial class SlotPreparationTests
         var why = new UpdateCommitter(Root, commitTime).Commit(request, _ =>
         {
             if (failure == "deadline") { commitTime.Advance(WriterIntent.UpdateBudget); }
-            return failure != "unacknowledged";
-        });
+            if (failure == "slow-acknowledgment") { commitTime.Advance(WriterIntent.WriterBudget); }
+            return failure == "unacknowledged" ? null : failure == "observer-died" ? new(42, 420) : Acknowledger;
+        }, Running);
 
         Assert.Equal(refusal, why);
         Assert.Equal(UpdateTransaction.Phase.Aborting, Transaction!.Phase);
@@ -101,11 +106,24 @@ public sealed partial class SlotPreparationTests
         }
         var acknowledged = false;
 
-        Assert.Equal(refusal, new UpdateCommitter(Root, commitTime).Commit(request, _ => acknowledged = true));
+        Assert.Equal(refusal, new UpdateCommitter(Root, commitTime).Commit(request, _ => { acknowledged = true; return Acknowledger; }, Running));
 
         Assert.False(acknowledged);
         Assert.Null(Transaction);
         using var active = new SlotPointer(Root).Read()!;
         Assert.NotEqual(next, active.Target);
+    }
+
+    [Fact]
+    public void A_failed_acknowledgment_leaves_the_record_aborting()
+    {
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+        var request = Admitted(PointerTarget("new"), 7, 1);
+
+        Assert.Throws<TimeoutException>(() => new UpdateCommitter(Root, commitTime).Commit(request, _ => throw new TimeoutException(), Running));
+
+        Assert.Equal(UpdateTransaction.Phase.Aborting, Transaction!.Phase);
+        Assert.Equal(1, new SlotPointer(Root).Generation());
     }
 }
