@@ -921,6 +921,71 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(screens.Typed);
     }
 
+    // #7036 review P1: every overlapping look while the first turn releases the hold (pending removed, status published) still
+    // finds it held: the settle replaces the pending hold in the same lock, and a look that loses the release reads it again.
+    [Fact]
+    public async Task An_overlapping_look_never_finds_a_never_seen_ready_launch_unheld_while_its_first_turn_releases_it()
+    {
+        screens.Rows = null;
+        var peek = new PeekClock(clock);
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50), time: peek);
+        var o = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture");
+        var id = o.Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("but its window was not seen ready within", StringComparison.Ordinal))));
+        Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"),
+            Copilot.User("the launch prompt", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        clock.Freeze();
+        List<string?> seen = [];
+        peek.Arm(() => seen.Add(launcher.HeldForReply(id)));
+        var released = launcher.HeldForReply(id);
+        peek.Arm(null);
+        Assert.NotEmpty(seen);
+        Assert.All(seen.Append(released), hold => Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), hold));
+        Assert.Empty(screens.Typed);
+    }
+
+    // #7036 review P2: the same settle once following has ended unready (neverReady); a startup question's contrast is
+    // A_reply_stays_held_after_following_ends_unready_until_a_turn_runs_at_the_machine, which still releases at once.
+    [Fact]
+    public async Task A_never_seen_ready_launch_settles_when_its_first_turn_shows_after_following_ended()
+    {
+        screens.Rows = null;
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50), follow: TimeSpan.FromSeconds(1));
+        var id = (await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture")).Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("wait for its own transcript activity", StringComparison.Ordinal))));
+        Assert.Equal(FirstReplyWords.NotSeenReady("Copilot"), launcher.HeldForReply(id));
+        Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"),
+            Copilot.User("the launch prompt", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        clock.Freeze();
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.NotNull(launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(launcher.HeldForReply(id));
+        Assert.Empty(screens.Typed);
+    }
+
+    // Runs Look, not nested, each time the launch service reads the time on the arming thread (never the follower's): a
+    // deterministic overlapping caller at every step of the release.
+    sealed class PeekClock(TimeProvider inner) : TimeProvider
+    {
+        Action? look;
+        int thread;
+        bool looking;
+        public void Arm(Action? action) { (look, thread) = (action, Environment.CurrentManagedThreadId); }
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (look is { } l && Environment.CurrentManagedThreadId == thread && !looking) { looking = true; try { l(); } finally { looking = false; } }
+            return inner.GetUtcNow();
+        }
+        public override long GetTimestamp() => inner.GetTimestamp();
+        public override long TimestampFrequency => inner.TimestampFrequency;
+        public override TimeZoneInfo LocalTimeZone => inner.LocalTimeZone;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) => inner.CreateTimer(callback, state, dueTime, period);
+    }
+
     // A launch answered Unconfirmed (its window at folder trust) whose window is then seen ready while it
     // is still followed says so, once, for the restore record to count and show it restored then (#780).
     [Fact]

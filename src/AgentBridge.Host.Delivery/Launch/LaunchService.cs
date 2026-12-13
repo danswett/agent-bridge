@@ -2113,25 +2113,34 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var state = p.Transcript?.Read();
             var active = state?.StartedSince(p.Started.StartedAt) == true;
             var working = WorkingAndAsking(state, p.Started.StartedAt);
+            var now = options.Time.GetUtcNow();
+            var lost = false;
             lock (pendingGate)
             {
-                if (!active || p.Question != StartupQuestion.None)
+                // One read of the question for both the guard and the settle: the follower writes it without this lock.
+                var question = p.Question;
+                if (!active || question != StartupQuestion.None)
                 {
-                    return working && p.Question == StartupQuestion.None ? FirstReplyWords.WaitingForAnAnswer(p.Launcher.Label) : Waiting(p.Launcher.Label, p.Question);
+                    return working && question == StartupQuestion.None ? FirstReplyWords.WaitingForAnAnswer(p.Launcher.Label) : Waiting(p.Launcher.Label, question);
                 }
-                if (!pending.Remove(p)) { return null; }
-                p.Ready = true;
-                p.RegisteredLate = true;
-                neverReady.Remove(sessionId);
+                // Another caller took this launch meanwhile: what holds now is whatever it left, read again outside the lock (#7036 review, P1).
+                lost = !pending.Remove(p);
+                if (!lost)
+                {
+                    p.Ready = true;
+                    p.RegisteredLate = true;
+                    neverReady.Remove(sessionId);
+                    // Its own transcript shows a turn since it started: past its start, so no settle, unless its window was never seen.
+                    // The settle replaces the pending hold in this same lock, before Decide publishes anything, so no overlapping
+                    // caller ever finds the session unheld in between.
+                    if (p.ReadyMissed && p.Launcher.RegistersBeforeReady && options.LateReadySettle > TimeSpan.Zero) { settling[sessionId] = (now, p.Launcher.Label); }
+                    else { settling.Remove(sessionId); }
+                }
             }
+            if (lost) { return HeldForReply(sessionId); }
             Decide(p, new LaunchResult(LaunchOutcome.Started) { Session = sessionId, Launched = p.Launched });
-            lock (pendingGate)
-            {
-                // Its own transcript shows a turn since it started: past its start, so no settle, unless its window was never seen.
-                if (!SettlesOnActivity(p)) { settling.Remove(sessionId); return null; }
-                settling.TryAdd(sessionId, (options.Time.GetUtcNow(), p.Launcher.Label));
-                return Settling(sessionId);
-            }
+            // Whatever settle stands now, not eligibility read again: the follower may draw a question meanwhile.
+            lock (pendingGate) { return Settling(sessionId); }
         }
         // session.resume alone is not activity, and an old resumed transcript is not this launch.
         var heldState = held!.RegistersBeforeReady ? held.Transcript?.Read() : null;
@@ -2139,12 +2148,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             ? heldState?.StartedSince(held.StartedAt) == true
             : source.Get(sessionId) is not null;
         var alive = held.Alive();
+        var at = options.Time.GetUtcNow();
         lock (pendingGate)
         {
             if (alive && !past) { return WorkingAndAsking(heldState, held.StartedAt) ? FirstReplyWords.WaitingForAnAnswer(held.Label) : FirstReplyWords.NotSeenReady(held.Label); }
             neverReady.Remove(sessionId);
             if (!alive || !held.Settle) { return null; }
-            settling[sessionId] = (options.Time.GetUtcNow(), held.Label);
+            settling[sessionId] = (at, held.Label);
             return Settling(sessionId);
         }
     }
