@@ -58,7 +58,9 @@ public sealed class RoleSeatIngressTests
     public async Task Pending_devices_wrong_kinds_and_foreign_sessions_are_refused_before_any_effect()
     {
         Assert.Equal("needs-device-approval", Error(await Send("pwa", Message("seat-read"), pending: true)));
-        Assert.Equal("not-allowed", Error(await Send("host", Message("seat-open", new { roleId = Seat, roleClass = "builder" }))));
+        // Hosts open catalog seats at launch (owner, Dec 12); closing stays a person action.
+        Assert.Equal("not-allowed", Error(await Send("host", Message("seat-close", new { roleId = Seat, final = false }))));
+        Assert.Null(Error(await Send("host", Message("seat-open", new { roleId = Seat, roleClass = "builder" }))));
         Assert.Null(Error(await Send("pwa", Message("seat-open", new { roleId = Seat, roleClass = "builder" }), device: "phone-1")));
         Assert.Equal("not-allowed", Error(await Send("pwa", Claim(0), device: "phone-1")));
         Assert.Equal("needs-device-approval", Error(await Send("host", Claim(0), pending: true)));

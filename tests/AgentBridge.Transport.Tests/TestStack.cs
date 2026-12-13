@@ -180,6 +180,14 @@ public sealed class TestRelay : IAsyncDisposable
         return self;
     }
 
+    // roleSeatsV1 on over an in-memory seat table, for host-side tests that cannot reach the relay's internals.
+    public static Task<TestRelay> StartWithSeatsAsync() => StartAsync(o =>
+    {
+        o.TokenKey = Convert.ToBase64String(new byte[32]);
+        o.RoleSeats.Enabled = true;
+        o.RoleSeats.Table = new RoleSeatTestTable();
+    });
+
     // An account token as the relay issues after sign-in, without the device flow.
     public string TokenFor(long id, string login) =>
         App.Services.GetRequiredService<Tokens>().Issue(new Account(id.ToString(), login)).Token;
