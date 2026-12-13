@@ -1365,6 +1365,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 // Owner flip (#6397 slice 7): every host reads the wait axis (v0.1.13138 or later; all hosts at or above 0.1.13155, Dec 12).
                 relaySupportsWait: relay.Capabilities.Contains(RosterWait.RelayCapability),
                 relaySupportsShards: false, // Dark until hosts read shard pages (roster cut 6, #6121); every other reader refuses them.
+                // Dark (R1b): readers before FleetLaunchOffers.SeatRoles drop an offer carrying seatRoles, and the seat launch hook (#7059)
+                // must be wired; flip to relay.Capabilities.Contains(FleetLaunchOffers.SeatRolesCapability) after an SRE-confirmed reader floor.
+                relaySupportsLaunchSeatRoles: false,
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
