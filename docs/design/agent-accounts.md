@@ -25,12 +25,17 @@ owner's P0 preflight fix, is PR #7179.
 | Value | Meaning |
 |---|---|
 | `{ "source": "login" }` | The agent's own stored login (`/login`, Agency's profile sign-in, Claude's or Codex's account file). The host clears **every** variable that agent's credential resolution reads before its stored login (Copilot: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`), so nothing inherited overrides it. These are cleared in the child only; `gh` in that session then uses its own stored login. |
-| `{ "source": "token", "name": "<name>" }` | One named token from the machine's token list (below), injected as that agent's variable. |
+| `{ "source": "token", "name": "<name>" }` | One named token from the machine's token list (below), injected as that agent's variable. `copilot` and `agency` (Agency wraps the Copilot CLI) take this in Phase 1; `claude` and `codex` are login-only (Q3). |
 
 Defaults keep today's behaviour: `copilot` uses `token` with the migrated name (below); `agency`, `claude` and
 `codex` use `login`.
 
-**Named tokens.** `accounts.tokens` lists the machine's tokens by **name only**: `name` (1-64 of
+**Agency is the same as Copilot** (owner, Dec 13 13:42 PT): Agency runs the Copilot CLI, so its block offers the same
+choices as `copilot`, `login` or any named token listed for `copilot` or `agency`, with the same identity check, and
+quota never refuses. Its token's identity check uses the token's own `expectedLogin`; `launch.copilotAccount` pins only
+the direct `copilot` launcher, since an Agency profile may run as another account.
+
+**Named tokens.** `launch.tokens` lists the machine's tokens by **name only**: `name` (1-64 of
 `A-Za-z0-9 ._-`), `agent` (which agent it is for), optional `expectedLogin`, and an optional note. The **value**
 lives only in the OS credential store: on Windows a generic credential `AgentBridge/agent-token/<name>` for the
 current user. Phase 1 is Windows only; elsewhere a `token` source refuses with a plain reason. Settings never hold
@@ -81,7 +86,7 @@ account only from the offered names (Phase 1: no grant). Removing a token used a
 ## Slices (each under the 460-line sensitive cap)
 
 1. **Preflight on the account used** (owner P0, #7179): Agency not checked and its token cleared; quota never refuses.
-2. **Token list and credential store:** config schema (`accounts.tokens`, `launch.agents.<id>.account`), the
+2. **Token list and credential store:** config schema (`launch.tokens`, `launch.agents.<id>.account`), the
    Windows credential-store reader and writer, and a host CLI to set or remove a token; Copilot reads its named
    token through it. Migration of the user-level token.
 3. **Per-launch `account`:** protocol field, launch options listing names per agent, validation and refusal codes,
@@ -96,7 +101,7 @@ account only from the offered names (Phase 1: no grant). Removing a token used a
 - **Q1 credential target:** `AgentBridge/agent-token/<name>`, current user, a Windows generic credential with
   local-machine persistence (never roaming). The name's charset is validated before it forms a target, and the target
   is an opaque key, never parsed.
-- **Q2 per-launch choice:** the launch form may pick any token listed **for that agent**, or `login`. A name listed for
+- **Q2 per-launch choice:** the launch form may pick any token listed **for that agent** (for `copilot` and `agency`, A name listed for
   another agent, or not listed, refuses before any worktree or process. No other gate in Phase 1.
 - **Q3 Claude and Codex:** `login` only in Phase 1. API-key billing differs from a subscription login, so token sources
   there need an owner call; slice 5 is parked until then.
