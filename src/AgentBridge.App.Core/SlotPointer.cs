@@ -95,8 +95,11 @@ public sealed class SlotPointer(string root)
         }
         catch (FileNotFoundException) { return null; }
         catch (DirectoryNotFoundException) { return null; }
-        var mark = JsonSerializer.Deserialize<HighWaterMark>(bytes, MarkJson) ?? throw new InvalidDataException("Empty slot generation mark.");
-        return mark.Generation > 0 ? mark.Generation : throw new InvalidDataException("Invalid slot generation mark.");
+        HighWaterMark? mark;
+        // Every kind of damage is one refusal, so callers that handle a damaged pointer handle this too.
+        try { mark = JsonSerializer.Deserialize<HighWaterMark>(bytes, MarkJson); }
+        catch (JsonException e) { throw new InvalidDataException("Damaged slot generation mark.", e); }
+        return mark is { Generation: > 0 } ? mark.Generation : throw new InvalidDataException("Invalid slot generation mark.");
     }
 
     static readonly JsonSerializerOptions MarkJson = new()
@@ -123,10 +126,13 @@ public sealed class SlotPointer(string root)
             }
             if (old.State.Generation != expectedGeneration) { throw new InvalidOperationException("pointer-changed"); }
         }
-        if (restoredGeneration <= Math.Max(expectedGeneration, mark ?? 0)) { throw new InvalidOperationException("pointer-generation-not-newer"); }
+        // A mark already at this generation is this restoration's, interrupted before the pointer went: finish it.
+        var marked = mark == restoredGeneration;
+        if (!marked && restoredGeneration <= Math.Max(expectedGeneration, mark ?? 0)) { throw new InvalidOperationException("pointer-generation-not-newer"); }
         var legacy = Path.Combine(root, "current", "AgentBridge.exe");
         NoLinks(legacy);
         if (!File.Exists(legacy)) { throw new InvalidDataException("Legacy current is missing."); }
+        if (marked) { File.Delete(Pointer); return; }
         var staging = Path.Combine(root, ".slot-generation-" + Guid.NewGuid().ToString("N") + ".tmp");
         try
         {

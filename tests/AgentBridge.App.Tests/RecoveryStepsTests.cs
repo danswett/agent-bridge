@@ -239,6 +239,33 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
+    public void A_legacy_restoration_interrupted_after_its_mark_finishes_on_retry()
+    {
+        LegacyFile();
+        FailedSwitch(legacy: true);
+        // The crash came after the mark was durable and before the failed pointer was removed.
+        File.WriteAllText(HighWaterFile, """{"Generation":3}""");
+
+        Assert.Equal("recovered", Continue(new Hosts()));
+
+        Assert.False(File.Exists(PointerFile));
+        Assert.Equal(3, new SlotPointer(Root).HighWater());
+    }
+
+    [Fact]
+    public void A_committer_meeting_a_damaged_generation_mark_aborts_its_record()
+    {
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        var request = Admitted(PointerTarget("new"), 7, 1);
+        File.WriteAllText(HighWaterFile, "not json");
+
+        Assert.Equal("pointer-publication-failed", new UpdateCommitter(Root, commitTime).Commit(request, _ => Acknowledger, Running));
+
+        Assert.Equal(UpdateTransaction.Phase.Aborting, Transaction!.Phase);
+        Assert.Equal(1, new SlotPointer(Root).Generation());
+    }
+
+    [Fact]
     public void Legacy_restoration_refuses_a_moved_pointer_or_missing_legacy_and_changes_nothing()
     {
         var pointer = new SlotPointer(Root);
