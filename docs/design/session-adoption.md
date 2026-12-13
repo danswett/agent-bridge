@@ -208,3 +208,7 @@ Measured per runtime: Copilot, Claude and Codex each get their own run.
 Until the gate passes, typing is dead code for inbox-owned sessions. The first slice that makes a session inbox-owned (L3 for
 new headless launches, A4 for adoption) carries a test proving that no typing path (injector, doorbell, reply typing,
 clear-and-send) acts on an inbox-owned session.
+
+**Owner ruling (Dec 13, 14:24 PT):** "I want copilot fully moved over and reliable before doing Claude or codex." The Claude and
+Codex headless adapters, and so their adoption (section 8, Q3) and their gate runs, are deferred until Copilot is fully migrated
+and has passed this gate. Until then Claude and Codex sessions stay on typing.
