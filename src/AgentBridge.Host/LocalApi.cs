@@ -100,6 +100,18 @@ public static class LocalApi
                 { throw Refuse(op, now, "person-only: the local app must still authorize the catalog change", log); }
             });
         }
+        if (op == HostOps.AgentSwitches)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.IsCredentialed(channel) == true)
+            { throw Refuse(op, caller, "person-only: only the person in the local app may change the agent switches", log); }
+            return control.AgentSwitches(data, () =>
+            {
+                var now = callers.Classify(channel, fresh: true);
+                if (now.Kind != CallerKind.App || credentials?.IsCredentialed(channel) == true)
+                { throw Refuse(op, now, "person-only: the local app must still authorize the change", log); }
+            });
+        }
         if (op == FleetWorkerSettings.Op)
         {
             var caller = callers.Classify(channel, fresh: true);

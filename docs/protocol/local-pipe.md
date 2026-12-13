@@ -140,6 +140,12 @@ unknown callers and remote channels are refused. Changes preserve other settings
 and log the local-app action. No UI, remote setting route or launch/end ingress
 is added; reading or setting this foundation grants no launch authority.
 
+`host.agents.switches` (Phase 1, #6382) sets this machine's agent switches and, optionally, its role catalog for the
+Windows app's Settings > Agents on every host, as `manage.agents.set` does from another device
+([v1-sessions.md](v1-sessions.md), "Agent switches"): data `{ "args": <that press's args>, "roles"?: "<catalog JSON text>" }`,
+the same parse, catalog binding (`rolesSha256`), Phase 1 gate and write, answering `{ outcome, reason, detail }`. Only a freshly
+classified local App connection without any agent or script credential may call it, checked again just before writing.
+
 `host.fleet.roles` (#6862 N8b) reads the [role catalog](../host-config.md#role-catalog-fleetroles) with exactly
 `{}` or replaces it whole with exactly `{ "roles": { "<class>": { "kind", "agent", "models", "handover", "brief" } } }`.
 The result is `{ "roles": <fleet.roles as config.json holds it, {} when absent>, "problem": <why it would not load, or null> }`.
