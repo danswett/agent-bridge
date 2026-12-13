@@ -4,9 +4,13 @@ name: Full
 # and the only one the merge rule, main-red and the ruleset read; this workflow never gates a merge, so it has no pull_request,
 # merge_group or push trigger (quality/catalog.yml `lane: full`, and the catalog check enforces it). It runs after a push to main
 # whose FAST run finished green (a workflow_run of CI), or by hand for a commit (the release train dispatches it for one it wants
-# to publish). Every job tests the commit the FAST run passed on, never the branch tip. Only a FAST run for main's tip tests anything
-# (main's CI runs overlap and finish in any order), and a newer one cancels an older one: the latest commit wins. The spikes,
-# pwa-e2e and pwa-ui are here (pieces 4, 5b and 5c); the app's self-test, pack and installers follow (piece 6).
+# to publish). Every job tests the commit the FAST run passed on, never the branch tip. Main's CI runs overlap and finish in any
+# order: a green push run is tested unless a newer one has already passed, FULL runs for different commits may overlap, and none
+# cancels another. The spikes, pwa-e2e and pwa-ui are here (pieces 4, 5b and 5c); the app's self-test, pack and installers follow (piece 6).
+#
+# A workflow_run's head_sha is main's tip when it starts, not the commit it tests, so the run's name carries that commit:
+# release-full-run, Pages, the train and full-red read the tested commit from it (display_title).
+run-name: Full ${{ github.event.workflow_run.head_sha || github.sha }}
 on:
   # Unlike main-red, this checks out the triggering run's commit: only main's own pushed commit, since the trigger job passes only for
   # a green push run on main (branches: [main] and the event and branch tests below), never a pull request's or a fork's code.
@@ -29,20 +33,18 @@ permissions:
 
 concurrency:
   # A CI completion that wasn't a push (the daily whole ring, #2567, or a critical release) tests nothing here, so it has a group
-  # of its own and never cancels a running FULL run. So does a push run for a commit main has moved past (github.sha is main's tip
-  # for a workflow_run): main's CI runs overlap and finish out of order, and an older commit's late finish must never cancel a newer
-  # commit's FULL run. Only a run for main's tip joins full-main, so the one it cancels is always for an older commit.
-  group: ${{ github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha && 'full-main' || format('full-run-{0}', github.run_id)) || format('full-{0}', github.sha) }}
-  cancel-in-progress: true
+  # of its own and never cancels a running FULL run. A push run's FULL run has a group per source CI run (a re-run of it waits its
+  # turn): main's CI runs overlap and finish out of order, so no FULL run ever cancels another commit's. By hand: one per commit.
+  group: ${{ github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'push' && format('full-main-{0}', github.event.workflow_run.id) || format('full-run-{0}', github.run_id)) || format('full-{0}', github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
   trigger:
     # Whether there is anything to test: a run by hand, or a CI run that was a green push to main. Every other job needs this and
     # runs only when it says so, and full-gate says why when it didn't. A CI completion that wasn't a push (the daily whole ring, #2567,
     # or a critical release) skips every job, so the run ends skipped: a green no-op run would shadow the commit's real FULL run in
-    # release-full-run, which takes the newest run and passes over skipped ones. A push run for a commit main has already moved past
-    # skips too: its FULL run's head_sha would be main's tip, not the commit it tested, so it would pass for the tip's own FULL run.
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)
+    # release-full-run, which takes the newest run and passes over skipped ones.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -53,8 +55,27 @@ jobs:
       tested: ${{ steps.commit.outputs.tested }}
       ci-run-id: ${{ steps.commit.outputs.ci-run-id }}
       ci-run-number: ${{ steps.commit.outputs.ci-run-number }}
-      ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') }}
+      ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && steps.newer.outputs.newest == 'true') }}
     steps:
+      # Main's CI runs finish in any order. A green push run is not tested when a newer (higher id) green push run on main already
+      # exists: that run's own FULL run tests a later commit. The newest green run is always tested, so FULL never starves
+      # however fast main moves. One bounded read; an unreadable answer tests anyway.
+      - name: Only the newest green push run on main is tested
+        id: newer
+        if: github.event_name == 'workflow_run'
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          newest=true
+          if latest=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].id // empty') \
+            && [[ "$latest" =~ ^[1-9][0-9]*$ && "$RUN_ID" =~ ^[1-9][0-9]*$ ]] && (( latest > RUN_ID )); then
+            newest=false
+            echo "Not tested: green push run $latest on main is newer than CI run $RUN_ID, and its own FULL run tests a later commit." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "newest=$newest" >> "$GITHUB_OUTPUT"
       # A proof's checks must not land on main's current head or an open PR's head.
       # The commit step below still requires a successful FAST push to main at this exact commit.
       - name: A run by hand is for main, or a fallback proof at an older FAST-proved main commit
@@ -421,7 +442,7 @@ jobs:
   full-gate:
     # The one result for this workflow, as quality-gate is for ci.yml (the catalog check requires this shape): it needs every other
     # job, runs whatever they did, and fails when any ended other than success, a skipped one included, so a FULL run whose lane
-    # did not run is no pass. It passes only when the FAST run was not a green push to main, and then says there was nothing to test.
+    # did not run is no pass. It passes only when the FAST run was not a green push to main, or a newer one was, and then says there was nothing to test.
     # It skips only with the trigger, whose own if: skips only a CI completion that wasn't a push.
     needs: [trigger, spikes, spikes-linux, pwa-e2e, pwa-ui]
     if: always() && needs.trigger.result != 'skipped'
@@ -437,7 +458,7 @@ jobs:
             exit 1
           fi
           if [ "$(echo "$NEEDS" | jq -r '.trigger.outputs.ok')" != true ]; then
-            echo "The FAST run was not a green push to main, so there was nothing to test." >> "$GITHUB_STEP_SUMMARY"
+            echo "The FAST run was not a green push to main, or a newer one was, so there was nothing to test." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           bad=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.key != "trigger" and .value.result != "success") | "\(.key): \(.value.result)"')

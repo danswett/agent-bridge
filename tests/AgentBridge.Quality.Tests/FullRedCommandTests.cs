@@ -109,6 +109,21 @@ public sealed class FullRedCommandTests
         Assert.Contains("full-red-state:" + (result == "success" ? "green" : "red"), f.Writes[0][5]);
     }
 
+    // FULL runs for different commits overlap and finish in any order: the red is recorded on the commit the run's title names (a
+    // workflow_run's head_sha is main's tip when it started), and an older run finishing green never clears a newer run's red.
+    [Fact]
+    public void The_title_names_the_red_commit_and_an_older_green_run_never_clears_a_newer_red()
+    {
+        var f = new Fixture { Issues = [] };
+        f.Run["head_sha"] = Other; f.Run["display_title"] = "Full " + Sha; f.Execute();
+        Assert.Contains($"<!-- full-red-last:{Sha} -->", f.Writes[1][7]);
+        var newerRed = new { number = 7, user = new { login = "github-actions[bot]", type = "Bot" },
+            body = $"<!-- full-red-job:spikes -->\n<!-- full-red-last:{Other} -->\n<!-- full-red-state:red -->\nred: [failure](u) on commit [1111111](c), run [102](u)." };
+        var late = new Fixture { Jobs = [Job("spikes", "success")], Issues = [newerRed] };
+        late.Run["conclusion"] = "success"; late.Execute();
+        Assert.Empty(late.Writes);
+    }
+
     [Theory]
     [InlineData("app (win-arm64)", true)] [InlineData("app-selftest (win-arm64)", true)]
     [InlineData("app-installer (win-arm64)", true)] [InlineData("product (windows-11-arm)", true)]

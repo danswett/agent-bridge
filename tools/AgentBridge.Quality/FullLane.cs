@@ -20,17 +20,17 @@ static class FullLane
 
     // The commit under test: the jobs run only when the trigger job says ok, and it says ok only for a run by hand or a green push run on main
     // (the trigger reads that run through THIS repository's API, so a fork's run never resolves), so a pull request's or another branch's run, or a CI run that did not pass,
-    // never starts them; and each checks out the commit the trigger verified.
+    // never starts them; and each checks out the commit the trigger verified. Main's CI runs finish in any order, so a push run is tested only when no newer
+    // green push run exists (the newer step); the newest is always tested, so FULL never starves and never tests an older commit after a newer one.
     const string RunByHand = "github.event_name == 'workflow_dispatch'";
     static readonly string[] GreenPushOnMain =
     [
         "github.event.workflow_run.conclusion == 'success'", "github.event.workflow_run.event == 'push'",
-        "github.event.workflow_run.head_branch == 'main'",
+        "github.event.workflow_run.head_branch == 'main'", "steps.newer.outputs.newest == 'true'",
     ];
     const string CommitRef = "${{ needs.trigger.outputs.tested }}";
     const string OnlyWhenOk = "needs.trigger.outputs.ok == 'true'";
-    // A push run for a commit main has moved past skips too: main's CI runs finish out of order, and its FULL run's head_sha would be the tip's.
-    const string OnlyPushRuns = "github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)";
+    const string OnlyPushRuns = "github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'";
     const string GateUnlessTriggerSkipped = "always() && needs.trigger.result != 'skipped'";
 
     public static IReadOnlyList<Problem> Check(Catalog catalog, string yaml)
@@ -90,7 +90,7 @@ static class FullLane
                 add($"{File}'s trigger ok output doesn't test {condition}, so the jobs could start for a run they must not follow");
             var skip = Collapse(Unwrap(Scalar(trigger, "if")));
             if (skip.Length != 0 && skip != OnlyPushRuns)
-                add($"{File}'s trigger if: may skip only a CI completion that wasn't a push to main's tip ({OnlyPushRuns}), not {skip}");
+                add($"{File}'s trigger if: may skip only a CI completion that wasn't a push ({OnlyPushRuns}), not {skip}");
         }
         foreach (var (id, job) in jobs.Where(j => j.Key is not ("trigger" or Gate)))
         {

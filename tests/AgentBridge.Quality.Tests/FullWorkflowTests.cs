@@ -82,6 +82,7 @@ public class FullWorkflowTests
             ["github.event.workflow_run.conclusion"] = conclusion,
             ["github.event.workflow_run.event"] = runEvent,
             ["github.event.workflow_run.head_branch"] = branch,
+            ["steps.newer.outputs.newest"] = "true",
         });
 
         Assert.Equal(ok, value is true || value is string s && s == "true");
@@ -108,36 +109,34 @@ public class FullWorkflowTests
     }
 
     [Fact]
-    public void A_newer_main_run_cancels_the_older_one_and_a_run_by_hand_has_a_group_per_commit()
+    public void Each_main_push_run_has_its_own_group_so_no_FULL_run_cancels_another_commits_and_a_run_by_hand_has_a_group_per_commit()
     {
         var concurrency = (YamlMappingNode)Load(".github/workflows/full.yml")["concurrency"];
-        object? Group(Dictionary<string, string?> context) => MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, "group")), context);
+        object? Value(string key, Dictionary<string, string?> context) => MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, key)), context);
+        Dictionary<string, string?> Push(string source, string runId) => new() { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "push", ["github.event.workflow_run.id"] = source, ["github.run_id"] = runId };
 
-        var run = Group(new() { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "push", ["github.event.workflow_run.head_sha"] = "abc123", ["github.sha"] = "abc123", ["github.run_id"] = "76" });
-        var daily = Group(new() { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "schedule", ["github.run_id"] = "77" });
-        var hand = Group(new() { ["github.event_name"] = "workflow_dispatch", ["github.sha"] = "abc123" });
-        // Main's CI runs finish out of order: an older commit's late finish (main's tip has moved on) never cancels the newer commit's FULL run.
-        var late = Group(new() { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "push", ["github.event.workflow_run.head_sha"] = "old456", ["github.sha"] = "abc123", ["github.run_id"] = "78" });
+        var daily = new Dictionary<string, string?> { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "schedule", ["github.run_id"] = "77" };
+        var hand = new Dictionary<string, string?> { ["github.event_name"] = "workflow_dispatch", ["github.sha"] = "abc123" };
 
-        Assert.Equal("full-main", run);
-        Assert.Equal("full-run-77", daily);
-        Assert.Equal("full-abc123", hand);
-        Assert.Equal("full-run-78", late);
-        Assert.Equal("true", Scalar(concurrency, "cancel-in-progress"));
+        // Main's CI runs finish out of order: an older run's late FULL run and the newer run's never share a group, and nothing cancels.
+        Assert.Equal("full-main-105", Value("group", Push("105", "900")));
+        Assert.Equal("full-main-103", Value("group", Push("103", "901")));
+        Assert.Equal(false, Value("cancel-in-progress", Push("103", "901")));
+        Assert.Equal("full-run-77", Value("group", daily));
+        Assert.Equal("full-abc123", Value("group", hand));
+        Assert.Equal(true, Value("cancel-in-progress", hand));
     }
 
     // #2567: a CI completion that wasn't a push skips every job, so the run ends skipped and never shadows the commit's real FULL run.
-    // So does a push run for a commit main has moved past: its FULL run's head_sha would be the tip's, not the commit it tested.
     [Theory]
     [InlineData("workflow_run", "push", true)]
     [InlineData("workflow_run", "schedule", false)]
     [InlineData("workflow_run", "workflow_dispatch", false)]
     [InlineData("workflow_dispatch", "", true)]
-    [InlineData("workflow_run", "push", false, "old456")]
-    public void A_CI_completion_that_was_not_a_push_skips_the_trigger_and_the_gate(string eventName, string upstream, bool runs, string tested = "abc123")
+    public void A_CI_completion_that_was_not_a_push_skips_the_trigger_and_the_gate(string eventName, string upstream, bool runs)
     {
         var jobs = Jobs("full.yml");
-        var context = new Dictionary<string, string?> { ["github.event_name"] = eventName, ["github.event.workflow_run.event"] = upstream, ["github.event.workflow_run.head_sha"] = tested, ["github.sha"] = "abc123" };
+        var context = new Dictionary<string, string?> { ["github.event_name"] = eventName, ["github.event.workflow_run.event"] = upstream };
 
         var trigger = MergeRuleTests.IfExpression.Evaluate(Expression(Scalar(jobs["trigger"], "if")), context);
         context["needs.trigger.result"] = trigger ? "success" : "skipped";
@@ -177,8 +176,8 @@ public class FullWorkflowTests
         Assert.Equal("read", Scalar(trigger["permissions"], "actions"));
         foreach (var part in new[] { "gh api \"repos/$REPO/actions/runs/$RUN_ID\"", "head_branch", "^[1-9][0-9]*$", "^[0-9a-f]{40}$", "echo \"tested=$sha\"" })
             Assert.Contains(part, script, StringComparison.Ordinal);
-        // The event's commit is only ever compared with main's tip (the trigger's if: and the concurrency group), never used.
-        Assert.DoesNotContain("github.event.workflow_run.head_sha", text.Replace("github.event.workflow_run.head_sha == github.sha", "", StringComparison.Ordinal), StringComparison.Ordinal);
+        // The event's commit only names the run (run-name, which release-full-run reads as the tested commit), never a checkout.
+        Assert.DoesNotContain("github.event.workflow_run.head_sha", text.Replace("run-name: Full ${{ github.event.workflow_run.head_sha || github.sha }}", "", StringComparison.Ordinal), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -197,15 +196,15 @@ public class FullWorkflowTests
     }
 
     // The trigger's commit step, run for real under bash with a stub gh, as CriticalReleaseTests does for ci.yml's guard.
-    static (int Code, string Output, string Log) RunCommitStep(string eventName, string refSha, string? runLine = null, bool ghFails = false)
+    static (int Code, string Output, string Log) RunCommitStep(string eventName, string refSha, string? runLine = null, bool ghFails = false, string id = "commit", string runId = "4242")
     {
         var bash = OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "/bin/bash";
         var step = ((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["trigger"])["steps"]).Children.OfType<YamlMappingNode>()
-            .Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == "commit");
+            .Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == id);
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"trigger-{Guid.NewGuid():N}")).FullName;
         var script = "gh() { echo \"gh $*\" >> \"$GH_LOG\"; [ -z \"$GH_FAILS\" ] || return 1; printf '%s\\n' \"$GH_RUN\"; }\n" + Scalar(step, "run");
         var start = new System.Diagnostics.ProcessStartInfo(bash, ["-c", script]) { RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var (key, value) in new[] { ("EVENT", eventName), ("RUN_ID", eventName == "workflow_run" ? "4242" : ""), ("REF_SHA", refSha), ("REPO", "danswett/agent-bridge"), ("GH_TOKEN", "x"),
+        foreach (var (key, value) in new[] { ("EVENT", eventName), ("RUN_ID", eventName == "workflow_run" ? runId : ""), ("REF_SHA", refSha), ("REPO", "danswett/agent-bridge"), ("GH_TOKEN", "x"),
                      ("GH_LOG", Path.Combine(dir, "gh.log")), ("GH_RUN", runLine ?? ""), ("GH_FAILS", ghFails ? "1" : ""),
                      ("GITHUB_OUTPUT", Path.Combine(dir, "out")), ("GITHUB_STEP_SUMMARY", Path.Combine(dir, "summary")) })
             start.Environment[key] = value;
@@ -217,6 +216,41 @@ public class FullWorkflowTests
     }
 
     static readonly string Tip = new('c', 40), RunSha = new('a', 40);
+
+    // Main's CI runs overlap and finish out of order. A sustained-merge timeline (a merge every 10 minutes, FAST 18): each completion is
+    // tested when it is the newest green push run so far, so FULL never starves, and an older run finishing late is never tested.
+    [Fact, Trait("Category", "Process")]
+    public void Only_the_newest_green_push_run_is_tested_so_a_sustained_merge_timeline_never_starves_and_a_late_older_run_never_runs()
+    {
+        var trigger = (YamlMappingNode)Jobs("full.yml")["trigger"];
+        var completions = new[] { 101, 102, 103, 105, 104, 106, 107, 109, 108, 110 };
+        var tested = new List<int>();
+        var newest = 0;
+        foreach (var run in completions)
+        {
+            newest = Math.Max(newest, run);
+            var (code, output, log) = RunCommitStep("workflow_run", "", newest.ToString(), id: "newer", runId: run.ToString());
+            Assert.Equal(0, code);
+            Assert.Contains("ci.yml/runs?branch=main&event=push&status=success&per_page=1", log, StringComparison.Ordinal);
+            var context = new Dictionary<string, string?> { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.conclusion"] = "success",
+                ["github.event.workflow_run.event"] = "push", ["github.event.workflow_run.head_branch"] = "main",
+                ["steps.newer.outputs.newest"] = output.Contains("newest=true", StringComparison.Ordinal) ? "true" : "false" };
+            if (MergeRuleTests.IfExpression.Evaluate(Expression(Scalar(trigger["outputs"], "ok")), context)) tested.Add(run);
+        }
+        Assert.Equal([101, 102, 103, 105, 106, 107, 109, 110], tested);
+        // An unreadable or malformed answer tests anyway.
+        Assert.Contains("newest=true", RunCommitStep("workflow_run", "", ghFails: true, id: "newer", runId: "104").Output, StringComparison.Ordinal);
+        Assert.Contains("newest=true", RunCommitStep("workflow_run", "", "null", id: "newer", runId: "104").Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_run_name_carries_the_commit_under_test_for_a_FAST_completion_and_for_a_run_by_hand()
+    {
+        var name = Load(".github/workflows/full.yml")["run-name"].ToString();
+        string Name(Dictionary<string, string?> context) => "Full " + MergeRuleTests.IfExpression.Value(Expression(name["Full ".Length..]), context);
+        Assert.Equal("Full " + RunSha, Name(new() { ["github.event.workflow_run.head_sha"] = RunSha, ["github.sha"] = Tip }));
+        Assert.Equal("Full " + Tip, Name(new() { ["github.sha"] = Tip }));
+    }
 
     static string FastRun(string sha, string branch = "main", string evt = "push") =>
         string.Join('\t', sha, branch, evt, "4242", "9876", "success", "completed", ".github/workflows/ci.yml", "danswett/agent-bridge");

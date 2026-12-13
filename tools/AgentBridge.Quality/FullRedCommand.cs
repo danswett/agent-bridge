@@ -51,7 +51,8 @@ static class FullRedCommand
             output.WriteLine($"Passed over: run {runId} is {status}/{conclusion}, event {eventName}, on {branch} of {headRepository}.");
             return 0;
         }
-        var sha = Text(run, "head_sha");
+        // A workflow_run's head_sha is main's tip when it started; its title (full.yml's run-name) names the commit it tested.
+        var sha = ReleaseFullRunCommand.Tested(Text(run, "display_title")) ?? Text(run, "head_sha");
         if (!Regex.IsMatch(sha, @"\A[0-9a-fA-F]{40}\z")) throw new InvalidOperationException($"run {runId} has no commit sha: '{sha}'");
         var shortSha = sha[..7]; var runUrl = Text(run, "html_url");
         var pages = Read("api", $"{prefix}/actions/runs/{runId}/attempts/{run.GetProperty("run_attempt")}/jobs?per_page=100", "--paginate", "--slurp");
@@ -105,6 +106,8 @@ static class FullRedCommand
         {
             var body = Text(issue, "body"); var key = Marker.Match(body).Groups[1].Value;
             if (!green.Contains(key) || causes.Any(cause => cause.Key == key) || !body.Contains("<!-- full-red-state:red -->", StringComparison.Ordinal)) continue;
+            // FULL runs for different commits overlap: an older run finishing green after a newer one went red says nothing of now.
+            if (Regex.Match(body, @"\), run \[(\d+)\]\(") is { Success: true } red && long.Parse(red.Groups[1].Value, CultureInfo.InvariantCulture) > runId) continue;
             var number = issue.GetProperty("number");
             Write("PATCH", $"{prefix}/issues/{number}", "body=" + body.Replace("<!-- full-red-state:red -->", "<!-- full-red-state:green -->", StringComparison.Ordinal));
             Write("POST", $"{prefix}/issues/{number}/comments",

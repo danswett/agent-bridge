@@ -67,7 +67,7 @@ public class LaneTests
           trigger:
             runs-on: ubuntu-latest
             outputs:
-              ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository) }}
+              ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository && steps.newer.outputs.newest == 'true') }}
             steps: [{ run: echo }]
           spikes:
             needs: trigger
@@ -138,7 +138,7 @@ public class LaneTests
     [Fact]
     public void A_trigger_that_skips_non_push_completions_pairs_with_a_gate_that_skips_with_it()
     {
-        const string Skip = "  trigger:\n    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)\n";
+        const string Skip = "  trigger:\n    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'\n";
         const string Paired = "if: always() && needs.trigger.result != 'skipped'";
 
         Assert.Empty(FullLane(Good.Replace("  trigger:\n", Skip).Replace("if: always()", Paired)));
@@ -146,10 +146,8 @@ public class LaneTests
             FullLane(Good.Replace("  trigger:\n", Skip)));
         Assert.Equal(["full-lane: full.yml full-gate's if: isn't always(), so a failed or skipped job would skip the gate instead of failing it"],
             FullLane(Good.Replace("if: always()", Paired)));
-        Assert.Equal(["full-lane: full.yml's trigger if: may skip only a CI completion that wasn't a push to main's tip (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)), not github.event_name == 'workflow_dispatch'"],
+        Assert.Equal(["full-lane: full.yml's trigger if: may skip only a CI completion that wasn't a push (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'), not github.event_name == 'workflow_dispatch'"],
             FullLane(Good.Replace("  trigger:\n", "  trigger:\n    if: github.event_name == 'workflow_dispatch'\n")));
-        // Main's CI runs finish out of order: a trigger that tests an older commit's late finish would label its FULL run with the tip's head_sha.
-        Assert.StartsWith("full-lane: full.yml's trigger if: may skip only", Assert.Single(FullLane(Good.Replace("  trigger:\n", "  trigger:\n    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'\n"))));
     }
 
     // The commit under test (S2, #4104): the jobs run only for a run by hand or a green push run on main, and check out the commit the trigger verified.
@@ -157,6 +155,7 @@ public class LaneTests
     [InlineData("github.event.workflow_run.conclusion == 'success' && ", "conclusion == 'success'")]
     [InlineData(" && github.event.workflow_run.event == 'push'", "event == 'push'")]
     [InlineData(" && github.event.workflow_run.head_branch == 'main'", "head_branch == 'main'")]
+    [InlineData(" && steps.newer.outputs.newest == 'true'", "newest == 'true'")]
     public void The_trigger_job_must_test_the_conclusion_the_event_and_the_branch_of_the_run_it_follows(string drop, string named)
     {
         var problems = FullLane(Good.Replace(drop, ""));

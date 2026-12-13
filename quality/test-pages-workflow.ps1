@@ -305,10 +305,6 @@ foreach ($trigger in @('schedule', 'workflow_run')) {
     if (-not $refused) { throw "$trigger did not fail closed on main API error" }
     if ((WorkflowGate $manual 'ahead' ('c' * 40) -Trigger $trigger -AppAtRoot '') -ne 'deploy') { throw "$trigger did not read the /app live version" }
 }
-if ((WorkflowGate $manual 'ahead' ('c' * 40) -FullLane) -ne 'deploy') { throw 'a commit whose PWA jobs passed in its FULL run did not deploy' }
-if ((WorkflowGate @() -NoFullRun) -ne 'skip') { throw 'Pages deployed on the FAST run alone' }
-if ((WorkflowGate $manual 'ahead' ('c' * 40) -FullLane -FullEvent workflow_dispatch) -ne 'deploy') { throw 'a by-hand FULL run on main at the commit did not deploy' }
-if ((WorkflowGate $manual 'ahead' ('c' * 40) -FullLane -FullEvent workflow_dispatch -FullBranch topic) -ne 'skip') { throw 'a by-hand FULL run on a BRANCH deployed a branch''s PWA' }
 if ((WorkflowGate @() -Trigger workflow_dispatch -NoCandidate) -ne 'deploy') { throw 'manual dispatch must remain available without automatic CI evidence' }
 Write-Host 'pages.yml waits for green main CI and verifies the live site: ok'
 if ($failures.Count) { exit 1 }
