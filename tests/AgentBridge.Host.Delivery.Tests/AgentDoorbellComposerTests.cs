@@ -12,12 +12,13 @@ public sealed class AgentDoorbellComposerTests
     sealed class Screen(AgentKind agent) : IConsoleInjector
     {
         public string Input = "", Below = "";
-        public int Width = 120, BlankRows;
+        public int Width = 120, BlankRows, LagReads;
         public readonly List<string> Submitted = [];
         public Action? AfterPaste;
-        public IReadOnlyList<string> Rows() => agent == AgentKind.Claude
-            ? ["\u25CF Done.", "", new string('\u2500', Width), "> " + Input, new string('\u2500', Width), "  \u23F5\u23F5 accept edits on", .. Below.Length > 0 ? [Below] : Array.Empty<string>(), .. Enumerable.Repeat("", BlankRows)]
-            : ["\u2022 " + new string('d', 118), "", "\u203A " + Input, "", "  gpt-5 \u00B7 100% context left", Input.Length == 0 ? "  ? for shortcuts" : "  \u23CE send", .. Below.Length > 0 ? [Below] : Array.Empty<string>()];
+        public IReadOnlyList<string> Rows() => Draw(LagReads > 0 && Input.Length > 0 && LagReads-- > 0 ? "" : Input);
+        IReadOnlyList<string> Draw(string input) => agent == AgentKind.Claude
+            ? ["\u25CF Done.", "", new string('\u2500', Width), "> " + input, new string('\u2500', Width), "  \u23F5\u23F5 accept edits on", .. Below.Length > 0 ? [Below] : Array.Empty<string>(), .. Enumerable.Repeat("", BlankRows)]
+            : ["\u2022 " + new string('d', 118), "", "\u203A " + input, "", "  gpt-5 \u00B7 100% context left", input.Length == 0 ? "  ? for shortcuts" : "  \u23CE send", .. Below.Length > 0 ? [Below] : Array.Empty<string>()];
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Rows(), null));
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
@@ -25,7 +26,7 @@ public sealed class AgentDoorbellComposerTests
             // As the worker does: the host's fences, then a fresh read held to the rows it expects and every check, then the keys.
             if (plan.Proceed?.Invoke() is not null || plan.Final?.Invoke() is not null)
             { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "fenced") { SubmitWritten = false }); }
-            var rows = Rows();
+            var rows = Draw(Input);
             if (send.Expect?.Any(e => e.Row >= rows.Count || rows[e.Row].TrimEnd(' ') != e.Text.TrimEnd(' ')) == true || send.Checks?.Any(c => !c.Passes(rows)) == true)
             { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "fenced") { SubmitWritten = false }); }
             Input += send.Text;
@@ -37,13 +38,14 @@ public sealed class AgentDoorbellComposerTests
         }
     }
 
-    static (AgentDoorbellComposer, Screen, Action<SessionStatus>) Open(AgentKind agent, SessionStatus status = SessionStatus.Idle, string? question = null)
+    static (CopilotDoorbellComposer, Screen, Action<SessionStatus>) Open(AgentKind agent, SessionStatus status = SessionStatus.Idle, string? question = null, bool agents = true, Action<Func<SessionProcess>>? moved = null)
     {
         var screen = new Screen(agent); var state = status;
         var process = new SessionProcess(7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero));
+        moved?.Invoke(() => process = process with { StartedAt = process.StartedAt!.Value.AddSeconds(1) });
         Session Now() => new() { Id = S, Agent = agent, Status = state, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new Activity(), ProcessId = 7,
             Question = question is null ? null : new Question { Id = "q", Kind = QuestionKind.Approval, Message = question, AskedAt = DateTimeOffset.UnixEpoch } };
-        return (new AgentDoorbellComposer(_ => Now(), _ => process, screen), screen, s => state = s);
+        return (new CopilotDoorbellComposer(_ => Now(), _ => process, screen, agents: agents), screen, s => state = s);
     }
 
     [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
@@ -128,5 +130,55 @@ public sealed class AgentDoorbellComposerTests
         Assert.Equal(DoorbellKeys.NotTyped, composer.Type(S, Ring, () => true, () => true));
         screen.Width = Ring.Length + 5;
         Assert.Equal((true, (bool?)true), (composer.CanType(S, Ring), composer.Fits(S, Ring)));
+    }
+
+    // Off unless asked: a guard built without `agents` types nothing into a Claude or Codex box, as before this slice.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void Without_agents_the_guard_types_nothing_into_Claude_or_Codex(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent, agents: false);
+        Assert.False(composer.CanType(S, Ring));
+        Assert.Equal(DoorbellKeys.NotTyped, composer.Type(S, Ring, () => true, () => true));
+        Assert.Equal(("", 0), (screen.Input, screen.Submitted.Count));
+    }
+
+    // The agent may not have drawn the paste yet: an empty first read is waited out, not taken as lost.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_paste_not_drawn_at_the_first_read_is_waited_for_and_then_submitted(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent);
+        screen.AfterPaste = () => screen.LagReads = 2;
+        Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        Assert.Equal([Ring], screen.Submitted);
+    }
+
+    // The Enter's own fence holds idle again: a turn starting after the readback sends no Enter, and the words stay owned for one exact
+    // recovery Enter once the session is idle.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_turn_starting_right_before_the_Enter_sends_none_and_keeps_the_words_owned(AgentKind agent)
+    {
+        var (composer, screen, set) = Open(agent);
+        Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => { set(SessionStatus.Working); return true; }));
+        Assert.Equal((Ring, 0), (screen.Input, screen.Submitted.Count));
+        Assert.Equal(false, composer.SubmitOwnPrefix(S, Ring, () => true)); // still working: refused, kept
+        set(SessionStatus.Idle);
+        Assert.Equal(true, composer.SubmitOwnPrefix(S, Ring, () => true));
+        Assert.Equal([Ring], screen.Submitted);
+    }
+
+    // A turn or dialog drawn between the look and the keys fails the worker's fresh checks; a process change fails the bound process.
+    [Theory, InlineData("turn"), InlineData("dialog"), InlineData("process")]
+    public void A_change_drawn_at_the_paste_types_no_key(string what)
+    {
+        Func<SessionProcess>? move = null;
+        var (composer, screen, _) = Open(AgentKind.Claude, moved: m => move = m);
+        Assert.Equal(DoorbellKeys.NotTyped, composer.Type(S, Ring, () =>
+        {
+            if (what == "turn") { screen.Below = "  \u273B Thinking\u2026 (esc to interrupt)"; }
+            if (what == "dialog") { screen.Below = "  Enter to confirm \u00B7 Esc to cancel"; }
+            if (what == "process") { move!(); }
+            return true;
+        }, () => true));
+        Assert.Equal(("", 0), (screen.Input, screen.Submitted.Count));
     }
 }
