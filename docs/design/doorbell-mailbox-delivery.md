@@ -499,8 +499,12 @@ The live lane combines successful CLI reads with `inbox.register` evidence. Mult
 pipes keep an incarnation proven until the last closes; closing MCP does not revoke a successful
 CLI read. Reads through a registered MCP pipe stay connection-scoped; they never become CLI
 read evidence that survives its close. A pipe that attempts `inbox.register` never contributes
-CLI read evidence, even if registration is refused. A changed or unknown session incarnation clears both
-kinds of evidence. A registration alone is enough: the session does not have to call `read_inbox` first.
+CLI read evidence, even if registration is refused. A changed session incarnation clears both
+kinds of evidence; an unknown one clears MCP evidence, while CLI read evidence waits (up to 7 days) to
+return to that exact incarnation. CLI read evidence is kept in `inbox-readers.txt` beside the journal
+(owner P0, Dec 12, 2026), so a host restart or update keeps a reader whose process lives on; it is
+restored only when the session's live process has the same PID and start time.
+A registration alone is enough: the session does not have to call `read_inbox` first.
 The MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews live
 registrations, and reconciles after a successful same-pipe read. Each acknowledgement requires the host
 to bind that open pipe to the current incarnation again; none of these retries creates CLI evidence.
