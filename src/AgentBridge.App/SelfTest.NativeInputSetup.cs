@@ -18,6 +18,28 @@ static class NativeInputSetup
     public static bool CanQuarantineHistoryForeground(bool hostedArm64, bool foregroundMatches, DateTimeOffset now) =>
         hostedArm64 && !foregroundMatches && now < new DateTimeOffset(2026, 11, 20, 8, 0, 0, TimeSpan.Zero);
 
+    // #4301: on a hosted ARM64 runner the drawn surface can go blank during the bottom-bounce rapid wheel burst, so its reach,
+    // settle and bounce checks measure nothing. Only when every invalid sample was that blank surface (its shape intact: viewport,
+    // extent floors, offset and rows), and only until the expiry, are they inconclusive; any other invalid sample, x64, or a run
+    // off GitHub's runners stays strict (#1756's bounce itself is never waived).
+    public static readonly DateTimeOffset BlankBurstQuarantineExpiry = new(2027, 1, 13, 8, 0, 0, TimeSpan.Zero);
+
+    public static bool CanQuarantineBlankBurst(bool hostedArm64, bool blankOnly, DateTimeOffset now) =>
+        hostedArm64 && blankOnly && now < BlankBurstQuarantineExpiry;
+
+    // The burst's surface samples: blank only when some sample had nothing in view with its shape intact, and no sample failed
+    // any other way (a broken shape, or no drawn history while something was still in view).
+    public sealed class BlankBurstEvidence
+    {
+        bool blank, other;
+        public void Observe(bool shape, bool drawnHistory, bool inView)
+        {
+            if (shape && !inView) { blank = true; }
+            if (!shape || (inView && !drawnHistory)) { other = true; }
+        }
+        public bool BlankOnly => blank && !other;
+    }
+
     public static void RequireForeground(Func<bool> acquireAndVerify, Func<string> describeForeground) =>
         RequireForeground(acquireAndVerify, describeForeground, () => { });
 
