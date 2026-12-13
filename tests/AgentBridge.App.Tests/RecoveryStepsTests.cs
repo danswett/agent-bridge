@@ -225,4 +225,19 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(2, RecoveryRecord.RecoverySteps);
         Assert.Equal(1, hosts.Starts);
     }
+
+    [Fact]
+    public void A_step_left_unproven_past_the_budget_ends_terminal_at_once()
+    {
+        FailedSwitch();
+        var accounts = 0;
+        var actions = new UpdateReconciler.RecoveryActions(_ => { recoveryTime.Advance(WriterIntent.UpdateBudget); return false; }, _ => true, _ => accounts++);
+
+        string outcome;
+        using (var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!)
+        { outcome = new UpdateReconciler(Root, recoveryTime).ContinueRecovery(held, actions); }
+
+        Assert.Equal("failed-recovery", outcome);
+        Assert.Equal((UpdateTransaction.Phase.FailedRecovery, 1), (RecoveryRecord.Phase, accounts));
+    }
 }

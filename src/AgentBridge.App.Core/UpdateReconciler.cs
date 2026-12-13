@@ -204,7 +204,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
                 Fail();
                 throw;
             }
-            if (!done) { return "step-pending"; }
+            if (!done) { return time.GetUtcNow() >= record.UpdateDeadline ? Fail() : "step-pending"; }
             var next = record with { RecoverySteps = (int)step };
             transactions.Advance(held, record, next);
             record = next;
