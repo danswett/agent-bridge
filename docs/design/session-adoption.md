@@ -125,9 +125,10 @@ all-legacy, never mixed. Machine by machine is fine.
 
 The 7-day gate clock (section 9) covers the whole Copilot fleet, so it completes after step 4.
 
-**Activation as a per-session choice** (LANE-NATIVE and MESSAGING plan; proposed). r-t activates Copilot's headless capability,
-meaning launch plus every inbox route together (inbox-contract §6), but it does not flip every new launch. Each launch or adoption
-chooses its launch mode, and `inputOwner` is persisted from that choice before the session is published:
+**Activation as a per-session choice** (agreed with MESSAGING, Dec 13 14:42; Eng, 14:41). `inputOwner` is the per-session flag
+that allows this order, and the legacy and inbox routes never both deliver to one session. r-t activates Copilot's headless
+capability, meaning launch plus every inbox route together (inbox-contract §6), but it does not flip every new launch. Each
+launch or adoption chooses its launch mode, and `inputOwner` is persisted from that choice before the session is published:
 
 - the launch form gains a **Headless** mode (step 1);
 - `fleet launch --headless` serves the readers loop and builder relaunches (steps 2 and 3);
@@ -137,6 +138,17 @@ A launch that names no mode stays legacy until the owner rules that new Copilot 
 `agents.headless.copilot` (person-only, default off until the pilot) admits the headless mode on that host, and turning it
 off refuses new headless launches without touching sessions that are already inbox-owned. Claude and Codex have no headless mode
 until their adapters qualify (section 9).
+
+MESSAGING's delivery seams need no fleet switch: each keys off `IInputOwnership.InboxOwns(session)`, namely person replies
+(`ReplyOptions.InboxReply`), stop (`StopOptions.InboxEnd`), adapter answers and runtime state. Per headless session:
+
+- every legacy route (doorbell, lanes, typed replies, typed answers, `/exit` stop) refuses a session from the moment
+  `inputOwner = inbox` is persisted, keyed off that persisted owner, never off `InboxOwns`;
+- `InboxOwns` reports true, and inbox delivery starts, only once that session's inbox host over its keeper is running;
+- in between, nothing is typed: agent mail stays queued, and a person reply or answer is refused with a retryable reason
+  rather than typed. Stop ends the keeper's process tree.
+
+A pilot with Allow all needs no permission answers (D4).
 
 ## 5. End of legacy routing: deletion list
 
