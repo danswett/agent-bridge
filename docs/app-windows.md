@@ -1149,7 +1149,8 @@ controls consume that same contract; this extraction does not disable or remove 
     New hosts can skip their shutdown probe drain for a verified install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
-    because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
+    because a delivery or typing outlasted its fence (90 s for an update's stop, which holds new
+    deliveries from its start; 15 s for any other planned stop) is still running and nothing it typed
     is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
     This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
     never its private location or a process-local change counter, separately from failed-update backoff; an accepted
