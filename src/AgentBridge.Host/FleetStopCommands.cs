@@ -19,14 +19,30 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
 {
     public const string Op = "fleet.end";
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
-    internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session)
+    internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session) => EndWhenIdleRequest(requests, session) is not null;
+    // The id of the session's latest launched request record when that record says end-when-idle; null otherwise or unreadable.
+    internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session)
     {
         try
         {
             return requests?.All().Where(r => r.State == Core.Launch.LaunchRequestState.Launched && string.Equals(r.Session, session, StringComparison.OrdinalIgnoreCase))
-                .MaxBy(r => r.ChangedAt)?.EndWhenIdle == true;
+                .MaxBy(r => r.ChangedAt) is { EndWhenIdle: true } record ? record.Id : null;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return null; }
+    }
+    // The record path's own placement rules (Placed, ByRecord), for the host's idle end (EndWhenIdleService): the session runs in an
+    // approved launch workspace with a launch agent, neither excluded, and its folder holds no uncommitted or unpushed work (an
+    // unreadable folder counts as pending). Null when the end may go ahead; else the refusal code fleet end would give.
+    internal static string? IdleEndVeto(string folder, Session observed, Func<string, bool>? unpushed = null)
+    {
+        var (settings, problem) = HostSettings.Load(folder);
+        if (problem is not null || settings.SectionProblems.Any()) { return "policy"; }
+        var agent = observed.Agent.ToString().ToLowerInvariant();
+        var approved = observed.Cwd is { } cwd && Path.IsPathFullyQualified(cwd)
+            ? Folders.Launched(settings.Launch.Workspaces, cwd) ?? Worktrees.Managed(settings.Launch.Workspaces, cwd)?.Workspace : null;
+        if (approved is null || !LaunchProtocol.Agents.Contains(agent) || settings.Agents.ExcludedWorkspaces.Contains(approved.Label)
+            || settings.Agents.Excludes(observed.Id)) { return "scope"; }
+        return (unpushed ?? UnpushedWork.Pending)(observed.Cwd!) ? "policy" : null;
     }
     // What the stop audit records of the request instead of its content: a digest of its fields, no secret.
     static string Digest(FleetStopInput i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(

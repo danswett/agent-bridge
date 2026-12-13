@@ -74,6 +74,15 @@ public sealed class AgentPipeLaunchTests : IDisposable
     string[] AuditRows() => Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl")
         .SelectMany(File.ReadAllLines).Where(l => l.Contains("\"refused\"")).ToArray();
 
+    // #5650: the host's idle end finds the launch's provenance from the stored record id alone, as the launcher derived it.
+    [Fact]
+    public void A_stored_pipe_record_id_maps_to_the_launcher_id_and_no_other_record_does()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        Assert.Equal(AgentPipeLaunch.LaunchId("agent:host/session", request), AgentPipeLaunch.LaunchIdOfRecord(AgentPipeLaunch.Key("agent:host/session", request)));
+        Assert.Null(AgentPipeLaunch.LaunchIdOfRecord(request));
+    }
+
     [Fact]
     public async Task A_non_grant_launch_without_a_production_pipe_keeps_the_legacy_person_only_refusal()
     {
