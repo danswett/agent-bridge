@@ -322,6 +322,56 @@ public sealed class SendCommandsTests
         Assert.StartsWith("send: refused; targetChanged", error.ToString());
     }
 
+    // R2 (#6866): --role sends to the catalog role's seat holder. Every look names the role, so the fresh re-check asks the seat
+    // again; the holder's published full ID is what the row is matched against.
+    [Theory]
+    [InlineData("same", 0)]
+    [InlineData("moved", 1)]
+    [InlineData("vacated", 1)]
+    public async Task A_role_send_goes_to_its_seat_holder_and_refuses_if_the_seat_moves_before_delivery(string race, int exit)
+    {
+        var calls = new List<string>();
+        var finds = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--role", "chief", "--text", "hello"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            calls.Add(op);
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == "fleet.find")
+            {
+                Assert.Equal("chief", json.GetProperty("role").GetString());
+                Assert.False(json.TryGetProperty("sessionId", out _));
+                if (++finds == 1 || race == "same") { return Task.FromResult(Found(sessionId: FullId)); }
+                return race == "moved" ? Task.FromResult(Found("agent_bridge_fedcba9876543210", "fedcba98-7654-3210-fedc-ba9876543210"))
+                    : throw new HostErrorException("refused: fleet.find role chief has no holder");
+            }
+            if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }));
+        Assert.Equal(race == "same" ? 1 : 0, calls.Count(c => c == LiteAgentSend.Op));
+        if (race != "same") { Assert.Equal("targetChanged", SingleReply(output).GetProperty("code").GetString()); }
+    }
+
+    [Theory]
+    [InlineData("refused: fleet.find role chief has no holder")]
+    [InlineData("refused: fleet.find role chief: seat unavailable")]
+    [InlineData("refused: fleet.find role: this host reads no role seats")]
+    public async Task A_role_with_no_holder_refuses_before_sending(string refusal)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(["send", "--role", "chief", "--text", "hello"], "unused", output, error, "fixture-only", (op, _) =>
+        {
+            Assert.NotEqual(LiteAgentSend.Op, op);
+            return op == "fleet.find" ? throw new HostErrorException(refusal)
+                : Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+        }));
+        Assert.Equal("noRoleHolder", SingleReply(output).GetProperty("code").GetString());
+        Assert.Contains(refusal["refused: ".Length..], error.ToString());
+    }
+
     [Fact]
     public async Task A_display_label_rename_alone_is_not_a_target_change()
     {
@@ -578,6 +628,9 @@ public sealed class SendCommandsTests
     [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--priority", "invalid")]
     [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--priority", "urgent")]
     [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--priority", "normal", "--urgent")]
+    [InlineData("--role", "chief", "--session-id", "0123456789abcdef", "--text", "hello")]
+    [InlineData("--role", "chief", "--machine", "33333333333333333333333333333333", "--session", "agent_bridge_0123456789abcdef", "--text", "hello")]
+    [InlineData("--role", "not a role", "--text", "hello")]
     public async Task Conflicting_or_invalid_selectors_and_sources_never_connect(params string[] options)
     {
         using var output = new StringWriter();

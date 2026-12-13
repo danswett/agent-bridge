@@ -17,15 +17,21 @@ param name string
 @description('Principal id of the relay app\'s managed identity.')
 param relayPrincipalId string
 
+@description('Create the role seat table (roleSeatsV1) and give the relay read and write on it alone.')
+param roleSeats bool = false
+
 @description('Tags for every resource.')
 param tags object
 
 var container = 'roster'
 var devicesContainer = 'devices'
+var seatTable = 'roleseats'
 
 var roles = {
   // Read, write and delete blobs: given on the one container only.
   blobDataContributor: 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+  // Read, write and delete entities: given on the seat table only.
+  tableDataContributor: '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
 }
 
 resource account 'Microsoft.Storage/storageAccounts@2023-05-01' = {
@@ -127,5 +133,32 @@ resource devicesAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
+// Role seats (src/AgentBridge.Relay/TableRoleSeatStore.cs): one small row per seat plus a fence row per account, under a
+// partition that is an HMAC of the account id, rewritten in entity-group transactions. The relay never creates the table.
+resource tableService 'Microsoft.Storage/storageAccounts/tableServices@2023-05-01' = if (roleSeats) {
+  parent: account
+  name: 'default'
+  properties: {
+    cors: { corsRules: [] }
+  }
+}
+
+resource seats 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = if (roleSeats) {
+  parent: tableService
+  name: seatTable
+}
+
+resource seatsAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (roleSeats) {
+  name: guid(seats.id, relayPrincipalId, roles.tableDataContributor)
+  scope: seats
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.tableDataContributor)
+    principalId: relayPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 output accountUrl string = account.properties.primaryEndpoints.blob
 output container string = container
+output tableEndpoint string = roleSeats ? account.properties.primaryEndpoints.table : ''
+output seatTable string = roleSeats ? seatTable : ''

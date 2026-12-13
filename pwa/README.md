@@ -733,7 +733,7 @@ Every Playwright test serves the output of `tools/build-site.mjs` under
 stamped with a fixed release id and build time (`64a4019…`, 7 Nov 2026), which Settings shows.
 `PWA_TEST_PORT` (8790) and `PWA_E2E_PORT` (8800) move the servers' ports, for a machine
 running another checkout's tests at the same time. CI splits the run over several jobs
-(quality/README.md §4.7): Chromium, three WebKit shards (`--shard`), and `test/e2e` alone in
+(quality/README.md §4.7): three Chromium and six WebKit shards (`--shard`), and `test/e2e` alone in
 the job that builds the dev stack. The others set `PWA_SKIP_E2E`, which leaves `test/e2e` out.
 
 The Fleet update-line ordering regression in `test/machines.spec.mjs` delivers a
