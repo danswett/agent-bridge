@@ -36,12 +36,25 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         {
             return LaunchAccount.Refuse($"{Variable} in this user's environment is not a token ({token.Length} characters), so no Copilot session was started");
         }
+        return await Check(token, expectedLogin, Variable, cancellationToken);
+    }
+
+    // A named token (launch.tokens) read from the credential store at launch; reasons and logs name it, never its value.
+    public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken cancellationToken)
+    {
+        token = token.Trim();
+        return CopilotCredentials.LooksLikeToken(token) ? Check(token, expectedLogin, $"token '{name}'", cancellationToken)
+            : Task.FromResult(LaunchAccount.Refuse($"token '{name}' in the credential store is not a token ({token.Length} characters), so no Copilot session was started"));
+    }
+
+    async Task<LaunchAccount> Check(string token, string? expectedLogin, string label, CancellationToken cancellationToken)
+    {
         var headers = new KeyValuePair<string, string>[]
         {
             new("Authorization", $"token {token}"), new("Accept", "application/json"), new("User-Agent", "agent-bridge"),
         };
 
-        var (user, problem) = await Get(Who, headers, cancellationToken);
+        var (user, problem) = await Get(Who, headers, label, cancellationToken);
         if (problem is not null) { return LaunchAccount.Refuse(problem); }
         string? login;
         try { login = user!.RootElement.ValueKind == JsonValueKind.Object && user.RootElement.TryGetProperty("login", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString() : null; }
@@ -49,12 +62,12 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         if (string.IsNullOrEmpty(login)) { return LaunchAccount.Refuse("could not check the account: GitHub did not say whose token this is; no Copilot session was started"); }
         if (expectedLogin is { Length: > 0 } && !string.Equals(login, expectedLogin, StringComparison.OrdinalIgnoreCase))
         {
-            return LaunchAccount.Refuse($"{Variable} belongs to {login}, not the account this host is set to launch with ({expectedLogin}); no Copilot session was started");
+            return LaunchAccount.Refuse($"{label} belongs to {login}, not the account this host is set to launch with ({expectedLogin}); no Copilot session was started");
         }
 
         // A quota reading never refuses a launch (owner P0, Dec 13): none left, unreadable or not reported is logged and the
         // launch goes ahead; the agent itself answers a premium request the account cannot make. Identity still refuses above.
-        var (quota, quotaProblem) = await Get(Quota, headers, cancellationToken);
+        var (quota, quotaProblem) = await Get(Quota, headers, label, cancellationToken);
         string note;
         if (quotaProblem is not null) { note = ", quota could not be read"; }
         else
@@ -80,7 +93,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         return premium.TryGetProperty("remaining", out var r) && r.ValueKind == JsonValueKind.Number && r.TryGetDouble(out var value) && double.IsFinite(value) ? value : null;
     }
 
-    async Task<(JsonDocument? Body, string? Problem)> Get(Uri uri, IReadOnlyList<KeyValuePair<string, string>> headers, CancellationToken cancellationToken)
+    async Task<(JsonDocument? Body, string? Problem)> Get(Uri uri, IReadOnlyList<KeyValuePair<string, string>> headers, string label, CancellationToken cancellationToken)
     {
         UsageHttpResponse response;
         try { response = await http.GetAsync(uri, headers, cancellationToken); }
@@ -91,7 +104,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         }
         if (response.Status is 401 or 403)
         {
-            return (null, $"GitHub refused {Variable} ({response.Status}): it is expired or revoked, or the account has no Copilot access; no Copilot session was started");
+            return (null, $"GitHub refused {label} ({response.Status}): it is expired or revoked, or the account has no Copilot access; no Copilot session was started");
         }
         if (response.Status == 404 && uri == Quota)
         {

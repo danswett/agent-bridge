@@ -218,6 +218,9 @@ public sealed class LaunchServiceOptions
     public Func<bool, bool>? InboxReadAtLaunch { get; init; }
     // The profile this host serves; FleetInboxPrompt names it, since inbox read otherwise reaches the "default" profile's host (#5942).
     public string HostProfile { get; init; } = "default";
+    // Where named tokens' values are read at launch (launch.tokens; Windows' Credential Manager in the product, a fake in tests).
+    // Null: no store, so a token source refuses with a plain reason (off Windows, Eng ruling Q4).
+    public AgentBridge.Host.Core.Usage.ICredentialStore? TokenStore { get; init; }
     public Func<WorkspaceConfig, WorktreeResult, string, string?>? AgentWorktreeCheck { get; init; }
     public Func<Guid, string, string, bool>? AgentWorktreeRefusalAudit { get; init; }
     // The most launches left waiting at a question that are listed at once (#4742); a test lowers it.
@@ -1705,6 +1708,31 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // launch.agents.<agent>.account names a token (docs/design/agent-accounts.md): it must be listed in launch.tokens for this
+    // agent, saved in this user's credential store, and pass the identity check against its expectedLogin (else
+    // launch.copilotAccount). The value is read here, only into the child's environment, and never logged or kept.
+    async Task<LaunchAccount> CheckNamedToken(Guid key, string agent, string name, CancellationToken ct)
+    {
+        if (Config.Tokens.FirstOrDefault(t => t.Name == name) is not { } listed || listed.Agent != agent)
+        { return LaunchAccount.Refuse($"launch.agents.{agent}.account names token '{name}', which is not a token listed for {agent} in launch.tokens; no Copilot session was started"); }
+        if (options.TokenStore is not { } store) { return LaunchAccount.Refuse($"token '{name}' needs Windows' credential store, which this host does not have; no Copilot session was started"); }
+        if (launchAccount is null) { return LaunchAccount.Refuse("this host has no way to check the Copilot account, so no Copilot session was started"); }
+        string? value;
+        try { value = store.Read(listed.Target); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log($"launch {Short(key)}: reading token '{name}' failed: {e.GetType().Name}");
+            return LaunchAccount.Refuse($"could not read token '{name}' from this user's credential store; no Copilot session was started");
+        }
+        if (string.IsNullOrWhiteSpace(value)) { return LaunchAccount.Refuse($"token '{name}' is listed but not saved in this user's credential store; no Copilot session was started"); }
+        try { return await launchAccount.CheckTokenAsync(name, value, listed.ExpectedLogin ?? Config.CopilotAccount, ct); }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log($"launch {Short(key)}: the account check failed: {e.GetType().Name}");
+            return LaunchAccount.Refuse("could not check the account; no Copilot session was started");
+        }
+    }
+
     LaunchResult RefuseAgentWorktree(Guid key, string principal, string reason)
     {
         log($"launch {Short(key)}: agent worktree refused: {reason}");
@@ -1915,9 +1943,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // never falls back to a stored login. Agency wraps the Copilot CLI and gets the same account; a profile
             // is not an account and never picks or implies one (owner P0, Dec 13 19:33).
             string? copilotToken = null;
-            if (plan.Launcher.Kind == AgentKind.Copilot)
+            var accountSource = Config.Agent(plan.Launcher.Id).Account;
+            var directCopilot = plan.Launcher.Kind == AgentKind.Copilot && !plan.Launcher.TakesProfile;
+            // Phase 1 (Eng ruling Q3): a token source is the direct copilot launcher's only, and Claude and Codex stay login-only
+            // until an owner call on API-key billing. Agency without a source still gets the configured account, as above.
+            if (accountSource is { Token: { } named } && !directCopilot)
+            { return Refused($"launch.agents.{plan.Launcher.Id}.account names token '{named}', but only Copilot takes a token in this release; {plan.Launcher.Label} uses its own sign-in"); }
+            if (plan.Launcher.Kind == AgentKind.Copilot && accountSource is not { Login: true })
             {
-                var account = await CheckAccount(key, ct);
+                var account = accountSource is { Token: { } name } ? await CheckNamedToken(key, plan.Launcher.Id, name, ct) : await CheckAccount(key, ct);
                 if (account.Refusal is { } why) { return Refused(why); }
                 copilotToken = account.Token;
             }
@@ -2029,6 +2063,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // GH_TOKEN and GITHUB_TOKEN are left alone: the CLI prefers this one, and the session's
             // own gh work needs them.
             if (copilotToken is not null) { environment[CopilotLaunchAccount.Variable] = copilotToken; }
+            // A `login` source: cleared, so a token the host inherited never overrides the agent's stored login.
+            else if (plan.Launcher.Kind == AgentKind.Copilot) { environment[CopilotLaunchAccount.Variable] = null; }
+            // A Copilot `login` source (Eng condition c): every override Copilot reads before its stored login is cleared in the
+            // child only, so the session's gh uses its own login too.
+            if (directCopilot && accountSource is { Login: true }) { environment["GH_TOKEN"] = null; environment["GITHUB_TOKEN"] = null; }
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {

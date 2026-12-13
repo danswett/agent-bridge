@@ -116,7 +116,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
         Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
-        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<string, bool>? agentExcludedWorkspace = null)
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<string, bool>? agentExcludedWorkspace = null, AgentBridge.Host.Core.Usage.ICredentialStore? tokenStore = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -134,6 +134,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             CodexHome = homes?.Codex ?? f.CodexHome,
             Config = config,
             PlatformSupported = true,
+            TokenStore = tokenStore,
             RegistrationWait = wait ?? TimeSpan.FromSeconds(5),
             PollInterval = TimeSpan.FromMilliseconds(25),
             ScreenAfter = TimeSpan.Zero,
@@ -295,6 +296,120 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         public readonly List<string?> Asked = [];
         public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken) { Asked.Add(expectedLogin); return Task.FromResult(answer); }
+        public readonly List<(string Name, string Token, string? ExpectedLogin)> Named = [];
+        public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken cancellationToken)
+        { Named.Add((name, token, expectedLogin)); return Task.FromResult(answer.Refusal is null ? LaunchAccount.Allowed(token) : answer); }
+    }
+
+    sealed class FakeTokenStore(Dictionary<string, string> values) : AgentBridge.Host.Core.Usage.ICredentialStore
+    {
+        public readonly List<string> Reads = [];
+        public string? Read(string target) { Reads.Add(target); return values.GetValueOrDefault(target); }
+    }
+
+    LaunchConfig WithAccount(string agent, AgentAccount account, params AgentToken[] tokens) => Config(c => c with
+    {
+        CopilotAccount = "octo-pat",
+        Tokens = tokens,
+        Agents = new Dictionary<string, AgentConfig>(c.Agents) { [agent] = c.Agent(agent) with { Account = account } },
+    });
+
+    static LaunchRequest LaunchOf(string agent = "copilot") => new() { Request = Guid.NewGuid().ToString(), Agent = agent, Workspace = "App" };
+
+    [Fact]
+    public async Task A_Copilot_named_token_is_read_at_launch_checked_against_its_expected_login_and_handed_only_to_the_child()
+    {
+        var account = new FakeAccount(LaunchAccount.Allowed("unused"));
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/work"] = "fake-work-pat" });
+
+        await Launcher(WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", "dswett")), account: account, tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+
+        var environment = Assert.Single(starter.Specs).Environment!;
+        Assert.Equal("fake-work-pat", environment["COPILOT_GITHUB_TOKEN"]);
+        Assert.Equal([("work", "fake-work-pat", (string?)"dswett")], account.Named);
+        Assert.Empty(account.Asked);
+        Assert.Equal(["AgentBridge/agent-token/work"], store.Reads);
+        Assert.DoesNotContain(logged, l => l.Contains("fake-work-pat"));
+    }
+
+    [Fact]
+    public async Task A_Copilot_named_token_with_no_expected_login_is_checked_against_launch_copilotAccount_and_a_wrong_login_starts_nothing()
+    {
+        var account = new FakeAccount(LaunchAccount.Refuse("token 'work' belongs to danswett, not octo-pat"));
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/work"] = "fake-work-pat" });
+
+        var result = await Launcher(WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null)), account: account, tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("belongs to danswett", result.Reason);
+        Assert.Equal([("work", "fake-work-pat", (string?)"octo-pat")], account.Named);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Theory]
+    [InlineData("nope")]
+    [InlineData("claude-key")]
+    public async Task A_Copilot_token_name_that_is_unknown_or_listed_for_another_agent_refuses_before_any_worktree_or_store_read(string name)
+    {
+        var account = new FakeAccount(LaunchAccount.Allowed("unused"));
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/" + name] = "fake-pat" });
+        var worktrees = Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0;
+
+        var result = await Launcher(WithAccount("copilot", new(false, name), new AgentToken("claude-key", "claude", null)), account: account, tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains($"token '{name}'", result.Reason);
+        Assert.Contains("not a token listed for copilot", result.Reason);
+        Assert.Empty(store.Reads);
+        Assert.Empty(account.Named);
+        Assert.Empty(starter.Specs);
+        Assert.Equal(worktrees, Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0);
+    }
+
+    [Fact]
+    public async Task A_Copilot_token_that_is_listed_but_not_saved_or_a_host_with_no_credential_store_refuses_and_starts_nothing()
+    {
+        var config = WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null));
+
+        var unsaved = await Launcher(config, account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: new FakeTokenStore([])).LaunchAsync(LaunchOf(), "phone");
+        var noStore = await Launcher(config, account: new FakeAccount(LaunchAccount.Allowed("unused"))).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Contains("not saved", unsaved.Reason);
+        Assert.Contains("credential store", noStore.Reason);
+        Assert.Equal(LaunchOutcome.Refused, unsaved.Outcome);
+        Assert.Equal(LaunchOutcome.Refused, noStore.Outcome);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task A_Copilot_login_source_skips_the_check_and_clears_every_token_override_in_the_child()
+    {
+        var account = new FakeAccount(LaunchAccount.Refuse("should not be asked"));
+
+        await Launcher(WithAccount("copilot", AgentAccount.StoredLogin), account: account).LaunchAsync(LaunchOf(), "phone");
+
+        var environment = Assert.Single(starter.Specs).Environment!;
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" })
+        {
+            Assert.True(environment.ContainsKey(name), name);
+            Assert.Null(environment[name]);
+        }
+        Assert.Empty(account.Asked);
+        Assert.Empty(account.Named);
+    }
+
+    [Fact]
+    public async Task A_token_source_on_an_agent_other_than_Copilot_refuses_in_this_release()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/claude-key"] = "fake-pat" });
+
+        var result = await Launcher(WithAccount("claude", new(false, "claude-key"), new AgentToken("claude-key", "claude", null)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: store).LaunchAsync(LaunchOf("claude"), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("only Copilot takes a token", result.Reason);
+        Assert.Empty(store.Reads);
+        Assert.Empty(starter.Specs);
     }
 
     [Fact]
