@@ -81,6 +81,8 @@ public sealed record PromptOrigin(UserMessageFrom From, IReadOnlyList<string> Fa
 
     static PromptOrigin? Build(UserMessageFrom from, string message, string? label, string? driver, bool repeat, bool legacy, TurnKind? kind)
     {
+        // What the person reads: the host's delivery headers are not words of the prompt (DeliveryEnvelope.ForDisplay).
+        message = DeliveryEnvelope.ForDisplay(message);
         var relay = from == UserMessageFrom.Agent || legacy ? Relay(message) : null;
         if (legacy && relay is { } hint)
         {
