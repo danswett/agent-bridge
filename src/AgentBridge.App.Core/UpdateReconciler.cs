@@ -157,10 +157,11 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         if (record is null) { return "idle"; }
         if (record.Phase == UpdateTransaction.Phase.FailedRecovery) { return "failed-recovery"; }
         if (record.Phase != UpdateTransaction.Phase.Recovering) { return "not-recovering"; }
+        var accounted = false;
         string Fail()
         {
             // Account once (keyed by generation, so a replay is a no-op), then persist terminal failure.
-            actions.Account(record);
+            if (!accounted) { actions.Account(record); }
             transactions.Advance(held, record, record with { Phase = UpdateTransaction.Phase.FailedRecovery, Reason = "recovery-deadline-passed" });
             return "failed-recovery";
         }
@@ -195,7 +196,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
                         done = true;
                         break;
                     case UpdateTransaction.RecoveryStep.PreviousPairStarted: done = actions.StartPreviousPair(record); break;
-                    default: actions.Account(record); done = true; break;
+                    default: actions.Account(record); accounted = done = true; break;
                 }
             }
             catch when (time.GetUtcNow() >= record.UpdateDeadline)
@@ -204,7 +205,9 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
                 Fail();
                 throw;
             }
-            if (!done) { return time.GetUtcNow() >= record.UpdateDeadline ? Fail() : "step-pending"; }
+            // A step that spent the budget, done or not, ends in the terminal state rather than being journaled.
+            if (time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
+            if (!done) { return "step-pending"; }
             var next = record with { RecoverySteps = (int)step };
             transactions.Advance(held, record, next);
             record = next;

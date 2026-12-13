@@ -240,4 +240,25 @@ public sealed partial class SlotPreparationTests
         Assert.Equal("failed-recovery", outcome);
         Assert.Equal((UpdateTransaction.Phase.FailedRecovery, 1), (RecoveryRecord.Phase, accounts));
     }
+
+    [Theory]
+    [InlineData("stop")]
+    [InlineData("account")]
+    public void A_step_that_succeeds_only_past_the_budget_is_not_recovery(string step)
+    {
+        FailedSwitch();
+        var accounts = 0;
+        var actions = new UpdateReconciler.RecoveryActions(
+            _ => { if (step == "stop") { recoveryTime.Advance(WriterIntent.UpdateBudget); } return true; },
+            _ => true,
+            _ => { accounts++; if (step == "account") { recoveryTime.Advance(WriterIntent.UpdateBudget); } });
+
+        string outcome;
+        using (var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!)
+        { outcome = new UpdateReconciler(Root, recoveryTime).ContinueRecovery(held, actions); }
+
+        Assert.Equal("failed-recovery", outcome);
+        var record = RecoveryRecord;
+        Assert.Equal((UpdateTransaction.Phase.FailedRecovery, step == "stop" ? 0 : 3, 1), (record.Phase, record.RecoverySteps, accounts));
+    }
 }
