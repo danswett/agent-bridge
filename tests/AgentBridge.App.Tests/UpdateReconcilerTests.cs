@@ -133,4 +133,68 @@ public sealed class UpdateReconcilerTests : IDisposable
 
         Assert.Equal(handoff, HandoffNow);
     }
+
+    [Fact]
+    public void A_newer_pointer_under_a_pending_record_changes_nothing()
+    {
+        var intent = Intent();
+        var handoff = Handoff(intent);
+        var pending = Pending(intent);
+        PointerAt(4);
+        helperRunning = false;
+
+        Assert.Equal("pointer-changed", Reconcile());
+
+        Assert.Equal((handoff, pending), (HandoffNow, TransactionNow));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Another_transactions_handoff_neither_aborts_nor_protects_a_record(bool ownerRunning)
+    {
+        var intent = Intent();
+        var handoff = Handoff(intent);
+        var pending = Pending(intent);
+        // The record now names a different old pair than the handoff that admitted its writer.
+        var other = pending with { OldPair = OldPair with { HostStarted = 999 } };
+        File.WriteAllText(Path.Combine(root, "update-txn.json"), File.ReadAllText(Path.Combine(root, "update-txn.json"))
+            .Replace("\"HostStarted\":200", "\"HostStarted\":999"));
+        Assert.Equal(other, TransactionNow);
+        helperRunning = ownerRunning;
+
+        Assert.Equal("mismatch", Reconcile());
+
+        Assert.Equal((handoff, other), (HandoffNow, TransactionNow));
+    }
+
+    [Fact]
+    public void A_record_without_its_handoff_is_held_not_aborted()
+    {
+        var intent = Intent();
+        Handoff(intent);
+        var pending = Pending(intent);
+        File.Delete(Path.Combine(root, "baseline-handoff.json"));
+        helperRunning = false;
+
+        Assert.Equal("no-handoff", Reconcile());
+
+        Assert.Equal(pending, TransactionNow);
+    }
+
+    [Fact]
+    public void An_abort_interrupted_between_its_two_records_completes_and_then_holds()
+    {
+        var intent = Intent();
+        var handoff = Handoff(intent);
+        var pending = Pending(intent);
+        var aborting = pending with { Phase = UpdateTransaction.Phase.Aborting };
+        Locked(held => { new UpdateTransaction(root, time).Advance(held, pending, aborting); return 0; });
+        helperRunning = false;
+
+        Assert.Equal("aborted", Reconcile());
+        Assert.Equal((handoff with { Phase = BaselineHandoff.Phase.Aborting }, aborting), (HandoffNow, TransactionNow));
+        Assert.Equal("aborted", Reconcile());
+        Assert.Equal((handoff with { Phase = BaselineHandoff.Phase.Aborting }, aborting), (HandoffNow, TransactionNow));
+    }
 }

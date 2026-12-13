@@ -14,8 +14,8 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly Func<int, long, bool> running = running ?? UpdateObserver.Running;
 
-    // What it found or did: idle, owner-live, published, pointer-changed, aborted (abort intent now durable) or unreadable (nothing
-    // changed; the caller holds and re-probes).
+    // What it found or did: idle, owner-live, published, pointer-changed, no-handoff, mismatch, aborted (abort intent now
+    // durable) or unreadable. Everything but aborted changes nothing; the caller holds and re-probes.
     public string Reconcile(WriterIntent.PackageLock held)
     {
         var handoffs = new BaselineHandoff(root, time);
@@ -33,18 +33,21 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         { return "unreadable"; }
         if (handoff is null && transaction is null) { return "idle"; }
         if (transaction is not null && pointer == transaction.Generation) { return "published"; }
+        // Only a handoff that is this transaction's own speaks for it; without one nonpublication is not provable.
+        if (handoff is null) { return "no-handoff"; }
+        if (transaction is not null && (transaction.Transaction != handoff.Transaction || transaction.Generation != handoff.Generation
+            || transaction.OldPair != handoff.OldPair || transaction.UpdateDeadline != handoff.UpdateDeadline))
+        { return "mismatch"; }
+        // A pointer other than the one the handoff recorded (newer, or moved) is recovery's, never an abort.
+        if (pointer != handoff.OldPointerGeneration) { return "pointer-changed"; }
 
-        // The helper's final unlock inherits its writer deadline (never after the update deadline); without a handoff no
-        // live owner is provable.
-        var ownerLive = handoff is not null && running(handoff.HelperPid, handoff.HelperStarted)
-            && time.GetUtcNow() < handoff.WriterDeadline;
+        // The helper's final unlock inherits its writer deadline (never after the update deadline).
+        var ownerLive = running(handoff.HelperPid, handoff.HelperStarted) && time.GetUtcNow() < handoff.WriterDeadline;
         if (ownerLive) { return "owner-live"; }
 
         if (transaction is { Phase: UpdateTransaction.Phase.PendingHealth })
         { transactions.Advance(held, transaction, transaction with { Phase = UpdateTransaction.Phase.Aborting }); }
-        // A pointer that moved since the handoff without this transaction is recovery's, not an abort.
-        if (handoff is { Phase: BaselineHandoff.Phase.Handoff } && pointer != handoff.OldPointerGeneration) { return "pointer-changed"; }
-        if (handoff is { Phase: BaselineHandoff.Phase.Handoff }) { handoffs.Abort(held, handoff); }
+        if (handoff.Phase == BaselineHandoff.Phase.Handoff) { handoffs.Abort(held, handoff); }
         return "aborted";
     }
 }
