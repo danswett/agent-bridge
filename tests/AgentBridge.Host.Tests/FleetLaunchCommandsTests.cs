@@ -416,6 +416,28 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
     }
 
+    // Chief S52, Dec 12: every call without --grant or --workspace said only "error=JsonException". Phase 1 is grantless, so no --grant is
+    // the all-zero grant; any other missing required flag is named, before a host call.
+    [Theory]
+    [InlineData("--grant", 0, null)]
+    [InlineData("--workspace", 2, "missing --workspace")]
+    [InlineData("--name", 2, "missing --name")]
+    [InlineData("--request", 2, "missing --request")]
+    [InlineData("--agent", 2, "missing --agent")]
+    public async Task A_missing_required_flag_is_named_and_a_missing_grant_is_the_grantless_launch(string left, int exit, string? said)
+    {
+        var args = new List<string>(Flags);
+        args.RemoveRange(args.IndexOf(left), 2);
+        JsonElement? sent = null;
+        var result = await Run([.. args], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty }) : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(exit, result.Exit);
+        if (said is null) { Assert.Equal(Guid.Empty, sent!.Value.GetProperty("grant").GetGuid()); }
+        else { Assert.Null(sent); Assert.Contains($"fleet launch: {said}", result.Error); }
+    }
     // #6862 N8c: --role takes the class's launch settings from fleet.roles; any refusal is before a host call.
     [Theory]
     [InlineData(new string[0], 0, "claude-opus-5.5/medium/long_context/builder")]
