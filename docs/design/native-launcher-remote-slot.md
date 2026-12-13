@@ -10,7 +10,7 @@ which answers `fleet.launch.revalidate`. Row 3a, the target's start-slot hook
 carried row 2): a remote launch from a source that cannot answer is refused `unavailable` (fail closed, section 5).
 Row 3b holds the admitted grant generation and exact subject in memory (`FleetLaunchContext`); protected intent (parent C1/S4)
 carries them across a restart in row 4. On `live` the target's own dispatch checks run inside the answer's window, and the
-launcher asks that window once more just before the process starts (`SlotProof.StillFresh`); the proof is bounded by the
+launcher asks that window once more just before the process starts (`SlotProof.StillFresh`), and the starter asks again after its own pipe and creation waits, just before it creates the agent (`StartSpec.StillFresh`; a lapse terminates the bootstrap and settles as the first look would); the proof is bounded by the
 remaining queue deadline, which wins (`failed queue-timeout`). Row 4 remains unimplemented.**
 Completes the design note in [issue 5669](https://github.com/danswett/agent-bridge/issues/5669),
 part of [native launcher 5292](https://github.com/danswett/agent-bridge/issues/5292).

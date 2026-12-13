@@ -129,20 +129,24 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
     [InlineData("late-kill", "kill-switch")]
     [InlineData("deadline", "queue-timeout")]
     [InlineData("late-deadline", "queue-timeout")]
+    [InlineData("starter-lapse", "unavailable")]
     public async Task A_slot_proof_runs_once_after_the_tree_is_made_and_a_refusal_starts_nothing(string answer, string? refused)
     {
         Repository();
         var service = Service();
         var request = Request();
         var calls = 0;
+        var looks = 0;
         var treesAtProof = -1;
         Assert.True(service.RequireSlotProof(Guid.Parse(request.Request!), _ =>
         {
             calls++;
+            looks = 0;
             treesAtProof = Directory.GetDirectories(Path.Combine(f.Root, "wt")).Length;
             if (answer == "deadline") { clock.Advance(TimeSpan.FromMinutes(11)); }
             return answer == "throw" ? throw new InvalidOperationException("fixture")
-                : Task.FromResult(new SlotProof(answer is "pass" or "lapsed" or "late-kill" or "late-deadline" or "deadline" ? null : answer, answer == "lapsed" ? () => "unavailable" : answer == "late-kill" ? () => "kill-switch"
+                : Task.FromResult(new SlotProof(answer is "pass" or "lapsed" or "late-kill" or "late-deadline" or "deadline" or "starter-lapse" ? null : answer, answer == "lapsed" ? () => "unavailable" : answer == "late-kill" ? () => "kill-switch"
+                    : answer == "starter-lapse" ? () => ++looks == 1 ? null : "unavailable"
                     : answer == "late-deadline" ? () => { clock.Advance(TimeSpan.FromMinutes(11)); return "unavailable"; } : null));
         }));
         Assert.False(service.RequireSlotProof(Guid.Parse(request.Request!), _ => Task.FromResult(new SlotProof(null))));

@@ -1735,30 +1735,31 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             { provenance.Abandon(key); return Refused("a Codex worker credential could not be issued"); }
             // S3 row 3: the slot proof's evidence and then the queue deadline, once more, under the same lock as the last step before
             // the process starts, so nothing that can wait sits between this look and the starter. The deadline, read last, wins.
+            // The starter asks again (StartSpec.StillFresh) after its own waits, with the agent created but not yet resumed.
             LaunchResult? lapsed = null;
             Started started;
+            string? Stale() => proofFresh is null ? null : proofFresh() is var fresh && queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh;
+            LaunchResult Lapsed(string stale) { log($"launch {Short(key)}: the slot proof lapsed before the start: {stale}"); return stale == "queue-timeout" ? QueueTimedOut : new(LaunchOutcome.Refused, stale); }
+            LaunchResult Settle(LaunchResult result)
+            {
+                if (result.Outcome == LaunchOutcome.Failed) { RequestNotStarted?.Invoke(key); return result; }
+                return agentPrincipal is null ? result : RefuseAudited(key, agentPrincipal, result.Reason!, "the slot proof refusal");
+            }
             try
             {
                 lock (pendingGate)
                 {
-                    var fresh = proofFresh?.Invoke();
-                    var stale = proofFresh is null ? null : queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh;
-                    if (stale is not null)
-                    {
-                        log($"launch {Short(key)}: the slot proof lapsed before the start: {stale}");
-                        lapsed = stale == "queue-timeout" ? QueueTimedOut : new(LaunchOutcome.Refused, stale);
-                    }
+                    if (Stale() is { } stale) { lapsed = Lapsed(stale); }
                     else { creatingConsole = plan.Launcher.Kind == AgentKind.Copilot ? new(sessionId, 0, options.Time.GetUtcNow(), DateTimeOffset.MaxValue) : null; }
                 }
                 if (lapsed is not null)
                 {
                     if (credentialIssued) { credentials!.Abandon(launchId); }
                     provenance.Abandon(key);
-                    if (lapsed.Outcome == LaunchOutcome.Failed) { RequestNotStarted?.Invoke(key); return lapsed; }
-                    return agentPrincipal is null ? lapsed : RefuseAudited(key, agentPrincipal, lapsed.Reason!, "the slot proof refusal");
+                    return Settle(lapsed);
                 }
                 // The bootstrap waits for registration before resuming the suspended client.
-                started = await starter.StartAsync(spec, identity =>
+                started = await starter.StartAsync(proofFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } } }, identity =>
                 {
                     lock (pendingGate)
                     {
@@ -1776,6 +1777,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (credentialIssued) { credentials!.Abandon(launchId); }
                 provenance.Abandon(key);
                 if (e is SessionConsoleUnavailableException) { throw; }
+                // Lapsed during the starter's own waits: the agent never ran, and it settles as above.
+                if (e is StartLapsedException late) { return Settle(Lapsed(late.Message)); }
                 var (code, detail) = e switch
                 {
                     Win32Exception { NativeErrorCode: 2 } or FileNotFoundException =>
