@@ -7,8 +7,8 @@ using Xunit;
 
 namespace AgentBridge.Transport.Tests;
 
-// The wait before a relay client tries again (#578): full jitter up to min(30 s, 1 s * 2^n), and
-// a 1012's first retry spread over 0-5 s or the relay's own hint.
+// The wait before a relay client tries again (#578): full jitter up to min(30 s, 1 s * 2^n), a relay restarting (1012)
+// included, so its first retry comes at once, within a second (owner, Dec 12).
 public class ReconnectBackoffTests
 {
     static ReconnectBackoff Pinned(double r) => new(() => r);
@@ -71,70 +71,8 @@ public class ReconnectBackoffTests
     }
 
     [Fact]
-    public void After_a_1012_the_first_retry_is_spread_over_five_seconds_then_the_schedule_carries_on()
-    {
-        var b = Pinned(0.5);
-
-        Assert.Equal(TimeSpan.FromSeconds(2.5), b.Next(CloseCodes.Restarting, "restarting"));
-        Assert.Equal(TimeSpan.FromSeconds(1), b.Next());
-        Assert.True(Pinned(0.999_999_999).Next(CloseCodes.Restarting, "restarting") is var w && w > TimeSpan.FromSeconds(4.9) && w <= TimeSpan.FromSeconds(5));
-    }
-
-    [Fact]
-    public void Other_close_codes_get_the_ordinary_jittered_wait()
-    {
-        foreach (var code in new int?[] { 1000, 1006, CloseCodes.RateLimited, CloseCodes.Protocol, null })
-        {
-            Assert.Equal(TimeSpan.FromSeconds(0.5), Pinned(0.5).Next(code, "restarting;spread=60"));
-        }
-    }
-
-    [Theory]
-    [InlineData("restarting;spread=20", 20)]
-    [InlineData("restarting;spread=0", 1)]
-    [InlineData("restarting;spread=600", 60)]
-    [InlineData("restarting;spread=1", 1)]
-    public void A_1012_can_widen_or_narrow_its_spread_within_one_to_sixty_seconds(string reason, int seconds)
-    {
-        Assert.Equal(TimeSpan.FromSeconds(seconds), ReconnectBackoff.SpreadFrom(reason));
-        Assert.Equal(TimeSpan.FromSeconds(seconds / 2.0), Pinned(0.5).Next(CloseCodes.Restarting, reason));
-    }
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData("")]
-    [InlineData("restarting")]
-    [InlineData("restarting;spread=")]
-    [InlineData("restarting;spread=-5")]
-    [InlineData("restarting;spread=+5")]
-    [InlineData("restarting;spread= 5")]
-    [InlineData("restarting;spread=5.5")]
-    [InlineData("restarting;spread=0x10")]
-    [InlineData("restarting;spread=99999999999999999999")]
-    [InlineData("restarting;spread=5;spread=60")]
-    [InlineData("RESTARTING;spread=20")]
-    [InlineData("stopping;spread=20")]
-    [InlineData("restarting;wait=20")]
-    [InlineData("restarting;spread=２０")]
-    [InlineData("restarting;spread=20\n")]
-    public void A_malformed_hint_is_ignored_and_the_spread_stays_five_seconds(string? reason)
-    {
-        Assert.Null(ReconnectBackoff.SpreadFrom(reason));
-        Assert.Equal(TimeSpan.FromSeconds(2.5), Pinned(0.5).Next(CloseCodes.Restarting, reason));
-    }
-
-    [Fact]
-    public void A_narrow_hint_late_in_the_schedule_does_not_shorten_the_ordinary_ceiling()
-    {
-        var b = Pinned(0.5);
-        Schedule(b, 5);
-
-        Assert.Equal(TimeSpan.FromSeconds(15), b.Next(CloseCodes.Restarting, "restarting;spread=1"));
-    }
-
-    [Fact]
     [Trait("Category", "Network")]
-    public async Task A_relay_restarting_before_ready_hands_its_close_and_hint_to_the_backoff()
+    public async Task A_relay_restarting_before_ready_is_retried_within_a_second()
     {
         var b = WebApplication.CreateSlimBuilder();
         b.WebHost.UseUrls("http://127.0.0.1:0");
@@ -145,7 +83,7 @@ public class ReconnectBackoffTests
         {
             using var ws = await http.WebSockets.AcceptWebSocketAsync();
             await ws.ReceiveAsync(new byte[4096], http.RequestAborted);
-            await ws.CloseAsync((WebSocketCloseStatus)CloseCodes.Restarting, "restarting;spread=20", http.RequestAborted);
+            await ws.CloseAsync((WebSocketCloseStatus)CloseCodes.Restarting, "restarting", http.RequestAborted);
         });
         await app.StartAsync();
         using var key = P256KeyPair.Generate();
@@ -153,7 +91,7 @@ public class ReconnectBackoffTests
         var e = await Assert.ThrowsAsync<RelayRefusedException>(() => RelayClient.ConnectAsync(new Uri(app.Urls.First()), "t", key, "x", "test"));
 
         Assert.Equal(CloseCodes.Restarting, e.Code);
-        Assert.Equal("restarting;spread=20", e.Reason);
-        Assert.Equal(TimeSpan.FromSeconds(10), Pinned(0.5).Next(e.Code, e.Reason));
+        Assert.Equal("restarting", e.Reason);
+        Assert.True(Pinned(0.999_999_999).Next() <= TimeSpan.FromSeconds(1));
     }
 }
