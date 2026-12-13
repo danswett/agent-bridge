@@ -1211,8 +1211,9 @@ suites:
     platforms: [linux-x64]
     runner: staging
     # rollback is production's other path: an earlier image, rolled out and smoke-tested the same way.
-    command: see relay.yml production and rollback
-    where: relay.yml production, rollback
+    # gate decides whether production rolls: only on the train or a dispatch, and only on a relay change.
+    command: see relay.yml gate, production and rollback
+    where: relay.yml gate, production, rollback
     status: exists
 
   - id: ab-ci-smoke

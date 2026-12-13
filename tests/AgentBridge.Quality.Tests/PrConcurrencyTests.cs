@@ -125,6 +125,8 @@ public class PrConcurrencyTests
             context["github.event.action"] = "synchronize";
             if (!yaml.Children.TryGetValue("concurrency", out var node)) { Assert.Equal("relay.yml", file); continue; }
             var concurrency = (YamlMappingNode)node;
+            // Relay never cancels a run: only the train and deploy dispatches share a group, to serialize production (RelayDeployWorkflowTests).
+            if (file == "relay.yml") { Assert.False(Cancels(concurrency, context)); continue; }
             var canRun = triggers.Children.ContainsKey(name);
             var expected = canRun && name.StartsWith("pull_request", StringComparison.Ordinal);
             Assert.Equal(expected, canRun && Cancels(concurrency, context));
