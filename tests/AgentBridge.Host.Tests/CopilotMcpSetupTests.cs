@@ -162,6 +162,29 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal(ownerBefore, File.Exists(owner) ? File.ReadAllBytes(owner) : null);
     }
 
+    // Owner ruling Dec 12: the person's turn-on that clears a kill is logged as soon as remote own-account commits, even when the
+    // MCP setup after it fails (the scope stays saved; a retry takes the unchanged path and could not log it again).
+    [Fact]
+    public async Task Clearing_a_kill_is_logged_even_when_MCP_setup_after_it_fails()
+    {
+        PersonalConfig();
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"agentMessaging":{"remote":"off","scope":"off"}}""");
+        File.WriteAllText(Path.Combine(Profile, "lite-kill-epoch.json"), """{"epoch":1700000000}""");
+        readOnly = "fixture read-only";
+        var logged = new List<string>();
+        var control = new HostControl(new HostControlOptions
+        {
+            Profile = "default", Folder = Profile, Version = "fixture", Running = new(false),
+            Machine = new("machine", "Fixture", "windows", "fixture"), AgentSetup = setup,
+            SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => { }, Stop = () => { }, Restart = () => { },
+        }, logged.Add);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Scope(control, "same-person", consent: true));
+
+        Assert.Equal("same-person", control.Status().Settings.AgentMessagingScope);
+        Assert.Contains("agent messaging remote set to own-account by the person in the app (was off); the recorded kill no longer holds messaging off", logged);
+    }
+
     [Fact]
     public void Update_refreshes_a_consented_registration_but_never_opts_an_unowned_profile_in()
     {
@@ -216,14 +239,19 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal(saved, File.ReadAllBytes(Path.Combine(Profile, "config.json")));
     }
 
+    // Owner ruling Dec 12: a kill or an explicit off still prevents registration on its own, but the person turning messaging back on
+    // in the app clears the kill (remote own-account), and the MCP they consented to is then registered.
     [Fact]
-    public async Task A_kill_or_explicit_off_prevents_registration_without_overriding_the_persons_setting()
+    public async Task A_kill_or_explicit_off_prevents_registration_until_the_person_turns_messaging_on_in_the_app()
     {
         var control = Control();
         await Scope(control, "off");
         Assert.False((await Install()).Completed);
         new AgentBridge.Host.Lite.LiteKill(Profile).Kill();
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Scope(control, "same-person", consent: true));
         Assert.False(File.Exists(Config));
+        var on = Assert.IsType<SettingsResult>(await Scope(control, "same-person", consent: true));
+        Assert.Equal("same-person", on.Settings.AgentMessagingScope);
+        Assert.NotNull(on.McpRegistration);
+        Assert.True(File.Exists(Config));
     }
 }

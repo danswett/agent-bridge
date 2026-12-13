@@ -2426,7 +2426,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         await Wait.UntilAsync(() => settings.HostRunning, "the host");
 
         Assert.False(settings.CanChangeAgentMessaging);
-        Assert.Contains("a kill is recorded", settings.AgentMessagingStatus);
+        Assert.Contains("kill record", settings.AgentMessagingStatus);
     }
 
     // P1 (DSWETT-HOME): a config.json problem the host says refuses the switch's write disables it with the reason, never a flip back.

@@ -823,7 +823,6 @@ public sealed class LocalApiTests : IAsyncLifetime
     [InlineData("SAME-PERSON", "{}")]
     [InlineData("own-account", "{}")]
     [InlineData("same-person", """{"agentMessaging":false}""")]
-    [InlineData("same-person", """{"agentMessaging":{"remote":"off"}}""")]
     public async Task An_invalid_or_killed_agent_messaging_scope_is_refused_without_writing_any_part_of_the_request(string scope, string config)
     {
         var path = Path.Combine(profile, "config.json");
@@ -835,48 +834,54 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(config, File.ReadAllText(path));
     }
 
-    // A recorded kill with no remote own-account keeps messaging dead whatever the file says: off with the reason, never a toggle on
-    // over dead messaging. A scope "off" the person set counts too, since the app's turn-on writes only scope and so could not take.
+    // Owner ruling Dec 12: a recorded kill reads off, but the person's switch can clear it, so it is not reported as a reason the switch
+    // cannot; only a held kill record (whose off the setting did not take) is.
     [Theory]
-    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true}}""", "kill")]
-    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true,"scope":"off"}}""", "kill")]
-    [InlineData("""{"agentMessaging":{"allowAllTargetSessions":[7]}}""", "kill")]
-    [InlineData("""{"agentMessaging":{"remote":"own-account"}}""", null)]
-    public async Task A_recorded_kill_is_reported_as_off_with_its_reason_and_an_own_account_key_is_not_a_kill(string config, string? offBy)
+    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true}}""", """{"epoch":1700000000}""", null)]
+    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true,"scope":"off"}}""", """{"epoch":1700000000}""", null)]
+    [InlineData("""{"agentMessaging":{"remote":"off"}}""", """{"epoch":1700000000}""", null)]
+    [InlineData("""{"agentMessaging":{"allowAllTargetSessions":[7]}}""", """{"epoch":1700000000,"held":true}""", "kill")]
+    [InlineData("""{"agentMessaging":{"remote":"own-account"}}""", """{"epoch":1700000000,"held":true}""", "kill")]
+    public async Task A_recorded_kill_reads_off_and_only_a_held_one_is_a_reason_the_switch_cannot_clear(string config, string record, string? offBy)
     {
         File.WriteAllText(Path.Combine(profile, "config.json"), config);
-        File.WriteAllText(Path.Combine(profile, "lite-kill-epoch.json"), """{"epoch":1700000000}""");
+        File.WriteAllText(Path.Combine(profile, "lite-kill-epoch.json"), record);
         var ch = await ConnectAsync();
 
         var view = (await ch.CallAsync<HostStatus>(HostOps.Status)).Settings;
 
-        Assert.Equal(config.Contains("own-account") ? "same-person" : "off", view.AgentMessagingScope);
-        Assert.Equal(offBy, view.AgentMessagingOffBy);
+        Assert.Equal(("off", offBy), (view.AgentMessagingScope, view.AgentMessagingOffBy));
     }
 
+    // Owner ruling Dec 12: the person turning messaging on in the app also sets remote own-account, which clears a recorded kill, logged.
     [Theory]
-    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true}}""")]
-    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true,"scope":"off"}}""")]
-    public async Task Turning_messaging_on_after_a_recorded_kill_with_no_remote_key_is_refused_and_leaves_the_file_as_it_was(string config)
+    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true}}""", null)]
+    [InlineData("""{"agentMessaging":{"remote":"off","scope":"off"}}""", "off")]
+    public async Task Turning_messaging_on_in_the_app_after_a_kill_sets_remote_own_account_turns_it_on_and_logs_it(string config, string? was)
     {
         var path = Path.Combine(profile, "config.json");
         File.WriteAllText(path, config);
         File.WriteAllText(Path.Combine(profile, "lite-kill-epoch.json"), """{"epoch":1700000000}""");
         var ch = await ConnectAsync();
 
-        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "same-person" }));
+        var on = await ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "same-person" });
 
-        Assert.Equal(config, File.ReadAllText(path));
+        Assert.Equal("same-person", on.GetProperty("settings").GetProperty("agentMessagingScope").GetString());
+        var saved = JsonNode.Parse(File.ReadAllText(path))!["agentMessaging"]!;
+        Assert.Equal(("own-account", "same-person"), (saved["remote"]!.GetValue<string>(), saved["scope"]!.GetValue<string>()));
+        lock (logged)
+        {
+            Assert.Contains($"agent messaging remote set to own-account by the person in the app (was {was ?? "absent"}); the recorded kill no longer holds messaging off", logged);
+        }
     }
-
     List<string> ScopeLines() { lock (logged) { return logged.Where(l => l.Contains("agent messaging scope")).ToList(); } }
 
-    // P1 (DSWETT-HOME): with no kill record, an Off the app's switch cannot undo (remote "off" wins over scope) is reported with the reason,
-    // so the switch is disabled instead of flipping back after the save is refused; an Off it can undo keeps the switch enabled, and does turn on.
+    // P1 (DSWETT-HOME): an Off the app's switch cannot undo (a config problem) is reported with the reason, so the switch is disabled instead of
+    // flipping back after the save is refused; an Off it can undo (remote "off" too, since owner ruling Dec 12) keeps it enabled, and does turn on.
     [Theory]
-    [InlineData("""{"agentMessaging":{"remote":"off"}}""", "kill")]
-    [InlineData("""{"agentMessaging":{"remote":"off","scope":"same-person"}}""", "kill")]
-    [InlineData("""{"agentMessaging":{"remote":"on"}}""", "config")]
+    [InlineData("""{"agentMessaging":{"remote":"off"}}""", null)]
+    [InlineData("""{"agentMessaging":{"remote":"off","scope":"same-person"}}""", null)]
+    [InlineData("""{"agentMessaging":{"remote":"on"}}""", null)]
     [InlineData("""{"agentMesaging":{}}""", "config")]
     [InlineData("""{"agentMessaging":{"scope":"off"},"name":"one","name":"two"}""", "config")]
     [InlineData("""{"agentMessaging":{"scope":"off","allowAllTargetSessions":[7]}}""", null)]

@@ -47,7 +47,7 @@ public static class HostConfigFile
     // text about to be written and throws to refuse it, leaving the file as it was.
     public static void Patch(string folder, bool? remoteApproval, string? name, bool? remoteFolderTrust = null, IReadOnlyList<string>? remoteFolderTrustDevices = null,
         bool? devBoxKeepAwake = null, Action<string, string>? check = null, bool? phoneSignIn = null, string? fleetLaunchRule = null, string? agentMessagingScope = null,
-        FleetRoleLaunchPolicy? fleetRoleLaunch = null, JsonNode? fleetRoles = null)
+        FleetRoleLaunchPolicy? fleetRoleLaunch = null, JsonNode? fleetRoles = null, Action<string?>? remoteSetOwnAccount = null)
     {
         if (fleetLaunchRule is not (null or "on" or "off")) { throw new ArgumentException("fleetNames.launchRule must be on or off"); }
         if (agentMessagingScope is not (null or "same-person" or "off")) { throw new ArgumentException("agentMessaging.scope must be same-person or off"); }
@@ -55,6 +55,8 @@ public static class HostConfigFile
         var path = Path.Combine(folder, HostSettings.FileName);
         JsonObject root;
         string? original = null;
+        string? remoteWas = null;
+        var remoteChanged = false;
         if (File.Exists(path))
         {
             try
@@ -117,6 +119,15 @@ public static class HostConfigFile
                 root["agentMessaging"] = messaging = [];
             }
             messaging["scope"] = agentMessagingScope;
+            // Owner ruling Dec 12 17:0x PT: the person turning messaging on in the app also sets remote own-account, which clears a
+            // recorded kill. This path is the local app's only (HostControl); agents, the CLI's agent sessions and relay callers never reach it.
+            // remoteSetOwnAccount hears what remote was, read under this lease, once the write that changed it has committed.
+            if (agentMessagingScope == "same-person")
+            {
+                remoteWas = messaging["remote"] is JsonValue r && r.TryGetValue<string>(out var was) ? was : null;
+                remoteChanged = remoteWas != "own-account";
+                messaging["remote"] = "own-account";
+            }
         }
         if (name is not null)
         {
@@ -151,5 +162,6 @@ public static class HostConfigFile
         var temp = path + ".tmp";
         File.WriteAllText(temp, text);
         File.Move(temp, path, overwrite: true);
+        if (remoteChanged) { remoteSetOwnAccount?.Invoke(remoteWas); }
     }
 }

@@ -389,7 +389,7 @@ public sealed partial class SettingsViewModel : Observable
 
     // What the toggle cannot say itself: loading or an older host is not "off", and a kill that keeps messaging off is named with the key that clears it.
     public string AgentMessagingStatus => Status is not { } s ? "Checking this machine's setting"
-        : s.Settings.AgentMessagingOffBy == "kill" ? "Off: a kill is recorded on this machine, or agentMessaging.remote is off in its config.json, so this switch cannot turn it on. A person at the machine turns it back on with: agent-bridge-host config set agentMessaging.remote own-account"
+        : s.Settings.AgentMessagingOffBy == "kill" ? "Off: this machine's kill record (lite-kill-epoch.json) is held or unreadable, so this switch cannot turn it on. A person at the machine fixes that file first."
         : s.Settings.AgentMessagingOffBy == "config" ? "Off: this machine's config.json has a problem, so this switch cannot turn it on. Fix config.json first; agent-bridge-host config show names the problem."
         : s.Settings.AgentMessagingScope switch { "same-person" => "On", "off" => "Off", _ => "Unknown: this host does not report the setting" };
 
