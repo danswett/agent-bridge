@@ -79,6 +79,8 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
     {
         Held(held);
         if (expected.Phase == Phase.FailedRecovery) { return "transaction-failed-recovery"; }
+        // The journal is recovery's resume point: it stays until every step is done.
+        if (expected.Phase == Phase.Recovering && !Done(expected, RecoveryStep.FailureAccounted)) { return "recovery-incomplete"; }
         Record? record;
         try { record = Read(); }
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)

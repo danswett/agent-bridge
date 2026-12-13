@@ -327,4 +327,22 @@ public sealed class UpdateTransactionTests : IDisposable
 
         Assert.IsType<InvalidDataException>(Xunit.Record.Exception(() => new UpdateTransaction(root, time).Read()));
     }
+
+    [Fact]
+    public void A_recovery_is_cleared_only_once_every_step_is_done()
+    {
+        var txn = new UpdateTransaction(root, time);
+        var current = Recovering();
+        for (var steps = 1; steps <= 4; steps++)
+        {
+            Assert.Equal("recovery-incomplete", Locked(held => txn.Clear(held, current)));
+            Assert.Equal(current, txn.Read());
+            var next = current with { RecoverySteps = steps };
+            Locked(held => txn.Advance(held, current, next));
+            current = next;
+        }
+
+        Assert.Null(Locked(held => txn.Clear(held, current)));
+        Assert.Null(txn.Read());
+    }
 }
