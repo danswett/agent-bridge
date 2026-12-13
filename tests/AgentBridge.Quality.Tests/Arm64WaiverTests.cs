@@ -23,7 +23,7 @@ public class Arm64WaiverTests : IDisposable
         foreach (var (id, name) in new[] { ("app", "win-arm64"), ("app-installer", "win-arm64"), ("product", "windows-11-arm") })
             Check([id], [Leg($"{id} (win-x64)", "success"), Leg($"{id} ({name})", "failure")], JsonSerializer.Serialize(new Dictionary<string, object> { [id] = new { result = "failure" } }));
         var shards = (from os in new[] { "ubuntu-latest", "windows-latest" }
-                      let of = os == "windows-latest" ? 6 : 4
+                      let of = os == "windows-latest" ? 9 : 4
                       from shard in Enumerable.Range(1, of)
                       select Leg($"product ({os}, {shard}/{of})", "success")).Append(Leg("product (windows-11-arm)", "failure")).ToArray();
         Check(["product"], shards, """{"product":{"result":"failure"}}""");

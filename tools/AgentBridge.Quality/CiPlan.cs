@@ -38,9 +38,9 @@ static partial class CiPlan
     static readonly string ProductOsBinding =
         $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
-    // Windows x64 runs quality/test-shards-windows.json's six shards; Linux runs quality/test-shards.json's four.
-    internal static int ProductShards(string os) => os == "windows-latest" ? 6 : 4;
-    internal const string ProductShardName = "product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/{2}', matrix.os, matrix.shard, matrix.os == 'windows-latest' && 6 || 4) }})";
+    // Windows x64 runs quality/test-shards-windows.json's nine shards; Linux runs quality/test-shards.json's four.
+    internal static int ProductShards(string os) => os == "windows-latest" ? 9 : 4;
+    internal const string ProductShardName = "product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/{2}', matrix.os, matrix.shard, matrix.os == 'windows-latest' && 9 || 4) }})";
 
     // Any read of the plan in a job's if:, in either property syntax and with or without a
     // comparison: a bare needs.plan.outputs.x once escaped a match that wanted "== 'true'" (#523).
@@ -249,11 +249,11 @@ static partial class CiPlan
             {
                 var shards = matrix is null ? null : Child(matrix, "shard") as YamlSequenceNode;
                 var excluded = matrix is null ? null : Child(matrix, "exclude") as YamlSequenceNode;
-                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["1", "2", "3", "4", "5", "6"])
-                    || Normalize(Scalar(product, "name") ?? "") != ProductShardName || excluded?.Children.Count != 7
+                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"])
+                    || Normalize(Scalar(product, "name") ?? "") != ProductShardName || excluded?.Children.Count != 13
                     || !excluded.Children.OfType<YamlMappingNode>().All(e => e.Children.Count == 2)
-                    || !excluded.Children.OfType<YamlMappingNode>().Select(e => $"{Scalar(e, "os")}/{Scalar(e, "shard")}").SequenceEqual(["windows-11-arm/2", "windows-11-arm/3", "windows-11-arm/4", "windows-11-arm/5", "windows-11-arm/6", "ubuntu-latest/5", "ubuntu-latest/6"]))
-                    Add("ci.yml product must have exactly four named Linux shards, six named Windows shards and one legacy Arm64 leg");
+                    || !excluded.Children.OfType<YamlMappingNode>().Select(e => $"{Scalar(e, "os")}/{Scalar(e, "shard")}").SequenceEqual(["windows-11-arm/2", "windows-11-arm/3", "windows-11-arm/4", "windows-11-arm/5", "windows-11-arm/6", "windows-11-arm/7", "windows-11-arm/8", "windows-11-arm/9", "ubuntu-latest/5", "ubuntu-latest/6", "ubuntu-latest/7", "ubuntu-latest/8", "ubuntu-latest/9"]))
+                    Add("ci.yml product must have exactly four named Linux shards, nine named Windows shards and one legacy Arm64 leg");
                 if (!jobs.TryGetValue("product-complete", out var complete) || !Needs(complete).SetEquals([Plan, "product"])
                     || Expression(Scalar(complete, "if") ?? "") != "always()")
                     Add("ci.yml product-complete must always check plan and product");

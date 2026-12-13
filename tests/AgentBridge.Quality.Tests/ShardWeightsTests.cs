@@ -202,7 +202,7 @@ public sealed class ShardWeightsTests : IDisposable
     // inside the filter budget, with no class in two shards, and run every test project somewhere.
     [Theory]
     [InlineData("test-shards.json", 4)]
-    [InlineData("test-shards-windows.json", 6)]
+    [InlineData("test-shards-windows.json", 9)]
     public void The_committed_plan_is_valid_and_gives_every_shard_something_to_run(string file, int shards)
     {
         var root = ChangedFiles.RepoRoot(Directory.GetCurrentDirectory());

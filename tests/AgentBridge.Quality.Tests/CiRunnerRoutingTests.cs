@@ -14,32 +14,32 @@ public sealed class CiRunnerRoutingTests
     [Theory]
     [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci-main")]
     [InlineData("push", 4, "true", "", false, "windows-latest", "ab-ci-main")]
-    [InlineData("push", 6, "true", "", false, "windows-latest", "ab-ci-main")]
+    [InlineData("push", 9, "true", "", false, "windows-latest", "ab-ci-main")]
     [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 2, "true", "true", false, "windows-latest", "windows-latest")]
-    [InlineData("pull_request", 4, "true", "true", false, "windows-latest", "windows-latest")]
-    [InlineData("pull_request", 5, "true", "true", false, "windows-latest", "ab-ci-pr")]
-    [InlineData("pull_request", 6, "true", "true", false, "windows-latest", "ab-ci-pr")]
-    [InlineData("pull_request", 6, "true", "true", true, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 7, "true", "true", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 8, "true", "true", false, "windows-latest", "ab-ci-pr")]
+    [InlineData("pull_request", 9, "true", "true", false, "windows-latest", "ab-ci-pr")]
+    [InlineData("pull_request", 9, "true", "true", true, "windows-latest", "windows-latest")]
     [InlineData("push", 4, "false", "", false, "windows-latest", "windows-latest")]
-    [InlineData("pull_request", 6, "false", "true", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 9, "false", "true", false, "windows-latest", "windows-latest")]
     [InlineData("push", 4, "true", "", false, "ubuntu-latest", "ubuntu-latest")]
     [InlineData("push", 1, "true", "", false, "windows-11-arm", "windows-11-arm")]
     // Main has ab-ci to itself unless the owner turns AB_CI_PR_SHARDS on: every PR shard runs hosted, none skipped.
-    [InlineData("pull_request", 5, "true", "", false, "windows-latest", "windows-latest")]
-    [InlineData("pull_request", 6, "true", "", false, "windows-latest", "windows-latest")]
-    [InlineData("pull_request", 6, "true", "false", false, "windows-latest", "windows-latest")]
-    [InlineData("pull_request", 6, "true", "1", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 8, "true", "", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 9, "true", "", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 9, "true", "false", false, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", 9, "true", "1", false, "windows-latest", "windows-latest")]
     // #5034, with AB_CI_RUNNER_POOLS on: main and opted-in PR shards each take their own pool, only while idle.
     [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci-main", "true")]
     [InlineData("push", 4, "true", "", false, "windows-latest", "windows-latest", "true", false)]
-    [InlineData("push", 6, "true", "", false, "windows-latest", "ab-ci-main", "true")]
-    [InlineData("pull_request", 5, "true", "true", false, "windows-latest", "ab-ci-pr", "true")]
-    [InlineData("pull_request", 6, "true", "true", false, "windows-latest", "windows-latest", "true", false)]
+    [InlineData("push", 9, "true", "", false, "windows-latest", "ab-ci-main", "true")]
+    [InlineData("pull_request", 8, "true", "true", false, "windows-latest", "ab-ci-pr", "true")]
+    [InlineData("pull_request", 9, "true", "true", false, "windows-latest", "windows-latest", "true", false)]
     [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "windows-latest", "true")]
-    [InlineData("pull_request", 4, "true", "true", false, "windows-latest", "windows-latest", "true")]
-    [InlineData("pull_request", 5, "true", "", false, "windows-latest", "windows-latest", "true")]
-    [InlineData("pull_request", 6, "true", "true", true, "windows-latest", "windows-latest", "true")]
+    [InlineData("pull_request", 7, "true", "true", false, "windows-latest", "windows-latest", "true")]
+    [InlineData("pull_request", 8, "true", "", false, "windows-latest", "windows-latest", "true")]
+    [InlineData("pull_request", 9, "true", "true", true, "windows-latest", "windows-latest", "true")]
     [InlineData("push", 4, "false", "", false, "windows-latest", "windows-latest", "true")]
     public void Windows_product_uses_both_pools_without_admitting_forks_or_ignoring_the_off_switch(
         string eventName, int shard, string enabled, string prShards, bool fork, string os, string expected, string reserved = "", bool idle = true)
@@ -105,8 +105,8 @@ public sealed class CiRunnerRoutingTests
     }
 
     [Theory]
-    // Back to sending every PR shard to the pool, or back to PR shards 5-6 there without the owner's switch.
-    [InlineData(" && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '5' || matrix.shard == '6')))", "")]
+    // Back to sending every PR shard to the pool, or back to PR shards 8-9 there without the owner's switch.
+    [InlineData(" && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '8' || matrix.shard == '9')))", "")]
     [InlineData("vars.AB_CI_PR_SHARDS == 'true' && ", "")]
     public void Routing_lint_rejects_giving_PR_shards_the_self_hosted_pool_without_the_switch(string pinned, string edit)
     {

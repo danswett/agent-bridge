@@ -71,7 +71,7 @@ static class RunnerPoolPolicy
                 }).Count
                 $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
                 $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
-                $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4, 5, 6) } else { @(5, 6) }
+                $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4, 5, 6, 7, 8, 9) } else { @(8, 9) }
                 $shards = @($eligible | Select-Object -First $counts[$pool])
                 $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
               } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
