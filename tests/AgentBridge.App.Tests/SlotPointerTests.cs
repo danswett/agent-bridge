@@ -6,7 +6,6 @@ using Xunit;
 
 public sealed partial class SlotPreparationTests
 {
-    // Stands in for SlotPreparation.Prepare, which is not on main yet: extracts the payload to its slot path.
     SlotPointer.Target PointerTarget(string name)
     {
         if (File.Exists(Package)) { File.Delete(Package); }
@@ -14,15 +13,8 @@ public sealed partial class SlotPreparationTests
         var package = Path.Combine(Root, "packages", name + ".nupkg");
         Directory.CreateDirectory(Path.GetDirectoryName(package)!);
         File.Copy(Package, package);
-        using (var zip = ZipFile.OpenRead(package))
-            foreach (var entry in zip.Entries.Where(e => e.FullName.StartsWith("lib/app/", StringComparison.Ordinal)))
-            {
-                var file = Path.Combine(Slot, entry.FullName["lib/app/".Length..]);
-                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                entry.ExtractToFile(file);
-            }
-        var relative = Path.Combine("slots", $"{Version}-{Digest.Hex.ToLowerInvariant()}");
-        return new(new(relative, Version, Digest, "AgentBridgeApp/" + Version), $"packages/{name}.nupkg");
+        // Prepared as an update prepares a slot, so the pointer's revalidation meets what preparation made.
+        return new(SlotPreparation.Prepare(Root, Version, package, Digest, static v => v), $"packages/{name}.nupkg");
     }
 
     string PointerFile => Path.Combine(Root, "active-slot.json");
@@ -82,7 +74,7 @@ public sealed partial class SlotPreparationTests
         using var active = store.Read()!;
         Assert.Equal(old, reader.Target);
         Assert.Equal(oldEntry, reader.EntryPoint("AgentBridge.exe"));
-        Assert.Equal("verified AgentBridge.exe", File.ReadAllText(oldEntry));
+        Assert.Equal(SidecarImage(), File.ReadAllBytes(oldEntry));
         Assert.Equal(next, active.Target);
         Assert.NotEqual(reader.Directory, active.Directory);
         Assert.Throws<InvalidDataException>(() => reader.EntryPoint("../outside.exe"));
@@ -221,5 +213,44 @@ public sealed partial class SlotPreparationTests
         });
         Assert.Equal(original, File.ReadAllBytes(PointerFile));
         Assert.Throws<InvalidDataException>(() => store.Read());
+    }
+
+    [Fact]
+    public void A_receipt_preparation_keeps_under_its_SHA1_digest_is_published_and_read()
+    {
+        MakePackage(extra: "lib/app/sha1.txt");
+        var package = Path.Combine(Root, "packages", "sha1.nupkg");
+        Directory.CreateDirectory(Path.GetDirectoryName(package)!);
+        File.Copy(Package, package);
+        var sha1 = new PackageDigest(PackageDigest.Sha1, Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(package))));
+        SlotPointer.Target target = new(SlotPreparation.Prepare(Root, Version, package, sha1, static v => v), "packages/sha1.nupkg");
+        var store = new SlotPointer(Root);
+
+        store.Publish(target);
+
+        using var read = store.Read()!;
+        Assert.Equal(target, read.Target);
+    }
+
+    [Fact]
+    public void A_slot_preparation_would_refuse_is_never_published_however_its_bytes_match()
+    {
+        MakePackage(extra: "lib/app/refused.txt");
+        ReplaceEntry("agent-bridge-host.exe", "not an executable"u8.ToArray());
+        var package = Path.Combine(Root, "packages", "refused.nupkg");
+        Directory.CreateDirectory(Path.GetDirectoryName(package)!);
+        File.Copy(Package, package);
+        // Extracted byte for byte, with a receipt made to match, as preparation never would.
+        using (var zip = ZipFile.OpenRead(package))
+            foreach (var entry in zip.Entries.Where(e => e.FullName.StartsWith("lib/app/", StringComparison.Ordinal)))
+            {
+                var file = Path.Combine(Slot, entry.FullName["lib/app/".Length..]);
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                entry.ExtractToFile(file);
+            }
+        SlotPointer.Target target = new(new(Path.Combine("slots", $"{Version}-{Digest.Hex.ToLowerInvariant()}"), Version, Digest, "AgentBridgeApp/" + Version), "packages/refused.nupkg");
+
+        Assert.ThrowsAny<Exception>(() => new SlotPointer(Root).Publish(target));
+        Assert.False(File.Exists(PointerFile));
     }
 }

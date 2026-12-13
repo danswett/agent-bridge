@@ -67,7 +67,7 @@ public class LaneTests
           trigger:
             runs-on: ubuntu-latest
             outputs:
-              ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository) }}
+              ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository && steps.newer.outputs.newest == 'true') }}
             steps: [{ run: echo }]
           spikes:
             needs: trigger
@@ -155,6 +155,7 @@ public class LaneTests
     [InlineData("github.event.workflow_run.conclusion == 'success' && ", "conclusion == 'success'")]
     [InlineData(" && github.event.workflow_run.event == 'push'", "event == 'push'")]
     [InlineData(" && github.event.workflow_run.head_branch == 'main'", "head_branch == 'main'")]
+    [InlineData(" && steps.newer.outputs.newest == 'true'", "newest == 'true'")]
     public void The_trigger_job_must_test_the_conclusion_the_event_and_the_branch_of_the_run_it_follows(string drop, string named)
     {
         var problems = FullLane(Good.Replace(drop, ""));

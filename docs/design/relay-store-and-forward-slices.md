@@ -262,8 +262,7 @@ or a lapsed caller after custody is taken puts nothing, and messaging turned off
 or before the answer to the put is unconfirmed. A timeout, lost channel or answer for
 another request is unconfirmed, with no fallback to the lite channel. Queued and
 at-host answers are queued, at-session is delivered, and failed or refused answers
-are refused with the relay's reason. Still open:
-- the plaintext and sender evidence (O1)
+are refused with the relay's reason. The plaintext carries the sender's signed lite envelope (O1, below). Still open:
 - target-instance pinning
 - X2 composition onto `RelayMessageConnection`
 - pending resume after reconnect
@@ -277,10 +276,10 @@ off unless exactly `true` and read at start, makes `RelayMessageComposition` set
 and bind a fresh `RelayMessageConnection` to each relay socket, which subscribes after
 the lane is attached. The connection borrows the socket and never closes it. A delivery
 opens only against this host's exact routing, with the principal tied to its sender
-host, and is acknowledged only after the lane holds it durably. Until O1 lands no host verifies
-the sender's claim, so every delivery is refused unopened and stays queued at the relay. Off, none of it is
+host, and is acknowledged only after the lane holds it durably. Since O1 a delivery is offered only when its
+sealed lite envelope verifies against the sender host's pinned key; otherwise it is refused unopened and stays queued at the relay. Off, none of it is
 built and the sender is `AgentLiteSender.ForHost` unchanged. Still open: the host key
-client (sends refuse `keyUnavailable`), O1, outcomes and the capability advertisement.
+client (sends refuse `keyUnavailable`), outcomes and the capability advertisement.
 
 ## OPEN decisions and completion gates
 
@@ -295,6 +294,33 @@ eligibility at drain and restart recovery, not only acceptance; preserve current
 account/device/process/kill evidence and separately gated priority. Decide how
 ID-first addressing retains a verified exact account/host/session binding while
 the target is offline; absence of live presence cannot itself refuse a known target.
+
+O1 decision (Engineering, Dec 12, accepted with amendments): the capsule plaintext
+(version 1) is the sender's signed lite envelope (`LiteProfile.Seal`, the same
+principal, credential tag, request and data hash as a direct send), followed by the UTF-8 text
+(`RelayMessageEvidence`). The receiving host verifies it on every pull from the relay, so whenever the relay
+offers it again, also after a restart. The signing key comes only from the account's pinned own-peer record for the
+sender host (`OwnPeers`), never from live presence; an unpinned or cleared host fails
+closed and the capsule stays queued unopened. Once the lane holds an item it types
+only while its sender host stays pinned: drain requires the exact key it verified
+with, and restart recovery requires the host to still be pinned, because the saved
+item names only the sender principal. So a re-pin under a new key between acceptance
+and a restart is not caught; persisting the verified key is a later cut. The envelope's request, principal
+host/session and target host/session must equal the relay binding, and the principal
+must be an agent. Freshness (amendment b) is judged against the relay's first
+acceptance time, which the relay now sends as `acceptedAt` on `message-deliver`; a
+delivery without it is not raised and stays queued. The envelope must satisfy
+acceptedAt - 120 s <= issuedAt <= acceptedAt + 5 s, so a stockpiled envelope cannot
+be put later. At drain and restart it is not re-aged (the relay TTL is O2), but the
+signature, binding match, request-id dedup, kill and account checks repeat.
+A request id is consumed only once the receiver acknowledges it; a replay of a drained
+capsule is answered from the lane's record and never queued again. Priority stays
+normal only. The sender seals only for a request it does not yet hold, and the outbox
+digest stays over the text, so a retry re-puts the first capsule unchanged. Known
+limit: a capsule whose first put never reached the relay, retried more than 120 s
+after sealing, is accepted but never opens. It stays queued until the TTL, because a
+reseal under the same id would conflict at a relay that did accept it; outbox
+retirement owns that. Relay-side verification without decryption stays open.
 
 **O2 - Bounds:** production TTL, byte/count/share/account limits, receipt retention,
 additional fixed failure codes and expiry maintenance cadence need lead disposition.

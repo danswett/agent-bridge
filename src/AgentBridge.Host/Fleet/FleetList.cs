@@ -522,8 +522,10 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var caller = Authorize(channel, FindOp, auditLog ?? audit);
         var discovery = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("displayRole", out _) ? ReadDiscovery(data) : null;
         var sessionId = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("sessionId", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
+        // A role is checked here with the other selectors; its seat is read only once every other input has passed.
+        var role = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("role", out var named) ? RoleSelector(data, named) : null;
         var target = JsonSerializer.Serialize(sessionId is { Length: > 64 } ? sessionId[..(char.IsHighSurrogate(sessionId[63]) ? 63 : 64)] + "..." : sessionId ?? "<missing>");
-        if (discovery is null && (sessionId is null || !FleetSessionMatch.IsId(sessionId) || data.TryGetProperty("name", out _) || data.TryGetProperty("machineName", out _)))
+        if (discovery is null && role is null && (sessionId is null || !FleetSessionMatch.IsId(sessionId) || data.TryGetProperty("name", out _) || data.TryGetProperty("machineName", out _)))
         { throw new InvalidOperationException($"refused: fleet.find sessionId {target} needs an exclusive session ID; names never route"); }
         string? machine = null;
         if (data.TryGetProperty("machine", out var m) && m.ValueKind != JsonValueKind.Null)
@@ -543,6 +545,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             wait = TimeSpan.FromMilliseconds(ms);
         }
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
+        SeatHolder? seat = null;
+        if (role is not null) { seat = await HolderAsync(role, ct); sessionId = seat.HolderSessionId; }
         var clock = time ?? TimeProvider.System;
         var started = clock.GetTimestamp();
         var outcome = "unavailable";
@@ -574,6 +578,12 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     var result = snapshot.CompleteRead(() => Complete(caller, found));
                     if (result is FindRefusal refused) { throw new InvalidOperationException(refused.Reason); }
                     outcome = pending;
+                    // By role, the seat it was resolved through (R2b): a send carries it so the relay admits the put only for that seat.
+                    if (seat is not null && JsonSerializer.SerializeToNode(result, ProtocolJson.Options) is System.Text.Json.Nodes.JsonObject answer)
+                    {
+                        answer["seat"] = new System.Text.Json.Nodes.JsonObject { ["roleId"] = seat.RoleId, ["epoch"] = seat.Epoch };
+                        return answer;
+                    }
                     return result;
                 }
                 catch (Exception e) when (sessionId is not null && TransientLookup(e))
@@ -616,6 +626,29 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     }
 
     const string PublicationPending = "refused: local fleet registry update is still being published";
+
+    // send/find --role (#6866, LANE-NATIVE R2): the relay's role seat store, through this host's seat client; null refuses role lookups.
+    internal IRoleSeatClient? Seats { get; init; }
+
+    // fleet.find { role }: the catalog role's seat holder now, which is then found as by its session ID. Only the holder's session
+    // ID comes from the seat; where it runs is the registry's, as for any ID. A role is never mixed with another selector.
+    static string RoleSelector(JsonElement data, JsonElement role)
+    {
+        var name = role.ValueKind == JsonValueKind.String ? role.GetString() : null;
+        return name is not null && LaunchProtocol.IsRole(name) && !data.TryGetProperty("sessionId", out _) && !data.TryGetProperty("displayRole", out _)
+            && !data.TryGetProperty("name", out _) && !data.TryGetProperty("machineName", out _) ? name
+            : throw new InvalidOperationException("refused: fleet.find role needs one catalog role name (letters, digits and hyphens, up to 64) and no other selector");
+    }
+
+    async Task<SeatHolder> HolderAsync(string name, CancellationToken ct)
+    {
+        if (Seats is null) { throw new InvalidOperationException("refused: fleet.find role: this host reads no role seats"); }
+        var seat = await Seats.ReadAsync(name, ct);
+        if (seat.Error is { } why) { throw new InvalidOperationException($"refused: fleet.find role {name}: seat {why}"); }
+        return seat.HolderSessionId is { } holder && FleetSessionMatch.IsId(holder) && seat.Epoch >= 1 ? seat
+            : throw new InvalidOperationException($"refused: fleet.find role {name} has no holder");
+    }
+
     // A row or coverage refusal may clear with the next publication, so it gets the same bounded backoff as an outage.
     internal static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.ReconnectPending
         || e is InvalidOperationException && (e.Message is "refused: " + FleetLookupOutcome.CoverageUnknown or "refused: " + FleetLookupOutcome.TargetUnreachable or PublicationPending

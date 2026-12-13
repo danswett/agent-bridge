@@ -274,7 +274,7 @@ They use V fences and per-field observations; a missing holder is not a missing 
 
 | Field | Type | Producer / freshness / privacy | Today and source |
 |---|---|---|---|
-| `S.roleId`, `S.roleClass`, `S.state` | `uuid` v4; `id`; open/closing/closed | R from committed seat registry / V / C | G [seat-decision]; many seats per class, stable across successors, one class per seat. No seat creation/scaling authority is supplied here. |
+| `S.roleId`, `S.roleClass`, `S.state` | `uuid` v4; `id`; open/closing/closed | R from committed seat registry / V / C | G [seat-decision]; many seats per class, stable across successors, one class per seat. A person device opens a seat, and so may a host for a catalog role at launch (owner ruling, Dec 12; #6866): its `roleId` is `RoleSeatId.For(roleName)`, a v4-shaped UUID from SHA-256 of the trimmed, case-folded catalog role name, so every host opens the same seat. No other scaling authority is supplied here. |
 | `S.roleBinding` | same closed object as session `roleBinding`, with matching `roleId` | R canonical adoption/continuation projection / V / C | G [role][seat-decision]; one live holder per seat, not per class. Session and seat projections must agree at the binding revision. |
 | `S.load` | `{assignedSubjects:n32,queuedMessages:n32}` | R complete custody index plus H current-holder delivery summary / E / P plus D | G [seat-decision]; count distinct known assigned C subject keys and current-holder queued messages at the view revision; incomplete/gated/stale counts are unknown, never zero. Counts do not declassify contributing records. |
 | `C.roleClass`, `C.subject` | `id`; `{kind:pr/issue,provider:github/ado/other,repository:id,number:n32>0}` or `{kind:lane,namespace:id,key:id}` | R committed subject-custody registry / V / P | G [seat-decision]; exact class-qualified subject key, not title regex, bare PR number or session-local owner map. Lane namespaces are scope-qualified. |
@@ -289,6 +289,13 @@ Retain release revisions through outstanding snapshot/cursor horizons so an old
 assignment cannot be resurrected by deletion. Class addressing adds no P/D rights:
 the resolver needs existing project and per-candidate delivery-summary read scopes
 for every load comparison; missing scope HOLDS, never authorizes wider disclosure.
+
+Phase 1 custody store ([issue 6865](https://github.com/danswett/agent-bridge/issues/6865), Eng ruling A, Dec 12 2026):
+`src/AgentBridge.Relay/SubjectCustodyRegistry.cs` keeps one record per account, class and typed subject.
+Assignment is compare-and-swap on the caller's revision, to an open seat of that class in the same
+account. Expiry reads unknown, a release proves no-match and keeps its former seat, and records are
+never deleted. It has no grants, permission or succession, and stays in memory and unwired until
+the projection and role routing (#6866) consume it.
 
 A class-addressed message carries the exact typed subject when applicable. Resolve
 that class/subject custody key first, then its seat's current verified active holder.

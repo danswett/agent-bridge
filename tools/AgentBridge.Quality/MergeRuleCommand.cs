@@ -1314,7 +1314,8 @@ static partial class MergeRuleCommand
         }
     }
 
-    static readonly Regex ProductLegName = new(@"\Aproduct \((?:(?:ubuntu-latest|windows-latest)(?:, [1-4]/4)?|windows-11-arm)\)\z", RegexOptions.CultureInvariant);
+    // Windows x64's legs were N/4 before Dec 12, N/6 from #7095 and are N/9 since; main runs from each are judged.
+    static readonly Regex ProductLegName = new(@"\Aproduct \((?:ubuntu-latest(?:, [1-4]/4)?|windows-latest(?:, (?:[1-4]/4|[1-6]/6|[1-9]/9))?|windows-11-arm)\)\z", RegexOptions.CultureInvariant);
     const string LegacyProductName = "${{ matrix.os == 'windows-11-arm' && 'product (windows-11-arm)' || format('product ({0}, {1}/4)', matrix.os, matrix.shard) }}";
 
     static string MainJobName(JsonElement job)

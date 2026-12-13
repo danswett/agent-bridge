@@ -28,6 +28,10 @@ public sealed class ReplyOptions
 {
     public required string CopilotHome { get; init; }
 
+    // r-0 (docs/protocol/console-input-retirement.md): the shared sessions.inputOwner gate. Null (production today) or a session it
+    // does not name is legacy and unchanged; an inbox-owned session is refused before any console work.
+    public IInputOwnership? InputOwnership { get; init; }
+
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
 
     // How long the transcript is watched for the reply once its keys have gone. Generous,
@@ -243,6 +247,8 @@ public sealed partial class ReplyService : ISessionReplier
         }
         if (request.ClaimGeneration == Guid.Empty) { return Refused("claim generation must be a nonempty UUID"); }
         if (string.IsNullOrWhiteSpace(request.Id) || request.Id.Length > 1024) { return Refused("a canonical session id is required"); }
+        // r-0: a session whose input the inbox owns never takes console input (§6 exclusive inputOwner); nothing is read or typed.
+        if (options.InputOwnership?.InboxOwns(request.Id) == true) { return Refused(IInputOwnership.ConsoleRetired); }
         const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
         var authority = request.ClearAuthorization;
         if (authority is not null && !authority.Current()) return Refused(Revoked);

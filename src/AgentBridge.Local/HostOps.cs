@@ -40,6 +40,9 @@ public static class HostOps
     public const string WorkspaceRemove = "host.workspace.remove";
     // The person reads or replaces the role catalog, fleet.roles (#6862 N8b). Person-only, like the workspace ops.
     public const string FleetRoles = "host.fleet.roles";
+    // Phase 1 (#6382): the agent switches and role catalog on this machine, from the person in the local app (as manage.agents.set
+    // from another device): data { args, roles? }, args as that press's signed args.
+    public const string AgentSwitches = "host.agents.switches";
 
     public const string Status = "host.status";
     // Answers with the status, then sends a host.status event whenever it changes.
@@ -87,6 +90,12 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     // The host's refusal while a delivery or typing outlasts its stop fence: the app's updater
     // keeps the install it was carrying and tries again, rather than failing it (#6493).
     public const string DeliveryBusy = "a delivery or typing is still in progress; the host was not stopped, try again later";
+
+    // An update's stop holds new deliveries at once and waits this long for those already admitted
+    // to finish typing and confirming (a Lite confirmation alone may take 60 s), rather than refusing
+    // after a planned stop's 15 s; ReplacementCall is how long the app waits for the host's answer.
+    public static readonly TimeSpan ReplacementFence = TimeSpan.FromSeconds(90);
+    public static readonly TimeSpan ReplacementCall = ReplacementFence + TimeSpan.FromSeconds(25);
 }
 
 // host.update.depart's request: the press (an Update now's request) the app is carrying.

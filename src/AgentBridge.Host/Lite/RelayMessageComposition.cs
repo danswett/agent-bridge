@@ -12,8 +12,9 @@ namespace AgentBridge.Host.Lite;
 // relayMessages.enabled on it composes the sender's relay route (X2b), the receiving lane (S7, handed to the delivery
 // lane through F1's LaneCompositionRelayHandoff) and the typed message connection (X0) on each relay socket, which
 // subscribes once the lane is attached. Off, Create returns null and none of them, nor the outbox folder, exists.
-// Advertises no capability: the key client, O1 sender evidence and the outcome/lookup cuts remain open. Until O1 lands every
-// delivery is refused unopened (Parts.SenderVerified) and stays queued at the relay: nothing is offered to the lane or acknowledged.
+// Advertises no capability: the key client and the outcome/lookup cuts remain open. O1: a delivery is offered only when its sealed
+// lite envelope verifies against the sender host's pinned own-peer key (RelayMessageEvidence); otherwise it is refused unopened and
+// stays queued at the relay: nothing is offered to the lane or acknowledged.
 internal sealed class RelayMessageComposition : IAsyncDisposable
 {
     const int MaxPending = RelayMessageConnection.MaxWaiting;
@@ -26,11 +27,12 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
             _ => throw new InvalidOperationException("no relay message key client");
         // Null while lane delivery is off: a delivery is then refused and stays queued at the relay.
         public IRelayLaneHandoff? Handoff { get; init; }
-        // O1 is open: no host verifies a sender's signed claim yet, and the capsule proves only who it was sealed for, not who sent it.
-        // Until a verifier exists every delivery is refused unopened and stays queued at the relay.
-        public Func<RelayMessageDelivery, bool> SenderVerified { get; init; } = _ => false;
+        // O1: this account's pinned own-peer record, the only source of a sender host's signing key. Null trusts no sender.
+        public ILitePeers? Peers { get; init; }
         public TimeProvider Time { get; init; } = TimeProvider.System;
         public CancellationToken Stopping { get; init; }
+        // Whether the attached relay offers roleSendV1; the relay client's ready capabilities in production.
+        public Func<IRelayMessageSocket, bool> RoleSendOffered { get; init; } = socket => socket is RelayClient client && client.Capabilities.Contains(RoleSendCapability);
     }
 
     readonly Parts parts;
@@ -39,6 +41,11 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
     readonly ConcurrentDictionary<Guid, RelayMessageDelivery> pending = new();
     readonly ConcurrentDictionary<Guid, string> sessions = new();
     RelayMessageConnection? connection;
+    // Whether the bound relay offers roleSendV1 (RelayMessageIngress.RoleSendCapability): only then does a role put carry its seat, as an
+    // older relay ignores the members and would queue the put unadmitted. Kept per connection, so a put asks the socket of the very
+    // connection it goes on, never one a reconnect has since replaced.
+    internal const string RoleSendCapability = "roleSendV1";
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<RelayMessageConnection, Func<bool>> roleSend = new();
 
     internal RelayMessageSender Sender { get; }
     internal RelayMessageLane Lane { get; }
@@ -70,6 +77,7 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
     {
         if (parts.Account() is not { } account) { return; }
         var next = new RelayMessageConnection(account, self, _ => Task.FromResult<IRelayMessageSocket>(new Borrowed(socket)));
+        roleSend.AddOrUpdate(next, () => parts.RoleSendOffered(socket));
         next.Delivered += Received;
         if (Interlocked.Exchange(ref connection, next) is { } previous) { await previous.DisposeAsync(); }
         try
@@ -107,7 +115,6 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         if (parts.Account() is not { } account) { return null; }
         if (!d.Principal.StartsWith($"agent:{d.SenderHost}/", StringComparison.Ordinal))
         { parts.Log($"relay message {id}: principal is not of its sender host; left queued at the relay"); return null; }
-        if (!parts.SenderVerified(d)) { parts.Log($"relay message {id}: sender evidence not verified (O1); left queued at the relay"); return null; }
         byte[] plain;
         try
         {
@@ -115,15 +122,18 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
                 RelayMessageSender.AnyInstance, d.Request), parts.Key);
         }
         catch (CapsuleException e) { parts.Log($"relay message {id}: capsule not opened ({e.Code}); left queued at the relay"); return null; }
-        string body;
-        try { body = new UTF8Encoding(false, true).GetString(plain); }
-        catch (DecoderFallbackException) { parts.Log($"relay message {id}: body is not UTF-8; left queued at the relay"); return null; }
+        string? body, refusal;
+        byte[]? signer;
+        try { (body, refusal) = RelayMessageEvidence.Verify(plain, d, account, self, parts.Peers, out signer); }
         finally { CryptographicOperations.ZeroMemory(plain); }
+        if (body is null) { parts.Log($"relay message {id}: sender evidence not verified (O1: {refusal}); left queued at the relay"); return null; }
         var sender = new DeliverySender(d.Principal);
         var durable = parts.ProcessOf(d.Session) is { } process
             ? new DeliveryQueueItem(d.Request, d.Session, d.Session, sender, body, account, process, parts.Time.GetUtcNow()) : null;
         sessions[d.Request] = d.Session;
-        return new(d.Request, d.Session, sender, body, () => parts.Mode.On && parts.Account() == account, Durable: durable);
+        // Drain re-checks that the sender host is still pinned with the key this envelope verified against (revocation fails closed).
+        return new(d.Request, d.Session, sender, body, () => parts.Mode.On && parts.Account() == account
+            && RelayMessageEvidence.SenderPinned(parts.Peers, d.Principal, signer), Durable: durable);
     }
 
     public async ValueTask DisposeAsync()
@@ -138,7 +148,10 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         public async Task<RelayMessageReceipt> PutAsync(RelayOutboxMessage message, CancellationToken ct)
         {
             var b = message.Binding;
-            var result = await owner.Bound().PutAsync(b.Request, b.TargetHost, b.TargetSession, b.SenderPrincipal, message.Capsule, ct);
+            // A role put whose relay does not offer roleSendV1 goes as today's put; the send was resolved and re-checked through the seat.
+            var bound = owner.Bound();
+            var seat = message.Seat is { } held && owner.roleSend.TryGetValue(bound, out var offered) && offered() ? held : null;
+            var result = await bound.PutAsync(b.Request, b.TargetHost, b.TargetSession, b.SenderPrincipal, message.Capsule, ct, seat?.RoleId, seat?.Epoch ?? 0, seat?.Holder);
             // The relay's answer is read by the strict S1 parser against the bound operation, never trusted as is.
             var frame = new Dictionary<string, string?>
             { ["t"] = "message-result", ["host"] = result.Host, ["request"] = result.Request.ToString("D"), ["state"] = result.State };

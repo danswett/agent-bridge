@@ -64,6 +64,18 @@ public sealed class LaunchTests : IAsyncLifetime
     static Choice Pick(IReadOnlyList<Choice> list, string value) => list.Single(c => c.Value == value);
 
     [Fact]
+    public void A_launch_being_written_keeps_an_update_from_quitting_the_app()
+    {
+        Assert.False(launch.HasDraft);
+        launch.Prompt = "Fix the flaky test";
+        Assert.True(launch.HasDraft);
+        launch.Prompt = "";
+        launch.CoordinatorRole = "Quality";
+        Assert.True(launch.HasDraft);
+        launch.CoordinatorRole = "";
+        Assert.False(launch.HasDraft);
+    }
+    [Fact]
     public async Task A_launch_sends_every_setting_and_the_whole_prompt_then_opens_the_new_sessions_card()
     {
         var opened = new List<string>();

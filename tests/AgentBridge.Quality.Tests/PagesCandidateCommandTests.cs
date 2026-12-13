@@ -105,13 +105,16 @@ public sealed class PagesCandidateCommandTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void Split_lanes_accept_only_same_sha_complete_nonduplicated_jobs(bool e2eInFast)
+    public void Split_lanes_accept_only_one_sha_complete_nonduplicated_jobs(bool e2eInFast)
     {
         string[] fast = [.. Fast, .. (e2eInFast ? ["pwa-e2e"] : Pwa[..2])];
         var moved = e2eInFast ? Pwa[..2] : ["pwa-e2e"];
         var runs = new[] { Run(2, Head, Jobs(Head, fast)) };
         Assert.Equal(Head, Select(runs, new() { [Head] = new { jobs = Jobs(Head, moved) } }).GetProperty("sha").GetString());
-        foreach (var bad in new[] { Jobs(Older, moved), Jobs(Head, moved[..^1]), Jobs(Head, [.. moved, "plan"]) })
+        // A FULL run tests the commit its title names (release-full-run) and its jobs carry main's tip when it started: one sha, any sha.
+        Assert.Equal(Head, Select(runs, new() { [Head] = new { jobs = Jobs(Older, moved) } }).GetProperty("sha").GetString());
+        var mixed = Jobs(Older, moved); mixed[0] = mixed[0] with { head_sha = Head };
+        foreach (var bad in new[] { mixed, Jobs("", moved), Jobs(Head, moved[..^1]), Jobs(Head, [.. moved, "plan"]) }.Where(b => b != mixed || moved.Length > 1))
             Assert.Equal("", Select(runs, new() { [Head] = new { jobs = bad } }).GetProperty("sha").GetString());
     }
 

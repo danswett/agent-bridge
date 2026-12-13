@@ -52,8 +52,12 @@ public sealed class AgentPipeLaunch
     internal static string Key(string principal, string request) =>
         Prefix + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(principal + "\n" + request)))[..59];
 
-    internal static Guid LaunchId(string principal, string request) =>
-        new(SHA256.HashData(Encoding.UTF8.GetBytes("launcher\n" + Key(principal, request))).AsSpan(0, 16));
+    internal static Guid LaunchId(string principal, string request) => LaunchIdOf(Key(principal, request));
+
+    static Guid LaunchIdOf(string key) => new(SHA256.HashData(Encoding.UTF8.GetBytes("launcher\n" + key)).AsSpan(0, 16));
+
+    // The launcher's (and so the provenance's) id for a stored pipe request record's id; null for any other record (#5650).
+    internal static Guid? LaunchIdOfRecord(string recordId) => recordId.StartsWith(Prefix, StringComparison.Ordinal) ? LaunchIdOf(recordId) : null;
 
     // At host start, before any pipe launch: the store's open already settles a launching record as
     // failed "restarted"; a pipe launch still queued is settled here as unconfirmed, never launched
@@ -156,7 +160,8 @@ public sealed class AgentPipeLaunch
         catch (JsonException) { }
         if (request is null || !Guid.TryParseExact(request.Request, "D", out var asked))
         { throw Refusal("a launch needs its own request id, a UUID"); }
-        request = request with { Request = asked.ToString("D") };
+        // The seat role never travels in this request's JSON; a fleet launch restores it from its own trusted, parsed input.
+        request = request with { Request = asked.ToString("D"), SeatRole = fleet?.Request?.SeatRole, SeatClass = fleet?.Request?.SeatClass };
         var (settings, settingsProblem) = HostSettings.Load(folder);
         var (policy, policyProblem) = HostSettings.CurrentAgents(folder);
         if (settingsProblem is not null || policyProblem is not null) { throw Refusal("the launch settings cannot be read safely"); }

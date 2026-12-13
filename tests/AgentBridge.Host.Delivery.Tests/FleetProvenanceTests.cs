@@ -50,6 +50,7 @@ public sealed class FleetProvenanceTests : IDisposable
         var first = Guid.NewGuid();
         store.Preparing(first, Session, "fleet");
         store.Bound(first, Session, Process);
+        Assert.True(Open().LaunchedBy(first, Session, Process));
         var again = Guid.NewGuid();
         var second = Process with { Id = 701 };
         store.Preparing(again, Session, "fleet", null, supersedes: true);
@@ -59,6 +60,9 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.True(reopened.IsFleetWorker(Session, second));
         Assert.False(reopened.IsFleetWorker(Session, Process));
         Assert.True(reopened.WasFleetLaunched(Session));
+        // The first launch's own record (and any end-when-idle it carried) never binds the resumed process (#5650).
+        Assert.False(reopened.LaunchedBy(first, Session, second));
+        Assert.True(reopened.LaunchedBy(again, Session, second));
     }
 
     [Fact]

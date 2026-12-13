@@ -291,7 +291,7 @@ suites:
     status: exists
 
   # Required and never skipped, retried or quarantined (owner Q1, Dec 6, #4791): untagged, so ring 0 and every product
-  # shard run it; product-test-retry.ps1 never retries it; its guard test fails the build on any Skip, Category trait or
+  # shard run it; native product-test-retry never retries it; its guard test fails the build on any Skip, Category trait or
   # CI exclusion. The host suite runs it with its project; these triggers name the delivery files it guards.
   - id: typed-delivery-contract
     validation_plan: native
@@ -471,12 +471,12 @@ suites:
     ring: 1
     select: affected
     # A changed plan, test source or test project selects product (quality/** and the tool already select the whole ring). Not "always": docs-only pull requests would build it all.
-    triggers: [quality/test-shards.json, tests/**/*.cs, tests/**/*.csproj]
+    triggers: [quality/test-shards.json, quality/test-shards-windows.json, tests/**/*.cs, tests/**/*.csproj]
     security_sensitive: true  # a CI gate (AGENTS.md rule 5): it decides whether a test can be silently dropped from the shards
     # S4 (#4104): a metadata-only, fail-closed check in product's unprivileged Linux leg that each test method runs in exactly one shard (quality/README.md, CI speed).
     platforms: [linux-x64]
     runner: hosted
-    command: see ci.yml "Verify the test shard plan" (shard-verify over every built tests/*/bin/Release/net10.0/*.Tests.dll)
+    command: see ci.yml "Verify the test shard plan" (shard-verify of Linux's and Windows' plans over every built tests/*/bin/Release/net10.0/*.Tests.dll)
     where: ci.yml product
     status: exists
 
@@ -999,10 +999,10 @@ suites:
     runner: hosted
     triggers: [pwa/**, design/**]
     # The e2e specs, which this runs too, skip themselves (and pass) without the dev stack built.
-    # CI splits it (#457, #1836): pwa-ui runs three Chromium and three WebKit shards, leaving
+    # CI splits it (#457, #1836): pwa-ui runs three Chromium and six WebKit shards, leaving
     # test/e2e out (PWA_SKIP_E2E) for pwa-e2e, the one job that builds the dev stack.
     command: cd pwa && dotnet build ../spikes/s4-relay/src/S4.DevStack -c Release --nologo && npx playwright test   # Chromium and WebKit, demo mode, the published build's CSP
-    # The FULL lane's since S2 piece 5c (#4104): all six legs, Chromium and WebKit, run in full.yml after the merge, none on a pull request.
+    # The FULL lane's since S2 piece 5c (#4104): all nine legs, Chromium and WebKit, run in full.yml after the merge, none on a pull request.
     where: full.yml pwa-ui
     lane: full
     baseline: { files: 25 }
@@ -1211,8 +1211,9 @@ suites:
     platforms: [linux-x64]
     runner: staging
     # rollback is production's other path: an earlier image, rolled out and smoke-tested the same way.
-    command: see relay.yml production and rollback
-    where: relay.yml production, rollback
+    # gate decides whether production rolls: only on the train or a dispatch, and only on a relay change.
+    command: see relay.yml gate, production and rollback
+    where: relay.yml gate, production, rollback
     status: exists
 
   - id: ab-ci-smoke
