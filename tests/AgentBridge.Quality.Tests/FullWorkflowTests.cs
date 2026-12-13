@@ -181,7 +181,7 @@ public class FullWorkflowTests
     }
 
     [Fact]
-    public void Pwa_ui_runs_the_six_legs_whose_names_are_the_ones_Pages_waits_for_and_none_of_it_is_for_a_pull_request()
+    public void Pwa_ui_runs_the_nine_legs_whose_names_are_the_ones_Pages_waits_for_and_none_of_it_is_for_a_pull_request()
     {
         var job = (YamlMappingNode)Jobs("full.yml")["pwa-ui"];
         var include = (YamlSequenceNode)((YamlMappingNode)((YamlMappingNode)job["strategy"])["matrix"])["include"];
@@ -190,7 +190,12 @@ public class FullWorkflowTests
             .Where(n => n.StartsWith("pwa-ui", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray();
 
         Assert.Equal(pages, legs);
-        Assert.Equal(["chromium", "chromium", "chromium", "webkit", "webkit", "webkit"], include.Children.Select(l => Scalar(l, "project")).Order(StringComparer.Ordinal));
+        Assert.Equal(["chromium", "chromium", "chromium", "webkit", "webkit", "webkit", "webkit", "webkit", "webkit"], include.Children.Select(l => Scalar(l, "project")).Order(StringComparer.Ordinal));
+        // Each leg's name is its project and shard, and each browser's shards are 1/N to N/N.
+        foreach (var leg in include.Children)
+            Assert.Equal($"{Scalar(leg, "project")} {Scalar(leg, "shard")}", Scalar(leg, "name"));
+        foreach (var browser in include.Children.GroupBy(l => Scalar(l, "project")))
+            Assert.Equal(Enumerable.Range(1, browser.Count()).Select(i => $"{i}/{browser.Count()}"), browser.Select(l => Scalar(l, "shard")));
         Assert.DoesNotContain("pull_request'", File.ReadAllText(Path.Combine(Root, ".github", "workflows", "full.yml")).Replace("pull_request_target", "", StringComparison.Ordinal)
             .Split('\n').Where(l => !l.TrimStart().StartsWith('#')).Aggregate("", (a, l) => a + l));
     }
