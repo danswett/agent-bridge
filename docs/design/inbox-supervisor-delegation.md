@@ -57,8 +57,9 @@ of the following:
   that point does not collide with another device's signing key (`roster.SignerKeyCollides`, refused exactly as
   `RelayTargetKeyStore.Device` refuses it; a colliding key carries no authority);
 - the signature verifies under that point, with the exact label and fields above;
-- `Scope` is `inbox-transport` and `NotAfter` is in the future;
-- `Lease` equals the relay's durable lease epoch for that host (§4), and is never lower than it;
+- `Scope` is `inbox-transport`, and `NotAfter` is in the future and at most one hour ahead;
+- `Lease` equals the relay's durable lease epoch for that host (§4); a host with no epoch notice yet has no valid
+  delegation;
 - the connecting supervisor proves possession of `Supervisor`'s private key (a fresh relay challenge signed with
   it), so a copied delegation alone is useless.
 
@@ -77,8 +78,10 @@ refused, as a frame from an unknown host is today.
   has acknowledged the new epoch. Until then the transport stays down (fail closed), and the predecessor's key
   cannot reconnect, because its delegation names an epoch the relay has already passed. If the notice cannot be
   delivered, the handoff stays incomplete and no supervisor holds the transport.
-- **Host revoke.** The host can revoke a supervisor's delegation at once (a signed revoke under the same label
-  family). The relay then refuses that supervisor's connection and every later frame.
+- **Host revoke.** The host revokes a supervisor's delegation at once by raising the epoch: a signed epoch notice
+  for a lease past the delegation's, with no successor delegated yet. That needs no separate revoke record, and it
+  inherits the notice's durability and replay rules. The relay then refuses that supervisor's connection and every
+  later frame.
 - **Expiry.** `NotAfter` bounds any delegation the host can no longer revoke (the host stopped, say). The host
   renews it only while the lease holds.
 - **Scope.** A supervisor holding a valid delegation is still refused any operation outside inbox transport.
@@ -97,8 +100,11 @@ The relay resume cursor is not a secret. It is kept in the account store (`Inbox
 ## 6. Build order
 
 1. This design doc (dark).
-2. The delegation PR: the record, its signing bytes, host signing, relay verification, revocation and expiry.
-   Sensitive, with two-family reads.
+2. The delegation, in two sensitive slices with two-family reads:
+   a. inert: the delegation and epoch-notice records, their signing bytes, relay verification (roster, scope,
+      expiry, epoch, possession), and the durable, raise-only relay epoch store;
+   b. wiring: host signing and renewal, closing connections held under a passed epoch, and the handoff's wait
+      for the relay's acknowledgement.
 3. The cursor PR: the store row, monotonic compare-and-set and lease fencing. Sensitive, with two-family reads.
 
 Each slice stays inert until activation, like the rest of f-u.
