@@ -124,7 +124,43 @@ public sealed partial class SlotPreparationTests
 
         var failed = RecoveryRecord;
         Assert.Equal((UpdateTransaction.Phase.FailedRecovery, 2, "recovery-deadline-passed"), (failed.Phase, failed.RecoverySteps, failed.Reason));
+        Assert.Equal(1, hosts.Accounts);
         Assert.Equal("failed-recovery", Continue(hosts));
+        Assert.Equal(1, hosts.Accounts);
+    }
+
+    [Fact]
+    public void Expiry_before_any_step_still_accounts_the_failure_once()
+    {
+        FailedSwitch();
+        recoveryTime.Advance(WriterIntent.UpdateBudget);
+        var hosts = new Hosts();
+
+        Assert.Equal("failed-recovery", Continue(hosts));
+
+        Assert.Equal((0, 0, 1), (hosts.Stops, hosts.Starts, hosts.Accounts));
+        Assert.Equal(0, RecoveryRecord.RecoverySteps);
+    }
+
+    [Fact]
+    public void A_step_that_throws_after_spending_the_budget_still_ends_terminal()
+    {
+        FailedSwitch();
+        var accounts = 0;
+        var actions = new UpdateReconciler.RecoveryActions(_ =>
+        {
+            recoveryTime.Advance(WriterIntent.UpdateBudget);
+            throw new TimeoutException();
+        }, _ => true, _ => accounts++);
+
+        Assert.Throws<TimeoutException>(() =>
+        {
+            using var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!;
+            new UpdateReconciler(Root, recoveryTime).ContinueRecovery(held, actions);
+        });
+
+        Assert.Equal(UpdateTransaction.Phase.FailedRecovery, RecoveryRecord.Phase);
+        Assert.Equal(1, accounts);
     }
 
     [Theory]
@@ -140,9 +176,28 @@ public sealed partial class SlotPreparationTests
             File.WriteAllText(PointerFile, File.ReadAllText(PointerFile).Replace("\"Generation\":3", "\"Generation\":1"));
         }
 
-        Assert.Equal(outcome, Continue(new Hosts()));
+        var hosts = new Hosts();
 
-        Assert.Equal(1, RecoveryRecord.RecoverySteps);
+        Assert.Equal(outcome, Continue(hosts));
+
+        Assert.Equal(0, RecoveryRecord.RecoverySteps);
+        Assert.Equal((0, 0, 0), (hosts.Stops, hosts.Starts, hosts.Accounts));
+    }
+
+    [Fact]
+    public void A_recovery_resumed_after_a_newer_publication_does_nothing_more()
+    {
+        var (_, next, _) = FailedSwitch();
+        var hosts = new Hosts { Started = false };
+        Assert.Equal("step-pending", Continue(hosts));
+        Assert.Equal(2, RecoveryRecord.RecoverySteps);
+        new SlotPointer(Root).Publish(next, generation: 5);
+        hosts.Started = true;
+
+        Assert.Equal("superseded", Continue(hosts));
+
+        Assert.Equal(2, RecoveryRecord.RecoverySteps);
+        Assert.Equal((1, 1, 0), (hosts.Stops, hosts.Starts, hosts.Accounts));
     }
 
     [Fact]
@@ -153,5 +208,21 @@ public sealed partial class SlotPreparationTests
         Assert.Equal("legacy-rollback-pending", Continue(new Hosts()));
 
         Assert.Equal(1, RecoveryRecord.RecoverySteps);
+    }
+
+    [Fact]
+    public void After_the_rollback_is_published_the_failed_generation_is_no_longer_this_recoverys()
+    {
+        FailedSwitch();
+        var hosts = new Hosts { Started = false };
+        Assert.Equal("step-pending", Continue(hosts));
+        // The pointer turns back to the failed generation after the rollback was published.
+        File.WriteAllText(PointerFile, File.ReadAllText(PointerFile).Replace("\"Generation\":3", "\"Generation\":2"));
+        hosts.Started = true;
+
+        Assert.Equal("pointer-changed", Continue(hosts));
+
+        Assert.Equal(2, RecoveryRecord.RecoverySteps);
+        Assert.Equal(1, hosts.Starts);
     }
 }

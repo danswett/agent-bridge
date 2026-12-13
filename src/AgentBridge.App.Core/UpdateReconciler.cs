@@ -157,38 +157,52 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         if (record is null) { return "idle"; }
         if (record.Phase == UpdateTransaction.Phase.FailedRecovery) { return "failed-recovery"; }
         if (record.Phase != UpdateTransaction.Phase.Recovering) { return "not-recovering"; }
+        string Fail()
+        {
+            // Account once (keyed by generation, so a replay is a no-op), then persist terminal failure.
+            actions.Account(record);
+            transactions.Advance(held, record, record with { Phase = UpdateTransaction.Phase.FailedRecovery, Reason = "recovery-deadline-passed" });
+            return "failed-recovery";
+        }
         while (record.RecoverySteps < (int)UpdateTransaction.RecoveryStep.FailureAccounted)
         {
-            if (time.GetUtcNow() >= record.UpdateDeadline)
-            {
-                transactions.Advance(held, record, record with { Phase = UpdateTransaction.Phase.FailedRecovery, Reason = "recovery-deadline-passed" });
-                return "failed-recovery";
-            }
+            // A newer generation wins: before any step, the pointer must still be this transaction's (its failed
+            // generation until the rollback is published, the rollback generation after).
+            long? generation;
+            try { generation = pointers.Generation(); }
+            catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+            { return "unreadable"; }
+            var published = UpdateTransaction.Done(record, UpdateTransaction.RecoveryStep.RollbackPublished);
+            if (generation != record.RecoveryGeneration && (published || generation != record.Generation))
+            { return generation > record.RecoveryGeneration ? "superseded" : "pointer-changed"; }
+            if (time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
             var step = (UpdateTransaction.RecoveryStep)(record.RecoverySteps + 1);
             bool done;
-            switch (step)
+            try
             {
-                case UpdateTransaction.RecoveryStep.FailedPairStopped: done = actions.StopFailedPair(record); break;
-                case UpdateTransaction.RecoveryStep.RollbackPublished:
-                    if (record.Previous is null) { return "legacy-rollback-pending"; }
-                    long? generation;
-                    try { generation = pointers.Generation(); }
-                    catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
-                    { return "unreadable"; }
-                    // A newer generation wins: never overwrite its pointer. Only this transaction's own failed generation is
-                    // replaced; already at the rollback generation, publishing was done before a crash.
-                    if (generation > record.RecoveryGeneration) { return "superseded"; }
-                    if (generation != record.RecoveryGeneration)
-                    {
-                        if (generation != record.Generation) { return "pointer-changed"; }
-                        try { pointers.Publish(record.Previous, generation: record.RecoveryGeneration); }
-                        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
-                        { return "rollback-publication-failed"; }
-                    }
-                    done = true;
-                    break;
-                case UpdateTransaction.RecoveryStep.PreviousPairStarted: done = actions.StartPreviousPair(record); break;
-                default: actions.Account(record); done = true; break;
+                switch (step)
+                {
+                    case UpdateTransaction.RecoveryStep.FailedPairStopped: done = actions.StopFailedPair(record); break;
+                    case UpdateTransaction.RecoveryStep.RollbackPublished:
+                        if (record.Previous is null) { return "legacy-rollback-pending"; }
+                        // Already at the rollback generation: it was published before a crash.
+                        if (generation != record.RecoveryGeneration)
+                        {
+                            try { pointers.Publish(record.Previous, generation: record.RecoveryGeneration); }
+                            catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
+                            { return "rollback-publication-failed"; }
+                        }
+                        done = true;
+                        break;
+                    case UpdateTransaction.RecoveryStep.PreviousPairStarted: done = actions.StartPreviousPair(record); break;
+                    default: actions.Account(record); done = true; break;
+                }
+            }
+            catch when (time.GetUtcNow() >= record.UpdateDeadline)
+            {
+                // A step that failed after spending the budget still ends in the durable terminal state.
+                Fail();
+                throw;
             }
             if (!done) { return "step-pending"; }
             var next = record with { RecoverySteps = (int)step };
