@@ -7,7 +7,7 @@ using Xunit;
 // #6412: a pointer wider than the console's one composer row is never rung; the refusal is named and logged once per pointer, not silent.
 public sealed partial class MailboxActivationTests
 {
-    // P0 Dec 13: 128 columns (VM5) fits now that the pointer names no seq range; 100 is still too narrow.
+    // P0 Dec 13: a 128-column console fits now that the pointer names no seq range; 100 is still too narrow.
     [Theory, InlineData(100, false), InlineData(128, true), InlineData(180, true)]
     public void The_Copilot_composer_says_whether_the_pointer_fits_the_one_composer_row(int columns, bool fits)
     {
