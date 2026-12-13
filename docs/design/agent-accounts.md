@@ -1,6 +1,6 @@
 # Agent accounts: stored login or named tokens, per agent (proposal)
 
-Status: **PROPOSED**, docs only, for Engineering's ruling. Owner ask (Dec 13 2026, 12:52 PT, via Chief S53):
+Status: **ACCEPTED** by Engineering (Dec 13 2026; ruling below). Owner ask (Dec 13 2026, 12:52 PT, via Chief S53):
 "a durable design that allows flexibility between /login and using N tokens, configurable in settings as part of
 each agent block (copilot, claude, etc)." Phase 1: no grants, permissions or policy gates (#6381). Slice 1, the
 owner's P0 preflight fix, is PR #7179.
@@ -24,7 +24,7 @@ owner's P0 preflight fix, is PR #7179.
 
 | Value | Meaning |
 |---|---|
-| `{ "source": "login" }` | The agent's own stored login (`/login`, Agency's profile sign-in, Claude's or Codex's account file). The host clears **every** variable that agent's credential resolution reads before its stored login (Copilot: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`), so nothing inherited overrides it. Session tooling that needs a GitHub token (`gh`) gets it through its own login, not through these variables, under this source. |
+| `{ "source": "login" }` | The agent's own stored login (`/login`, Agency's profile sign-in, Claude's or Codex's account file). The host clears **every** variable that agent's credential resolution reads before its stored login (Copilot: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`), so nothing inherited overrides it. These are cleared in the child only; `gh` in that session then uses its own stored login. |
 | `{ "source": "token", "name": "<name>" }` | One named token from the machine's token list (below), injected as that agent's variable. |
 
 Defaults keep today's behaviour: `copilot` uses `token` with the migrated name (below); `agency`, `claude` and
@@ -88,14 +88,29 @@ account only from the offered names (Phase 1: no grant). Removing a token used a
    and the result and status naming the source.
 4. **App Settings:** the agent block's source picker and token management (name, agent, expected login; value
    entered once, never shown again).
-5. **Claude and Codex token sources:** their variables, identity checks where offered, docs.
+5. **Claude and Codex token sources:** parked (Q3: login-only in Phase 1; needs an owner call).
 6. **Retire `launch.copilotAccount`** after the migration window.
 
-## Open questions for Engineering
+## Engineering ruling (Dec 13 2026, ACCEPTED)
 
-1. Credential target naming and scope (`AgentBridge/agent-token/<name>`, current user): agree?
-2. Should the launch form be allowed to pick any listed token for any launch, or only the agent block's default
-   plus `login`? Phase 1 says no gates; confirm.
-3. Claude and Codex: inject API keys (billing differs from a stored subscription login), or leave them
-   `login`-only in Phase 1?
-4. Non-Windows hosts: refuse `token` sources until a keychain or libsecret slice, as proposed?
+- **Q1 credential target:** `AgentBridge/agent-token/<name>`, current user, a Windows generic credential with
+  local-machine persistence (never roaming). The name's charset is validated before it forms a target, and the target
+  is an opaque key, never parsed.
+- **Q2 per-launch choice:** the launch form may pick any token listed **for that agent**, or `login`. A name listed for
+  another agent, or not listed, refuses before any worktree or process. No other gate in Phase 1.
+- **Q3 Claude and Codex:** `login` only in Phase 1. API-key billing differs from a subscription login, so token sources
+  there need an owner call; slice 5 is parked until then.
+- **Q4 off Windows:** a `token` source refuses with a plain reason.
+
+Conditions:
+
+- (a) Values never reach argv, logs, reasons, audit rows, status or the relay; records carry the name only.
+- (b) The host reads a value only at launch, into the child environment, and never keeps it. Migration only **offers**
+  the user-level `COPILOT_GITHUB_TOKEN`: the environment variable keeps being read until a person saves it in
+  Settings.
+- (c) Under `login` for Copilot, `GH_TOKEN` and `GITHUB_TOKEN` are cleared **in the child only**; `gh` in that session
+  then uses its own stored login.
+- (d) Tests: a wrong-login token refuses; an unknown or other-agent name refuses before any worktree.
+- (e) Slice 2 is sensitive: two-family reads.
+
+Order: #7179, then slices 2, 3 and 4.
