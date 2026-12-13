@@ -1,0 +1,132 @@
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Protocol;
+using Xunit;
+
+// Mailbox readers beyond Copilot (PR3), slice A: a doorbell goes into a Claude Code or Codex box only as their reply handoff would type
+// there: a positively empty box at idle with no question or dialog, words that fit, and Enter only on a fresh exact read of them.
+public sealed class AgentDoorbellComposerTests
+{
+    const string S = "99999999-9999-4999-8999-999999999994", Ring = "[ab:inbox n=1 run: agent-bridge-host inbox read --session-id x]";
+
+    sealed class Screen(AgentKind agent) : IConsoleInjector
+    {
+        public string Input = "", Below = "";
+        public int Width = 120, BlankRows;
+        public readonly List<string> Submitted = [];
+        public Action? AfterPaste;
+        public IReadOnlyList<string> Rows() => agent == AgentKind.Claude
+            ? ["\u25CF Done.", "", new string('\u2500', Width), "> " + Input, new string('\u2500', Width), "  \u23F5\u23F5 accept edits on", .. Below.Length > 0 ? [Below] : Array.Empty<string>(), .. Enumerable.Repeat("", BlankRows)]
+            : ["\u2022 " + new string('d', 118), "", "\u203A " + Input, "", "  gpt-5 \u00B7 100% context left", Input.Length == 0 ? "  ? for shortcuts" : "  \u23CE send", .. Below.Length > 0 ? [Below] : Array.Empty<string>()];
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Rows(), null));
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
+        {
+            var send = plan.Sends.Single();
+            // As the worker does: the host's fences, then a fresh read held to the rows it expects and every check, then the keys.
+            if (plan.Proceed?.Invoke() is not null || plan.Final?.Invoke() is not null)
+            { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "fenced") { SubmitWritten = false }); }
+            var rows = Rows();
+            if (send.Expect?.Any(e => e.Row >= rows.Count || rows[e.Row].TrimEnd(' ') != e.Text.TrimEnd(' ')) == true || send.Checks?.Any(c => !c.Passes(rows)) == true)
+            { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "fenced") { SubmitWritten = false }); }
+            Input += send.Text;
+            if (send.Text.Length > 0) { AfterPaste?.Invoke(); }
+            var enter = send.Submit == SubmitKey.Enter;
+            if (enter) { Submitted.Add(Input); Input = ""; }
+            return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "ok")
+            { TextWritten = send.Text.Length, TextFingerprint = InjectionResult.Fingerprint(send.Text), SubmitWritten = enter });
+        }
+    }
+
+    static (AgentDoorbellComposer, Screen, Action<SessionStatus>) Open(AgentKind agent, SessionStatus status = SessionStatus.Idle, string? question = null)
+    {
+        var screen = new Screen(agent); var state = status;
+        var process = new SessionProcess(7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero));
+        Session Now() => new() { Id = S, Agent = agent, Status = state, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new Activity(), ProcessId = 7,
+            Question = question is null ? null : new Question { Id = "q", Kind = QuestionKind.Approval, Message = question, AskedAt = DateTimeOffset.UnixEpoch } };
+        return (new AgentDoorbellComposer(_ => Now(), _ => process, screen), screen, s => state = s);
+    }
+
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void An_idle_empty_box_takes_the_doorbell_and_one_Enter_on_its_exact_words(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent);
+        Assert.True(composer.CanType(S, Ring));
+        Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        Assert.Equal([Ring], screen.Submitted);
+        Assert.Equal("", screen.Input);
+    }
+
+    public static TheoryData<AgentKind, string> Refusals => new()
+    {
+        { AgentKind.Claude, "draft" }, { AgentKind.Codex, "draft" }, { AgentKind.Claude, "working" }, { AgentKind.Codex, "working" },
+        { AgentKind.Claude, "question" }, { AgentKind.Claude, "dialog" }, { AgentKind.Codex, "dialog" }, { AgentKind.Claude, "too-long" },
+        { AgentKind.Codex, "too-long" }, { AgentKind.Copilot, "copilot" }, { AgentKind.Claude, "paste-fence" },
+    };
+
+    // Nothing is typed into a person's words, a turn, a question or a dialog, words that cannot fit, or a Copilot session (its own composer's).
+    [Theory, MemberData(nameof(Refusals))]
+    public void Anything_but_an_idle_empty_box_types_no_key(AgentKind agent, string why)
+    {
+        var (composer, screen, _) = Open(agent, why == "working" ? SessionStatus.Working : SessionStatus.Idle, why == "question" ? "Allow?" : null);
+        if (why == "draft") { screen.Input = "half a thought"; }
+        if (why == "dialog") { screen.Below = agent == AgentKind.Claude ? "  Enter to confirm \u00B7 Esc to cancel" : "  Press enter to confirm or esc to cancel"; }
+        var text = why == "too-long" ? Ring + new string('x', 400) : Ring;
+        Assert.Equal(why == "paste-fence", composer.CanType(S, text)); // the pre-check itself refuses, not only the fences at the keys
+        Assert.Equal(DoorbellKeys.NotTyped, composer.Type(S, text, () => why != "paste-fence", () => true));
+        Assert.Equal((why == "draft" ? "half a thought" : "", 0), (screen.Input, screen.Submitted.Count));
+    }
+
+    // Enter is pressed only on the box reading back exactly the doorbell; words added after the paste keep it unsent, and they are not ours.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void Words_added_after_the_paste_get_no_Enter_and_are_never_submitted_as_ours(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent);
+        screen.AfterPaste = () => screen.Input += " and mine";
+        Assert.NotEqual(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        Assert.Empty(screen.Submitted);
+        Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        Assert.Empty(screen.Submitted);
+    }
+
+    // A refused Enter keeps the pasted words owned, so the doorbell's own recovery may submit exactly them once, and nothing else.
+    [Fact]
+    public void A_refused_Enter_keeps_the_words_owned_for_one_exact_recovery_Enter()
+    {
+        var (composer, screen, _) = Open(AgentKind.Claude);
+        Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => false));
+        Assert.Equal((Ring, 0), (screen.Input, screen.Submitted.Count));
+        Assert.True(composer.SubmitOwnPrefix(S, Ring, () => true));
+        Assert.Equal([Ring], screen.Submitted);
+        Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+    }
+
+    // The idle proof is held again at the paste's own fence: a turn starting between the look and the keys types nothing.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_turn_starting_right_before_the_paste_types_no_key(AgentKind agent)
+    {
+        var (composer, screen, set) = Open(agent);
+        Assert.Equal(DoorbellKeys.NotTyped, composer.Type(S, Ring, () => { set(SessionStatus.Working); return true; }, () => true));
+        Assert.Equal(("", 0), (screen.Input, screen.Submitted.Count));
+    }
+
+    // Fresh at the keys: a draft drawn between the look and the paste fails the expected rows, so nothing is typed into it.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_draft_drawn_right_before_the_paste_gets_no_key(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent);
+        Assert.Equal(DoorbellKeys.NotTyped, composer.Type(S, Ring, () => { screen.Input = "mine"; return true; }, () => true));
+        Assert.Equal(("mine", 0), (screen.Input, screen.Submitted.Count));
+    }
+
+    // Enter needs one exact row, so a doorbell that would wrap in a narrow window is never pasted.
+    [Fact]
+    public void A_doorbell_that_would_wrap_in_a_narrow_Claude_window_is_never_pasted()
+    {
+        var (composer, screen, _) = Open(AgentKind.Claude);
+        (screen.Width, screen.BlankRows) = (Ring.Length + 3, 4); // room for a second row below, so only the one-row rule refuses
+        Assert.Equal((false, (bool?)false), (composer.CanType(S, Ring), composer.Fits(S, Ring)));
+        Assert.Equal(DoorbellKeys.NotTyped, composer.Type(S, Ring, () => true, () => true));
+        screen.Width = Ring.Length + 5;
+        Assert.Equal((true, (bool?)true), (composer.CanType(S, Ring), composer.Fits(S, Ring)));
+    }
+}

@@ -484,7 +484,10 @@ since #6344, so a release update alone turns the doorbell on; a person sets `off
 to keep typed delivery, and a section the host cannot read is `off`).
 It covers every sender class at once; there is no per-class switch.
 Copilot CLI sessions first: Claude sessions keep the typed route under any value until a later
-leaf qualifies Claude's reader and adds it.
+leaf qualifies Claude's reader and adds it. PR3 slice A (inert) adds the doorbell's keys for Claude
+Code and Codex (`AgentDoorbellComposer`), under their reply handoff's own rules: a positively empty
+box at idle with no question or dialog, words that fit, and Enter only on a fresh exact read;
+routing still covers Copilot CLI only.
 
 **Proven reader.** A session is mailbox-capable only with evidence from the actual reader in that
 session's incarnation: either a live attributed bridge MCP server that registered itself as a
