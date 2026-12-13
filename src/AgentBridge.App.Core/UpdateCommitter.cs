@@ -60,7 +60,13 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
         }
         UpdateObserver.Identity? observer;
         try { observer = acknowledge(record); }
-        catch { Abort("observer-acknowledgment-failed"); throw; }
+        catch (Exception failed)
+        {
+            // The acknowledgment's failure stays the reported one; a failed abort travels with it.
+            try { Abort("observer-acknowledgment-failed"); }
+            catch (Exception aborting) { throw new AggregateException(failed, aborting); }
+            throw;
+        }
         if (observer is null) { return Abort("observer-not-acknowledged"); }
         void AtCommitPoint()
         {

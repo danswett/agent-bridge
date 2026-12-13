@@ -126,4 +126,21 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(UpdateTransaction.Phase.Aborting, Transaction!.Phase);
         Assert.Equal(1, new SlotPointer(Root).Generation());
     }
+
+    [Fact]
+    public void A_failed_abort_after_a_failed_acknowledgment_reports_both()
+    {
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        var request = Admitted(PointerTarget("new"), 7, 1);
+
+        var both = Assert.Throws<AggregateException>(() => new UpdateCommitter(Root, commitTime).Commit(request, _ =>
+        {
+            File.Delete(Path.Combine(Root, "update-txn.json"));
+            throw new TimeoutException();
+        }, Running));
+
+        Assert.IsType<TimeoutException>(both.InnerExceptions[0]);
+        Assert.Equal("transaction-changed", Assert.IsType<InvalidOperationException>(both.InnerExceptions[1]).Message);
+        Assert.Equal(1, new SlotPointer(Root).Generation());
+    }
 }
