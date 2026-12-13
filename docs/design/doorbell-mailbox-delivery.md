@@ -164,11 +164,12 @@ Rules:
     window, covering a delayed transcript append). This covers a crash after the flush but before
     any key, a paste that never landed, and an interrupted prefix later cleared at the machine.
   - Bounded park (owner P0, Dec 12, 2026): at a positively idle prompt with a positively empty
-    composer, a ring still pending 10 minutes after its record or last key retires even when the
+    composer, a ring still pending 3 minutes after its record or last key retires even when the
     transcript cannot say whether it was taken, and the doorbell rings afresh. The bound backs off
-    to 30 and then 60 minutes with each such retirement since the last committed read. It is
+    to 10 and then 30 minutes with each such retirement since the last committed read. It is
     recorded as `lane-clear`, so an older host still replays the journal. A repeated pointer is
-    harmless; a mailbox stranded behind an unknown ring is not.
+    harmless; a mailbox stranded behind an unknown ring is not. The first bound stays above the
+    120 s window, so unknown evidence never retires a ring inside it.
   - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
     changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
     as `doorbell-parked` with the #5527 reason (an unknown transcript alone only until the bounded park above). A person clears the draft at the machine or runs
