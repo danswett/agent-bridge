@@ -87,6 +87,21 @@ way; the roster's
 the race but does not close it: a change after the fresh read and before the
 delivering host acts is not detected here. Unknown,
 ambiguous, incomplete, unverified or malformed matches never send.
+
+**By role (R2, [#6866](https://github.com/danswett/agent-bridge/issues/6866)).** `--role <catalog role>` in place of
+`--session-id` sends to that role's seat holder: each `fleet.find` names the role (`{ "role": "<name>" }`), the host
+reads the holder's full session ID from the relay's role seat store and finds it as by that ID, and the fresh re-check
+asks the seat again, so a seat that moves to another session, or is vacated, before delivery refuses `targetChanged`
+and sends nothing. A role with no holder, or a seat the host cannot read, refuses `noRoleHolder` before any send. A
+role never combines with `--session-id` or `--session`. MCP `send_to_agent_session` takes `role` in place of `session_id`
+the same way, and `sessions find --role <catalog role>` shows the holder. **The seat at the relay (R2b).** The send carries the seat it was
+resolved through (`agent.send` `roleId` and `epoch`, from `fleet.find`'s `seat`, with the holder's full `sessionId`; the fresh re-check also needs the same
+epoch). On the relay route (`relayMessages.enabled`, a plain message to another host) the host keeps that seat beside the
+sealed capsule in its outbox (its own file, so an earlier host still reads the record and puts it without the seat), and puts it on `message-put` only to a relay that offers `roleSendV1`: the relay then queues
+the message only if that seat, at that epoch, is still held by the target session on the target host, and refuses
+otherwise. A retry of the same request puts the seat its first attempt held, never one resolved again; the same request
+named under another role, or none, is a reuse. A relay without `roleSendV1`, the direct lite route, and a busy retry carry
+no seat: they rely on the re-check above. A put with no seat is byte for byte what it was.
 Every invocation writes exactly one JSON line, including failures, using the
 four CLI outcomes above with `code` and `request` fields. Failures before send
 are `refused`; a lost or invalid send reply is `unconfirmed`. Invalid arguments
@@ -477,6 +492,7 @@ never a resend or HA fallback; fleet-tool receipt lookup remains deferred indepe
 | `refused` with `badMachine` or `noSuchMachine` | final identity failure naming the device ID; no name, fragment or HA fallback |
 | `off` (including the mode turned off while the signing key was made; nothing sent) or `undeliverable` (machine offline and not held, nothing queued; a device id matches only the present host with that id, never a host name) | falls back to Home Assistant once |
 | `pending` with code `held: ...` (#6952: an agent's send to a host offline now, or absent but present to this sender within 24 h, held by the sending host and resent under the same request id when that host is back) | exit 6: no resend and no fallback |
+| `pending` with code `pending: host-updating` and optional `retryAfter` seconds (e-s: the absent host's update supervisor reports a matching open generation; held and resent the same way; `retryAfter` is a hint, at most 120) | exit 6: no resend and no fallback |
 | `unconfirmed` (no acknowledgement in 10 seconds, or the mode went off while waiting) | no fallback over any transport: the first message may already have been typed, so a resend could deliver it twice. The sender B contract above specifies bounded receipt lookup, but fleet-tool slice 3 is deferred: today's `reply-session` still reports uncertainty. A host restart loses lookup records; no missing record or lookup failure proves non-delivery. |
 | `refused` with `busy` or `notReplyTarget` | falls back to Home Assistant once; such a refusal means nothing was typed: Lite refuses before any key goes, which is its own proof until the planned `KeyDisposition.NoKeysSent` exists (reply-deduplication.md, cut 3), after which the fallback requires it. Never after a queued (Accepted) or `unconfirmed` result |
 | `refused` with `rate` | final failure shown to the sender; never sent over Home Assistant |

@@ -13,7 +13,7 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [--priority normal|urgent | --urgent] [--reason <text>] [--topic <word>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [--priority normal|urgent | --urgent] [--reason <text>] [--topic <word>] [--profile <name>]";
 
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
@@ -24,7 +24,7 @@ public static class SendCommands
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null, Func<Stream>? standardInput = null,
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null)
     {
-        var byId = args.Contains("--session-id");
+        var byId = args.Contains("--session-id") || args.Contains("--role");
         try
         {
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -42,7 +42,7 @@ public static class SendCommands
                     if (!values.TryAdd(flag[..equals], flag[(equals + 1)..])) { throw new ArgumentException(); }
                     continue;
                 }
-                if (flag is not ("--machine" or "--session" or "--session-id" or "--text" or "--text-file" or "--reason" or "--topic" or "--profile" or "--priority" or "--request-id" or "--reply-to") ||
+                if (flag is not ("--machine" or "--session" or "--session-id" or "--role" or "--text" or "--text-file" or "--reason" or "--topic" or "--profile" or "--priority" or "--request-id" or "--reply-to") ||
                     i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                     !values.TryAdd(flag, args[++i])) { throw new ArgumentException(); }
             }
@@ -50,6 +50,7 @@ public static class SendCommands
             var machine = values.GetValueOrDefault("--machine");
             var session = values.GetValueOrDefault("--session");
             var sessionId = values.GetValueOrDefault("--session-id");
+            var role = values.GetValueOrDefault("--role");
             var text = values.GetValueOrDefault("--text");
             var textFile = values.GetValueOrDefault("--text-file");
             var reason = values.GetValueOrDefault("--reason");
@@ -63,7 +64,7 @@ public static class SendCommands
             DeliveryPriorityRequest.Validate(priority, reason, topic);
             if (requestId is not null && !AgentLiteSender.ValidRequest(requestId)) { throw new ArgumentException(); }
             if (!Identity.IsValidProfile(profile) || machine is not null && !Wire.IsDeviceId(machine) ||
-                (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
+                (byId ? !ById(sessionId, role) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
                 (text is null) == (textFile is null)) { throw new ArgumentException(); }
             // S12b: --expects-reply needs the fleet.find row the by-id path reads, which names the addressee's full session id.
@@ -86,7 +87,7 @@ public static class SendCommands
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             if (string.IsNullOrWhiteSpace(token))
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", "")); }
-            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo),
+            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role),
                 root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay);
             return Finish(result.Reply);
         }
@@ -115,7 +116,11 @@ public static class SendCommands
     }
 
     internal sealed record Input(string? Machine, string? Session, string? SessionId, string Text,
-        string Priority = "normal", string? Reason = null, bool ExpectsReply = false, string? RequestId = null, string? Topic = null, Guid? ReplyTo = null);
+        string Priority = "normal", string? Reason = null, bool ExpectsReply = false, string? RequestId = null, string? Topic = null, Guid? ReplyTo = null,
+        string? Role = null);
+
+    // A by-id send names exactly one of a session ID or a catalog role, whose seat holder fleet.find resolves (#6866, R2).
+    static bool ById(string? sessionId, string? role) => role is null ? FleetSessionMatch.IsId(sessionId) : sessionId is null && LaunchProtocol.IsRole(role);
 
     // Both doors use this typed operation; a supplied MCP exchange is already authenticated by McpHost.
     internal static async Task<(LiteSendReply Reply, int Exit)> ExecuteAsync(Input input, string root, string profile,
@@ -123,15 +128,15 @@ public static class SendCommands
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, CancellationToken ct = default,
         bool retryBusy = true)
     {
-        var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo) = input;
-        var byId = sessionId is not null;
+        var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role) = input;
+        var byId = sessionId is not null || role is not null;
         var sent = false;
         var busyExhausted = false;
         try
         {
             DeliveryPriorityRequest.Validate(priority, reason, topic);
             if (machine is not null && !Wire.IsDeviceId(machine) ||
-                (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
+                (byId ? !ById(sessionId, role) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
                 expects && !byId || replyTo == Guid.Empty || requestId is not null && !AgentLiteSender.ValidRequest(requestId) ||
                 string.IsNullOrWhiteSpace(text) || text.Length > LiteAgentSend.MaxText ||
@@ -156,12 +161,21 @@ public static class SendCommands
                     await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
                 }
                 Func<Task<LiteSendReply?>>? recheckTarget = null;
+                // By role, the seat the target was resolved through (R2b): sent with the message so the relay admits it only for that seat.
+                string? seatId = null;
+                int? seatEpoch = null;
                 if (byId)
                 {
                     var pin = machine;
                     // Hosts before #6328 refuse an absent, stale or offline ID with this one wording; changed wording deliberately fails closed.
                     var unavailable = $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
-                    var found = await FindAsync();
+                    JsonElement found;
+                    try { found = await FindAsync(); }
+                    catch (HostErrorException e) when (NoHolder(e))
+                    {
+                        error.WriteLine($"send: refused; noRoleHolder: {e.Message["refused: ".Length..]}");
+                        return new("refused", "noRoleHolder", "");
+                    }
                     var result = SessionsFindCommands.Text(found, "result");
                     if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified")
                     {
@@ -169,6 +183,19 @@ public static class SendCommands
                         return new("refused", result, AgentLiteSender.ValidRequest(requestId) ? requestId! : "");
                     }
                     if (result != "found") { throw new InvalidDataException("invalid fleet.find result"); }
+                    if (role is not null)
+                    {
+                        // The seat names its holder by full session ID: the row is matched and re-checked against that ID, and the
+                        // fresh re-check asks the seat again, so a seat that moves on before delivery is a changed target.
+                        sessionId = found.GetProperty("session").TryGetProperty("sessionId", out var holder) && holder.ValueKind == JsonValueKind.String
+                            && FleetSessionMatch.IsId(holder.GetString()) ? holder.GetString() : null;
+                        if (sessionId is null)
+                        {
+                            error.WriteLine("send: refused; badSessionId: fleet.find published no session id for the role's holder; nothing was sent");
+                            return new("refused", "badSessionId", "");
+                        }
+                        (seatId, seatEpoch) = Seat(found);
+                    }
                     var target = Target(found);
                     if (await RecheckAsync() is { } changed) { return changed; }
                     recheckTarget = RecheckAsync;
@@ -194,8 +221,8 @@ public static class SendCommands
                     async Task<LiteSendReply?> RecheckAsync()
                     {
                         JsonElement? again;
-                        try { again = await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
-                        catch (HostErrorException e) when (e.Message == unavailable) { again = null; }
+                        try { again = await exchange(FleetList.FindOp, Selector(fresh: true)); }
+                        catch (HostErrorException e) when (Unavailable(e) || NoHolder(e)) { again = null; }
                         // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
                         if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
                             && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified")
@@ -222,25 +249,47 @@ public static class SendCommands
                         return (scope, match.Machine, match.Node, Optional(row, "sessionId"), Optional(row, "startedAt"));
                     }
 
+                    // A host before R2b answers no seat: the send then carries none, as before.
+                    static (string?, int?) Seat(JsonElement reply) =>
+                        reply.TryGetProperty("seat", out var s) && s.ValueKind == JsonValueKind.Object && s.TryGetProperty("roleId", out var id)
+                            && id.ValueKind == JsonValueKind.String && Guid.TryParseExact(id.GetString(), "D", out _) && s.TryGetProperty("epoch", out var e)
+                            && e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out var epoch) && epoch >= 1 ? (id.GetString(), epoch) : (null, null);
+
                     bool Same(JsonElement reply)
                     {
-                        try { return SessionsFindCommands.Text(reply, "result") == "found" && Target(reply) == target; }
+                        // By role the seat must also be the same one: a new epoch is a new holding, even of the same session.
+                        try { return SessionsFindCommands.Text(reply, "result") == "found" && Target(reply) == target && (role is null || Seat(reply) == (seatId, seatEpoch)); }
                         catch (Exception e) when (e is InvalidDataException or HostErrorException or KeyNotFoundException or InvalidOperationException)
                         { return false; }
                     }
 
+                    // By role, every look names the role, never the holder it last named, so each one asks the seat again.
+                    object Selector(bool fresh) => (role, fresh) switch
+                    {
+                        (null, false) => new { sessionId, machine = pin },
+                        (null, true) => new { sessionId, machine = pin, fresh = true },
+                        (_, false) => new { role, machine = pin },
+                        _ => new { role, machine = pin, fresh = true },
+                    };
+
+                    // By role the holder's ID is not known up front, so any ID in the host's one wording counts.
+                    bool Unavailable(HostErrorException e) => role is null ? e.Message == unavailable
+                        : e.Message.StartsWith("refused: fleet.find sessionId \"", StringComparison.Ordinal) && e.Message.EndsWith("\" is unknown, stale or offline", StringComparison.Ordinal);
+
+                    bool NoHolder(HostErrorException e) => role is not null && e.Message.StartsWith("refused: fleet.find role", StringComparison.Ordinal);
+
                     async Task<JsonElement> FindAsync()
                     {
-                        try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin }); }
-                        catch (HostErrorException e) when (e.Message == unavailable)
+                        try { return await exchange(FleetList.FindOp, Selector(fresh: false)); }
+                        catch (HostErrorException e) when (Unavailable(e))
                         {
                             var delay = TimeSpan.FromSeconds(1);
                             await (lookupRetryDelay is null ? Task.Delay(delay, ct) : lookupRetryDelay(delay));
-                            try { return await exchange(FleetList.FindOp, new { sessionId, machine = pin, fresh = true }); }
-                            catch (HostErrorException retry) when (retry.Message == unavailable ||
+                            try { return await exchange(FleetList.FindOp, Selector(fresh: true)); }
+                            catch (HostErrorException retry) when (Unavailable(retry) ||
                                 retry.Message == "refused: local fleet registry update is still being published")
                             {
-                                throw new HostErrorException(retry.Message == unavailable
+                                throw new HostErrorException(Unavailable(retry)
                                     ? "refused: lookupUnavailable" : "refused: registryIncomplete");
                             }
                         }
@@ -255,7 +304,7 @@ public static class SendCommands
                 for (var attempt = 0; ; attempt++)
                 {
                     var sentAt = attempt == 0 ? (long?)null : firstSent;
-                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId, replyTo };
+                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo, roleId = seatId, epoch = seatEpoch } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId, replyTo, roleId = seatId, epoch = seatEpoch, sessionId = seatId is null ? null : sessionId };
                     sent = true;
                     var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
                         ?? throw new JsonException();

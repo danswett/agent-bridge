@@ -277,7 +277,7 @@ public sealed partial class SessionCardViewModel : Observable
     public string Reasoning => Voice.Reasoning ?? "";
     public bool HasReasoning => ctx.ShowDetail() && Reasoning.Length > 0;
     public string? LiveTurn => Archived ? null : session.Activity.Turn;
-    public string UserMessage => Archived ? "" : !string.IsNullOrEmpty(session.Activity.UserMessage) ? session.Activity.UserMessage : stored?.PromptFor(session.Activity.Turn)?.Text ?? "";
+    public string UserMessage => Archived ? "" : DeliveryEnvelope.ForDisplay(!string.IsNullOrEmpty(session.Activity.UserMessage) ? session.Activity.UserMessage : stored?.PromptFor(session.Activity.Turn)?.Text ?? "");
     // The person's own last message, as a bubble; a prompt they didn't type is the Prompt line
     // instead (#489).
     bool Archived => stored?.HasAfter(session.Activity.Turn) == true;
@@ -367,8 +367,9 @@ public sealed partial class SessionCardViewModel : Observable
     public string? OrphanNote { get => orphanNote; private set => Set(ref orphanNote, value); }
     public bool HasOrphan => orphanText is not null;
     // Whether a quit would lose anything typed on this card (#7004): its reply or answer, a reply
-    // parked while the host took none, or words kept from a question that went.
-    public bool HasDraft => orphanText is not null || parkedReply?.HasDraft == true || reply?.HasDraft == true || question?.HasDraft == true;
+    // parked while the host took none, words kept from a question that went, or an unsaved fleet label.
+    public bool HasDraft => orphanText is not null || parkedReply?.HasDraft == true || reply?.HasDraft == true || question?.HasDraft == true
+        || fleetName?.HasDraft == true;
     public void DismissOrphan() { OrphanText = null; OrphanNote = null; }
 
     // What became of an answer whose question has gone from the card.

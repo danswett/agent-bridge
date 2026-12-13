@@ -2,6 +2,20 @@ namespace AgentBridge.Host;
 
 internal sealed partial class DeliveryLaneScheduler
 {
+    // #6401: a clear-only recovery restored after a host restart (ReplyService.ResumeResidue) parks the session's lane as its interrupted
+    // paste did, with nothing of its own to deliver: later sends wait behind it until it takes the host's words back out or the box reads
+    // empty, never typed beside them. A lane already parked keeps its own recovery.
+    internal bool ParkResidue(string session, Func<Task<string?>> resume)
+    {
+        lock (sync)
+        {
+            if (parked.ContainsKey(session)) { return false; }
+            if (!sessions.ContainsKey(session)) { sessions[session] = new(); }
+            var since = time.GetUtcNow();
+            parked[session] = new(resume, [], new("composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
+            return true;
+        }
+    }
     internal string[] PendingTargets()
     {
         lock (sync)

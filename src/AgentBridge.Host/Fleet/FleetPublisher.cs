@@ -34,7 +34,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -63,7 +63,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                 && id.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))).ToArray();
             SkippedInvalidIds = snapshot.Count - usable.Length;
             JsonElement? launch = share && relaySupportsLaunchOffers && launchOffers is not null
-                ? JsonSerializer.SerializeToElement(launchOffers(), ProtocolJson.Options) : null;
+                ? JsonSerializer.SerializeToElement(relaySupportsLaunchSeatRoles ? launchOffers() with { SeatRoles = true } : launchOffers(), ProtocolJson.Options) : null;
             if (launch is { } offered && !FleetLaunchOffers.Valid(offered))
             {
                 if (!invalidOffersReported) { log?.Invoke("fleet launch offers: invalid-or-too-large"); }
@@ -148,7 +148,9 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             // A relay holding this connection's shard revision refuses legacy records as stale until the host reconnects
             // (roster-views.md), so losing the carrier after a shard page was put ends the connection rather than fall back.
             if (shards is null && shardsPut) { throw new ShardFallbackReconnectException(); }
-            var records = shards ?? PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, recordBudget, relaySupportsPages);
+            // registryShardsV1: the set's signed legacy companion goes first, for readers that cannot take shards.
+            IReadOnlyList<JsonElement> records = shards is null ? PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, recordBudget, relaySupportsPages)
+                : [.. PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, RegistryStreamProtocol.LegacyMaxRecordBytes, relaySupportsPages: false, companion: true), .. shards];
             shardsPut |= shards is not null;
             var started = clock.GetTimestamp();
             foreach (var record in records)

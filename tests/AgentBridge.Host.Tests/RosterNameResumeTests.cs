@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
@@ -65,7 +66,8 @@ public sealed class RosterNameResumeTests : LaunchFlowFixture
         Assert.Equal("Build api", names.Get(result.Session!));
         Fixture.Append(Path.Combine(f.CopilotHome, "session-state", result.Session!, "events.jsonl"),
             Copilot.User("A person typed this", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")));
-        Assert.Null(launcher.HeldForReply(result.Session!));
+        // Confirmed by its transcript; its window was never seen ready, so the first reply still settles (c1ed40b3).
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), launcher.HeldForReply(result.Session!));
         Assert.Equal("Build api", names.Get(result.Session!));
         starter.Exit(Assert.Single(starter.Pids));
     }

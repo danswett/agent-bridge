@@ -98,8 +98,8 @@ foreach ($fault in @('none', 'installer-red', 'failure', 'cancelled', 'skipped',
 $oldLegs = Run 2 $head
 $newLegs = Run 2 $head
 $newLegs.jobs = @($newLegs.jobs | ForEach-Object {
-    $_.name = $_.name -replace 'webkit ([123])/3', 'webkit $1/5'; $_
-}) + @(4..5 | ForEach-Object { @{ name = "pwa-ui (webkit $_/5)"; head_sha = $head; status = 'completed'; conclusion = 'success' } })
+    $_.name = $_.name -replace 'webkit ([1-6])/6', 'webkit $1/8'; $_
+}) + @(7..8 | ForEach-Object { @{ name = "pwa-ui (webkit $_/8)"; head_sha = $head; status = 'completed'; conclusion = 'success' } })
 $manifests = @(@($oldLegs.jobs.name), @($newLegs.jobs.name))
 function FamilyCandidate($run) {
     function Get-Content { ConvertTo-Json -InputObject $manifests -Compress }
@@ -110,7 +110,7 @@ foreach ($run in @($oldLegs, $newLegs)) {
     $missingLeg = $run.Clone()
     $missingLeg.jobs = @($run.jobs | Where-Object name -ne 'pwa-ui (chromium 1/3)')
     if ((FamilyCandidate $missingLeg).sha) { throw 'a missing leg passed an alternative Pages manifest' }
-    $run.jobs = @($run.jobs) + @(@{ name = 'pwa-ui (webkit 6/6)'; head_sha = $head; status = 'completed'; conclusion = 'success' })
+    $run.jobs = @($run.jobs) + @(@{ name = 'pwa-ui (webkit 9/9)'; head_sha = $head; status = 'completed'; conclusion = 'success' })
     if ((FamilyCandidate $run).sha) { throw 'an extra shard passed an alternative Pages manifest' }
 }
 $new = Run 2 $head; $old = Run 1 $live
@@ -164,7 +164,7 @@ foreach ($fault in @('red-leg', 'cancelled-leg', 'missing-leg', 'extra-shard', '
     switch ($fault) {
         'red-leg' { $fullJobs[0].conclusion = 'failure' }
         'cancelled-leg' { $fullJobs[2].conclusion = 'cancelled' }
-        'missing-leg' { $fullJobs = @($fullJobs | Where-Object { $_.name -ne 'pwa-ui (webkit 3/3)' }) }
+        'missing-leg' { $fullJobs = @($fullJobs | Where-Object { $_.name -ne 'pwa-ui (webkit 6/6)' }) }
         'extra-shard' { $fullJobs += @{ name = 'pwa-ui (webkit 4/4)'; head_sha = $head; status = 'completed'; conclusion = 'success' } }
         'running' { $fullJobs[1].status = 'in_progress'; $fullJobs[1].conclusion = $null }
         'wrong-sha' { $fullJobs[1].head_sha = $live }
@@ -192,8 +192,8 @@ function WorkflowGate(
     $fastJobs = $jobs; $fullReplies = @{}
     if ($FullLane -or $NoFullRun) {
         $fastJobs = @($jobs | Where-Object { $_.name -in $fastNames })
-        $fullRuns = if ($NoFullRun) { @() } else { @(@{ id = 77; conclusion = 'success'; head_sha = $sha; event = $FullEvent; head_branch = $FullBranch }) }
-        $fullReplies = @{ "actions/workflows/full.yml/runs?head_sha=$sha&per_page=20" = @{ workflow_runs = $fullRuns }
+        $fullRuns = if ($NoFullRun) { @() } else { @(@{ id = 77; conclusion = 'success'; head_sha = $head; event = $FullEvent; head_branch = $FullBranch; display_title = "Full $sha" }) }
+        $fullReplies = @{ 'actions/workflows/full.yml/runs?branch=main&per_page=100' = @{ workflow_runs = $fullRuns }
             'actions/runs/77/jobs?filter=latest&per_page=100' = @{ jobs = @($jobs | Where-Object { $_.name -notin $fastNames }) } }
     }
     $configUri = if ($AppAtRoot -eq 'true') { 'https://pages.invalid/config.js?gate=1' } else { 'https://pages.invalid/app/config.js?gate=1' }

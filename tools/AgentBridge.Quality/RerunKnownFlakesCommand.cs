@@ -15,7 +15,7 @@ static class RerunKnownFlakesCommand
     internal sealed record Decision(bool Rerun, string? Reason, IReadOnlyList<Match> Matched);
     static bool Same(string? left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
     static bool Red(string conclusion) => Same(conclusion, "failure") || Same(conclusion, "timed_out");
-    // The typed-delivery contract stays red even with a flake issue (#4791); product-test-retry.ps1 holds the same list.
+    // The typed-delivery contract stays red even with a flake issue (#4791); ProductTestRetry.cs holds the same list.
     static readonly Regex NeverRerun = new(@"(?:^|[.+])TypedDeliveryContract(?:Guard)?Tests\.[^.]+$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 

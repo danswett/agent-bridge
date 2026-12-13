@@ -157,6 +157,18 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // The fleet launch this request made bound exactly this session and process, and is still its record: a resume in place supersedes it.
+    public bool LaunchedBy(Guid request, string session, SessionProcess? process)
+    {
+        bool own;
+        lock (gate)
+        {
+            own = !unavailable && process is not null && origins.TryGetValue(request, out var o) && o.Grant == "fleet" && o.Process == process
+                && string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase);
+        }
+        return own && IsFleetWorker(session, process);
+    }
+
     public bool IsFleetWorker(string session, SessionProcess? process)
     {
         lock (gate)
@@ -192,6 +204,15 @@ internal sealed class LaunchProvenance
             { origins[id] = origins[id] with { RecoveryPending = pending }; }
             Save();
             return true;
+        }
+    }
+
+    // Whether an earlier recovery of this exact process left its tree held (HoldRecoveryTree), so a later void must keep it.
+    public bool RecoveryHeld(string session, SessionProcess? process)
+    {
+        lock (gate)
+        {
+            return origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process == process && o.RecoveryPending);
         }
     }
 

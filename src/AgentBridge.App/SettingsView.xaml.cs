@@ -16,6 +16,8 @@ public sealed partial class SettingsView : UserControl
     public SettingsView() => InitializeComponent();
 
     internal event Action? FeedbackRequested;
+    // Typed here and kept only by this view (#7004): a script credential's or role class's name not yet added.
+    internal bool HasDraft => ScriptsSection.HasDraft || RoleCatalogSection.HasDraft;
 
     void OnSendFeedback(object sender, RoutedEventArgs e) => FeedbackRequested?.Invoke();
 
@@ -28,6 +30,8 @@ public sealed partial class SettingsView : UserControl
             viewModel = value;
             if (viewModel is not null) { viewModel.UpdateStatusAnnounced += AnnounceUpdate; viewModel.PropertyChanged += OnViewModelChanged; viewModel.ConfirmAgentMessagingOff = ConfirmMessagingOff; viewModel.ConfirmAgentMessagingOn = ConfirmMessagingOn; }
             ScriptsSection.Attach(viewModel);
+            FleetFlagsSection.Attach(viewModel);
+            AgentSwitchesSection.Attach(viewModel);
             SendHistorySection.Attach(viewModel);
             RoleCatalogSection.Attach(viewModel);
             Bindings.Update();
@@ -52,6 +56,7 @@ public sealed partial class SettingsView : UserControl
     {
         viewModel?.RefreshLog();
         ScriptsSection.Opened();
+        FleetFlagsSection.Opened();
         SendHistorySection.Opened();
         RoleCatalogSection.Opened();
         AnnounceOffers();

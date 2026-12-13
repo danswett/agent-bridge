@@ -74,6 +74,15 @@ public sealed class AgentPipeLaunchTests : IDisposable
     string[] AuditRows() => Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl")
         .SelectMany(File.ReadAllLines).Where(l => l.Contains("\"refused\"")).ToArray();
 
+    // #5650: the host's idle end finds the launch's provenance from the stored record id alone, as the launcher derived it.
+    [Fact]
+    public void A_stored_pipe_record_id_maps_to_the_launcher_id_and_no_other_record_does()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        Assert.Equal(AgentPipeLaunch.LaunchId("agent:host/session", request), AgentPipeLaunch.LaunchIdOfRecord(AgentPipeLaunch.Key("agent:host/session", request)));
+        Assert.Null(AgentPipeLaunch.LaunchIdOfRecord(request));
+    }
+
     [Fact]
     public async Task A_non_grant_launch_without_a_production_pipe_keeps_the_legacy_person_only_refusal()
     {
@@ -273,6 +282,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var terminal = Assert.IsType<AgentLaunchStatus>(await pipe.Handle(pipe.Channel, "launch.watch",
             JsonSerializer.SerializeToElement(new { request, deadline = DateTimeOffset.UtcNow.AddMinutes(1) })));
         Assert.Equal("failed", terminal.State);
+    }
+
+    // The seat role is never in the launch request's JSON: a fleet launch restores it from its parsed input, so it reaches the launcher.
+    [Fact]
+    public async Task A_seat_role_reaches_the_launcher_through_the_fleet_pipe_and_never_through_the_wire_request()
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key, grantOnly: true);
+        LaunchRequest? seen = null;
+        launcher.BeforeTerminal = (r, _, _) => seen = r;
+        var input = GrantBody(grant).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { DisplayRole = "builder", SeatRole = "lane-native" };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        Assert.Equal(("lane-native", "builder"), (seen?.SeatRole, seen?.SeatClass));
+        Assert.False(JsonSerializer.SerializeToElement(seen, ProtocolJson.Options).TryGetProperty("seatRole", out _));
+        Assert.Null(JsonSerializer.Deserialize<LaunchRequest>("{\"request\":\"" + request + "\",\"seatRole\":\"x\"}", ProtocolJson.Options)!.SeatRole);
     }
 
     [Fact]
@@ -898,6 +922,31 @@ public sealed class AgentPipeLaunchTests : IDisposable
             File.WriteAllText(path, File.ReadAllText(path).Replace("\"profiles\":[\"allowed\"]", "\"profiles\":[]"));
             Assert.True((await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input with { WatchUntil = DateTimeOffset.UtcNow }, ProtocolJson.Options))).Registered);
         }
+    }
+
+    // Chief S52, Dec 12: a host had agents.enabled and agents.launch.enabled and nothing else, and every grantless fleet launch was refused "policy"
+    // because the launch limits were missing. With restrictions off a missing limit is its default; allowAll stays the owner's opt-in.
+    [Fact]
+    public async Task Phase1_a_grantless_launch_needs_no_limits_or_inbound_block_and_allowAll_stays_opt_in()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var text = File.ReadAllText(path);
+        File.WriteAllText(path, text[..text.IndexOf("\"agents\"", StringComparison.Ordinal)]
+            + "\"agents\":{\"enabled\":true,\"launch\":{\"enabled\":true},\"chiefRole\":\"chief\"},"
+            + text[text.LastIndexOf("\"launch\":{\"workspaces\"", StringComparison.Ordinal)..]);
+        var (loaded, unreadable) = HostSettings.Load(folder);
+        Assert.Null(unreadable);
+        Assert.Empty(loaded.SectionProblems);
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
+        var started = await GrantedLaunch(pipe, Ungranted());
+        Assert.Equal((LaunchOutcome.Started, (string?)null, 1), (started.Result.Outcome, started.Reason, launcher.Launches));
+        var allowAll = Ungranted("allowAll").Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Request = Guid.NewGuid() };
+        var refused = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(allowAll, ProtocolJson.Options));
+        Assert.Equal((LaunchOutcome.Refused, "scope", 1), (refused.Result.Outcome, refused.Reason, launcher.Launches));
     }
 
     [Theory]
@@ -1813,7 +1862,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
             CancellationToken.None)).ToArray();
         await Retrying(clock, sending);
         Assert.All(sending, x => Assert.Equal(LaunchOutcome.Unconfirmed, x.Result.Result.Outcome)); // the fixture's started launch, never a refusal
-        Assert.Equal((4, 16), (launcher.Launches, s.Link.Calls));
+        Assert.Equal(4, launcher.Launches);
+        // At most the sender's own schedule (a send at 0, 60, 120 and 180 s) per launch; one whose wait registered after the shared clock moved
+        // can land a retry after the warm-up and need fewer. Only the upper bound keeps the peer under its refusal cap (#7071 ubuntu 1/4 flake).
+        Assert.InRange(s.Link.Calls, 4, 4 * (1 + (int)(FleetRemoteLaunchSender.WarmUpRetryBudget / FleetRemoteLaunchSender.WarmUpRetryEvery)));
     }
     [Fact]
     public async Task A_peer_still_warming_up_when_the_retry_budget_runs_out_reaches_the_caller_as_warming_up_not_policy()

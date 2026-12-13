@@ -5,7 +5,7 @@ public class CiPlanTests
     // ci.yml's wiring to the plan as the repository has it, cut down to two gated jobs.
     const string Wired = """
         concurrency:
-          group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+          group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
           cancel-in-progress: ${{ github.event_name == 'pull_request' }}
         jobs:
           plan:
@@ -60,22 +60,22 @@ public class CiPlanTests
 
     static IEnumerable<string> Check(string yaml) => CiPlan.Check(Fixture.Catalog(), yaml).Select(p => p.Message);
 
-    // Main replaces pending pushes, never a running run or a rerun.
+    // Every main push runs at once, never replaced or cancelled (owner P0, Dec 12: main pushes waited
+    // 18 minutes for the previous run); a pull request's newer push cancels its older run.
     [Theory]
-    [InlineData(" && github.run_attempt == '1'", "", false)]
-    [InlineData("github.run_attempt == '1'", "github.run_attempt != ''", false)]
-    [InlineData("'ci-main' ||", "format('ci-main-{0}', github.sha) ||", false)]
-    [InlineData("'ci-main' ||", "format('ci-main-{0}', github.run_id) ||", false)]
+    [InlineData("|| github.run_id)", "|| 'ci-main')", false)]
+    [InlineData("|| github.run_id)", "|| github.sha)", false)]
+    [InlineData("format('{0}-{1}', github.workflow,", "github.event_name == 'push' && 'ci-main' || format('{0}-{1}', github.workflow,", false)]
     [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: true", false)]
     [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: false", false)]
     [InlineData("concurrency:", "x-concurrency:", false)]
-    [InlineData("'1' && 'ci-main'", "'1'   &&  'ci-main'", true)]
-    public void Ci_concurrency_keeps_reruns_out_of_ci_main_and_never_cancels_its_runs(string from, string to, bool fine)
+    [InlineData("format('{0}-{1}', github.workflow,", "format('{0}-{1}',   github.workflow,", true)]
+    public void Ci_concurrency_gives_every_main_push_its_own_run_and_never_cancels_it(string from, string to, bool fine)
     {
         Assert.Contains(from, Wired, StringComparison.Ordinal);
         var problems = Check(Wired.Replace(from, to, StringComparison.Ordinal));
         string[] expected = fine ? [] : [
-            "ci.yml's concurrency isn't group ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}"
+            "ci.yml's concurrency isn't group ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}"
             + " with cancel-in-progress ${{ github.event_name == 'pull_request' }}"];
 
         Assert.Equal(expected, problems);
