@@ -13,7 +13,7 @@ public sealed record FleetRoleHandover(int? TranscriptMB, int? Compactions, int?
 public sealed record FleetRole(string Name, string Kind, string? Agent, IReadOnlyList<FleetRoleModel> Models,
     FleetRoleHandover? Handover, string? Brief);
 
-public sealed record FleetRoleLaunch(string Model, string? Effort, string? Context, string Kind);
+public sealed record FleetRoleLaunch(string Model, string? Effort, string? Context, string Kind, string? Brief = null);
 
 // fleet.roles in config.json (#6862, docs/host-config.md "Role catalog"): what each role class launches with and the
 // brief it is given. Keys are role-class names, the same names launch `role` takes (LaunchProtocol.IsRole); seats,
@@ -152,9 +152,20 @@ public static class FleetRoleCatalog
             ?? (option is null ? $"model {string.Join(" or ", found.Models.Select(m => m.Model))}, not {model}" : null)
             ?? Differs("effort", effort, option!.Effort) ?? Differs("context", context, option.Context) ?? Differs("display role", kind, found.Kind);
         return conflict is not null ? (null, $"role {role} launches with {conflict}")
-            : (new(option!.Model, effort ?? option.Effort, context ?? option.Context, found.Kind), null);
+            : (new(option!.Model, effort ?? option.Effort, context ?? option.Context, found.Kind, found.Brief), null);
         static string? Differs(string field, string? given, string? set) =>
             given is not null && set is not null && given != set ? $"{field} {set}, not {given}" : null;
+    }
+
+    // #6071 (N9): a class's brief goes first, then the caller's own prompt, as the launched session's one prompt. The brief is the
+    // person's text from Settings (fleet.roles, person-only); it grants nothing. Over the prompt limit together, nothing is sent.
+    public static (string? Prompt, string? Problem) WithBrief(FleetRoleLaunch? role, string? prompt)
+    {
+        if (role?.Brief is not { Length: > 0 } brief) { return (prompt, null); }
+        var composed = string.IsNullOrEmpty(prompt) ? brief : brief + "\n\n" + prompt;
+        return Encoding.UTF8.GetByteCount(composed) > LaunchProtocol.MaxPrompt
+            ? (null, $"role brief and prompt together are over {LaunchProtocol.MaxPrompt} bytes")
+            : (composed, null);
     }
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error)

@@ -178,4 +178,16 @@ public sealed partial class FleetPublisherTests
         Assert.Equal("waiting", Assert.Single(Published(sent[^1])).GetProperty("state").GetString());
         Assert.Equal(2, sent.Count);
     }
+
+    // Owner flip (#6397 slice 7): production publishes the wait axis exactly when the relay advertises rosterWaitV1.
+    [Fact]
+    public void Production_publishes_the_wait_axis_only_with_the_relay_capability()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        var publication = program[program.IndexOf("fleetPublication.RunAsync(", StringComparison.Ordinal)..];
+        publication = publication[..publication.IndexOf(")));", StringComparison.Ordinal)];
+        Assert.Contains("relaySupportsWait: relay.Capabilities.Contains(RosterWait.RelayCapability),", publication);
+    }
 }

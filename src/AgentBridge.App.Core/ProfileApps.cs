@@ -106,7 +106,7 @@ public sealed class ProfileApps(Func<string> appExe, Func<IReadOnlyList<string?>
     }
     public void Start(string profile)
     {
-        var start = new ProcessStartInfo(appExe()) { UseShellExecute = false };
+        var start = new ProcessStartInfo(appExe()) { UseShellExecute = false, CreateNoWindow = true };
         foreach (var a in new[] { "--profile", profile, "--background" }) { start.ArgumentList.Add(a); }
         Process.Start(start)?.Dispose();
     }

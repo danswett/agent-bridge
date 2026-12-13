@@ -306,6 +306,13 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   The PWA does not read the registry today (`FleetRegistryReader` is not wired to any read), so #6394 dropped its
   `registry.pages` slice. A future PWA registry reader must be page-aware first: send `registry.pages`, assemble sets and
   verify each page's signature. Until then it is served companions, never pages.
+  **Shard companion (`registryShardsV1`).** The same rule covers the shard carrier ([roster-views.md](roster-views.md)):
+  a host puts each shard revision's signed legacy companion (as above: same `epoch,seq,at`, `truncated: true`, at most
+  16 KiB and 64 rows) just before its shard set. Where no shard view is held the companion commits as an ordinary
+  record, and its set at the same revision replaces it and keeps it; where one is held it is staged for its set and
+  never shown alone, so a legacy record still cannot replace a held shard view. A reader without `registry.shards`
+  reads and streams a sharded machine as that companion, never `update-needed`; with no companion it reads offline
+  (a stream is refused only then). The relay advertises `registryShardsV1`; a host publishes shards only with it.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
   10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record (per page for a page-set reader), `{ machine,
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`
@@ -342,9 +349,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   whole record. Reader hosts normalize a legacy `awaitingAnswer` row to `waiting` plus a form
   wait, so `fleet.list`, `fleet.find` and discovery candidates report six states with an
   optional `wait`; the discovery filter `awaitingAnswer` matches a form wait, and the roster
-  snapshot keeps printing `awaitingAnswer` for it. **Publishing stays dark** until reader hosts
-  that normalize the wait axis are the fleet floor: older readers would otherwise treat a form
-  wait as plain `waiting`.
+  snapshot keeps printing `awaitingAnswer` for it. Hosts publish it whenever the relay advertises
+  `rosterWaitV1`; that flip waited until every reader host normalized the wait axis (v0.1.13138),
+  since an older reader would treat a form wait as plain `waiting`.
   `errored` remains a valid published state, but a host publishes it only to a relay advertising `registryLaneErrors`; otherwise it is published as `waiting`. A parked delivery lane never produces `errored` (#6566): the session publishes its actual state, and a relay advertising `registryLaneErrors` additionally receives the independent `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}` metadata. A relay without that capability receives the actual state and no error. Lane error metadata is delivery evidence only: it never implies the session failed or grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
