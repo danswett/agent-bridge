@@ -25,6 +25,7 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
     static readonly JsonSerializerOptions Json = new()
     {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false,
+        RespectRequiredConstructorParameters = true,
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.KebabCaseLower, allowIntegerValues: false) },
     };
 
@@ -82,7 +83,8 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
         byte[] bytes;
         try
         {
-            using var file = new FileStream(TransactionFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+            // Readers take no lock; sharing delete lets the writer still replace or clear the record.
+            using var file = new FileStream(TransactionFile, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             if (file.Length is <= 0 or > 8192) { throw new InvalidDataException("Invalid transaction record size."); }
             bytes = new byte[file.Length];
             file.ReadExactly(bytes);
