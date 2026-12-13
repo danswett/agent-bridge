@@ -10,7 +10,8 @@ adoption of `agent-bridge-host agents adopt` (an agent credential for a running 
 
 ## 1. Decisions
 
-1. **One path.** After r-t, every session's input goes through the inbox over ACP (Copilot `copilot --acp` under a keeper).
+1. **One path.** After r-t, every session's input goes through the inbox over ACP (Copilot `copilot --acp` under a keeper; each
+   runtime as its headless adapter qualifies, Copilot first).
    Typed replies, typed doorbells, typed answers and screen reads are **deleted**, not kept as a fallback (section 5).
 2. **Adoption.** A session started outside Slipgates (a person's terminal, a legacy launch) can be adopted: Slipgates takes it over
    headless under a keeper through ACP `session/load` of the **same session id**, with its history, and from then on all input is
@@ -27,8 +28,9 @@ adoption of `agent-bridge-host agents adopt` (an agent credential for a running 
 - **Busy.** A load during a turn sees a partial turn; asked again, the model redid the work.
 - **Not yet tested:** a session held by an interactive terminal (TUI) process at the time of the load.
 
-**Rule:** adopt only when the old process is **proven to have exited** and the session was **idle** when it exited; then load.
-Nothing in the CLI prevents a double holder, so the host must.
+**Rule:** adopt only when **every** process holding the session id is **proven to have exited**, the session was **idle** when it
+exited, and no holder exists at the moment of the load. Nothing in the CLI prevents a double holder, so the host must, and it
+cannot stop a person resuming the same id in a terminal later; it detects that instead (step 6).
 
 ## 3. The adopt action
 
@@ -43,20 +45,38 @@ signed for another host). *Ruling needed: whether the Chief may adopt person-sta
 
 **Steps** (persisted as one record per logical session, so a host restart resumes or rolls back at the step it reached):
 
-1. **Admit.** The session is a Copilot session discovery knows, with its own process (pid and start time). It is idle and quiet:
-   no question, no attention, no background agent or shell, no deferred or pending lane delivery, no open approval. It is not
-   already inbox-owned, not mid-launch or mid-end, and discovery is not held for Copilot.
+1. **Admit.** The session is a Copilot session discovery knows. Discovery returns one row per session id even when several
+   processes hold it (`Discovery.cs`), so admission reconciles **all** holders (every `inuse.<pid>.lock` and process naming the
+   id): exactly one live holder, or none. It is idle and quiet: no question, no attention, no background agent or shell, no
+   deferred or pending lane delivery, no open approval. It is not already inbox-owned, not mid-launch or mid-end, and discovery
+   is not held for Copilot.
 2. **Quiesce legacy.** Compare-and-set `inputOwner: legacy -> adopting`. The legacy lane stops dispatching to the session, and
    in-flight handoffs settle or are reconciled (inbox-contract §6). From here no route types into it.
-3. **End the old process, never by typing.** A session started by Slipgates' legacy console is ended by terminating its tree. A
-   person's own terminal is ended the same way after the person confirms in the press. Wait for **proof of exit**: the exact pid
-   and start time are gone. A process whose start time cannot be read cannot prove exit, so adoption is refused.
-4. **Load.** Start a keeper (`IKeeperSpawner`, `KeeperLaunch`), which starts `copilot --acp` in the session's working directory.
+3. **End the old process, never by typing.** Admission can go stale: a person can start a turn, or `/resume` can switch the
+   process to another session without changing its pid or command line (`Discovery.cs`). So:
+   - A session Slipgates' legacy console started is ended by terminating its tree, but only after identity (the process still
+     holds **this** session id) and quiet are proven again at that moment, as `EndWhenIdleService` rechecks at dispatch. After a
+     host restart, the recheck is made again; nothing is terminated on an old proof.
+   - A person's own terminal is **not** terminated by the host: the person exits the runtime, and adoption admits the session
+     only once its holder is gone ("resume into Slipgates"). Ending a person's terminal for them would interrupt input the host
+     cannot fence.
+   Wait for **proof of exit**: the exact pid and start time are gone, and no other holder appeared. A process whose start time
+   cannot be read cannot prove exit, so adoption is refused.
+4. **Load.** Recheck that no process holds the id. Start the keeper through the durable launch-once record (`HeadlessLaunch`:
+   persisted request id and nonce, authenticated keeper registration, reattach and the 10 s replacement rule of inbox-contract
+   §7.6). The adoption record names that request id, so a host restart reattaches the registered keeper, or reconciles an
+   uncertain start; it never starts a second runtime for the id. The keeper starts `copilot --acp` in the session's working directory.
    The permissions are the ones the adopter chose (`AcpPermissions`: Allow all or Ask). The keeper sends `session/load` for the
    same session id and checks that the replay is intact (MESSAGING's adapter). The new process gets a new agent credential, and
    `runtimeEpoch` is bumped.
 5. **Commit.** Compare-and-set `inputOwner: adopting -> inbox` **before** the session is published as adopted. Its fleet row
    keeps its session id, name, display role and launch provenance, marked as an adoption, never a new launch.
+
+6. **After adoption.** A second holder of the id (a person running `copilot --resume <id>` in a terminal) must be detected from the
+   raw evidence: every `inuse.<pid>.lock` and process naming the id, checked continuously. Discovery's session rows collapse
+   holders to one per id (`Discovery.cs`), so they cannot show it; this check is new (slice A5b). On a second holder the host pauses
+   inbox delivery to the session, settles or reconciles work already in flight as inbox-contract §6 requires for a migration, and
+   tells the person, rather than letting two runtimes prompt.
 
 **Failure after step 3.** The old process is gone, so there is no way back to typing. A failed load is retried by the keeper
 under the same record. If it still fails, the session stays `adopting` and unowned: nothing can type into it, the person is told,
@@ -69,14 +89,22 @@ and the person can retry, or end it and relaunch. It never falls back to legacy 
 - `pending-delivery`: the lane still holds work for the session.
 - `not-copilot`: Claude and Codex wait for their headless adapters (inbox-contract §6 table).
 - `exit-unproven`: the old process could not be proven to have exited, or its start time is unreadable.
+- `holder-present`: more than one process holds the id, or one appeared before the load.
+- `person-holder`: a person's own terminal still holds the session; the person exits it, then adopts.
 - `already-owned`: the session is already inbox-owned, or another adoption or launch holds it.
 - `discovery-held`, `kill-switch`, `read-only`: as for launch and end.
 - `scope`: the caller may not adopt this session (section 3, "Who may adopt").
 
 ## 4. Migration of the fleet
 
-- **Workers and readers:** adopt at idle, or, if refused for anything but `busy`/`question-open`, end them (`fleet end`) and let
-  the next launch be headless (new launches are headless after r-t).
+- **Scope: qualified runtimes only.** r-t and this migration are runtime-specific (inbox-contract §6): Copilot first. Claude and
+  Codex sessions keep their current owner until their headless adapters qualify. They are not ended with a promise of a
+  headless successor, and their legacy routes are deleted only after their own migration.
+- **Workers and readers:** adopt at idle. Only when adoption is refused as `not-copilot` after its runtime's replacement has
+  qualified, or as `scope`, may a worker instead be ended (`fleet end`) and relaunched headless, and only with the same proofs:
+  quiet, handoffs settled or reconciled, no accepted exact or control work (inbox-contract §6), identity rechecked, and every
+  holder proven exited. `pending-delivery`, `exit-unproven`, `holder-present`, `busy` and `question-open` wait and are retried;
+  they are never a reason to end.
 - **Leads, including the Chief:** adopt at idle, preserving the session id and history. A lead cannot adopt itself while it runs.
   A person's press does it, or the next relaunch is headless. Leads go last.
 - **Order:** r-t activates headless for new launches first, then each existing session is adopted or relaunched. Legacy routing
@@ -89,7 +117,11 @@ Deleted after migration, not kept as a fallback. Inventory: console-input-retire
 
 - **Typing core:** `Contracts.cs` (`IConsoleInjector` typing members), `GateTrackedInjector.cs`, `Windows/WorkerInjector.cs`,
   `SubmitGuard.cs`, `WorkingIntakeSelector.cs`, `DeafSessionWatch.cs`.
-- **Replies:** `ReplyService.cs`, `ReplyService.Clear.cs`, `ReplyService.Handoff.cs` (typed path), `OwnerReplyQueue.cs`.
+- **Replies:** `ReplyService.cs`, `ReplyService.Clear.cs`, `ReplyService.Handoff.cs` (typed path), `OwnerReplyQueue.cs`, and the
+  mailbox-versus-typing fork in `PersonReplyMailbox.cs` (its `null` typed fallback) consumed by `SessionService` reply ingress.
+- **Clear and send:** the `sessions.replyClear` capability, `ReplyClearWiring` and composer clearing.
+- **Home Assistant ingress:** `HaReplies.cs` and the `HaRunning.cs` answerer call the old replier and answerer directly. They move
+  to authenticated inbox operations, or are retired with the HA connector's reply and answer surface.
 - **Answers:** `AnswerService.cs` typed answers. Questions are answered through the runtime's own request (ACP
   `request_permission` and question callbacks).
 - **Doorbell and lanes:** `Doorbell.cs`, `IDoorbellComposer.cs`, `CopilotDoorbellComposer*.cs`, `Lite/LaneScreens.cs`, the typed
@@ -118,5 +150,8 @@ Deleted after migration, not kept as a fallback. Inventory: console-input-retire
 - **A3** Quiesce legacy and prove exit (no keys), reusing the stop path's tree end.
 - **A4** Keeper load: `KeeperLaunch` with `session/load` (MESSAGING: adapter `Load` and live qualification).
 - **A5** Fleet row and provenance as an adoption; a new credential.
+- **A5b** Continuous holder check from raw lock and process evidence; pause and reconcile on a second holder.
 - **A6** Migration driver (Chief/fleet tooling, native verb `fleet adopt`), after r-t.
-- **A7** Delete legacy routing (section 5) once the gate reports no legacy owner.
+- **A7** Ingress route-off: the person-mailbox fork, `SessionService` reply ingress, HA replies and answers, clear-and-send, each
+  moved to inbox operations or retired.
+- **A8** Delete legacy routing (section 5), per runtime, once the gate reports no legacy owner of that runtime.
