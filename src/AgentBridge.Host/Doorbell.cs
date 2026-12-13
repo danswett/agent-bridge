@@ -198,7 +198,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     TimeSpan ParkLimit(string session)
     {
         var read = journal.Mailbox(session).Where(e => e.State == "read").Select(e => e.Closed!.Value).DefaultIfEmpty().Max();
-        var retired = journal.Rings(session).Count(r => r.At > read && r.State == "ring-retired" && r.Reason == "lane-clear");
+        var retired = journal.Rings(session).Count(r => r.State == "ring-retired" && r.Reason == "lane-clear" && r.Closed > read);
         return ParkBackoff[Math.Min(retired, ParkBackoff.Length - 1)];
     }
 
