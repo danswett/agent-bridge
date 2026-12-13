@@ -72,6 +72,7 @@ var blobStorageName = app.?blobStorageName ?? ''
 var blobsOn = deployBlobStore && !empty(blobStorageName)
 var rosterStorageName = app.?rosterStorageName ?? ''
 var rosterOn = deployRosterStore && !empty(rosterStorageName)
+var seatsOn = rosterOn && (app.?roleSeats ?? false)
 var domainOn = !empty(customDomain) && domainState != 'none'
 var environmentName = last(split(environmentId, '/'))
 var certificateName = 'mc-${replace(customDomain, '.', '-')}'
@@ -253,6 +254,7 @@ module rosterStore 'roster-store.bicep' = if (rosterOn) {
     location: location
     name: rosterStorageName
     relayPrincipalId: identity.properties.principalId
+    roleSeats: seatsOn
     tags: tags
   }
 }
@@ -264,6 +266,16 @@ var rosterEnv = rosterOn
       { name: 'Relay__Roster__AccountUrl', value: rosterStore!.outputs.accountUrl }
       { name: 'Relay__Roster__Container', value: rosterStore!.outputs.container }
       { name: 'Relay__Roster__ManagedIdentityClientId', value: identity.properties.clientId }
+    ]
+  : []
+
+// Role seats (RoleSeatBackend.cs): the relay refuses to start with these on and no token key, which it always has here.
+var seatEnv = seatsOn
+  ? [
+      { name: 'Relay__RoleSeats__Enabled', value: 'true' }
+      { name: 'Relay__RoleSeats__TableEndpoint', value: rosterStore!.outputs.tableEndpoint }
+      { name: 'Relay__RoleSeats__TableName', value: rosterStore!.outputs.seatTable }
+      { name: 'Relay__RoleSeats__ManagedIdentityClientId', value: identity.properties.clientId }
     ]
   : []
 
@@ -328,7 +340,8 @@ resource relay 'Microsoft.App/containerApps@2025-01-01' = if (deployApp) {
             empty(appInsightsConnectionString) ? [] : [{ name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsightsConnectionString }],
             originEnv,
             blobEnv,
-            rosterEnv
+            rosterEnv,
+            seatEnv
           )
           probes: [
             {

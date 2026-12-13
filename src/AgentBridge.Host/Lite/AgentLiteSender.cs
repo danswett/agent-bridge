@@ -120,9 +120,10 @@ public sealed class AgentLiteSender(
         // e-s: an absent target whose supervisor answers updating (a matching open update generation) is held the same way, answered
         // pending host-updating. Any other answer, or none, leaves the path below unchanged.
         var heldText = HeldText;
+        int? retryAfter = null;
         if (ids.Count == 0 && !script && link is CustodialLiteLink updatingLink && !string.IsNullOrEmpty(account)
-            && await LiteAvailabilityQuery.AskAsync(Availability, account, input.Machine, time, ct).ConfigureAwait(false) == LiteAvailability.Updating)
-        { (ids, send, heldText) = ([input.Machine], updatingLink.HoldAbsentAsync, HostUpdating); }
+            && await LiteAvailabilityQuery.AskAsync(Availability, account, input.Machine, time, ct).ConfigureAwait(false) is { State: LiteAvailability.Updating } updating)
+        { (ids, send, heldText, retryAfter) = ([input.Machine], updatingLink.HoldAbsentAsync, HostUpdating, LiteAvailabilityQuery.Seconds(updating.RetryAfter)); }
         if (ids.Count == 0 && !script && link is CustodialLiteLink custodial && !string.IsNullOrEmpty(account)
             && (seen.ContainsKey(account + "/" + input.Machine) || input.Request is { } held && custodial.Holds(Guid.ParseExact(held, "D"))))
         { (ids, send) = ([input.Machine], custodial.HoldAbsentAsync); }
@@ -135,7 +136,7 @@ public sealed class AgentLiteSender(
         if (!credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
 
         var from = From(account, caller, script);
-        return await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText).ConfigureAwait(false);
+        return await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter).ConfigureAwait(false);
     }
 
     LiteSender From(string account, AgentCredential caller, bool script) =>
@@ -158,7 +159,7 @@ public sealed class AgentLiteSender(
     }
 
     async Task<LiteOutcome> FlyAsync(LiteSender from, LiteSendInput input, string request, string peerId, string account, (IEnvelopeSigner Sign, byte[] Point) key,
-        Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct, string heldText = HeldText)
+        Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct, string heldText = HeldText, int? retryAfter = null)
     {
         LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
         var data = Encoding.UTF8.GetBytes(input.Text);
@@ -216,7 +217,7 @@ public sealed class AgentLiteSender(
             }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null, ReplyTo = ack.ReplyTo };
         }
         catch (LitePeerOfflineException e)
-        { return switchedOff || !Open() ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : e.Fate switch { LiteCustodyFate.Held => Out(LiteKind.Pending, heldText) with { ReplyTo = input.ReplyTo }, LiteCustodyFate.Kept => Out(LiteKind.Unconfirmed, OfflineKept), _ => Out(LiteKind.Undeliverable, OfflineText) }; }
+        { return switchedOff || !Open() ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : e.Fate switch { LiteCustodyFate.Held => Out(LiteKind.Pending, heldText) with { ReplyTo = input.ReplyTo, RetryAfter = retryAfter }, LiteCustodyFate.Kept => Out(LiteKind.Unconfirmed, OfflineKept), _ => Out(LiteKind.Undeliverable, OfflineText) }; }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.
         catch (LitePeerNotTrustedException e) { return Out(LiteKind.Refused, e.Code); }
         // The sender's own custody could not hold it (#6399): refused before anything left this host.
