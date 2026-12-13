@@ -74,7 +74,6 @@ internal sealed class OwnerReplyQueue
             source.ProcessOf(request.Id) is not { Id: > 0, StartedAt: not null } process || live.ProcessId != process.Id)
         { return Refuse("the session is not available for a queued reply"); }
         if ((readOnly() ?? launchHeld(request.Id)) is { } held) { return Refuse(held); }
-        if (CopilotHeld()) { return Refuse("session discovery is held for Copilot sessions; nothing was typed, so send it again once it clears"); }
         var acceptedAccount = account();
         if (string.IsNullOrEmpty(acceptedAccount)) { return Refuse("the host's account is not available"); }
         ConsoleScreen? screen = null;
@@ -109,16 +108,14 @@ internal sealed class OwnerReplyQueue
     }, status.Reason) { KeyDisposition = status.State is DeliveryOfferState.Queued or DeliveryOfferState.Refused
         ? ReplyKeyDisposition.NoKeysSent : ReplyKeyDisposition.MayHaveBeenSent };
 
-    // Only a hold on Copilot discovery can leave this session's process unproven; one on another agent kind never does.
-    bool CopilotHeld() => source.Held?.Agents.Contains(AgentKind.Copilot) == true;
-
     internal (Func<bool> Current, Func<bool> Revoked) Recovery(DeliveryQueueItem item)
     {
         bool Revoked() => item.Owner is null || !authorized(item.Owner) ||
             account() is { Length: > 0 } signedIn && signedIn != item.Account ||
             source.ProcessOf(item.Target) is { Id: > 0, StartedAt: not null } process && process != item.Process;
+        // A discovery hold is no fence: the item pins its process incarnation, and typing proves that process live again.
         bool Current() => !Revoked() && item.Sender.Owner && item.Owner?.Peer == item.Sender.Id &&
-            readOnly() is null && launchHeld(item.Target) is null && !CopilotHeld() &&
+            readOnly() is null && launchHeld(item.Target) is null &&
             account() == item.Account && source.ProcessOf(item.Target) == item.Process &&
             source.GetForDelivery(item.Target) is { Agent: AgentKind.Copilot, Question: null, Status: SessionStatus.Idle or SessionStatus.Working } live &&
             live.ProcessId == item.Process.Id && item.Address == item.Target;

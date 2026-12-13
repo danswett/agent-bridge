@@ -168,11 +168,11 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (failure == "draft") { Assert.Equal("person's draft", console.Text); }
     }
 
-    // A discovery hold on another agent kind leaves a Copilot session's owner reply admitted; one on Copilot refuses it, saying why.
+    // A discovery hold (an unrecognised process of any kind) is no fence: the reply binds its own process, which typing proves live.
     [Theory]
     [InlineData(AgentKind.Claude, "claude.exe")]
     [InlineData(AgentKind.Copilot, "copilot")]
-    public async Task An_owner_reply_is_held_only_by_a_discovery_hold_on_its_own_agent_kind(AgentKind heldKind, string exe)
+    public async Task An_owner_reply_is_queued_and_typed_while_discovery_is_held(AgentKind heldKind, string exe)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
@@ -192,13 +192,12 @@ public sealed partial class DeliveryLaneSchedulerTests
         var owner = new OwnerReplyQueue(lane, source, replier, console, () => "account", _ => true, () => null, _ => null);
         var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "reply", IntentSource = () => ReplyIntent.Steer };
         var reply = await owner.OfferAsync(request, new("person", Local: true), () => true);
-        var held = heldKind == AgentKind.Copilot;
-        Assert.Equal(held ? AnswerOutcome.Refused : AnswerOutcome.Queued, reply?.Outcome);
-        Assert.True(held == reply!.Reason?.Contains("discovery is held", StringComparison.Ordinal), reply.Reason);
-        Assert.Equal(!held, lane.HasPending(id));
+        Assert.True(reply?.Outcome == AnswerOutcome.Queued, reply?.Reason);
+        Assert.True(lane.HasPending(id));
         await lane.Screens.RefreshAsync(id);
         await lane.Resolve().Scheduler!.DeliverNextAsync(id);
-        Assert.Equal(held ? 0 : 1, console.Submits);
+        Assert.NotNull(source.Held);
+        Assert.Equal(1, console.Submits);
     }
     [Fact]
     public async Task A_direct_person_reply_retried_after_a_restart_into_a_ready_lane_is_not_typed_again()
