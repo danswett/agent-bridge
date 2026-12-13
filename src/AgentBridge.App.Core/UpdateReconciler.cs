@@ -179,6 +179,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
             if (time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
             var step = (UpdateTransaction.RecoveryStep)(record.RecoverySteps + 1);
             bool done;
+            var pending = "step-pending";
             try
             {
                 switch (step)
@@ -189,11 +190,11 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
                         // Already at the rollback generation: it was published before a crash.
                         if (generation != record.RecoveryGeneration)
                         {
-                            try { pointers.Publish(record.Previous, generation: record.RecoveryGeneration); }
+                            try { pointers.Publish(record.Previous, generation: record.RecoveryGeneration); done = true; }
                             catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
-                            { return "rollback-publication-failed"; }
+                            { done = false; pending = "rollback-publication-failed"; }
                         }
-                        done = true;
+                        else { done = true; }
                         break;
                     case UpdateTransaction.RecoveryStep.PreviousPairStarted: done = actions.StartPreviousPair(record); break;
                     default: actions.Account(record); accounted = done = true; break;
@@ -207,7 +208,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
             }
             // A step that spent the budget, done or not, ends in the terminal state rather than being journaled.
             if (time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
-            if (!done) { return "step-pending"; }
+            if (!done) { return pending; }
             var next = record with { RecoverySteps = (int)step };
             transactions.Advance(held, record, next);
             record = next;

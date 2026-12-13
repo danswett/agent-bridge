@@ -261,4 +261,16 @@ public sealed partial class SlotPreparationTests
         var record = RecoveryRecord;
         Assert.Equal((UpdateTransaction.Phase.FailedRecovery, step == "stop" ? 0 : 3, 1), (record.Phase, record.RecoverySteps, accounts));
     }
+
+    [Fact]
+    public void A_previous_slot_that_no_longer_verifies_is_not_published_and_is_retried()
+    {
+        var (old, next, _) = FailedSwitch();
+        File.WriteAllText(Path.Combine(Root, old.Slot.RelativePath, "AgentBridge.exe"), "tampered");
+
+        Assert.Equal("rollback-publication-failed", Continue(new Hosts()));
+
+        Assert.Equal(1, RecoveryRecord.RecoverySteps);
+        Assert.Equal((next, (long?)2), Active());
+    }
 }
