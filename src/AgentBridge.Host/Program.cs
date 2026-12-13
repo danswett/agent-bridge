@@ -766,7 +766,12 @@ async Task<int> ServeAsync(HostHandover handover)
     transfers.Launcher = launcher;
     // No reply into a session whose launch here has not seen its window ready (a restore at folder
     // trust above all): Enter would answer the question (#780).
-    if (replies is ReplyService typist) { typist.LaunchHeld = launcher.HeldForReply; typist.Stopping = stop.Token; }
+    if (replies is ReplyService typist)
+    {
+        typist.LaunchHeld = launcher.HeldForReply; typist.Stopping = stop.Token;
+        // #6401: an interrupted paste's proof outlives a restart, so the lane can still take the host's own words back out.
+        if (OperatingSystem.IsWindows()) { typist.Residues = new PasteResidueStore(folder, Log); }
+    }
     var ownerReplies = laneComposition is null ? null : new OwnerReplyQueue(laneComposition, source, replies,
         OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => identity.Account?.AccountId,
         proof => proof.Current(trustedPeers, identity.Account?.AccountId), ServeReadOnly, launcher.HeldForReply, Log);
