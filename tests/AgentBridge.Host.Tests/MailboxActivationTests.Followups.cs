@@ -288,7 +288,7 @@ public sealed partial class MailboxActivationTests
         adverts.Read(First); await pump.WhenIdleAsync();
         Assert.Equal("mailboxed", Assert.Single(journal!.Mailbox(S)).State);
         Assert.Equal(Doorbell.Format(new(0, 1, 1, 1, S)), console.Sent[2].Text);
-        time.Advance(TimeSpan.FromMinutes(3)); source.Change(); await pump.WhenIdleAsync();
+        time.Advance(TimeSpan.FromSeconds(150)); source.Change(); await pump.WhenIdleAsync(); // past the probe's window, inside the ring's park bound
         Assert.Empty(typed.Sent); Assert.Empty(journal.PendingRecords(S)); Assert.Equal(4, console.Sent.Count);
     }
 
