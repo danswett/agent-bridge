@@ -1725,7 +1725,7 @@ it for either. The design record, with the open and answered questions, is draft
 | `manage.subscribe` | `{}` | `ManageState`, then a `manage.state` event with the `ManageState` whenever it changes |
 | `manage.restart` | `ManageCommand` | `ManageResult` |
 | `manage.hooks.repair` | `ManageCommand`; its body's `args` is `{ "agent": "copilot" \| "claude" \| "codex" \| "agency" }` | `ManageResult` |
-| `manage.agents.set` | `ManageCommand`; its body's `args` names one or more of `enabled`, `launch`, `endWhenIdle`, `allowAllLaunch` (each `true` or `false`) and `chiefRole` (a role name, or `null` to remove it) | `ManageResult` |
+| `manage.agents.set` | `ManageCommand`; its body's `args` names one or more of `enabled`, `launch`, `endWhenIdle`, `allowAllLaunch` (each `true` or `false`), `chiefRole` (a role name, or `null` to remove it) and `rolesSha256`; with `rolesSha256`, `data` also carries `roles`, the role catalog as JSON text | `ManageResult` |
 | `manage.stop`, `manage.config.get`, `manage.config.set` | `ManageCommand` | `ManageResult`, always refused `needs-roster` until #55 |
 | `manage.haToken.set` | `ManageHaTokenRequest`: `{ "command", "secret" }` | The same; the request is refused before it is read, so the secret is never parsed |
 
@@ -1757,7 +1757,11 @@ person sets every host in one tap instead of editing each `config.json`, a clien
 `enabled` to `agents.enabled`, `launch` to `agents.launch.enabled`, `endWhenIdle` to
 `agents.endWhenIdle.enabled`, `allowAllLaunch` to `agents.inbound.local.launch.allowAllLaunch` (an absent
 launch grant is made as `{ "workspaces": "approved", "permissions": "ask", "allowAllLaunch": true }`;
-`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it). A
+`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it), and `rolesSha256` to `fleet.roles`: the whole role catalog
+travels beside the command as `data.roles`, JSON text of at most 48 KiB, and the signed `rolesSha256` (the SHA-256 of
+its UTF-8 bytes, 64 lowercase hex) binds it to the press. A catalog without the hash, the hash without a catalog, or a
+catalog that is not the one signed is `bad-args`; one that would not load as `fleet.roles` (`agent-bridge-host fleet roles`) is
+`invalid-value`, and nothing is written. A
 host offers `manage.agents` only while its agents section reads cleanly and `agents.restrictions` is
 off; under its config lock it checks both again and refuses `unavailable` or `needs-roster`, writing
 nothing. Unknown, repeated or missing arguments are `bad-args`, a wrong value `invalid-value`, and a

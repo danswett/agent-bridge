@@ -2297,7 +2297,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   its run. `agent-bridge-quality arm64-waiver --needs FILE --jobs FILE --out FILE --summary FILE` reads the run's jobs fetched by `ci.yml`, because a matrix is
   one result in `needs`. Any API error, any other failed job (x64, `relay-image-sarif`, `pwa-e2e`,
   any `product (ubuntu-latest, N/4)` shard), and a cancelled, timed-out or skipped Arm64 leg waive nothing, in the
-  merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. This change does not touch
+  merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. A main push run red only in these exact
+  names (each `failure`, not timed out or cancelled), whose `quality-gate` and `app-gate` both passed at its latest attempt, still
+  starts `full.yml` (R1): its trigger reads the run's jobs and tests the commit, so a waived Arm64 flake no longer holds R1 until a re-run. This change does not touch
   release inputs: `publish-gate` requires the waiver-adjusted `app-gate` output, both gates'
   successes, both architectures' package artifacts and the Arm64 SBOM. A waived red Arm64 leg
   never substitutes for those artifacts. This is not proof of Arm64 runtime correctness or landing authorization.

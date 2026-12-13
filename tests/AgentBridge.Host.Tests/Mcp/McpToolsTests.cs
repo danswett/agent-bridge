@@ -246,6 +246,30 @@ public sealed class McpToolsTests
 
     const string Machine = "0123456789abcdef0123456789abcdef", Node = "agent_bridge_0123456789abcdef";
 
+    // R2 (#6866): send_to_agent_session by role resolves the seat holder through fleet.find { role }, as CLI send --role.
+    [Fact]
+    public async Task A_send_by_role_finds_the_holder_by_role_and_sends_to_its_node()
+    {
+        var finds = new List<JsonNode?>();
+        var host = new FakeHost
+        {
+            Answer = (op, d) =>
+            {
+                if (op == "fleet.find")
+                {
+                    finds.Add(d);
+                    return JsonNode.Parse($$$"""{"result":"found","fleetScope":"account","session":{"node":"{{{Node}}}","sessionId":"01234567-89ab-cdef-0123-456789abcdef","machine":"{{{Machine}}}","state":"idle","online":true,"trust":"own-account"}}""")!.AsObject();
+                }
+                return new JsonObject { ["outcome"] = "delivered", ["code"] = null, ["request"] = Guid.NewGuid().ToString("D") };
+            },
+        };
+        var sent = await McpTools.SendAsync(host, null, null, "hello", role: "chief");
+        Assert.Equal(2, finds.Count);
+        Assert.All(finds, f => Assert.Equal("chief", (string?)f!["role"]));
+        Assert.Equal(Node, (string?)host.Calls.Single(c => c.Op == "agent.send").Data!["session"]);
+        Assert.Equal("chief", (string?)sent["role"]);
+        Assert.Equal(0, (int?)sent["exit_code"]);
+    }
     [Fact]
     public async Task A_send_asks_the_local_host_for_agent_send_once_and_returns_its_outcome_and_request()
     {
