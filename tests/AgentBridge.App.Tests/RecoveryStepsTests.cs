@@ -1,0 +1,157 @@
+using AgentBridge.App.Core;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// Recovery's steps (no-restart-update-architecture.md section 5 step 7), on real prepared slots.
+public sealed partial class SlotPreparationTests
+{
+    const string RecoveryTxn = "00112233445566778899aabbccddeeff";
+    readonly FakeTimeProvider recoveryTime = new(DateTimeOffset.UtcNow);
+
+    // The old slot was live at generation 1; the candidate was published at 2 and failed, so recovery rolls back at 3.
+    (SlotPointer.Target Old, SlotPointer.Target Next, UpdateTransaction.Record Record) FailedSwitch(bool legacy = false)
+    {
+        var old = PointerTarget("old");
+        if (!legacy) { new SlotPointer(Root).Publish(old); }
+        var next = PointerTarget("new");
+        var now = recoveryTime.GetUtcNow();
+        var intent = new WriterIntent.Record(10, 20, RecoveryTxn, 2, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget);
+        var pending = new UpdateTransaction.Record(RecoveryTxn, 2, UpdateTransaction.Phase.PendingHealth, Version, next,
+            legacy ? null : old, new(100, 200, 101, 201), intent.UpdateDeadline);
+        var recovering = pending with { Phase = UpdateTransaction.Phase.Recovering, RecoveryGeneration = 3 };
+        using (var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!)
+        {
+            var transactions = new UpdateTransaction(Root, recoveryTime);
+            transactions.Publish(held, intent, pending);
+            new SlotPointer(Root).Publish(next, generation: 2);
+            transactions.Advance(held, pending, recovering);
+        }
+        return (old, next, recovering);
+    }
+
+    sealed class Hosts
+    {
+        public bool Stopped = true, Started = true;
+        public int Stops, Starts, Accounts;
+        public UpdateReconciler.RecoveryActions Actions => new(_ => { Stops++; return Stopped; }, _ => { Starts++; return Started; }, _ => Accounts++);
+    }
+
+    string Continue(Hosts hosts)
+    {
+        using var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!;
+        return new UpdateReconciler(Root, recoveryTime).ContinueRecovery(held, hosts.Actions);
+    }
+
+    UpdateTransaction.Record RecoveryRecord => new UpdateTransaction(Root, recoveryTime).Read()!;
+
+    (SlotPointer.Target Target, long? Generation) Active()
+    {
+        using var active = new SlotPointer(Root).Read()!;
+        return (active.Target, active.Generation);
+    }
+
+    [Fact]
+    public void Recovery_stops_publishes_the_previous_slot_at_a_newer_generation_starts_and_accounts_once()
+    {
+        var (old, _, _) = FailedSwitch();
+        var hosts = new Hosts();
+
+        Assert.Equal("recovered", Continue(hosts));
+
+        Assert.Equal((old, (long?)3), Active());
+        Assert.Equal(4, RecoveryRecord.RecoverySteps);
+        Assert.Equal((1, 1, 1), (hosts.Stops, hosts.Starts, hosts.Accounts));
+        // Resuming a finished recovery repeats nothing.
+        Assert.Equal("recovered", Continue(hosts));
+        Assert.Equal((1, 1, 1), (hosts.Stops, hosts.Starts, hosts.Accounts));
+    }
+
+    [Fact]
+    public void An_unproven_stop_publishes_nothing_and_is_retried()
+    {
+        var (old, next, _) = FailedSwitch();
+        var hosts = new Hosts { Stopped = false };
+
+        Assert.Equal("step-pending", Continue(hosts));
+
+        Assert.Equal(0, RecoveryRecord.RecoverySteps);
+        Assert.Equal((next, (long?)2), Active());
+        hosts.Stopped = true;
+        Assert.Equal("recovered", Continue(hosts));
+        Assert.Equal((old, (long?)3), Active());
+    }
+
+    [Fact]
+    public void An_unproven_start_keeps_the_rollback_published_and_resumes_at_the_start()
+    {
+        var (old, _, _) = FailedSwitch();
+        var hosts = new Hosts { Started = false };
+
+        Assert.Equal("step-pending", Continue(hosts));
+
+        Assert.Equal(2, RecoveryRecord.RecoverySteps);
+        Assert.Equal((old, (long?)3), Active());
+        hosts.Started = true;
+        Assert.Equal("recovered", Continue(hosts));
+        Assert.Equal((1, 2, 1), (hosts.Stops, hosts.Starts, hosts.Accounts));
+    }
+
+    [Fact]
+    public void A_rollback_published_before_a_crash_is_not_published_again()
+    {
+        var (old, _, recovering) = FailedSwitch();
+        using (var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!)
+        {
+            new UpdateTransaction(Root, recoveryTime).Advance(held, recovering, recovering with { RecoverySteps = 1 });
+            // The crash came after publication and before its step was journaled.
+            new SlotPointer(Root).Publish(old, generation: 3);
+        }
+
+        Assert.Equal("recovered", Continue(new Hosts()));
+
+        Assert.Equal((old, (long?)3), Active());
+    }
+
+    [Fact]
+    public void Past_the_inherited_deadline_recovery_becomes_terminal_failure_keeping_its_steps()
+    {
+        FailedSwitch();
+        var hosts = new Hosts { Started = false };
+        Assert.Equal("step-pending", Continue(hosts));
+        recoveryTime.Advance(WriterIntent.UpdateBudget);
+
+        Assert.Equal("failed-recovery", Continue(hosts));
+
+        var failed = RecoveryRecord;
+        Assert.Equal((UpdateTransaction.Phase.FailedRecovery, 2, "recovery-deadline-passed"), (failed.Phase, failed.RecoverySteps, failed.Reason));
+        Assert.Equal("failed-recovery", Continue(hosts));
+    }
+
+    [Theory]
+    [InlineData(5L, "superseded")]
+    [InlineData(1L, "pointer-changed")]
+    public void A_pointer_other_than_this_transactions_failed_one_is_never_overwritten(long generation, string outcome)
+    {
+        var (old, next, _) = FailedSwitch();
+        new SlotPointer(Root).Publish(generation == 5 ? next : old, generation: generation == 5 ? 5 : null);
+        if (generation == 1)
+        {
+            // Rewind the pointer to an older generation than the failed one, as a foreign writer might.
+            File.WriteAllText(PointerFile, File.ReadAllText(PointerFile).Replace("\"Generation\":3", "\"Generation\":1"));
+        }
+
+        Assert.Equal(outcome, Continue(new Hosts()));
+
+        Assert.Equal(1, RecoveryRecord.RecoverySteps);
+    }
+
+    [Fact]
+    public void A_legacy_first_switch_waits_for_legacy_restoration_after_the_stop()
+    {
+        FailedSwitch(legacy: true);
+
+        Assert.Equal("legacy-rollback-pending", Continue(new Hosts()));
+
+        Assert.Equal(1, RecoveryRecord.RecoverySteps);
+    }
+}

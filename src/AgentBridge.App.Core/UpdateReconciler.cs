@@ -135,4 +135,66 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
             transaction with { Phase = UpdateTransaction.Phase.Recovering, RecoveryGeneration = transaction.Generation + 1 });
         return "recovering";
     }
+
+    // What recovery's steps need from the hosts: each is idempotent and true only once its effect is proven (both
+    // failed processes ended; the previous pair serves). Account records this failed generation once (keyed by it).
+    public sealed record RecoveryActions(Func<UpdateTransaction.Record, bool> StopFailedPair,
+        Func<UpdateTransaction.Record, bool> StartPreviousPair, Action<UpdateTransaction.Record> Account);
+
+    // Recovery's steps, resumed from the journal under the lock (section 5 step 7): stop the failed pair, publish the
+    // previous slot at the rollback generation, start the previous pair, account the failure once. Each completed step is
+    // journaled before the next; a step not yet proven stops here and is retried. Past the inherited update deadline the
+    // record becomes terminal failed recovery. recovered (every step done), step-pending, legacy-rollback-pending (no
+    // previous slot: restoring legacy comes with its own slice), failed-recovery, or why nothing changed.
+    public string ContinueRecovery(WriterIntent.PackageLock held, RecoveryActions actions)
+    {
+        var transactions = new UpdateTransaction(root, time);
+        var pointers = new SlotPointer(root);
+        UpdateTransaction.Record? record;
+        try { record = transactions.Read(); }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+        { return "unreadable"; }
+        if (record is null) { return "idle"; }
+        if (record.Phase == UpdateTransaction.Phase.FailedRecovery) { return "failed-recovery"; }
+        if (record.Phase != UpdateTransaction.Phase.Recovering) { return "not-recovering"; }
+        while (record.RecoverySteps < (int)UpdateTransaction.RecoveryStep.FailureAccounted)
+        {
+            if (time.GetUtcNow() >= record.UpdateDeadline)
+            {
+                transactions.Advance(held, record, record with { Phase = UpdateTransaction.Phase.FailedRecovery, Reason = "recovery-deadline-passed" });
+                return "failed-recovery";
+            }
+            var step = (UpdateTransaction.RecoveryStep)(record.RecoverySteps + 1);
+            bool done;
+            switch (step)
+            {
+                case UpdateTransaction.RecoveryStep.FailedPairStopped: done = actions.StopFailedPair(record); break;
+                case UpdateTransaction.RecoveryStep.RollbackPublished:
+                    if (record.Previous is null) { return "legacy-rollback-pending"; }
+                    long? generation;
+                    try { generation = pointers.Generation(); }
+                    catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+                    { return "unreadable"; }
+                    // A newer generation wins: never overwrite its pointer. Only this transaction's own failed generation is
+                    // replaced; already at the rollback generation, publishing was done before a crash.
+                    if (generation > record.RecoveryGeneration) { return "superseded"; }
+                    if (generation != record.RecoveryGeneration)
+                    {
+                        if (generation != record.Generation) { return "pointer-changed"; }
+                        try { pointers.Publish(record.Previous, generation: record.RecoveryGeneration); }
+                        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
+                        { return "rollback-publication-failed"; }
+                    }
+                    done = true;
+                    break;
+                case UpdateTransaction.RecoveryStep.PreviousPairStarted: done = actions.StartPreviousPair(record); break;
+                default: actions.Account(record); done = true; break;
+            }
+            if (!done) { return "step-pending"; }
+            var next = record with { RecoverySteps = (int)step };
+            transactions.Advance(held, record, next);
+            record = next;
+        }
+        return "recovered";
+    }
 }
