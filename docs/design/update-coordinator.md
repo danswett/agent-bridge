@@ -43,8 +43,9 @@ owner's own yes, through the chief, in the pull request that lands it.
 
 ## Disabled until the owner turns it on
 
-One setting, **`SlotActivation`** (name proposed here; the pull request that adds it fixes where
-it is stored), per machine, **off when absent**. Required properties:
+One setting, **`SlotActivation`** (`src/AgentBridge.App.Core/SlotActivation.cs`, stored as
+`slot-activation.json` in the install root that the app, host and launcher share, so one per
+installation on the machine), **off when absent**, unreadable or damaged. Required properties:
 - Only the owner turns it on, on that machine, by a deliberate action. No installer, updater,
   migration, package, release feed, upgrade or default change writes it, and the last pull
   request adds **no default flip**. A release that carries these slices behaves, for a machine

@@ -79,7 +79,7 @@ public sealed class RoleSeatIngress
                 });
             case "seat-kill":
                 if (!host) { return Reply(id, "not-allowed"); }
-                return Long(message, "killEpoch") is { } kill ? Reply(id, await store.KillAsync(account, kill, Admitted, ct)) : Reply(id, "bad-request");
+                return Long(message, "killEpoch") is { } kill ? Reply(id, await store.KillAsync(account, device, kill, Admitted, ct)) : Reply(id, "bad-request");
             case "seat-open":
                 if (!person && !host) { return Reply(id, "not-allowed"); }
                 return roleId is null || roleClass is null ? Reply(id, "bad-request") : Reply(id, await store.OpenAsync(account, roleId, roleClass, Admitted, ct));
