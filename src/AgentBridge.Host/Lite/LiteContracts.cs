@@ -11,6 +11,8 @@ public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request, st
     public bool NothingSent { get; init; }
     public DateTimeOffset? At { get; init; }
     public Guid? ReplyTo { get; init; }
+    // e-s: whole seconds until the target's update deadline, only on a send held pending host-updating (inbox-contract §7.2).
+    public int? RetryAfter { get; init; }
 }
 public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null, string? Request = null, string? Topic = null, Guid? ReplyTo = null); // Text max 4096 chars
 public interface ILiteMode { bool On { get; } long KillEpoch { get; } void TurnOff(string why); void RaiseEpoch(long epoch); } // wraps L1 settings; never turns itself ON from a peer
