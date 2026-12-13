@@ -10,9 +10,10 @@ adoption of `agent-bridge-host agents adopt` (an agent credential for a running 
 
 ## 1. Decisions
 
-1. **One path.** After r-t, every session's input goes through the inbox over ACP (Copilot `copilot --acp` under a keeper; each
+1. **One path.** After r-t, every migrated session's input goes through the inbox over ACP (Copilot `copilot --acp` under a keeper; each
    runtime as its headless adapter qualifies, Copilot first).
-   Typed replies, typed doorbells, typed answers and screen reads are **deleted**, not kept as a fallback (section 5).
+   Typed replies, typed doorbells, typed answers and screen reads are never a fallback for an inbox-owned session, and are
+   deleted (section 5) after the owner's reliability gate (section 8).
 2. **Adoption.** A session started outside Slipgates (a person's terminal, a legacy launch) can be adopted: Slipgates takes it over
    headless under a keeper through ACP `session/load` of the **same session id**, with its history, and from then on all input is
    inbox-only (`inputOwner = inbox`).
@@ -155,7 +156,7 @@ Deleted after migration, not kept as a fallback. Inventory: console-input-retire
 - **A6** Migration driver (Chief/fleet tooling, native verb `fleet adopt`), after r-t.
 - **A7** Ingress route-off: the person-mailbox fork, `SessionService` reply ingress and clear-and-send, each moved to inbox
   operations or retired; the HA reply and answer surfaces are retired only, never migrated (Eng, condition d).
-- **A8** Delete legacy routing (section 5): a runtime's own parts once the gate reports no legacy owner of that runtime; the shared
+- **A8** After the reliability gate (owner, Dec 13 14:05; section 8), delete legacy routing (section 5): a runtime's own parts once the gate reports no legacy owner of that runtime; the shared
   typing core (injector, `SubmitGuard`, doorbell, reply typing) only once the **last** runtime has none (Eng, condition a).
 
 ## 8. Engineering's ruling (Dec 13 2026, 14:00 PT)
@@ -184,3 +185,9 @@ Conditions:
 Order: A1, A2, A3, A4 (with MESSAGING's Load adapter), A5, A5b, A6 after r-t, A7, A8. Each slice is sensitive, under 460
 lines, read by two families, and dark until A4 qualifies live. MESSAGING tests a load with a live TUI holder before A5b closes,
 to confirm refusal rather than split brain.
+
+**Owner ruling (Dec 13, 14:05 PT):** "Don't delete the typing code until we're sure of the reliability of the new path." The
+headless path is built and sessions migrate to it, but the deletion slices (A8, section 5) wait for a **reliability gate** that
+Engineering defines and the owner accepts (for example, the whole fleet on headless for N days with zero lost, duplicated or
+stuck deliveries, and proven adopt, end and update recovery). Until then the typing code stays as dead-weight code: it is
+**never** an active fallback for an inbox-owned session.
