@@ -1427,7 +1427,7 @@ async Task<int> ServeAsync(HostHandover handover)
         }
         reconnects++;
         // A sign-in during the wait goes straight to connecting.
-        try { await wake.WaitAsync(backoff.Next(endedWith, endedWhy), stop.Token); }
+        try { await wake.WaitAsync(backoff.Next(), stop.Token); }
         catch (OperationCanceledException) { break; }
     }
     }
