@@ -1,0 +1,111 @@
+using AgentBridge.App.Core;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// The isolated committer's core (no-restart-update-architecture.md section 5 step 2).
+public sealed partial class SlotPreparationTests
+{
+    const string CommitTxn = "fedcba9876543210fedcba9876543210";
+    readonly FakeTimeProvider commitTime = new(DateTimeOffset.UtcNow);
+
+    UpdateCommitter.Request Admitted(SlotPointer.Target next, long generation, long? oldGeneration)
+    {
+        using (var self = System.Diagnostics.Process.GetCurrentProcess())
+        {
+            var identity = new UpdateObserver.Identity(self.Id, self.StartTime.ToUniversalTime().Ticks);
+            new UpdateObserver(Root).Ready(identity, identity);
+        }
+        var intents = new WriterIntent(Root, commitTime);
+        using (var held = intents.Lock(TimeSpan.FromSeconds(5))!) { intents.Register(held, 10, 20, CommitTxn, generation, () => null); }
+        return new(10, 20, CommitTxn, generation, oldGeneration, next, new(100, 200, 101, 201));
+    }
+
+    UpdateTransaction.Record? Transaction => new UpdateTransaction(Root, commitTime).Read();
+
+    [Fact]
+    public void The_committer_publishes_the_record_then_the_pointer_at_the_transactions_generation()
+    {
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+        var next = PointerTarget("new");
+        UpdateTransaction.Record? seen = null;
+
+        var refusal = new UpdateCommitter(Root, commitTime).Commit(Admitted(next, 7, 1), record =>
+        {
+            seen = record;
+            // Acknowledged while the record is durable and the old pointer still stands.
+            Assert.Equal(record, Transaction);
+            Assert.Equal(1, new SlotPointer(Root).Generation());
+            return true;
+        });
+
+        Assert.Null(refusal);
+        var committed = Transaction!;
+        Assert.Equal(seen, committed);
+        Assert.Equal((UpdateTransaction.Phase.PendingHealth, 7L, old, next), (committed.Phase, committed.Generation, committed.Previous, committed.Next));
+        using var active = new SlotPointer(Root).Read()!;
+        Assert.Equal((next, (long?)7), (active.Target, active.Generation));
+    }
+
+    [Fact]
+    public void A_first_commit_records_legacy_as_the_previous_target()
+    {
+        var next = PointerTarget("new");
+        Assert.Null(new UpdateCommitter(Root, commitTime).Commit(Admitted(next, 1, null), _ => true));
+        Assert.Null(Transaction!.Previous);
+        Assert.Equal(1, new SlotPointer(Root).Generation());
+    }
+
+    [Theory]
+    [InlineData("unacknowledged", "observer-not-acknowledged")]
+    [InlineData("deadline", "update-deadline-passed")]
+    [InlineData("broken-slot", "pointer-publication-failed")]
+    public void Without_the_commit_point_the_record_is_aborting_and_the_old_pointer_stands(string failure, string refusal)
+    {
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+        var next = PointerTarget("new");
+        var request = Admitted(next, 7, 1);
+        if (failure == "broken-slot") { File.WriteAllText(Path.Combine(Root, next.Slot.RelativePath, "AgentBridge.exe"), "tampered"); }
+
+        var why = new UpdateCommitter(Root, commitTime).Commit(request, _ =>
+        {
+            if (failure == "deadline") { commitTime.Advance(WriterIntent.UpdateBudget); }
+            return failure != "unacknowledged";
+        });
+
+        Assert.Equal(refusal, why);
+        Assert.Equal(UpdateTransaction.Phase.Aborting, Transaction!.Phase);
+        using var active = new SlotPointer(Root).Read()!;
+        Assert.Equal((old, (long?)1), (active.Target, active.Generation));
+    }
+
+    [Theory]
+    [InlineData("other-helper", "writer-intent-mismatch")]
+    [InlineData("writer-deadline", "writer-deadline-passed")]
+    [InlineData("pointer-moved", "pointer-changed")]
+    [InlineData("old-generation", "generation-not-newer")]
+    [InlineData("not-ready", "watchdog-not-ready")]
+    public void A_refused_commit_publishes_nothing(string change, string refusal)
+    {
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+        var next = PointerTarget("new");
+        var request = Admitted(next, change == "old-generation" ? 1 : 7, 1);
+        switch (change)
+        {
+            case "other-helper": request = request with { Pid = 11 }; break;
+            case "writer-deadline": commitTime.Advance(WriterIntent.WriterBudget); break;
+            case "pointer-moved": new SlotPointer(Root).Publish(PointerTarget("third")); break;
+            case "not-ready": File.Delete(Path.Combine(Root, "watchdog-ready.json")); break;
+        }
+        var acknowledged = false;
+
+        Assert.Equal(refusal, new UpdateCommitter(Root, commitTime).Commit(request, _ => acknowledged = true));
+
+        Assert.False(acknowledged);
+        Assert.Null(Transaction);
+        using var active = new SlotPointer(Root).Read()!;
+        Assert.NotEqual(next, active.Target);
+    }
+}
