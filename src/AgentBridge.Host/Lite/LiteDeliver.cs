@@ -55,6 +55,10 @@ public sealed class LiteDeliver(
     internal InboxReadOps? Inbox { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
+    // r-l staging (console-input-retirement.md): the shared sessions.inputOwner gate and where an inbox-owned session's mail goes
+    // (InboxReplies.ReplyAsync once r-t wires it). Such mail never enters the typed lane, its doorbell or a screen read. Unset changes nothing.
+    internal IInputOwnership? InputOwnership { get; init; }
+    internal Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? InboxReply { get; init; }
 
     public async Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
     {
@@ -80,10 +84,13 @@ public sealed class LiteDeliver(
     {
         ct.ThrowIfCancellationRequested();
         var body = envelope.Body;
-        if (query && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
+        // Unset (production today), nothing here is read and every path below is unchanged.
+        var inboxOwned = InputOwnership is { } owners && InboxReply is not null && owners.InboxOwns(target) && source.GetForDelivery(target) is not null;
+        if (query && !inboxOwned && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
         string safe;
         string? preview = null;
         if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(Encoding.UTF8.GetBytes(text)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
+        if (inboxOwned) { return await InboxAsync(envelope, text, target, InputOwnership!, InboxReply!, ct); }
         var id = target;
         Session? session = null;
         var byNode = false;
@@ -357,6 +364,45 @@ public sealed class LiteDeliver(
         }
         void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
     }
+
+    // r-l staging: mail to an inbox-owned session, addressed by its exact session id (a lossy node address never routes here), is one inbox
+    // append. It never enters the typed lane, its mailbox doorbell or a screen read, and a stopped typed lane does not block it. A replay
+    // query re-drives the same request key: inbox admission is idempotent and recognizes a retry by everything its sender set. The account,
+    // the launch-captured target fence, ownership and the session are rechecked after the permission await, with nothing awaited before
+    // the inbox takes it.
+    async Task<LiteDelivery> InboxAsync(VerifiedEnvelope envelope, string text, string id, IInputOwnership owners,
+        Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>> inbox, CancellationToken ct)
+    {
+        var body = envelope.Body;
+        LiteDelivery Refused(string code) { LiteRefusals.Log(log, id, body.Request, LiteRefusals.Cause(code)); return new(false, code); }
+        bool Signed() => account is null || account() == body.Account;
+        if (!Signed()) { return Refused(LiteReceiver.NotSameAccount); }
+        string escaped;
+        try { escaped = Escape(text).Replace("\uFF20", "(at)", StringComparison.Ordinal); }
+        catch (ArgumentException) { return Refused(LiteCodes.NotReplyTarget); } // not valid Unicode
+        var stillAllowed = targetFence?.Invoke(id);
+        if (!await AllowedAsync(envelope, id)) { return Refused(LiteCodes.NotReplyTarget); }
+        if (!Signed()) { return Refused(LiteReceiver.NotSameAccount); }
+        if (targetFence is not null && stillAllowed?.Invoke() != true || !owners.InboxOwns(id) || source.GetForDelivery(id) is null)
+        { return Refused(LiteCodes.NotReplyTarget); }
+        var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}");
+        var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, escaped), Sender = sender };
+        return FromInbox(await inbox(mail, Principal(body.Principal), ct));
+    }
+
+    // An inbox outcome as the sender hears it: custody is queued (durable), no custody yet is pending, and only the runtime taking it is delivered.
+    internal static LiteDelivery FromInbox(ReplyResult result) => new(result.Outcome == AnswerOutcome.Delivered, result.Outcome == AnswerOutcome.Delivered ? null : result.Reason)
+    {
+        Outcome = result.Outcome switch
+        {
+            AnswerOutcome.Delivered => LiteKind.Delivered,
+            AnswerOutcome.Queued => LiteKind.Queued,
+            AnswerOutcome.Busy => LiteKind.Pending,
+            AnswerOutcome.Unconfirmed => LiteKind.Unconfirmed,
+            _ => LiteKind.Refused,
+        },
+        Durable = result.Outcome == AnswerOutcome.Queued,
+    };
 
     internal static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? (status.Deferral is { } why
         ? $"{status.Reason?.TrimEnd('.')}; deferred: {why.Reason} since {why.Since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture)}"
