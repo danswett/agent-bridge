@@ -1,0 +1,122 @@
+# Session adoption: one input path (ACP inbox), no typing
+
+Status: proposed for Engineering's ruling (LANE-NATIVE, Dec 13 2026). Owner ruling, Dec 13 13:18 PT (relayed by Chief S53):
+"I don't want any typing anymore. It's too fragile and I don't want to maintain two paths. I want a durable way to adopt sessions
+into slipgates."
+
+This builds on [inbox-contract.md](../protocol/inbox-contract.md) §6 (launch mode, `inputOwner`, r-t activation) and
+[console-input-retirement.md](../protocol/console-input-retirement.md) (the inventory of console input). It is not the credential
+adoption of `agent-bridge-host agents adopt` (an agent credential for a running process); that is unrelated and unchanged.
+
+## 1. Decisions
+
+1. **One path.** After r-t, every session's input goes through the inbox over ACP (Copilot `copilot --acp` under a keeper).
+   Typed replies, typed doorbells, typed answers and screen reads are **deleted**, not kept as a fallback (section 5).
+2. **Adoption.** A session started outside Slipgates (a person's terminal, a legacy launch) can be adopted: Slipgates takes it over
+   headless under a keeper through ACP `session/load` of the **same session id**, with its history, and from then on all input is
+   inbox-only (`inputOwner = inbox`).
+3. **Migration.** Every fleet session moves the same way: adopt at idle, or end and relaunch headless at idle when it cannot be
+   adopted (section 4).
+
+## 2. What `session/load` does (live, MESSAGING, CLI 1.0.125, Dec 13)
+
+- **History is intact.** After the creating process exits, `session/load` replays the user and agent chunks, and the model
+  recalls earlier context.
+- **No lock and no refusal.** A second process can load a session another process holds. Both then prompt, the on-disk log
+  interleaves both, and each process's context misses the other's turns (split brain).
+- **Busy.** A load during a turn sees a partial turn; asked again, the model redid the work.
+- **Not yet tested:** a session held by an interactive terminal (TUI) process at the time of the load.
+
+**Rule:** adopt only when the old process is **proven to have exited** and the session was **idle** when it exited; then load.
+Nothing in the CLI prevents a double holder, so the host must.
+
+## 3. The adopt action
+
+Owned by LANE-NATIVE (action, keeper). MESSAGING owns and qualifies the ACP `session/load` adapter path.
+
+**Who may adopt.** A person, from the Windows app or PWA (a press on the session), for any session on that host. For migration,
+the Chief may adopt an agent-launched fleet session (never a lead) by the same rules as `fleet end` (exact launch record,
+signed for another host). *Ruling needed: whether the Chief may adopt person-started sessions.*
+
+**Where.** On the host that holds the session's files (Copilot `session-state`); a press from another device goes there, as
+`fleet end --target` does.
+
+**Steps** (persisted as one record per logical session, so a host restart resumes or rolls back at the step it reached):
+
+1. **Admit.** The session is a Copilot session discovery knows, with its own process (pid and start time). It is idle and quiet:
+   no question, no attention, no background agent or shell, no deferred or pending lane delivery, no open approval. It is not
+   already inbox-owned, not mid-launch or mid-end, and discovery is not held for Copilot.
+2. **Quiesce legacy.** Compare-and-set `inputOwner: legacy -> adopting`. The legacy lane stops dispatching to the session, and
+   in-flight handoffs settle or are reconciled (inbox-contract §6). From here no route types into it.
+3. **End the old process, never by typing.** A session started by Slipgates' legacy console is ended by terminating its tree. A
+   person's own terminal is ended the same way after the person confirms in the press. Wait for **proof of exit**: the exact pid
+   and start time are gone. A process whose start time cannot be read cannot prove exit, so adoption is refused.
+4. **Load.** Start a keeper (`IKeeperSpawner`, `KeeperLaunch`), which starts `copilot --acp` in the session's working directory.
+   The permissions are the ones the adopter chose (`AcpPermissions`: Allow all or Ask). The keeper sends `session/load` for the
+   same session id and checks that the replay is intact (MESSAGING's adapter). The new process gets a new agent credential, and
+   `runtimeEpoch` is bumped.
+5. **Commit.** Compare-and-set `inputOwner: adopting -> inbox` **before** the session is published as adopted. Its fleet row
+   keeps its session id, name, display role and launch provenance, marked as an adoption, never a new launch.
+
+**Failure after step 3.** The old process is gone, so there is no way back to typing. A failed load is retried by the keeper
+under the same record. If it still fails, the session stays `adopting` and unowned: nothing can type into it, the person is told,
+and the person can retry, or end it and relaunch. It never falls back to legacy input.
+
+**Refusals** (each a fixed reason, nothing changed):
+
+- `busy`: the session is working, compacting, or has background work.
+- `question-open`: a question, approval or attention is pending.
+- `pending-delivery`: the lane still holds work for the session.
+- `not-copilot`: Claude and Codex wait for their headless adapters (inbox-contract §6 table).
+- `exit-unproven`: the old process could not be proven to have exited, or its start time is unreadable.
+- `already-owned`: the session is already inbox-owned, or another adoption or launch holds it.
+- `discovery-held`, `kill-switch`, `read-only`: as for launch and end.
+- `scope`: the caller may not adopt this session (section 3, "Who may adopt").
+
+## 4. Migration of the fleet
+
+- **Workers and readers:** adopt at idle, or, if refused for anything but `busy`/`question-open`, end them (`fleet end`) and let
+  the next launch be headless (new launches are headless after r-t).
+- **Leads, including the Chief:** adopt at idle, preserving the session id and history. A lead cannot adopt itself while it runs.
+  A person's press does it, or the next relaunch is headless. Leads go last.
+- **Order:** r-t activates headless for new launches first, then each existing session is adopted or relaunched. Legacy routing
+  is deleted (section 5) only when no session has `inputOwner = legacy` (the gate says so) or the remaining legacy sessions have
+  ended.
+
+## 5. End of legacy routing: deletion list
+
+Deleted after migration, not kept as a fallback. Inventory: console-input-retirement.md.
+
+- **Typing core:** `Contracts.cs` (`IConsoleInjector` typing members), `GateTrackedInjector.cs`, `Windows/WorkerInjector.cs`,
+  `SubmitGuard.cs`, `WorkingIntakeSelector.cs`, `DeafSessionWatch.cs`.
+- **Replies:** `ReplyService.cs`, `ReplyService.Clear.cs`, `ReplyService.Handoff.cs` (typed path), `OwnerReplyQueue.cs`.
+- **Answers:** `AnswerService.cs` typed answers. Questions are answered through the runtime's own request (ACP
+  `request_permission` and question callbacks).
+- **Doorbell and lanes:** `Doorbell.cs`, `IDoorbellComposer.cs`, `CopilotDoorbellComposer*.cs`, `Lite/LaneScreens.cs`, the typed
+  route of `Lite/LiteDeliver.cs` and `Lite/LiteReplyGate.cs`, `DeliveryLaneScheduler.Deferrals.cs` screen deferrals.
+- **Launch and stop:** console launch in `Launch/LaunchService.cs` (`-i <prompt>`, `SessionConsole`, `LaunchedConsoleSize.cs`),
+  and `StopService.cs` typed `/exit`. Stop becomes adapter cancel plus keeper shutdown, then a tree end if needed (no keys).
+- **Wiring:** the corresponding registrations in `Program.cs`.
+
+**Kept:** transcript parsing and discovery (read-only files), process-tree end for stop, and the person's own terminal input
+(outside Slipgates).
+
+## 6. Open questions for Engineering
+
+1. May the Chief adopt person-started sessions, or only agent-launched ones (section 3)?
+2. A TUI-held session: is ending the terminal after the person's confirmation acceptable, or must adoption wait until the person
+   closes it? MESSAGING still has to test a load while a TUI holder is alive; this design never loads before proven exit.
+3. Claude and Codex: adopt later through their headless adapters (Claude SDK resume, Codex app-server thread resume), or relaunch
+   only?
+4. Remote adoption: through the signed `fleet` path (like `fleet end --target`), or local press only at first?
+
+## 7. Slices (LANE-NATIVE unless noted)
+
+- **A1** The adoption record and state machine in the inbox store (`legacy -> adopting -> inbox`, persisted step), with restart
+  recovery.
+- **A2** Admission and refusals, and the person's press (app, PWA): `session.adopt`.
+- **A3** Quiesce legacy and prove exit (no keys), reusing the stop path's tree end.
+- **A4** Keeper load: `KeeperLaunch` with `session/load` (MESSAGING: adapter `Load` and live qualification).
+- **A5** Fleet row and provenance as an adoption; a new credential.
+- **A6** Migration driver (Chief/fleet tooling, native verb `fleet adopt`), after r-t.
+- **A7** Delete legacy routing (section 5) once the gate reports no legacy owner.
