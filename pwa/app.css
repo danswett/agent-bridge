@@ -534,6 +534,15 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 .machine-update-line > span:last-child { min-width: 0; }
 .machine-update-line > .glyph { flex-shrink: 0; align-self: start; margin-top: 2px; }
 .machine-diagnose-hint { margin: 0; }
+/* Agents on every host (Phase 1, #6382): the switches, the Chief's role and one button, then each machine's answer. */
+.agent-switches { margin-top: var(--ab-space-4); display: grid; gap: var(--ab-space-2); max-width: 640px; }
+.agent-switches-title { margin: 0; }
+.agent-switches-form { display: grid; gap: var(--ab-space-2); justify-items: start; }
+.agent-switches-boxes { display: grid; gap: var(--ab-space-1); }
+.agent-switch-role { min-width: 12em; }
+.agent-switches-error { margin: 0; color: var(--ab-danger-text); }
+.agent-switches-results { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--ab-space-1); }
+.agent-switches-row { overflow-wrap: anywhere; }
 .machine-actions { display: flex; flex-wrap: wrap; gap: var(--ab-space-2); margin-top: var(--ab-space-2); }
 .machine-update-actions { align-items: center; }
 .machine-update > .machine-actions:first-child, .machine-more > .machine-actions:first-child { margin-top: 0; }
