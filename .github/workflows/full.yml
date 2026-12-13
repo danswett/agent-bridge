@@ -3,7 +3,7 @@ name: Full
 # The FULL lane (quality/README.md section 4.7; S2, #4104): the checks the merge gate no longer waits for. ci.yml is the FAST lane
 # and the only one the merge rule, main-red and the ruleset read; this workflow never gates a merge, so it has no pull_request,
 # merge_group or push trigger (quality/catalog.yml `lane: full`, and the catalog check enforces it). It runs after a push to main
-# whose FAST run finished green (a workflow_run of CI), or by hand for a commit (the release train dispatches it for one it wants
+# whose FAST run finished green, or red only in waived Arm64 jobs with both its gates passed (a workflow_run of CI), or by hand for a commit (the release train dispatches it for one it wants
 # to publish). Every job tests the commit the FAST run passed on, never the branch tip. Main's CI runs overlap and finish in any
 # order: a green push run is tested unless a newer one has already passed, FULL runs for different commits may overlap, and none
 # cancels another. The spikes, pwa-e2e and pwa-ui are here (pieces 4, 5b and 5c); the app's self-test, pack and installers follow (piece 6).
@@ -55,7 +55,7 @@ jobs:
       tested: ${{ steps.commit.outputs.tested }}
       ci-run-id: ${{ steps.commit.outputs.ci-run-id }}
       ci-run-number: ${{ steps.commit.outputs.ci-run-number }}
-      ok: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && steps.newer.outputs.newest == 'true') }}
+      ok: ${{ github.event_name == 'workflow_dispatch' || ((github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure') && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && steps.commit.outputs.tested != '' && steps.newer.outputs.newest == 'true') }}
     steps:
       # Main's CI runs finish in any order. A green push run is not tested when a newer (higher id) green push run on main already
       # exists: that run's own FULL run tests a later commit. The newest green run is always tested, so FULL never starves
@@ -106,20 +106,30 @@ jobs:
       # The commit every other job checks out, and the only place a commit is decided. A workflow_run's is read from the CI run itself through the API (by its number), not taken from
       # the event's text, and only for a push to main; a run by hand tests the tip of the ref it was dispatched on (github.sha), because no input names a commit. Either is refused
       # unless a completed successful FAST push to main proves it. Its run number, not FULL's independent counter, supplies the app version.
+      # A red FAST push run counts as passed only when its red is the Arm64 waiver's alone (quality/merge-rule.yml arm64_waiver, #2454): at its
+      # latest attempt quality-gate and app-gate succeeded and every other job that failed is one of the waived names, failed (not timed out or
+      # cancelled). Its gates already judged it so; without this, a waived Arm64 flake held R1 until a re-run (main, Dec 13: four of six pushes,
+      # 12-25 minutes each). Any other red run, or jobs it cannot read, is "nothing to test", as before.
       - name: The commit under test
         id: commit
-        if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') }}
+        if: ${{ github.event_name == 'workflow_dispatch' || ((github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure') && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') }}
         env:
           EVENT: ${{ github.event_name }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          # The attempt whose completion woke this run: rerun-known-flakes may already be running the next one, so both reads bind to this one.
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           REF_SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          # Exactly quality/merge-rule.yml's arm64_waiver jobs (FullWorkflowTests pins them).
+          WAIVED: "app (win-arm64);app-installer (win-arm64);product (windows-11-arm)"
         run: |
           fail() { echo "::error title=full.yml::$1"; exit 1; }
+          untested() { echo "Not tested: $1" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
           if [ "$EVENT" = workflow_run ]; then
             [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]] || fail "the CI run has no positive ID"
-            run=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '[.head_sha, .head_branch, .event, .id, .run_number, .conclusion, .status, .path, .head_repository.full_name] | @tsv') || fail "couldn't read the CI run"
+            [[ "$ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail "the CI run has no positive attempt"
+            run=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT" --jq '[.head_sha, .head_branch, .event, .id, .run_number, .conclusion, .status, .path, .head_repository.full_name] | @tsv') || fail "couldn't read the CI run"
           elif [ "$EVENT" = workflow_dispatch ]; then
             [[ "$REF_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "the dispatched commit is not 40 lowercase hex characters"
             run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$REF_SHA&branch=main&event=push&status=success&per_page=1" \
@@ -132,13 +142,37 @@ jobs:
           IFS=$'\t' read -r sha branch event ci_id ci_number conclusion status workflow repository <<< "$run"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "the commit under test is not 40 lowercase hex characters"
           [ "$branch" = main ] && [ "$event" = push ] || fail "the FAST run is not a push to main"
-          [ "$conclusion" = success ] && [ "$status" = completed ] || fail "the FAST run has not completed successfully"
+          if [ "$status" != completed ] || { [ "$conclusion" != success ] && { [ "$EVENT" != workflow_run ] || [ "$conclusion" != failure ]; }; }; then
+            fail "the FAST run has not completed successfully"
+          fi
           [ "$workflow" = .github/workflows/ci.yml ] && [ "$repository" = "$REPO" ] || fail "the FAST run is not this repository's CI workflow"
           [[ "$ci_id" =~ ^[1-9][0-9]*$ ]] && [[ "$ci_number" =~ ^[1-9][0-9]*$ ]] || fail "the FAST run has no positive ID or version number"
           if [ "$EVENT" = workflow_run ]; then
             [ "$ci_id" = "$RUN_ID" ] || fail "the FAST run ID does not match the trigger"
           else
             [ "$sha" = "$REF_SHA" ] || fail "the FAST run does not match the dispatched commit"
+          fi
+          if [ "$conclusion" = failure ]; then
+            jobs=$(gh api --paginate "repos/$REPO/actions/runs/$ci_id/attempts/$ATTEMPT/jobs?per_page=100" --jq '.jobs[] | [.name, (.conclusion // "none")] | @tsv') \
+              || untested "couldn't read FAST run $ci_id's jobs, so its red can't be shown to be the Arm64 waiver's alone."
+            IFS=';' read -ra waived <<< "$WAIVED"
+            quality_gate=; app_gate=
+            while IFS=$'\t' read -r name result; do
+              if [ -z "$name" ]; then continue; fi
+              case "$result" in
+                success)
+                  if [ "$name" = quality-gate ]; then quality_gate=1; fi
+                  if [ "$name" = app-gate ]; then app_gate=1; fi ;;
+                skipped|neutral) ;;
+                failure)
+                  found=
+                  for w in "${waived[@]}"; do if [ "$name" = "$w" ]; then found=1; fi; done
+                  if [ -z "$found" ]; then untested "FAST run $ci_id failed $name, which the Arm64 waiver doesn't cover."; fi ;;
+                *) untested "FAST run $ci_id's $name ended $result." ;;
+              esac
+            done <<< "$jobs"
+            if [ -z "$quality_gate" ] || [ -z "$app_gate" ]; then untested "FAST run $ci_id's quality-gate and app-gate did not both succeed."; fi
+            echo "FAST run $ci_id is red only in waived Arm64 jobs (#2454), and its gates passed." >> "$GITHUB_STEP_SUMMARY"
           fi
           {
             echo "tested=$sha"
@@ -462,7 +496,7 @@ jobs:
             exit 1
           fi
           if [ "$(echo "$NEEDS" | jq -r '.trigger.outputs.ok')" != true ]; then
-            echo "The FAST run was not a green push to main, or a newer one was, so there was nothing to test." >> "$GITHUB_STEP_SUMMARY"
+            echo "The FAST run was not a green push to main (nor red only in waived Arm64 jobs), or a newer one was, so there was nothing to test." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           bad=$(echo "$NEEDS" | jq -r 'to_entries[] | select(.key != "trigger" and .value.result != "success") | "\(.key): \(.value.result)"')
