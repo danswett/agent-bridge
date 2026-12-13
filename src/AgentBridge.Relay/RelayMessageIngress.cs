@@ -51,12 +51,13 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
                     || !e.TryGetInt32(out var epoch) || epoch < 1) { throw new RelayQueueException("bad-request"); }
                 // A retry of a put already committed gets its receipt (or request-conflict), whatever the seat holds now: that
                 // send was admitted and started. Only a new request is admitted, and with no unadmitted fallback: any refusal
-                // (stale, no-holder, closed, killed, busy, unknown, unavailable) is the answer.
+                // (stale, no-holder, closed, killed, busy, unknown, unavailable) is the answer. Hosts no longer approved when the
+                // fenced attempt asks are refused not-approved, as by the check above.
                 receipt = await queue.BoundAsync(account, host, offer, ct);
                 if (receipt is null)
                 {
                     var (refused, _) = await seatStore.AdmitAsync(account, roleId, ct, epoch, session, host, t => roster.HostsApprovedAsync(account, device, host, t));
-                    if (refused is not null) { throw new RelayQueueException(refused); }
+                    if (refused is not null) { throw new RelayQueueException(refused == "not-allowed" ? "not-approved" : refused); }
                 }
             }
             receipt ??= await queue.AcceptAsync(account, host, offer, new RelayMessageEvidence(account, device, RelayMessageEvidence.HostSocketRoster), ct);
