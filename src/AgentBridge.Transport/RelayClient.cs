@@ -317,7 +317,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             await ws.ConnectAsync(new UriBuilder(SocketUri(relay)) { Query = "admit=1" }.Uri, ct);
             c = new RelayClient(ws, Wire.DeviceId(key.Public), relay);
             await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start),
-                // Shard-carrier pages (cut 4, #6128) only for a reader that says it assembles them; none does in production yet.
+                // Shard-carrier pages (cut 4, #6128) only for a reader that says it assembles them: the host's serving connection (cut 6).
                 registry = registryShards ? (object)new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true, shards = true }
                     : new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } }, ct);
             var challenge = await c.ReceiveControlAsync("challenge", ct);

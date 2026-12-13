@@ -14,6 +14,9 @@ public static class RegistryStreamProtocol
     // The relay keeps a set's signed legacy companion and serves it to readers that cannot take the set (dual view, #6394).
     // A host pages only with both: an older relay refuses the companion as a conflict.
     public const string DualViewCapability = "registryDualViewV1";
+    // The relay admits shard sets, pairs each with the host's signed legacy companion put just before it, and serves that
+    // companion to readers without registry.shards. A host publishes shards only with it.
+    public const string ShardsCapability = "registryShardsV1";
     public const string DisplayRoleCapability = "rosterMetadataDisplayRoleV1";
     public const int LegacyMaxRecordBytes = 16 * 1024;
     public const int MaxRecordBytes = 96 * 1024;

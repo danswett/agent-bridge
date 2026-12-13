@@ -10,7 +10,7 @@ using static AgentBridge.Inbox.Contract.ReceiptState;
 namespace AgentBridge.Inbox.Store;
 
 // a2a store core (§3, §4); capacity enforcement (a2b) lives in InboxStore.Budget.cs. INERT: nothing references it yet. Narrowest readings, open until decided: one DB per account at
-// <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 4 (a version 1 store gains the keeper journal, a version 2 one the launch rows, a version 3 one the update-generation row, in place), any other version refused (no migration policy yet); the AES-GCM
+// <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 5 (a version 1 store gains the keeper journal, a version 2 one the launch rows, a version 3 one the update-generation row, a version 4 one the sessions gate, in place), any other version refused (no migration policy yet); the AES-GCM
 // body key belongs to one account store, wrapped with DPAPI CurrentUser in its meta row, and the public Open refuses off Windows (the
 // DeliveryQueueStore pattern). Persisted strings are bounded in UTF-8 bytes. The complete envelope is kept: routing columns in the clear,
 // every sender-set field as encrypted JSON (retained), the payload as an encrypted body (deleted at a terminal move). The caller passes an
@@ -108,8 +108,18 @@ public sealed partial class InboxStore : IDisposable
             Exec("CREATE TABLE IF NOT EXISTS update_generation(id INTEGER PRIMARY KEY CHECK (id = 1), account TEXT NOT NULL, device TEXT NOT NULL," +
                 " generation INTEGER NOT NULL, start INTEGER NOT NULL, deadline INTEGER NOT NULL, phase INTEGER NOT NULL); PRAGMA user_version=4;");
             Commit();
+            version = 4;
         }
-        else if (version != 4) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
+        if (version == 4)
+        {
+            // 5: the r-0 sessions gate (InboxStore.Sessions.cs), a row per inbox-owned session only; gated like the steps before.
+            if (Measure().Db > limits.Db) { throw new StoreBackpressureException("backpressure: migration"); }
+            MaintenanceGate(fresh);
+            using var t = Begin();
+            Exec("CREATE TABLE IF NOT EXISTS sessions(session TEXT PRIMARY KEY, owned INTEGER NOT NULL); PRAGMA user_version=5;");
+            Commit();
+        }
+        else if (version != 5) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
         Exec("INSERT OR IGNORE INTO meta VALUES('body-key', $0)", protect(RandomNumberGenerator.GetBytes(32), false));
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
     }

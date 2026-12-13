@@ -6,7 +6,8 @@ namespace AgentBridge.Relay;
 
 // The roleSeatsV1 relay messages (docs/design/roster-seats-phase1.md "Wire" and "Visibility", accepted by Eng): additive,
 // strict and dark. Every message needs an admitted device of the account; a pending device is refused before any read.
-// Reads are open to any admitted device; claim, renew, release, end and kill to a host, for a session that host publishes;
+// Reads are open to any admitted device; claim, renew, release, end and kill to a host, for a session that host publishes
+// (renew, release and end only from the host the binding was claimed from);
 // open, close and unkill to a person device. Replies carry seat state only, never the holder's host device. Phase 1: no
 // permission checks beyond admission and device kind (#6381). Not registered or advertised until wired.
 public sealed class RoleSeatIngress
@@ -19,11 +20,11 @@ public sealed class RoleSeatIngress
     // Whether this host device publishes the session (its registry rows), so a host acts only for its own sessions.
     readonly Func<string, string, string, bool> hosts;
     // Whether the device is admitted on the account's current device roster (not pending or removed), asked fresh.
-    readonly Func<string, string, bool> admitted;
+    readonly Func<string, string, CancellationToken, Task<bool>> admitted;
 
     // Both checks run inside every fence-ordered mutation attempt, not once before it (roster-seats-phase1.md: capture F, then
     // verify admission, then commit; repeat after a conflict), so a revocation that commits first is always seen.
-    internal RoleSeatIngress(TableRoleSeatStore store, Func<string, string, string, bool> hosts, Func<string, string, bool> admitted) =>
+    internal RoleSeatIngress(TableRoleSeatStore store, Func<string, string, string, bool> hosts, Func<string, string, CancellationToken, Task<bool>> admitted) =>
         (this.store, this.hosts, this.admitted) = (store, hosts, admitted);
 
     static readonly Dictionary<string, string[]> Members = new(StringComparer.Ordinal)
@@ -47,7 +48,7 @@ public sealed class RoleSeatIngress
             && i.TryGetInt64(out var n) && n > 0 ? n : 0;
         if (pending) { return Reply(id, "needs-device-approval"); }
         // Every message, reads included, comes from a device admitted now; a removed one never reaches the store (Phase 1 Wire).
-        if (!admitted(account, device)) { return Reply(id, "not-allowed"); }
+        if (!await admitted(account, device, ct)) { return Reply(id, "not-allowed"); }
         if (message.ValueKind != JsonValueKind.Object || id == 0 || Text(message, "t") is not { } op || !Members.TryGetValue(op, out var allowed)
             || !Strict(message, allowed)) { return Reply(id, "bad-request"); }
         var host = kind == "host";
@@ -55,7 +56,7 @@ public sealed class RoleSeatIngress
         string? roleId = Text(message, "roleId"), roleClass = Text(message, "roleClass");
         string? holder = Text(message, "holderSessionId"), activation = Text(message, "activationId");
         var epoch = Int(message, "epoch");
-        bool Admitted() => admitted(account, device);
+        Task<bool> Admitted(CancellationToken t) => admitted(account, device, t);
         switch (op)
         {
             case "seat-read":
@@ -63,17 +64,17 @@ public sealed class RoleSeatIngress
                 if (message.TryGetProperty("roleId", out _) && roleId is null || message.TryGetProperty("roleClass", out _) && roleClass is null
                     || roleId is not null && roleClass is not null) { return Reply(id, "bad-request"); }
                 return roleId is not null
-                    ? await One(id, store.ReadAsync(account, null, ct), roleId)
-                    : Reply(id, await store.ReadAsync(account, roleClass, ct));
+                    ? await One(id, store.ReadAsync(account, null, ct, Admitted), roleId)
+                    : Reply(id, await store.ReadAsync(account, roleClass, ct, Admitted));
             case "seat-claim" or "seat-renew" or "seat-release" or "seat-end":
                 if (!host) { return Reply(id, "not-allowed"); }
                 if (roleId is null || holder is null || activation is null || epoch is not { } e) { return Reply(id, "bad-request"); }
-                bool Hosting() => admitted(account, device) && hosts(account, device, holder);
+                async Task<bool> Hosting(CancellationToken t) => await admitted(account, device, t) && hosts(account, device, holder);
                 return Reply(id, op switch
                 {
                     "seat-claim" => await store.ClaimAsync(account, roleId, e, holder, activation, device, Hosting, ct),
-                    "seat-renew" => await store.RenewAsync(account, roleId, e, holder, activation, Hosting, ct),
-                    _ => await store.ReleaseAsync(account, roleId, e, holder, activation, Hosting, ct),
+                    "seat-renew" => await store.RenewAsync(account, roleId, e, holder, activation, Hosting, ct, device),
+                    _ => await store.ReleaseAsync(account, roleId, e, holder, activation, Hosting, ct, device),
                 });
             case "seat-kill":
                 if (!host) { return Reply(id, "not-allowed"); }

@@ -148,7 +148,9 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             // A relay holding this connection's shard revision refuses legacy records as stale until the host reconnects
             // (roster-views.md), so losing the carrier after a shard page was put ends the connection rather than fall back.
             if (shards is null && shardsPut) { throw new ShardFallbackReconnectException(); }
-            var records = shards ?? PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, recordBudget, relaySupportsPages);
+            // registryShardsV1: the set's signed legacy companion goes first, for readers that cannot take shards.
+            IReadOnlyList<JsonElement> records = shards is null ? PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, recordBudget, relaySupportsPages)
+                : [.. PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, RegistryStreamProtocol.LegacyMaxRecordBytes, relaySupportsPages: false, companion: true), .. shards];
             shardsPut |= shards is not null;
             var started = clock.GetTimestamp();
             foreach (var record in records)

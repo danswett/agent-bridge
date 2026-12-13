@@ -70,6 +70,6 @@ public sealed class UpdateGenerationStoreTests : IDisposable
             Assert.Equal((3L, 0L), ((long)Sql("PRAGMA user_version")!, (long)Sql("SELECT count(*) FROM sqlite_schema WHERE name = 'update_generation'")!));
         }
         using var migrated = Open(limits);
-        Assert.Equal(((object)4L, (UpdateGeneration?)null), (migrated.Pragma("user_version"), migrated.Current));
+        Assert.Equal(((object)5L, (UpdateGeneration?)null), (migrated.Pragma("user_version"), migrated.Current));
     }
 }
