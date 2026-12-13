@@ -200,14 +200,88 @@ public sealed partial class SlotPreparationTests
         Assert.Equal((1, 1, 0), (hosts.Stops, hosts.Starts, hosts.Accounts));
     }
 
+    string HighWaterFile => Path.Combine(Root, "slot-generation.json");
+
     [Fact]
-    public void A_legacy_first_switch_waits_for_legacy_restoration_after_the_stop()
+    public void A_legacy_first_switch_rolls_back_to_legacy_current_at_a_durable_generation_mark()
     {
+        var legacy = LegacyFile();
         FailedSwitch(legacy: true);
+        var hosts = new Hosts();
 
-        Assert.Equal("legacy-rollback-pending", Continue(new Hosts()));
+        Assert.Equal("recovered", Continue(hosts));
 
-        Assert.Equal(1, RecoveryRecord.RecoverySteps);
+        Assert.False(File.Exists(PointerFile));
+        Assert.Equal(3, new SlotPointer(Root).HighWater());
+        using (var launch = SlotEntry.Resolve(Root, "AgentBridge.exe")) { Assert.Equal((legacy, (SlotPointer.Target?)null), (launch.Executable, launch.Target)); }
+        Assert.Equal((1, 1, 1), (hosts.Stops, hosts.Starts, hosts.Accounts));
+        // The rolled-back generation is never reused: the next publication goes above the mark.
+        new SlotPointer(Root).Publish(PointerTarget("later"));
+        Assert.Equal(4, new SlotPointer(Root).Generation());
+        Assert.True(File.Exists(legacy));
+    }
+
+    [Fact]
+    public void A_legacy_restoration_done_before_a_crash_is_not_repeated()
+    {
+        LegacyFile();
+        var (_, _, recovering) = FailedSwitch(legacy: true);
+        using (var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!)
+        {
+            new UpdateTransaction(Root, recoveryTime).Advance(held, recovering, recovering with { RecoverySteps = 1 });
+            new SlotPointer(Root).RestoreLegacy(2, 3);
+        }
+
+        Assert.Equal("recovered", Continue(new Hosts()));
+
+        Assert.Equal(3, new SlotPointer(Root).HighWater());
+        Assert.False(File.Exists(PointerFile));
+    }
+
+    [Fact]
+    public void Legacy_restoration_refuses_a_moved_pointer_or_missing_legacy_and_changes_nothing()
+    {
+        var pointer = new SlotPointer(Root);
+        pointer.Publish(PointerTarget("new"));
+        pointer.Publish(PointerTarget("next"));
+
+        Assert.Equal("pointer-changed", Assert.Throws<InvalidOperationException>(() => pointer.RestoreLegacy(1, 3)).Message);
+        Assert.Throws<InvalidDataException>(() => pointer.RestoreLegacy(2, 3));
+        Assert.Equal("pointer-generation-not-newer", Assert.Throws<InvalidOperationException>(() => pointer.RestoreLegacy(2, 2)).Message);
+
+        Assert.Equal(2, pointer.Generation());
+        Assert.Null(pointer.HighWater());
+        Assert.False(File.Exists(HighWaterFile));
+    }
+
+    [Fact]
+    public void After_a_legacy_restoration_only_the_same_generation_is_a_no_op()
+    {
+        LegacyFile();
+        var pointer = new SlotPointer(Root);
+        pointer.Publish(PointerTarget("new"));
+        pointer.RestoreLegacy(1, 2);
+
+        pointer.RestoreLegacy(1, 2);
+        Assert.Equal("pointer-changed", Assert.Throws<InvalidOperationException>(() => pointer.RestoreLegacy(1, 3)).Message);
+        Assert.Equal("pointer-generation-not-newer",
+            Assert.Throws<InvalidOperationException>(() => pointer.Publish(PointerTarget("again"), generation: 2)).Message);
+        Assert.Equal(2, pointer.HighWater());
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"Generation":0}""")]
+    [InlineData("""{"Generation":3,"Extra":1}""")]
+    [InlineData("")]
+    public void A_damaged_generation_mark_refuses_publication_rather_than_reading_as_none(string content)
+    {
+        var target = PointerTarget("new");
+        File.WriteAllText(HighWaterFile, content);
+
+        Assert.True(Xunit.Record.Exception(() => new SlotPointer(Root).HighWater()) is InvalidDataException or System.Text.Json.JsonException);
+        Assert.True(Xunit.Record.Exception(() => new SlotPointer(Root).Publish(target)) is InvalidDataException or System.Text.Json.JsonException);
+        Assert.False(File.Exists(PointerFile));
     }
 
     [Fact]

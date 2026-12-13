@@ -147,8 +147,9 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
     // Recovery's steps, resumed from the journal under the lock (section 5 step 7): stop the failed pair, publish the
     // previous slot at the rollback generation, start the previous pair, account the failure once. Each completed step is
     // journaled before the next; a step not yet proven stops here and is retried. Past the inherited update deadline the
-    // record becomes terminal failed recovery. recovered (every step done), step-pending, legacy-rollback-pending (no
-    // previous slot: restoring legacy comes with its own slice), failed-recovery, or why nothing changed.
+    // record becomes terminal failed recovery. A first switch from legacy rolls back by restoring the legacy layout (no
+    // pointer, a durable generation high-water mark). recovered (every step done), step-pending, failed-recovery, or why
+    // nothing changed.
     public string ContinueRecovery(WriterIntent.PackageLock held, RecoveryActions actions)
     {
         // Before reading or acting on anything: a step's effect (a stop, a publication) cannot be undone by a lock
@@ -176,7 +177,13 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
             // A newer generation wins: before any step, the pointer must still be this transaction's (its failed
             // generation until the rollback is published, the rollback generation after).
             long? generation;
-            try { generation = pointers.Generation(); }
+            try
+            {
+                generation = pointers.Generation();
+                // A legacy rollback leaves no pointer; its generation lives on as the high-water mark.
+                if (generation is null && record.Previous is null && pointers.HighWater() == record.RecoveryGeneration)
+                { generation = record.RecoveryGeneration; }
+            }
             catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
             { return "unreadable"; }
             var published = UpdateTransaction.Done(record, UpdateTransaction.RecoveryStep.RollbackPublished);
@@ -192,11 +199,16 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
                 {
                     case UpdateTransaction.RecoveryStep.FailedPairStopped: done = actions.StopFailedPair(record); break;
                     case UpdateTransaction.RecoveryStep.RollbackPublished:
-                        if (record.Previous is null) { return "legacy-rollback-pending"; }
                         // Already at the rollback generation: it was published before a crash.
                         if (generation != record.RecoveryGeneration)
                         {
-                            try { pointers.Publish(record.Previous, generation: record.RecoveryGeneration); done = true; }
+                            try
+                            {
+                                // A first switch from legacy rolls back to legacy current (no pointer) at a durable mark.
+                                if (record.Previous is null) { pointers.RestoreLegacy(record.Generation, record.RecoveryGeneration!.Value); }
+                                else { pointers.Publish(record.Previous, generation: record.RecoveryGeneration); }
+                                done = true;
+                            }
                             catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
                             { done = false; pending = "rollback-publication-failed"; }
                         }

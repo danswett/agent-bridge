@@ -16,6 +16,10 @@ public sealed class SlotPointer(string root)
     sealed record StateLease(State State, FileStream File) : IDisposable { public void Dispose() => File.Dispose(); }
     readonly string root = Path.GetFullPath(root);
     string Pointer => Path.Combine(root, "active-slot.json");
+    // The highest generation ever published, kept when a rollback restores the legacy layout (no pointer), so a later
+    // publication never reuses one (no-restart-update-architecture.md section 5 step 7).
+    string HighWaterFile => Path.Combine(root, "slot-generation.json");
+    sealed record HighWaterMark(long Generation);
     static readonly JsonSerializerOptions Json = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
 
     public sealed class Snapshot : IDisposable
@@ -77,7 +81,66 @@ public sealed class SlotPointer(string root)
         return held?.State.Generation;
     }
 
-    // Generation null takes the next one; a given generation must be newer than the pointer's.
+    // The generation high-water mark a legacy restoration left; null when none. Damaged is refused, never read as none.
+    public long? HighWater()
+    {
+        NoLinks(HighWaterFile);
+        byte[] bytes;
+        try
+        {
+            using var file = new FileStream(HighWaterFile, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (file.Length is <= 0 or > 256) { throw new InvalidDataException("Invalid slot generation mark size."); }
+            bytes = new byte[file.Length];
+            file.ReadExactly(bytes);
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        var mark = JsonSerializer.Deserialize<HighWaterMark>(bytes, MarkJson) ?? throw new InvalidDataException("Empty slot generation mark.");
+        return mark.Generation > 0 ? mark.Generation : throw new InvalidDataException("Invalid slot generation mark.");
+    }
+
+    static readonly JsonSerializerOptions MarkJson = new()
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true,
+    };
+
+    // Recovery's legacy rollback: under the writer lock, only while the pointer still carries the failed generation and
+    // legacy current is there to run, record the rollback generation as the high-water mark, then remove the pointer
+    // (legacy current resolves again). Done already (no pointer, mark at that generation) is a no-op.
+    public void RestoreLegacy(long expectedGeneration, long restoredGeneration)
+    {
+        NoLinks(root);
+        var lockPath = Path.Combine(root, ".active-slot.lock");
+        NoLinks(lockPath);
+        using var writer = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var mark = HighWater();
+        using (var old = LoadState())
+        {
+            if (old is null)
+            {
+                if (mark == restoredGeneration) { return; }
+                throw new InvalidOperationException("pointer-changed");
+            }
+            if (old.State.Generation != expectedGeneration) { throw new InvalidOperationException("pointer-changed"); }
+        }
+        if (restoredGeneration <= Math.Max(expectedGeneration, mark ?? 0)) { throw new InvalidOperationException("pointer-generation-not-newer"); }
+        var legacy = Path.Combine(root, "current", "AgentBridge.exe");
+        NoLinks(legacy);
+        if (!File.Exists(legacy)) { throw new InvalidDataException("Legacy current is missing."); }
+        var staging = Path.Combine(root, ".slot-generation-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { file.Write(JsonSerializer.SerializeToUtf8Bytes(new HighWaterMark(restoredGeneration), MarkJson)); file.Flush(flushToDisk: true); }
+            NoLinks(HighWaterFile);
+            File.Move(staging, HighWaterFile, overwrite: true);
+        }
+        finally { File.Delete(staging); }
+        // The mark is durable first, so the generation is never reused even if this stops here.
+        File.Delete(Pointer);
+    }
+
+    // Generation null takes the next one; a given generation must be newer than the pointer's and the high-water mark.
     public void Publish(Target target, Action? beforeCommit = null, long? generation = null) => Commit(target, false, beforeCommit, generation);
     public void Rollback(Action? beforeCommit = null, long? generation = null) => Commit(null, true, beforeCommit, generation);
 
@@ -91,7 +154,7 @@ public sealed class SlotPointer(string root)
         using var old = LoadState();
         target = rollback ? old?.State.Previous ?? throw new InvalidDataException("No previous slot to restore.") : target;
         using var next = Pin(target ?? throw new InvalidDataException("Missing target slot."));
-        var current = old?.State.Generation ?? 0;
+        var current = Math.Max(old?.State.Generation ?? 0, HighWater() ?? 0);
         if (generation is { } given && given <= current) { throw new InvalidOperationException("pointer-generation-not-newer"); }
         if (current == long.MaxValue) { throw new InvalidDataException("Slot pointer generation exhausted."); }
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new State(next.Target, old?.State.Current, generation ?? current + 1), Json);
