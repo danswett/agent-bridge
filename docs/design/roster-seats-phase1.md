@@ -93,22 +93,31 @@ the current holder renews it, and expired custody reads unknown, never unowned.
 
 ## Wire (OPEN 6, additive)
 
-New relay messages: older relays refuse them as unknown. They are advertised by the
-`roleSeatsV1` capability only once wired, so they stay dark until then. **Every message requires
-an admitted device** of the account, as the registry already does (`RelayHub.cs` admission).
-Pending and removed devices are refused before any read.
+New relay messages: older relays refuse them as unknown. A relay advertises `roleSeatsV1` and
+answers the seat messages only when it has a seat store (`Relay:RoleSeats:Enabled`); otherwise
+they stay dark. **Every message requires an admitted device** of the account, as the registry
+already does (`RelayHub.cs` admission). Pending and removed devices are refused before any read.
+Every message carries `t` (its name) and a positive integer `id`, echoed in the reply, plus only
+the fields listed below, each once. The custody messages are proposed and not built
+yet (the custody registry is #6996, dark); the seat messages are as built in `RoleSeatIngress.cs`.
 
 | Message | Admitted device kind | Fields |
 |---|---|---|
-| `seat-read`, `custody-read` | Any admitted device | `roleId` or `roleClass`; `roleClass` and `subject` |
-| `seat-claim`, `seat-renew`, `seat-release`, `seat-end` | Host, for a session it hosts | `roleId`, `epoch`, `holderSessionId`, `activationId` |
-| `custody-assign`, `custody-renew`, `custody-release` | Host whose hosted session holds the seat | `roleClass`, `subject`, and the seat's `roleId`, `epoch`, `holderSessionId`, `activationId`, plus `revision` |
-| `seat-kill` | Host | — |
-| `seat-open`, `seat-close`, `seat-unkill` | Person device (`PersonKinds`, signed-roster admitted) | `roleId`, `roleClass` |
+| `seat-read` | Any admitted device | at most one of `roleId` or `roleClass` |
+| `custody-read` (proposed) | Any admitted device | `roleClass` and `subject` |
+| `seat-claim`, `seat-renew`, `seat-release`, `seat-end` | Host, for a session it publishes; renew, release and end only from the host that claimed | `roleId`, `epoch`, `holderSessionId`, `activationId` |
+| `custody-assign`, `custody-renew`, `custody-release` (proposed) | Host whose hosted session holds the seat | `roleClass`, `subject`, and the seat's `roleId`, `epoch`, `holderSessionId`, `activationId`, plus `revision` |
+| `seat-kill` | Host | `killEpoch` |
+| `seat-open` | Person device (`PersonKinds`) or host (owner, Dec 12: hosts open catalog seats at launch) | `roleId`, `roleClass` |
+| `seat-close` | Person device | `roleId`, `final` (boolean) |
+| `seat-unkill` | Person device | none |
 
-Replies (`seat-result`, `custody-result`) carry an outcome code (`stale`, `held`, `closed`,
-`seat`, `killed`, `busy`, `too-many`, `bad-request`) and the current record. Phase 1 adds no
-permission checks beyond account admission and device kind.
+Device kind is the connection's; where the account's signed device roster is enforced, it must
+also match the device's signed kind. A `seat-result` carries `error`: null on success, or a code
+(`stale`, `held`, `closed`, `conflict`, `no-holder`, `killed`, `busy`, `too-many`, `bad-request`,
+`not-allowed`, `needs-device-approval`, `unknown`, `unavailable`), and the affected `seat` (or
+`seats` for a read) when the store returns one; kill, unkill and early refusals carry none.
+Phase 1 adds no permission checks beyond account admission and device kind.
 
 ## Visibility (OPEN 6)
 
