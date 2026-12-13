@@ -20,12 +20,13 @@ static class FullLane
 
     // The commit under test: the jobs run only when the trigger job says ok, and it says ok only for a run by hand or a green push run on main
     // (the trigger reads that run through THIS repository's API, so a fork's run never resolves), so a pull request's or another branch's run, or a CI run that did not pass,
-    // never starts them; and each checks out the commit the trigger verified.
+    // never starts them; and each checks out the commit the trigger verified. Main's CI runs finish in any order, so a push run is tested only when no newer
+    // green push run exists (the newer step); the newest is always tested, so FULL never starves and never tests an older commit after a newer one.
     const string RunByHand = "github.event_name == 'workflow_dispatch'";
     static readonly string[] GreenPushOnMain =
     [
         "github.event.workflow_run.conclusion == 'success'", "github.event.workflow_run.event == 'push'",
-        "github.event.workflow_run.head_branch == 'main'",
+        "github.event.workflow_run.head_branch == 'main'", "steps.newer.outputs.newest == 'true'",
     ];
     const string CommitRef = "${{ needs.trigger.outputs.tested }}";
     const string OnlyWhenOk = "needs.trigger.outputs.ok == 'true'";

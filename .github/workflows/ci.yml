@@ -32,16 +32,17 @@ permissions:
   contents: read
 
 # A newer push to a pull request cancels that pull request's older run: only the latest head's
-# result counts, and a superseded run only holds runners other work is queued for. First attempts
-# of pushes to main share ci-main: one running run finishes, while a newer push replaces only
-# the pending run. GitHub promises no
+# result counts, and a superseded run only holds runners other work is queued for. Every push to
+# main runs at once, in a group of its own (its run id), never replaced or cancelled: sharing one
+# group made each merge wait for the whole previous run (18 minutes on Dec 12; owner P0). With
+# AB_CI_RUNNER_POOLS, a shard no idle ab-ci-main runner can take runs hosted instead of waiting. GitHub promises no
 # order between them, so nothing here relies on one: each run plans from the last commit main's CI
 # passed on and the latest published release, so untested and unpaid app changes reach a later run, merge-rule
-# ignores cancelled or unfinished product evidence (quality/README.md §4.9), and publish's checks keep
-# releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
+# judges main's newest finished run by run id and ignores cancelled or unfinished product evidence (quality/README.md §4.9),
+# and publish's checks keep releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
 concurrency:
-  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
+  group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -189,7 +190,7 @@ jobs:
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
           if ($env:EVENT -eq 'push') {
-            # First attempts serialize; the shortcut below can still use a parent's separate rerun.
+            # First attempts run at once, so the first parent's own run is often still in progress here; a rerun of it counts too.
             # While the first parent's own run is in progress it will test the parent's change (never cancelled by a later
             # push), so this run may test only its own diff, and then records the parent as what it relied on (the judges then count this run green only if
             # that parent is). A parent still running after 2 hours is a zombie, not relied on; one that failed or was cancelled carries its change
@@ -403,6 +404,8 @@ jobs:
           app-id: '6005029'
           private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
           permission-administration: read
+      # A main push admits one shard fewer than ab-ci-main has idle runners: the runner it leaves is for the next
+      # main push's plan (and Merge rule's backstop), which need ab-ci-main (a count, not a dedicated runner: docs/design/ci-runners.md).
       - name: Idle runners in this run's reserved pool
         id: runner-pool
         if: steps.pool-token.outcome == 'success'
@@ -438,7 +441,8 @@ jobs:
             $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
             $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
             $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4, 5, 6) } else { @(5, 6) }
-            $shards = @($eligible | Select-Object -First $counts[$pool])
+            $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
+            $shards = @($eligible | Select-Object -First ([Math]::Max(0, $counts[$pool] - $kept)))
             $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
           } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT

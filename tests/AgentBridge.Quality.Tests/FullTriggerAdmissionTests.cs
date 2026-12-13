@@ -31,6 +31,7 @@ public class FullTriggerAdmissionTests
             ["github.event.workflow_run.conclusion"] = conclusion,
             ["github.event.workflow_run.event"] = runEvent,
             ["github.event.workflow_run.head_branch"] = branch,
+            ["steps.newer.outputs.newest"] = "true",
         };
         bool Value(string expression)
         {

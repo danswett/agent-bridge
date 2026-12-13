@@ -429,11 +429,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `quality/plan.ps1` is retired. Native changed-file and workflow tests retain its cases;
    frozen output/summary fingerprints preserve the legacy parity oracle without executing PowerShell.
 
-   **Main: finish the running push, replace only the pending push.** First attempts share
-   `ci-main`, with `cancel-in-progress: false` and GitHub's default single pending slot:
-   a new push replaces the older pending run, never the running one. This supersedes per-commit
-   main groups; queued runs need not each consume runners. A re-run (attempt 2 on) gets its own run-id group, like a run by hand,
-   so it runs beside the first attempt and can't take its place (#938's review). GitHub promises no
+   **Main: every push runs at once.** Each push to `main` has a group of its own, its run id, with
+   `cancel-in-progress: false`: none waits for, replaces or cancels another (owner P0, Dec 12: the shared
+   `ci-main` group made each merge wait for the whole previous run, 18 minutes). With `AB_CI_RUNNER_POOLS`,
+   a Windows shard no idle `ab-ci-main` runner can take runs hosted, and a main push admits one shard fewer than there are idle runners, keeping one for the next push's `plan` (which needs `ab-ci-main`). That reduces, but does not guarantee against, a `plan` waiting: two runs whose inventory snapshots land together can still fill the pool, and a by-hand `ab-ci-smoke.yml` run can take the kept runner (docs/design/ci-runners.md). A re-run (attempt 2 on) has its own run-id group too. GitHub promises no
    order between push runs: the merge rule passes over cancelled and unfinished whole runs,
    holds main on a completed non-cancelled run that failed or lacks required work,
    and otherwise judges the newest completed product evidence (item 9).
@@ -469,8 +468,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    parent run it counted on to test only its own change. The merge rule's main_green, the planner and the release train's
    selector (`build/select-release-commit.ps1`) read it, so a run counts green only if what it relied on is green
    too. A run with no proven base (the whole ring runs) records the first parent it diffed from without vouching for it.
-   **The first-parent shortcut.** Normal first-attempt pushes now serialize, so this applies
-   only when a parent's separate rerun is still running. On main the base is the first parent, recorded as `relied-parent`, only when all three hold: that
+   **The first-parent shortcut.** Every push now runs at once, so a parent's run (first attempt or rerun) is often still running. On main the base is the first parent, recorded as `relied-parent`, only when all three hold: that
    parent's own run is in progress (for under 2 hours), the latest published release is that parent,
    and a passed base is proven. A running main commit's run is never cancelled by a later push, so it will test the parent's change, and this
    run tests only its own diff. Otherwise the base is the common ancestor of the passed commit and the release (the whole ring if
@@ -766,8 +764,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      review; CodeQL, Dependencies, Workflow lint and Apple clients each cancel a superseded run
      of the same pull request, as ci.yml does. Only pull requests: these workflows group each
      push run on `main` by its own run id, so none is cancelled. ci.yml's push runs on `main`
-     never cancel a run in progress either; only the pending first-attempt push is replaced in
-     `ci-main` (item 7). A named test job cancelled after its tests or build started holds
+     never cancel or replace a run either: each has its own run-id group (item 7). A named test job cancelled after its tests or build started holds
      merge-rule's main_green check until it succeeds; one cancelled earlier is infra-only (item 9).
 
    `quality-gate` and `app-gate` (`if: always()`) together need all check jobs: the latter owns
@@ -1426,14 +1423,13 @@ Linux), `ha-integration`, the three `light-*` jobs, and `app (win-x64)` as a **b
 `app (win-arm64)`, `product (windows-11-arm)`, `pwa-ui` and `pwa-e2e` (Chromium and WebKit), `spikes` and `spikes-linux`, and an aggregate
 `full-gate` that, like `quality-gate`, fails when a job it selected was skipped (so a FULL run whose WebKit lane did not run is not a pass).
 * **When FULL is to run.** After each push to `main` whose FAST run passed (a `workflow_run` of `CI`, so it packs as
-  `0.1.<that run's number>` and the version stays above every release: a workflow of its own would count from 1, below them all); FULL's concurrency group `full-main` cancels by **arrival, not by commit**: a FULL run that starts later cancels the one in progress, so a slow older commit's FULL
-  can cancel the newest commit's, and then **the newest commit has no FULL run and Pages does not deploy it until the next push**. Only a CI push run joins `full-main`: any other CI completion (the daily whole
+  `0.1.<that run's number>` and the version stays above every release: a workflow of its own would count from 1, below them all), **unless a newer (higher run id) green push run on main already exists** when its `trigger` starts (one bounded read; unreadable tests anyway; the catalog check, `FullLane`, pins `steps.newer.outputs.newest` in `ok`). Main's CI runs overlap and finish out of order: the newest green run is always tested, so FULL never starves however fast main moves, and an older run finishing late tests nothing. Each push run's FULL run has a group of its own (`full-main-<CI run id>`) and nothing cancels: FULL runs for different commits may overlap. A run's name, `Full <sha>`, is the commit it tested (a `workflow_run`'s `head_sha` is main's tip when it started), and Pages, the train and `full-red` attribute by it. Any other CI completion (the daily whole
   ring, #2567) tests nothing here and has a group of its own, and its `trigger` and `full-gate` skip, so the run ends `skipped`; `release-full-run` passes over
-  a skipped run, so it never shadows the commit's real FULL run (the catalog check requires the two guards together; a skipped run still fills the lookup's 20-run page, so only 20 such
-  completions with no push to `main` between them, about 20 days, would hide it). To re-run it, dispatch FULL by hand on `main` while that commit is still
+  a skipped run, so it never shadows the commit's real FULL run (the catalog check requires the two guards together; a skipped run still fills the lookup's 100-run page, so only 100 such
+  completions with no push to `main` between them would hide it). To re-run it, dispatch FULL by hand on `main` while that commit is still
   main's tip: `gh workflow run full.yml --ref main` (no input: it tests the tip of `main`). A by-hand FULL run on `main` at the exact commit counts for Pages and the train (`release-full-run`: `head_branch` is `main`,
   `head_sha` is that commit), and one on any branch never counts; only people who can run workflows here (write access) can dispatch it. There is no scheduled sweep for a commit without a FULL run and the release train
-  does not dispatch FULL (neither exists yet); cancelling by commit in the workflow is a later follow-up, only if this shows in practice.
+  does not dispatch FULL (neither exists yet).
   **A FULL run that never starts, or is cancelled, is silent**: `full-red.yml` alerts on a red job, not on an absent run, and a Pages deploy that waits for it just waits. FULL's own run state is not watched, but the stale-PWA alarm (`stale-pwa.yml`, #4369/#4466, on main) notices the effect: it compares the served build's time with main's newest `pwa/` commit's time (not the clock), checked every four hours: it fires once that commit is dated more than 24 hours after the served build; a newest commit dated within 24 hours of the served build is not seen until a later `pwa/` commit widens the gap.
   It does not see a FULL run directly, and it is quiet when only a path Pages deploys but `pwa/` does not hold has changed. The PWA runbook (`ops/runbooks/pwa.md`) says how to unblock Pages by hand.
   **Only for a run it may follow, and on that commit** (enforced by the catalog check, `FullLane.Check`, once `full.yml` exists): every job but the
@@ -1451,7 +1447,7 @@ Linux), `ha-integration`, the three `light-*` jobs, and `app (win-x64)` as a **b
   It acts only on a Full run **of this repository, on main, started by `workflow_run` or by hand**: a fork's run, a
   pull request's, and a fork's branch named `main` are passed over, in the native command and again in the workflow's `if:`. It finds a job's open issue by the hidden marker
   `<!-- full-red-job:<name> -->` in its body, never by label (Quality may change labels), so a persistently red job is one issue with a comment per commit, not a
-  flood; a re-run of a recorded commit adds nothing, and when the job passes again it comments once that it is green and leaves the closing to a person. It lists
+  flood; a re-run of a recorded commit adds nothing, and when the job passes again it comments once that it is green and leaves the closing to a person. FULL runs finish out of order, so the body records the newest run and attempt (`<!-- full-red-run:<id> attempt <n> -->`): an older run only comments, and a later attempt of the recorded run going green clears it. It lists
   **Blocking** red jobs (x64 anything, the Arm64 pack, any other job) apart from **Waived** ones (the Arm64 self-test, tests and installer: recorded in an issue
   though the run succeeded, publish continues). The aggregates are never a cause; a run that failed with no failed job behind it (a startup failure, a skipped or
   cancelled job) is red as `(whole run)`. Job names are cut to a safe alphabet, the only label is `full-red`, and any API error fails the run (only "the label
@@ -1474,8 +1470,8 @@ Linux), `ha-integration`, the three `light-*` jobs, and `app (win-x64)` as a **b
 * **Pages waits for FULL** (owner decision B, R8b on #4104: a Pages deploy is a release, so it never goes out on the FAST run alone. It deploys **when the
   PWA jobs passed in that commit's FULL run**; the rest of FULL being green is the app release's gate, the train's, not Pages'). `pwa-ui` (six legs) and
   `pwa-e2e` are in `full.yml` (piece 5), and native `pages-candidate` takes them from either lane: a main commit deploys when `plan`,
-  all four `product (ubuntu-latest, N/4)` shards and every job in `pages-jobs.json` passed (historical runs may instead have the exact unsharded Linux job), each in the FAST run or in the same commit's FULL run, found by `head_sha`
-  with the native shared `release-full-run` command (a push, a `workflow_run` or a run by hand, on `main` exactly, at that head_sha, and not `skipped`; the repository scoping comes from the API path, which lists this repository's `full.yml` runs, so no caller passes a repository column). A `workflow_run` run reports main's tip as its head_sha, so an older commit's FULL run is a **by-hand run of `full.yml` on `main`**: `gh workflow run full.yml --ref main` (it tests main's tip, so run it while that is the commit to deploy). Only people who can run workflows on this repository (write access: Quality, Engineering, the owner) can dispatch it, and a dispatch on a **branch never counts** for Pages or the train (a test proves it): no one deploys a branch's PWA by dispatching FULL on it. A FAST run that lacks the PWA jobs, with no FULL run yet,
+  all four `product (ubuntu-latest, N/4)` shards and every job in `pages-jobs.json` passed (historical runs may instead have the exact unsharded Linux job), each in the FAST run or in the same commit's FULL run, found by the commit its title names
+  with the native shared `release-full-run` command (a push, a `workflow_run` or a run by hand, on `main` exactly, for that commit, and not `skipped` or `cancelled`; a title-less `workflow_run` row never counts; the repository scoping comes from the API path, which lists this repository's `full.yml` runs, so no caller passes a repository column). A `workflow_run` run reports main's tip as its head_sha, so an older commit's FULL run is a **by-hand run of `full.yml` on `main`**: `gh workflow run full.yml --ref main` (it tests main's tip, so run it while that is the commit to deploy). Only people who can run workflows on this repository (write access: Quality, Engineering, the owner) can dispatch it, and a dispatch on a **branch never counts** for Pages or the train (a test proves it): no one deploys a branch's PWA by dispatching FULL on it. A FAST run that lacks the PWA jobs, with no FULL run yet,
   **never deploys**; a job in both lanes, a missing or extra shard, a running or wrong-commit job are refused; only the named jobs count, so a FULL run red
   elsewhere (spikes, Arm64) does not hold Pages. `pages.yml` gathers only requested FULL evidence and watches `Full` as well as `CI`.
   Pages builds `tools/AgentBridge.Quality` in Release with a NuGet cache before calling its DLL.
@@ -1483,9 +1479,9 @@ Linux), `ha-integration`, the three `light-*` jobs, and `app (win-x64)` as a **b
   `pages-candidate --input FILE --manifest quality/pages-jobs.json` reads `{runs:[...],full:{SHA:run-or-null}}` offline.
   Its JSON `lookup` requests only the next missing FULL run; add that run with its jobs (or null if absent) and evaluate again.
   Final JSON preserves `sha`, `jobs`, and `reason`; malformed input exits 2 and the workflow fails before emitting deployment outputs.
-  `release-full-run --repository OWNER/REPO --sha SHA` prints the bounded, head-scoped API path;
+  `release-full-run --repository OWNER/REPO --sha SHA` prints the API path of main's newest 100 FULL runs (one page);
   adding `--rows JSON` selects from a JSON array of TSV rows (id, conclusion, head_sha, event,
-  head_branch, optional repository) and prints `{ "Id": "...", "Conclusion": "..." }` or `null`.
+  head_branch, optional repository, optional display_title; Pages and the train's PowerShell selector pass the title, and an untitled `workflow_run` row tests no commit) and prints `{ "Id": "...", "Conclusion": "..." }` or `null`.
   A supplied repository column must match `--repository` exactly; malformed arguments/JSON exit 2.
   Native fixtures are `ReleaseFullRunCommandTests`; the other release-selection behavior and
   fixtures remain in PowerShell for later retirement cuts. Build the Release tool before running
@@ -1500,8 +1496,8 @@ Linux), `ha-integration`, the three `light-*` jobs, and `app (win-x64)` as a **b
   (Arm64 pack, SBOMs, `full-gate`, `head_sha`) and this wording; (3) the catalog's `lane` and the validators reading both workflows, done: a suite's `lane` is `fast` (the default; its `where` names `ci.yml` jobs) or `full` (its `where` names `full.yml` jobs), `check` reports a mismatch, and once `full.yml` exists it is checked too (it may trigger only on `workflow_run`, `schedule` and `workflow_dispatch`; its `full-gate` must need every other job, run `if: always()` and read `toJSON(needs)`); (4) `spikes` and `spikes-linux` to
   `full.yml`, done (`full.yml` now exists: a `trigger` job, the two spikes jobs and `full-gate`; the spikes also left `main_green`); (5) `pwa-ui` and `pwa-e2e`, in three parts: 5a Pages waits for FULL, done (`pages-candidate.ps1` reads the PWA jobs from either lane); 5b `pwa-e2e` to `full.yml`, done (and `pages.yml` watches `Full` and passes the FULL lookup); 5c `pwa-ui`, done: its six legs are in `full.yml`, the apt-fallback proof's trigger is `full.yml`'s dispatch with its one boolean `force-apt-fallback` (#4508; `ci.yml` keeps its `workflow_dispatch` for Quality's critical release only: `critical-release` and `critical-reason`, no `force-apt-fallback`), and the pull-request-only repeat-changed-specs step is dropped (owner decision A: flakes surface in FULL; `tools/repeat-changed-specs.mjs` stays); (6) the `app` job split into the FAST build and the FULL self-test, pack and installers, with `full-gate`;
   (7) `full-red.yml`, `main_green` and `main-red` on the FAST names, done. Quality alone pushes `ci.yml`, `full.yml` and the merge rule: from (4) on, a piece is a patch.
-**Main's concurrency: finish one, keep only the latest pending push.** First attempts share `ci-main` with
-`cancel-in-progress: false`: a newer arrival replaces the pending run, never the running run. Untested and
+**Main's concurrency: every push runs at once** (owner P0, Dec 12), in its own run-id group with
+`cancel-in-progress: false`; the shared `ci-main` group is gone. Untested and
 unpublished changes carry into the next run's cumulative plan (section 4, item 7); the merge rule judges the
 newest usable finished product evidence, not a run per commit. Pull requests keep one group per PR with `cancel-in-progress: true`. A re-run keeps its own group, as
 now. Release order no longer rests on `ci.yml`: the release train orders releases.
@@ -1538,7 +1534,7 @@ The evaluator needs enforced trusted-workflow runner access or fresh-machine iso
 this reservation does not solve hosted-capacity starvation of the evaluator.
 PR product work cannot take the main label, even with inventory admission off. This reserves capacity,
 not scheduler preemption: main product jobs can share it, and Arm workloads still use hosted capacity.
-Existing same-PR cancellation and latest-pending main coalescing remain unchanged. Merge rule admission
+Existing same-PR cancellation remains unchanged; main pushes run at once, and with inventory admission a main push leaves one idle `ab-ci-main` runner to the next push's `plan` (a count, not a guarantee; with admission off, main shards can still hold every `ab-ci-main` runner and a next `plan` waits for one). Merge rule admission
 coalesces duplicate head events, but never cancels an active writer or drops its queued recovery sweep.
 The master switch restores hosted routing for every job; missing main labels with the switch on queue,
 not silently spill control jobs back into the saturated hosted queue. SRE owns labels and capacity;
@@ -2231,7 +2227,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **Culprit auto-revert** ([issue 3211](https://github.com/danswett/agent-bridge/issues/3211)):
   `agent-bridge-quality revert-culprit --repository <owner/repo>` acts once main has been red for 15 minutes
   (`RedMinutesCommand`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no
-  open `quarantined` issue. Failures that name no test (infra, setup, build) do nothing. If one such test failed in
+  open `quarantined` issue. Main's CI runs overlap and finish out of order, so "newest", "last green" and "first red" go
+  by run id, and an older run that finishes after a newer one neither clears nor restarts the red spell. Failures that name no test (infra, setup, build) do nothing. If one such test failed in
   the current attempt of every red run since the spell's first (a run with no entry leaves the culprit unknown),
   and exactly one commit, from exactly one merged PR, separates the last
   green run from that first red run, it pushes a revert to its own `revert-culprit/<sha>` branch (never main)
@@ -2273,6 +2270,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   pre-window spell while its listed duration remains 90 minutes.
   The production `quality/red-minutes.ps1` remains for online acquisition/text reports
   and `quality/revert-culprit.ps1`; those callers are not retired by this test cutover.
+  Main's CI runs finish in any order, so the native command drops a run that finished after a newer one (by `id`), as `revert-culprit` does; `quality/red-minutes.ps1` does not yet, and an older run finishing green can end its spell early.
 - **CI speed on main** (#4104): `agent-bridge-quality ci-speed --repo OWNER/REPO [--runs 100] [--format summary] [--csv runs.csv]
   [--days-csv days.csv]` (or `--runs-file FILE --jobs-file FILE` offline; see [ci-speed.md](ci-speed.md)) measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
