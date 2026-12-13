@@ -26,6 +26,8 @@ public sealed record AgentPolicy
     public bool FleetLaunchEnabled { get; init; }
     // agents.endWhenIdle.enabled (#5650): the host ends a session launched with --end-when-idle once it is idle (EndWhenIdleService). Off by default.
     public bool EndWhenIdleEnabled { get; init; }
+    // Whether the person stated it: launched reviewers are ended when idle unless it is stated false (Chief S53 ruling, Dec 13).
+    public bool EndWhenIdleSet { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -90,7 +92,7 @@ public sealed record AgentPolicy
                     if (!Object(p.Value, "agents.endWhenIdle", problems, out var endWhenIdle)) { return Denied(problems); }
                     foreach (var e in endWhenIdle.EnumerateObject())
                     {
-                        if (e.Name == "enabled") { policy = policy with { EndWhenIdleEnabled = Bool(e.Value, "agents.endWhenIdle.enabled", problems) }; }
+                        if (e.Name == "enabled") { policy = policy with { EndWhenIdleEnabled = Bool(e.Value, "agents.endWhenIdle.enabled", problems), EndWhenIdleSet = true }; }
                         else { Unknown($"agents.endWhenIdle.{e.Name}", problems); }
                     }
                     break;
