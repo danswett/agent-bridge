@@ -55,6 +55,9 @@ static class FullRedCommand
         var sha = ReleaseFullRunCommand.Tested(Text(run, "display_title")) ?? Text(run, "head_sha");
         if (!Regex.IsMatch(sha, @"\A[0-9a-fA-F]{40}\z")) throw new InvalidOperationException($"run {runId} has no commit sha: '{sha}'");
         var shortSha = sha[..7]; var runUrl = Text(run, "html_url");
+        // A re-run keeps its run id and counts up run_attempt, so a run is ordered by both: a later attempt is newer.
+        var attempt = run.TryGetProperty("run_attempt", out var attemptValue) && attemptValue.TryGetInt64(out var attemptNumber) ? attemptNumber : 1;
+        var self = (runId, attempt); var selfMarker = $"<!-- full-red-run:{runId} attempt {attempt} -->";
         var pages = Read("api", $"{prefix}/actions/runs/{runId}/attempts/{run.GetProperty("run_attempt")}/jobs?per_page=100", "--paginate", "--slurp");
         var jobs = pages.EnumerateArray().SelectMany(page => page.GetProperty("jobs").EnumerateArray()).ToArray();
         var causes = jobs.Where(job => In(Text(job, "conclusion"), "failure", "timed_out") && !In(Text(job, "name"), "trigger", "full-gate"))
@@ -71,7 +74,7 @@ static class FullRedCommand
         var summary = new List<string>();
         string Body(Cause cause) => string.Join(Environment.NewLine, new[]
         {
-            $"<!-- full-red-job:{cause.Key} -->", $"<!-- full-red-last:{sha} -->", "<!-- full-red-state:red -->", $"<!-- full-red-run:{runId} -->",
+            $"<!-- full-red-job:{cause.Key} -->", $"<!-- full-red-last:{sha} -->", "<!-- full-red-state:red -->", selfMarker,
             $"FULL lane job **{cause.Key}** is red: [{cause.Result}]({cause.Url}) on commit [{shortSha}](https://github.com/{repository}/commit/{sha}), run [{runId}]({runUrl}).", "",
             cause.Waived ? "**Waived: the Arm64 self-test, tests and installer (owner, #2454). Recorded here, and publish continues.**"
                 : "**Blocking: the release train will not publish a commit this is red on.**"
@@ -83,11 +86,14 @@ static class FullRedCommand
             var issue = open.FirstOrDefault(issue => Marker.Match(Text(issue, "body")).Groups[1].Value == cause.Key);
             if (issue.ValueKind != JsonValueKind.Undefined)
             {
-                if (Text(issue, "body").Contains($"<!-- full-red-last:{sha} -->", StringComparison.Ordinal))
+                // A commit already recorded adds nothing, unless a later attempt of its run went green since and this one is red again.
+                var recorded = Text(issue, "body");
+                if (recorded.Contains($"<!-- full-red-last:{sha} -->", StringComparison.Ordinal) &&
+                    (recorded.Contains("<!-- full-red-state:red -->", StringComparison.Ordinal) || Recorded(recorded).CompareTo(self) >= 0))
                 { summary.Add($"{cause.Key}: already recorded for {shortSha}."); continue; }
                 var number = issue.GetProperty("number");
                 // FULL runs for different commits finish in any order: the body keeps the newest run's identity, so an older failure only comments.
-                if (Recorded(Text(issue, "body")) < runId) Write("PATCH", $"{prefix}/issues/{number}", "body=" + Body(cause));
+                if (Recorded(recorded).CompareTo(self) < 0) Write("PATCH", $"{prefix}/issues/{number}", "body=" + Body(cause));
                 Write("POST", $"{prefix}/issues/{number}/comments",
                     $"body=Red again on [{shortSha}](https://github.com/{repository}/commit/{sha}): [{cause.Result}]({cause.Url}), run [{runId}]({runUrl}).");
                 summary.Add($"{cause.Key}: commented on #{number}.");
@@ -109,10 +115,10 @@ static class FullRedCommand
             if (!green.Contains(key) || causes.Any(cause => cause.Key == key)) continue;
             // FULL runs for different commits overlap: an older run finishing green after a newer one went red says nothing of now,
             // and a green run records its id too, so an older failure finishing later can't turn the issue red again.
-            if (Recorded(body) >= runId) continue;
+            if (Recorded(body).CompareTo(self) >= 0) continue;
             var number = issue.GetProperty("number");
             var red = body.Contains("<!-- full-red-state:red -->", StringComparison.Ordinal);
-            var marked = RunMarker.IsMatch(body) ? RunMarker.Replace(body, $"<!-- full-red-run:{runId} -->") : body + $"{Environment.NewLine}<!-- full-red-run:{runId} -->";
+            var marked = RunMarker.IsMatch(body) ? RunMarker.Replace(body, selfMarker) : body + Environment.NewLine + selfMarker;
             Write("PATCH", $"{prefix}/issues/{number}", "body=" + marked.Replace("<!-- full-red-state:red -->", "<!-- full-red-state:green -->", StringComparison.Ordinal));
             if (!red) continue;
             Write("POST", $"{prefix}/issues/{number}/comments",
@@ -125,9 +131,10 @@ static class FullRedCommand
         return 0;
     }
 
-    static readonly Regex RunMarker = new(@"<!-- full-red-run:(\d+) -->");
-    static long Recorded(string body) => (RunMarker.Match(body) is { Success: true } r ? r : Regex.Match(body, @"\), run \[(\d+)\]\(")) is { Success: true } m
-        ? long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
+    static readonly Regex RunMarker = new(@"<!-- full-red-run:(\d+)(?: attempt (\d+))? -->");
+    // A record from before attempts were recorded counts as attempt 0, older than any attempt of its run.
+    static (long Run, long Attempt) Recorded(string body) => (RunMarker.Match(body) is { Success: true } r ? r : Regex.Match(body, @"\), run \[(\d+)\]\(")) is { Success: true } m
+        ? (long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture), m.Groups[2].Success ? long.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture) : 0) : (0, 0);
     static bool In(string value, params string[] choices) => choices.Contains(value, IgnoreCase);
     static string Text(JsonElement element, string property) =>
         element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : "";

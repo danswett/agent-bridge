@@ -192,8 +192,8 @@ function WorkflowGate(
     $fastJobs = $jobs; $fullReplies = @{}
     if ($FullLane -or $NoFullRun) {
         $fastJobs = @($jobs | Where-Object { $_.name -in $fastNames })
-        $fullRuns = if ($NoFullRun) { @() } else { @(@{ id = 77; conclusion = 'success'; head_sha = $sha; event = $FullEvent; head_branch = $FullBranch }) }
-        $fullReplies = @{ "actions/workflows/full.yml/runs?head_sha=$sha&per_page=20" = @{ workflow_runs = $fullRuns }
+        $fullRuns = if ($NoFullRun) { @() } else { @(@{ id = 77; conclusion = 'success'; head_sha = $head; event = $FullEvent; head_branch = $FullBranch; display_title = "Full $sha" }) }
+        $fullReplies = @{ 'actions/workflows/full.yml/runs?branch=main&per_page=100' = @{ workflow_runs = $fullRuns }
             'actions/runs/77/jobs?filter=latest&per_page=100' = @{ jobs = @($jobs | Where-Object { $_.name -notin $fastNames }) } }
     }
     $configUri = if ($AppAtRoot -eq 'true') { 'https://pages.invalid/config.js?gate=1' } else { 'https://pages.invalid/app/config.js?gate=1' }
@@ -305,6 +305,10 @@ foreach ($trigger in @('schedule', 'workflow_run')) {
     if (-not $refused) { throw "$trigger did not fail closed on main API error" }
     if ((WorkflowGate $manual 'ahead' ('c' * 40) -Trigger $trigger -AppAtRoot '') -ne 'deploy') { throw "$trigger did not read the /app live version" }
 }
+if ((WorkflowGate $manual 'ahead' ('c' * 40) -FullLane) -ne 'deploy') { throw 'a commit whose PWA jobs passed in its FULL run did not deploy' }
+if ((WorkflowGate @() -NoFullRun) -ne 'skip') { throw 'Pages deployed on the FAST run alone' }
+if ((WorkflowGate $manual 'ahead' ('c' * 40) -FullLane -FullEvent workflow_dispatch) -ne 'deploy') { throw 'a by-hand FULL run on main at the commit did not deploy' }
+if ((WorkflowGate $manual 'ahead' ('c' * 40) -FullLane -FullEvent workflow_dispatch -FullBranch topic) -ne 'skip') { throw 'a by-hand FULL run on a BRANCH deployed a branch''s PWA' }
 if ((WorkflowGate @() -Trigger workflow_dispatch -NoCandidate) -ne 'deploy') { throw 'manual dispatch must remain available without automatic CI evidence' }
 Write-Host 'pages.yml waits for green main CI and verifies the live site: ok'
 if ($failures.Count) { exit 1 }

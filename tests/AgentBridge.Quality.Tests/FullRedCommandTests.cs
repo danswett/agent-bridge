@@ -32,7 +32,7 @@ public sealed class FullRedCommandTests
             return args[1] switch
             {
                 var path when path == $"repos/o/r/actions/runs/{RunId}" => JsonSerializer.Serialize(Run),
-                var path when path == $"repos/o/r/actions/runs/{RunId}/attempts/2/jobs?per_page=100" => JsonSerializer.Serialize(new[] { new { jobs = Jobs.Take(1) }, new { jobs = Jobs.Skip(1) } }),
+                var path when path == $"repos/o/r/actions/runs/{RunId}/attempts/{Run["run_attempt"]}/jobs?per_page=100" => JsonSerializer.Serialize(new[] { new { jobs = Jobs.Take(1) }, new { jobs = Jobs.Skip(1) } }),
                 "repos/o/r/issues?state=open&per_page=100" => JsonSerializer.Serialize(new[] { Array.Empty<object>(), Issues }),
                 "-X" => "{}",
                 _ => throw new InvalidOperationException("Unexpected API call")
@@ -77,7 +77,7 @@ public sealed class FullRedCommandTests
             f.Execute(summary);
             var lines = new[]
             {
-                "<!-- full-red-job:spikes -->", $"<!-- full-red-last:{Sha} -->", "<!-- full-red-state:red -->", "<!-- full-red-run:101 -->",
+                "<!-- full-red-job:spikes -->", $"<!-- full-red-last:{Sha} -->", "<!-- full-red-state:red -->", "<!-- full-red-run:101 attempt 2 -->",
                 $"FULL lane job **spikes** is red: [failure]({RunUrl}/job/1) on commit [abcdef0](https://github.com/o/r/commit/{Sha}), run [101]({RunUrl}).", "",
                 "**Blocking: the release train will not publish a commit this is red on.**", "",
                 "A red FULL lane never holds a merge. Each later commit it is red on is a comment here; close this when the cause is fixed."
@@ -134,14 +134,50 @@ public sealed class FullRedCommandTests
         var green = new Fixture { RunId = 103, Jobs = [Job("spikes", "success")], Issues = [Open(first.Writes[1][7]["body=".Length..])] };
         green.Run["conclusion"] = "success"; green.Execute();
         var body = green.Writes[0][5]["body=".Length..];
-        Assert.Contains("<!-- full-red-state:green -->", body); Assert.Contains("<!-- full-red-run:103 -->", body);
+        Assert.Contains("<!-- full-red-state:green -->", body); Assert.Contains("<!-- full-red-run:103 attempt 2 -->", body);
         var late = new Fixture { RunId = 102, Jobs = [Job("spikes", "failure")], Issues = [Open(body)] }; late.Run["head_sha"] = Other; late.Execute();
         Assert.Equal("POST", Assert.Single(late.Writes)[2]); Assert.StartsWith("body=Red again", late.Writes[0][5]);
         var later = new Fixture { RunId = 104, Jobs = [Job("spikes", "success")], Issues = [Open(body)] };
         later.Run["conclusion"] = "success"; later.Execute();
-        Assert.Contains("<!-- full-red-run:104 -->", Assert.Single(later.Writes)[5]);
+        Assert.Contains("<!-- full-red-run:104 attempt 2 -->", Assert.Single(later.Writes)[5]);
     }
 
+    // A re-run keeps its run id: attempt 3 going green clears attempt 2's red, as does any attempt over a record from before
+    // attempts were recorded; the attempt that recorded the red, read again, changes nothing.
+    [Theory]
+    [InlineData(null, 3, 2)]
+    [InlineData("<!-- full-red-run:101 -->", 2, 2)]
+    [InlineData(null, 2, 0)]
+    public void A_later_attempt_of_the_same_run_going_green_clears_its_red(string? marker, int attempt, int writes)
+    {
+        object Open(string body) => new { number = 7, user = new { login = "github-actions[bot]", type = "Bot" }, body };
+        var red = new Fixture { Jobs = [Job("spikes", "failure")] }; red.Execute();
+        var body = red.Writes[1][7]["body=".Length..];
+        if (marker is not null) body = body.Replace("<!-- full-red-run:101 attempt 2 -->", marker, StringComparison.Ordinal);
+        var green = new Fixture { Jobs = [Job("spikes", "success")], Issues = [Open(body)] };
+        green.Run["conclusion"] = "success"; green.Run["run_attempt"] = attempt; green.Execute();
+        Assert.Equal(writes, green.Writes.Length);
+        if (writes == 0) return;
+        Assert.Contains($"<!-- full-red-run:101 attempt {attempt} -->", green.Writes[0][5]);
+        Assert.Contains("<!-- full-red-state:green -->", green.Writes[0][5]);
+        Assert.StartsWith("body=Green again", green.Writes[1][5]);
+    }
+    // Attempt 2 red, attempt 3 green, attempt 4 red again on the same commit: the issue goes red again; attempt 4 read twice adds nothing.
+    [Fact]
+    public void A_later_attempt_going_red_after_a_green_attempt_of_the_same_commit_turns_the_issue_red_again()
+    {
+        object Open(string body) => new { number = 7, user = new { login = "github-actions[bot]", type = "Bot" }, body };
+        var red = new Fixture { Jobs = [Job("spikes", "failure")] }; red.Execute();
+        var green = new Fixture { Jobs = [Job("spikes", "success")], Issues = [Open(red.Writes[1][7]["body=".Length..])] };
+        green.Run["conclusion"] = "success"; green.Run["run_attempt"] = 3; green.Execute();
+        var again = new Fixture { Jobs = [Job("spikes", "failure")], Issues = [Open(green.Writes[0][5]["body=".Length..])] };
+        again.Run["run_attempt"] = 4; again.Execute();
+        Assert.Equal(2, again.Writes.Length);
+        Assert.Contains("<!-- full-red-state:red -->", again.Writes[0][5]); Assert.Contains("<!-- full-red-run:101 attempt 4 -->", again.Writes[0][5]);
+        var twice = new Fixture { Jobs = [Job("spikes", "failure")], Issues = [Open(again.Writes[0][5]["body=".Length..])] };
+        twice.Run["run_attempt"] = 4; twice.Execute();
+        Assert.Empty(twice.Writes);
+    }
     // Run 103 records red; run 101 fails later and only comments, keeping 103 as the recorded run; so run 102's green never clears it.
     [Fact]
     public void A_late_older_failure_keeps_the_newer_runs_identity_so_a_middle_green_never_clears_its_red()
