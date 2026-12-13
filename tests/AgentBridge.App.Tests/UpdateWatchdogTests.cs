@@ -140,29 +140,23 @@ public sealed class UpdateWatchdogTests : IDisposable
     }
 
     [Fact]
-    public async Task Nothing_new_starts_until_an_unwatchable_observers_readiness_is_withdrawn()
+    public async Task Readiness_that_cannot_be_withdrawn_ends_supervision_and_starts_nothing_new()
     {
         var observers = new UpdateObserver(root);
         observers.Ready(Watchdog, new(99, 990));
         var starts = 0;
-        using var cancel = new CancellationTokenSource();
-        Task watching;
         using (new FileStream(Path.Combine(root, ".watchdog-ready.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
-            watching = UpdateWatchdog.WatchAsync(observers, Watchdog, () =>
+            var watching = UpdateWatchdog.WatchAsync(observers, Watchdog, () =>
             {
                 Interlocked.Increment(ref starts);
                 return new FakeObserver(new(100, 1000)) { Unwatchable = new System.ComponentModel.Win32Exception(5) };
-            }, cancel.Token, TimeSpan.FromMilliseconds(10));
-            // Each withdrawal attempt waits about 2 s for the gate, then fails and is retried.
-            await Task.Delay(TimeSpan.FromSeconds(2.5));
+            }, CancellationToken.None, TimeSpan.FromMilliseconds(10));
+
+            // Each withdrawal attempt waits about 2 s for the gate; after three the loop ends, so the watchdog process
+            // exits and its readiness (naming that exact process) no longer admits anything.
+            await Assert.ThrowsAsync<IOException>(() => watching.WaitAsync(TimeSpan.FromSeconds(30)));
             Assert.Equal(1, Volatile.Read(ref starts));
-            Assert.False(watching.IsCompleted);
-            Assert.NotNull(observers.Read());
         }
-        for (var i = 0; i < 400 && observers.Read() is not null; i++) { await Task.Delay(10); }
-        Assert.Null(observers.Read());
-        cancel.Cancel();
-        await watching.WaitAsync(TimeSpan.FromSeconds(10));
     }
 }

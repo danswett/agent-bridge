@@ -11,8 +11,8 @@ public interface IObservedProcess : IDisposable
 // The native watchdog's loop: start the observer, say it is ready while holding its handle, and on its exit start
 // the next one at once (well inside the 2 s budget). A failed start or publication is retried shortly; until it
 // succeeds, readiness names no running observer, so helpers stay refused. It starts no host. Stopping withdraws its
-// readiness; if even that fails, it throws and the watchdog process must exit, which ends its readiness too (readiness
-// names this exact process).
+// readiness. If readiness cannot be withdrawn (a few tries), it throws: the watchdog process must then exit, which
+// ends its readiness too, since readiness names this exact process.
 public static class UpdateWatchdog
 {
     public static async Task WatchAsync(UpdateObserver observer, UpdateObserver.Identity self,
@@ -58,13 +58,14 @@ public static class UpdateWatchdog
         finally { observer.Withdraw(self); }
     }
 
-    // Nothing new starts until readiness is withdrawn; false when cancelled first.
+    // Nothing new starts until readiness is withdrawn; false when cancelled first. Readiness that cannot be withdrawn
+    // must not outlive supervision, so after a few tries the failure ends the loop (and the process).
     static async Task<bool> WithdrawAsync(UpdateObserver observer, UpdateObserver.Identity self, TimeSpan pause, CancellationToken cancel)
     {
-        while (true)
+        for (var attempt = 1; ; attempt++)
         {
             try { observer.Withdraw(self); return true; }
-            catch (Exception e) when (Recoverable(e))
+            catch (Exception e) when (Recoverable(e) && attempt < 3)
             {
                 if (!await Pause(pause, cancel).ConfigureAwait(false)) { return false; }
             }
