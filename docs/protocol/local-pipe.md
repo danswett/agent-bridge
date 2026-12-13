@@ -629,8 +629,8 @@ relay is detached. A live, correctly bound script sending to a pinned peer then 
 The CLI `send` and MCP `send_to_agent_session` share a typed send operation.
 The CLI alone projects its result to the [four CLI outcomes and exits](../host-replies.md#native-send-outcomes).
 CLI `--priority normal|urgent` (legacy `--urgent` remains),
-`--reason`, `--expects-reply` and `--session-id` correspond to MCP `priority`,
-`reason`, `expects_reply` and `session_id`. MCP's optional `machine` is an exact
+`--reason`, `--expects-reply`, `--session-id` and `--role` correspond to MCP `priority`,
+`reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`). MCP's optional `machine` is an exact
 device-id pin. UUID/short-id and reply-requested sends resolve and freshly
 recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
 Both preserve `correlation`, `nothingSent`, `attention` and the request id.

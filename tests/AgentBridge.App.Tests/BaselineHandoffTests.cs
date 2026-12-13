@@ -187,4 +187,94 @@ public sealed class BaselineHandoffTests : IDisposable
         Assert.True(Xunit.Record.Exception(() => Handoffs.Read()) is JsonException or InvalidDataException);
         Assert.Equal("handoff-unreadable", Locked(held => Handoffs.Clear(held, null!)));
     }
+
+    string TransactionFile => Path.Combine(root, "update-txn.json");
+    string PointerFile => Path.Combine(root, "active-slot.json");
+    void PointerAt(long generation) =>
+        File.WriteAllText(PointerFile, $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":{{generation}}}""");
+
+    [Theory]
+    [InlineData("Transaction")]
+    [InlineData("Generation")]
+    [InlineData("UpdateDeadline")]
+    public void A_transaction_differing_in_identity_or_deadline_does_not_take_over(string field)
+    {
+        var intent = Intent();
+        var handoff = Locked(held => Handoffs.Persist(held, intent, 10, 20, OldPair));
+        PublishTransaction(intent);
+        var node = JsonNode.Parse(File.ReadAllText(TransactionFile))!.AsObject();
+        node[field] = field switch
+        {
+            "Transaction" => "fedcba9876543210fedcba9876543210",
+            "Generation" => 4,
+            _ => node["UpdateDeadline"]!.GetValue<DateTimeOffset>().AddSeconds(1),
+        };
+        File.WriteAllText(TransactionFile, node.ToJsonString(), new UTF8Encoding(false));
+        Assert.NotNull(new UpdateTransaction(root, time).Read());
+
+        Assert.Equal("no-takeover", Locked(held => Handoffs.Clear(held, handoff)));
+        Assert.Equal(handoff, Handoffs.Read());
+    }
+
+    [Fact]
+    public void A_slot_layouts_handoff_records_its_pointer_and_aborts_only_while_that_pointer_stands()
+    {
+        PointerAt(2);
+        var intent = Intent();
+        var handoff = Locked(held => Handoffs.Persist(held, intent, 10, 20, OldPair));
+        Assert.Equal(2, handoff.OldPointerGeneration);
+
+        var aborting = Locked(held => Handoffs.Abort(held, handoff));
+        Assert.Null(Locked(held => Handoffs.Clear(held, aborting, abortAcknowledged: true)));
+
+        // Again, with the pointer moving after the handoff: no abort, and an earlier abort is not cleared.
+        File.Delete(Path.Combine(root, "writer-intent.json"));
+        intent = Intent();
+        handoff = Locked(held => Handoffs.Persist(held, intent, 10, 20, OldPair));
+        aborting = Locked(held => Handoffs.Abort(held, handoff));
+        PointerAt(1);
+        Assert.Equal("pointer-changed", Locked(held => Handoffs.Clear(held, aborting, abortAcknowledged: true)));
+        File.Delete(HandoffFile);
+        handoff = Locked(held => Handoffs.Persist(held, intent, 10, 20, OldPair));
+        Assert.Equal(1, handoff.OldPointerGeneration);
+        PointerAt(2);
+        Assert.Equal("pointer-changed", Assert.Throws<InvalidOperationException>(() => Locked(held => Handoffs.Abort(held, handoff))).Message);
+        Assert.Equal(handoff, Handoffs.Read());
+    }
+
+    [Fact]
+    public void Unreadable_pointer_or_transaction_keeps_the_handoff()
+    {
+        var intent = Intent();
+        var handoff = Locked(held => Handoffs.Persist(held, intent, 10, 20, OldPair));
+        File.WriteAllText(TransactionFile, "{}");
+        Assert.Equal("transaction-unreadable", Locked(held => Handoffs.Clear(held, handoff)));
+        File.Delete(TransactionFile);
+
+        var aborting = Locked(held => Handoffs.Abort(held, handoff));
+        File.WriteAllText(PointerFile, "{}");
+        Assert.Equal("pointer-unreadable", Locked(held => Handoffs.Clear(held, aborting, abortAcknowledged: true)));
+        Assert.Equal(aborting, Handoffs.Read());
+    }
+
+    [Theory]
+    [InlineData("wrong-case-phase")]
+    [InlineData("empty")]
+    [InlineData("oversized")]
+    public void A_malformed_handoff_file_is_refused(string damage)
+    {
+        var intent = Intent();
+        Locked(held => Handoffs.Persist(held, intent, 10, 20, OldPair));
+        var text = File.ReadAllText(HandoffFile);
+        File.WriteAllText(HandoffFile, damage switch
+        {
+            "wrong-case-phase" => text.Replace("\"handoff\"", "\"Handoff\""),
+            "empty" => "",
+            // Still a valid record, only too long.
+            _ => text + new string(' ', 4096),
+        }, new UTF8Encoding(false));
+
+        var refused = Xunit.Record.Exception(() => Handoffs.Read());
+        Assert.True(damage == "oversized" ? refused is InvalidDataException : refused is JsonException or InvalidDataException);
+    }
 }

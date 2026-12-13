@@ -165,7 +165,24 @@ public sealed partial class ReplyService
         // Owner (A): ours was taken back out with no Enter ever sent; an empty box with nothing recorded since may be offered again.
         var takenBack = false;
         string? Observed(bool? seen) => seen switch { true => ReplyResult.ResumeDelivered, null => ReplyResult.ResumeWatching, false => null };
-        return async () => recorded() is var seen && (seen == true || released) ? Observed(seen) : await Look(seen);
+        // Each way a park lets go of its proof is logged once, with why: a release on a box read empty mid-turn, whose words a redraw then
+        // shows again, leaves only composerNotEmpty behind, and without this line the cause cannot be told apart later.
+        var releaseLogged = false;
+        void Released(string why)
+        {
+            if (releaseLogged) { return; }
+            releaseLogged = true;
+            log($"lane resume {request.Request} released: {why}; session {source.GetForDelivery(session.Id)?.Status.ToString().ToLowerInvariant() ?? "unknown"}");
+        }
+        return async () =>
+        {
+            if (recorded() is var seen && (seen == true || released))
+            {
+                if (seen == true) { Released("recorded in the transcript"); }
+                return Observed(seen);
+            }
+            return await Look(seen);
+        };
         async Task<string?> Look(bool? seen)
         {
             using var admission = gate.TryEnterDelivery();
@@ -186,6 +203,7 @@ public sealed partial class ReplyService
                     {
                         var since = recorded();
                         owned = null; released = true;
+                        Released($"the box read empty{(takenBack ? " after ours was taken out" : "")}{(screen.State?.Working == true ? " under a turn" : "")}, recorded {(since switch { true => "yes", false => "no", null => "not yet" })}");
                         return takenBack && since is null ? ReplyResult.ResumeCleared : Observed(since);
                     }
                     // Anything drawn after ours went (a restored draft, an unreadable box) spends the proof that the box was emptied by us.
