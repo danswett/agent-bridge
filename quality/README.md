@@ -429,11 +429,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `quality/plan.ps1` is retired. Native changed-file and workflow tests retain its cases;
    frozen output/summary fingerprints preserve the legacy parity oracle without executing PowerShell.
 
-   **Main: finish the running push, replace only the pending push.** First attempts share
-   `ci-main`, with `cancel-in-progress: false` and GitHub's default single pending slot:
-   a new push replaces the older pending run, never the running one. This supersedes per-commit
-   main groups; queued runs need not each consume runners. A re-run (attempt 2 on) gets its own run-id group, like a run by hand,
-   so it runs beside the first attempt and can't take its place (#938's review). GitHub promises no
+   **Main: every push runs at once.** Each push to `main` has a group of its own, its run id, with
+   `cancel-in-progress: false`: none waits for, replaces or cancels another (owner P0, Dec 12: the shared
+   `ci-main` group made each merge wait for the whole previous run, 18 minutes). With `AB_CI_RUNNER_POOLS`,
+   a Windows shard no idle `ab-ci-main` runner can take runs hosted. A re-run (attempt 2 on) has its own run-id group too. GitHub promises no
    order between push runs: the merge rule passes over cancelled and unfinished whole runs,
    holds main on a completed non-cancelled run that failed or lacks required work,
    and otherwise judges the newest completed product evidence (item 9).
@@ -766,8 +765,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      review; CodeQL, Dependencies, Workflow lint and Apple clients each cancel a superseded run
      of the same pull request, as ci.yml does. Only pull requests: these workflows group each
      push run on `main` by its own run id, so none is cancelled. ci.yml's push runs on `main`
-     never cancel a run in progress either; only the pending first-attempt push is replaced in
-     `ci-main` (item 7). A named test job cancelled after its tests or build started holds
+     never cancel or replace a run either: each has its own run-id group (item 7). A named test job cancelled after its tests or build started holds
      merge-rule's main_green check until it succeeds; one cancelled earlier is infra-only (item 9).
 
    `quality-gate` and `app-gate` (`if: always()`) together need all check jobs: the latter owns
@@ -1500,8 +1498,8 @@ Linux), `ha-integration`, the three `light-*` jobs, and `app (win-x64)` as a **b
   (Arm64 pack, SBOMs, `full-gate`, `head_sha`) and this wording; (3) the catalog's `lane` and the validators reading both workflows, done: a suite's `lane` is `fast` (the default; its `where` names `ci.yml` jobs) or `full` (its `where` names `full.yml` jobs), `check` reports a mismatch, and once `full.yml` exists it is checked too (it may trigger only on `workflow_run`, `schedule` and `workflow_dispatch`; its `full-gate` must need every other job, run `if: always()` and read `toJSON(needs)`); (4) `spikes` and `spikes-linux` to
   `full.yml`, done (`full.yml` now exists: a `trigger` job, the two spikes jobs and `full-gate`; the spikes also left `main_green`); (5) `pwa-ui` and `pwa-e2e`, in three parts: 5a Pages waits for FULL, done (`pages-candidate.ps1` reads the PWA jobs from either lane); 5b `pwa-e2e` to `full.yml`, done (and `pages.yml` watches `Full` and passes the FULL lookup); 5c `pwa-ui`, done: its six legs are in `full.yml`, the apt-fallback proof's trigger is `full.yml`'s dispatch with its one boolean `force-apt-fallback` (#4508; `ci.yml` keeps its `workflow_dispatch` for Quality's critical release only: `critical-release` and `critical-reason`, no `force-apt-fallback`), and the pull-request-only repeat-changed-specs step is dropped (owner decision A: flakes surface in FULL; `tools/repeat-changed-specs.mjs` stays); (6) the `app` job split into the FAST build and the FULL self-test, pack and installers, with `full-gate`;
   (7) `full-red.yml`, `main_green` and `main-red` on the FAST names, done. Quality alone pushes `ci.yml`, `full.yml` and the merge rule: from (4) on, a piece is a patch.
-**Main's concurrency: finish one, keep only the latest pending push.** First attempts share `ci-main` with
-`cancel-in-progress: false`: a newer arrival replaces the pending run, never the running run. Untested and
+**Main's concurrency: every push runs at once** (owner P0, Dec 12), in its own run-id group with
+`cancel-in-progress: false`; the shared `ci-main` group is gone. Untested and
 unpublished changes carry into the next run's cumulative plan (section 4, item 7); the merge rule judges the
 newest usable finished product evidence, not a run per commit. Pull requests keep one group per PR with `cancel-in-progress: true`. A re-run keeps its own group, as
 now. Release order no longer rests on `ci.yml`: the release train orders releases.

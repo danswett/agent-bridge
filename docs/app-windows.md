@@ -1448,8 +1448,8 @@ connector's Install button on a machine the dashboard drives.
   uploads the relay image's scan to code scanning), and runs one at a time (concurrency group
   `publish-prerelease`), and publishes each version once, never one older than any already
   out and never from a commit that doesn't hold the latest release's commit, so release order
-  doesn't rest on the order main's CI runs go in (first attempts share `ci-main`,
-  while reruns keep separate groups): a run publishes even after `main` has moved on, app changes
+  doesn't rest on the order main's CI runs go in (every push and re-run has its own group and
+  they run at once): a run publishes even after `main` has moved on, app changes
   or not, as long as its commit is on main's line as `publish` reads it under the lock; main's later run then publishes its own
   higher version over it (#4104: standing aside whenever main had since changed the app left every 40-60 minute run stale while
   merges kept coming). The trade (#938): when GitHub numbered a descendant's run lower, that version is refused once this one is
