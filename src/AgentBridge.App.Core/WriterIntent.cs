@@ -142,6 +142,8 @@ public sealed class WriterIntent(string root, TimeProvider? time = null)
         SlotPointer.NoLinks(TransactionFile);
         if (Exists(IntentFile)) { throw new InvalidOperationException("writer-intent-exists"); }
         if (Exists(TransactionFile)) { throw new InvalidOperationException("transaction-pending"); }
+        // No ready watchdog, no helper admission (section 5 step 1).
+        if (new UpdateObserver(root).Refusal() is { } notReady) { throw new InvalidOperationException(notReady); }
         if (gates() is { } refusal) { throw new InvalidOperationException(refusal); }
         // The deadlines start once every check has passed, so the checks never spend the helper's budget.
         var record = At(time.GetUtcNow());
@@ -177,9 +179,11 @@ public sealed class WriterIntent(string root, TimeProvider? time = null)
     }
 
     // Null admits the helper's lock request; anything else is why it is refused. A request is admitted only
-    // against a durable intent naming that helper, transaction and generation, before the writer deadline.
+    // against a durable intent naming that helper, transaction and generation, before the writer deadline, and only
+    // while a watchdog is ready.
     public string? AdmitLock(int pid, long started, string transaction, long generation)
     {
+        if (new UpdateObserver(root).Refusal() is { } notReady) { return notReady; }
         Record? record;
         try { record = Read(); }
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)

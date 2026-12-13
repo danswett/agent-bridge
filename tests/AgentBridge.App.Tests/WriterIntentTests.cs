@@ -9,6 +9,14 @@ public sealed class WriterIntentTests : IDisposable
     const string Txn = "0123456789abcdef0123456789abcdef";
     string IntentFile => Path.Combine(root, "writer-intent.json");
 
+    // A ready watchdog and observer, both this live test process, unless a case removes it.
+    public WriterIntentTests()
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        var identity = new UpdateObserver.Identity(self.Id, self.StartTime.ToUniversalTime().Ticks);
+        new UpdateObserver(root).Ready(identity, identity);
+    }
+
     public void Dispose() => Directory.Delete(root, recursive: true);
 
     WriterIntent.Record Register(WriterIntent intent, Func<string?>? gates = null, int pid = 10, long started = 20, long generation = 3)
