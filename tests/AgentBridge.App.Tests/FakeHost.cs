@@ -128,6 +128,9 @@ sealed class FakeHost : IAsyncDisposable
         return this;
     }
 
+    // Started and not yet asked to stop: its endpoint is there to be connected to.
+    public bool Listening => Volatile.Read(ref server) is not null;
+
     public async Task StopAsync()
     {
         // Taken before stopping it: a host started while this one stops (a failed update's

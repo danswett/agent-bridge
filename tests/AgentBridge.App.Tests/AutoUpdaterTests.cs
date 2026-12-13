@@ -4944,6 +4944,17 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [Trait("Category", "Network")]
     public async Task Quitting_after_the_host_stopped_for_an_update_but_before_it_was_applied_starts_the_host_again()
     {
+        // A loaded runner can take longer than the fixture's 300 ms to connect to the running host, which
+        // the update's stop reads as no host to stop: nothing was stopped, so nothing came back (#6963's
+        // ubuntu run). Tried again only while the host is up; a stopped one is still found gone at once.
+        managerConnect = async ct =>
+        {
+            for (var tries = 1; ; tries++)
+            {
+                try { return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct); }
+                catch (HostNotRunningException) when (host.Listening && tries < 20) { }
+            }
+        };
         await StartAsync();
         processes.OnStart = () => host.Start();
         // Quit from another thread just as the update is applied, which then fails: the host comes
