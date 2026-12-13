@@ -13,7 +13,7 @@ adoption of `agent-bridge-host agents adopt` (an agent credential for a running 
 1. **One path.** After r-t, every migrated session's input goes through the inbox over ACP (Copilot `copilot --acp` under a keeper; each
    runtime as its headless adapter qualifies, Copilot first).
    Typed replies, typed doorbells, typed answers and screen reads are never a fallback for an inbox-owned session, and are
-   deleted (section 5) after the owner's reliability gate (section 8).
+   deleted (section 5) after the owner's reliability gate (section 9).
 2. **Adoption.** A session started outside Slipgates (a person's terminal, a legacy launch) can be adopted: Slipgates takes it over
    headless under a keeper through ACP `session/load` of the **same session id**, with its history, and from then on all input is
    inbox-only (`inputOwner = inbox`).
@@ -110,12 +110,12 @@ into it, and a person retries or ends it. It never falls back to legacy input.
 - **Leads, including the Chief:** adopt at idle, preserving the session id and history. A lead cannot adopt itself while it runs.
   A person's press does it, or the next relaunch is headless. Leads go last.
 - **Order:** r-t activates headless for new launches first, then each existing session is adopted or relaunched. Legacy routing
-  is deleted (section 5) only after the owner's reliability gate (section 8) **and** when no session has `inputOwner = legacy`
+  is deleted (section 5) only after the owner's reliability gate (section 9) **and** when no session has `inputOwner = legacy`
   (the gate says so) or the remaining legacy sessions have ended. Until then it is dead-weight code, never a fallback.
 
 ## 5. End of legacy routing: deletion list
 
-Never a fallback for an inbox-owned session; deleted only after the owner's reliability gate (section 8) and the migration.
+Never a fallback for an inbox-owned session; deleted only after the owner's reliability gate (section 9) and the migration.
 Inventory: console-input-retirement.md.
 
 - **Typing core:** `Contracts.cs` (`IConsoleInjector` typing members), `GateTrackedInjector.cs`, `Windows/WorkerInjector.cs`,
@@ -157,7 +157,7 @@ Inventory: console-input-retirement.md.
 - **A6** Migration driver (Chief/fleet tooling, native verb `fleet adopt`), after r-t.
 - **A7** Ingress route-off: the person-mailbox fork, `SessionService` reply ingress and clear-and-send, each moved to inbox
   operations or retired; the HA reply and answer surfaces are retired only, never migrated (Eng, condition d).
-- **A8** After the reliability gate (owner, Dec 13 14:05, gate approved 14:08; section 8), delete legacy routing (section 5): a runtime's own parts once the gate reports no legacy owner of that runtime; the shared
+- **A8** Waits on the reliability gate (section 9: owner ruling Dec 13 14:05, gate approved 14:08). Only after it passes, delete legacy routing (section 5): a runtime's own parts once the gate reports no legacy owner of that runtime; the shared
   typing core (injector, `SubmitGuard`, doorbell, reply typing) only once the **last** runtime has none (Eng, condition a).
 
 ## 8. Engineering's ruling (Dec 13 2026, 14:00 PT)
@@ -175,7 +175,7 @@ Accepted. Answers:
 
 Conditions:
 
-- **(a)** A8 deletion is per runtime, and only after the owner's reliability gate (below). Typing core shared with Claude or Codex (injector, `SubmitGuard`, doorbell, reply typing)
+- **(a)** A8 deletion is per runtime, and only after the owner's reliability gate (section 9). Typing core shared with Claude or Codex (injector, `SubmitGuard`, doorbell, reply typing)
   stays until the **last** runtime's sessions have no legacy owner. Only Copilot-specific parts are deleted earlier, and each A8
   PR states which. (The Chief tells the owner that Claude and Codex keep typing until their adapters qualify.)
 - **(b)** Failure after step 3 shows a visible adopting-failed state, and a person retries or ends it; never a fallback to typing.
@@ -189,16 +189,22 @@ to confirm refusal rather than split brain.
 
 **Owner ruling (Dec 13, 14:05 PT):** "Don't delete the typing code until we're sure of the reliability of the new path." The
 headless path is built and sessions migrate to it, but the deletion slices (A8, section 5) wait for a **reliability gate** that
-Engineering defines and the owner accepts. Until then the typing code stays as dead-weight code: it is **never** an active
+Engineering defines and the owner accepts (section 9). Until then the typing code stays as dead-weight code: it is **never** an active
 fallback for an inbox-owned session.
 
-**Reliability gate (Engineering's proposal, owner approved Dec 13, 14:08 PT).** Measured per runtime; all must hold:
+## 9. Typing-deletion reliability gate (Engineering, owner approved Dec 13 2026, 14:08 PT)
 
-- 7 consecutive days on which every session of that runtime is inbox-owned;
-- at least 1000 deliveries in the window, 50 or more of them to busy sessions, with zero lost, duplicated or stuck;
-- every recovery case shown live;
-- any failure resets the 7-day clock.
+Measured per runtime: Copilot, Claude and Codex each get their own run.
 
-A8 dark-removal PRs for a runtime open only after Quality's evidence, Engineering's gate check and the owner's approval. Until
-then, the first slice that makes a session inbox-owned (L3 for new headless launches, A4 for adoption) carries a test proving
-that no typing path (injector, doorbell, reply typing, clear-and-send) acts on an inbox-owned session.
+- **Ownership:** 7 consecutive days on which every session of that runtime is inbox-owned.
+- **Deliveries:** at least 1000 in the window, at least 50 of them to busy sessions, with zero lost, duplicated or stuck
+  (stuck means unacked for over 5 minutes while the target is idle), all from inbox evidence.
+- **Recovery, shown live once each:** host restart mid-delivery; keeper crash and reattach; host update, both kinds; adopt;
+  end; relaunch at idle; relay drop.
+- **Reset:** any failure resets the 7-day clock, which restarts once the fix merges.
+- **Approval:** Quality's evidence, Engineering's gate check and the owner's approval, all before any A8 dark-removal PR for
+  that runtime opens.
+
+Until the gate passes, typing is dead code for inbox-owned sessions. The first slice that makes a session inbox-owned (L3 for
+new headless launches, A4 for adoption) carries a test proving that no typing path (injector, doorbell, reply typing,
+clear-and-send) acts on an inbox-owned session.
