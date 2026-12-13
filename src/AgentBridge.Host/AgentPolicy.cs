@@ -180,7 +180,8 @@ public sealed record AgentPolicy
                 default: Unknown($"agents.{p.Name}", problems); break;
             }
         }
-        var parsedLimits = AgentLaunchLimits.Read(launchLimits, policy.LaunchEnabled, problems);
+        // Phase 1 (#6382): with restrictions off a missing limit is its built-in default; a stated bad value is still a problem.
+        var parsedLimits = AgentLaunchLimits.Read(launchLimits, policy.LaunchEnabled && policy.Restrictions, problems);
         return (policy with { InboundLocal = inboundLocal, InboundRemote = inboundRemote, Limits = policy.Limits with { Launch = parsedLimits } }, problems);
     }
 
