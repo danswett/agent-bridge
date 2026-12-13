@@ -174,18 +174,27 @@ public static class UpdateWatchdog
                 }
                 using (process)
                 {
-                    var exited = process.WaitForExitAsync(cancel);
+                    Task exited;
+                    try { exited = process.WaitForExitAsync(cancel); }
+                    catch (Exception e) when (Recoverable(e)) { exited = Task.FromException(e); }
                     while (!exited.IsCompleted)
                     {
                         try { observer.Ready(self, process.Identity); break; }
                         catch (Exception e) when (Recoverable(e))
                         { await Task.WhenAny(exited, Task.Delay(pause, cancel)).ConfigureAwait(false); }
                     }
-                    // An exit that cannot be observed counts as one: the singleton keeps a second observer waiting.
-                    try { await exited.ConfigureAwait(false); }
+                    try
+                    {
+                        await exited.ConfigureAwait(false);
+                        continue;
+                    }
                     catch (OperationCanceledException) when (cancel.IsCancellationRequested) { return; }
                     catch (Exception e) when (Recoverable(e)) { }
                 }
+                // An observer whose exit cannot be watched is not supervised: stop saying so, then pause before the
+                // next start (the singleton keeps that one waiting while this one may still run).
+                observer.Withdraw(self);
+                if (!await Pause(pause, cancel).ConfigureAwait(false)) { return; }
             }
         }
         finally { observer.Withdraw(self); }

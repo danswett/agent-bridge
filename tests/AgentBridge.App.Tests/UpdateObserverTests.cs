@@ -110,7 +110,14 @@ public sealed class UpdateObserverTests : IDisposable
         // Asked for its exit, which the watchdog does before it publishes readiness and waits.
         public TaskCompletionSource Watched { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool Disposed { get; private set; }
-        public Task WaitForExitAsync(CancellationToken cancel) { Watched.TrySetResult(); return Exited.Task.WaitAsync(cancel); }
+        public Exception? Unwatchable { get; init; }
+        public bool Synchronously { get; init; }
+        public Task WaitForExitAsync(CancellationToken cancel)
+        {
+            Watched.TrySetResult();
+            if (Unwatchable is not null) { return Synchronously ? throw Unwatchable : Task.FromException(Unwatchable); }
+            return Exited.Task.WaitAsync(cancel);
+        }
         public void Dispose() => Disposed = true;
     }
 
@@ -221,5 +228,31 @@ public sealed class UpdateObserverTests : IDisposable
         }
         await withdrawing.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Null(observers.Read());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_observer_whose_exit_cannot_be_watched_is_not_ready_and_the_next_start_waits(bool synchronously)
+    {
+        var observers = new UpdateObserver(root);
+        observers.Ready(Watchdog, new(99, 990));
+        var started = new List<FakeObserver>();
+        using var cancel = new CancellationTokenSource();
+        var watching = UpdateWatchdog.WatchAsync(observers, Watchdog, () =>
+        {
+            var process = new FakeObserver(new(100 + started.Count, 1000 + started.Count))
+            { Unwatchable = new System.ComponentModel.Win32Exception(5), Synchronously = synchronously };
+            started.Add(process);
+            return process;
+        }, cancel.Token, TimeSpan.FromMilliseconds(200));
+
+        await Task.Delay(300);
+
+        Assert.Null(observers.Read());
+        Assert.InRange(started.Count, 1, 3);
+        Assert.All(started, process => Assert.True(process.Disposed || process == started[^1]));
+        cancel.Cancel();
+        await watching.WaitAsync(TimeSpan.FromSeconds(5));
     }
 }
