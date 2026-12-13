@@ -75,7 +75,7 @@ public static class LiteComposition
             // O1 (amendment a): a relay item also needs its sender host still pinned in this account's own-peer record.
             var trusted = RelayTrust(modeOn, () => fenceSettings().RemoteEnabled, new OwnLitePeers(new OwnPeers(folder, modeOn, account)));
             var recovery = RecoveryFence(source, targetFence, account, trusted);
-            var adverts = new InboxReaderAdverts(source);
+            var adverts = new InboxReaderAdverts(source, folder); // a CLI read's proof outlives a host restart or update
             MailboxReader? reader = null;
             inbox = new InboxReadOps(() => reader, adverts);
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,

@@ -77,6 +77,8 @@ public sealed partial class ReplyService
     // Tests only: runs between opening the transcript and validating it in the unrecorded-handoff fence.
     internal Action? TranscriptOpened;
 
+    static readonly TimeSpan RefusalRelog = TimeSpan.FromMinutes(10);
+
     // The recovery Enter's ownership (owner decision 2026-12-06): the box must show exactly the typed words. One drawn row
     // only, so no hard newline can hide in a wrap, and only the renderer's glyph and one padding space may go, so typed
     // leading spaces count. A trailing space draws as nothing, so words ending in one are never owned.
@@ -147,10 +149,17 @@ public sealed partial class ReplyService
             && source.GetForDelivery(session.Id) is { Question: null } live
             && (live.Status == SessionStatus.Idle || allowWorking && live.Status == SessionStatus.Working));
         // #6110: a refused look logs why, once per reason; one that keeps ownership leaves the Enter to the next safe point.
+        // The same reason is logged again every ten minutes, so a lane held for hours shows in the log, not only its first look.
         string? refused = null;
+        long refusedLogged = 0;
         int? drawing = null;
-        string Refuse(string why, bool keep = false)
-        { if (!keep) { owned = null; } if (why != refused) { log($"lane resume {request.Request} refused={why}"); } refused = why; return reason; }
+        string Refuse(string why, bool keep = false, string? shape = null)
+        {
+            if (!keep) { owned = null; }
+            if (why != refused || options.Time.GetElapsedTime(refusedLogged) >= RefusalRelog)
+            { log($"lane resume {request.Request} refused={why}{(why == refused ? " still" : "")}{(shape is null ? "" : " " + shape)}"); refusedLogged = options.Time.GetTimestamp(); }
+            refused = why; return reason;
+        }
         // #6110: the transcript is read first, keyless, so a record behind a person's draft delivers; once released, only it is read.
         var released = false;
         // Owner (A): ours was taken back out with no Enter ever sent; an empty box with nothing recorded since may be offered again.
@@ -220,10 +229,14 @@ public sealed partial class ReplyService
                         // never ESC. Ctrl+End then Ctrl+U deletes the whole unbroken line, however it wraps (ClearAsync), so a
                         // box at its line cap, whose rows above may hide a person's words, is never cleared, one row or many.
                         // Under 80 columns a turn's or background wait's footer drops the shell and vim labels, so no mode is proven.
-                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly && !preempt
-                            || !UnderCap(box) || !Exact(box, text) && !SoftWrapped(box, text, owned: true)
-                            || (box.Working || box.BackgroundWait || box.BackgroundOnly) && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)))
-                        { return Refuse("busy", keep: true); }
+                        // Each hold names its own cause; the box's shape is counts only, never its words.
+                        var shape = $"lines={box.Lines} height={box.Rows[^1].Row + 2} owned={text.Length}";
+                        if (unrecorded is not null) { return Refuse("unrecorded", keep: true); }
+                        if (box.Working && !box.BackgroundWait && !box.BackgroundOnly && !preempt) { return Refuse("busy", keep: true); }
+                        if (!UnderCap(box)) { return Refuse("capped", keep: true, shape); }
+                        if (!Exact(box, text) && !SoftWrapped(box, text, owned: true)) { return Refuse("wrap-unmatched", keep: true, shape); }
+                        if ((box.Working || box.BackgroundWait || box.BackgroundOnly) && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)))
+                        { return Refuse("narrow", keep: true); }
                         string? Fenced() => Current(false) && !gate.HasUncertainWorker && source.GetForDelivery(session.Id) is { Question: null }
                             && (!preempt || request.OwnerWaiting?.Invoke() == true)
                             ? null : "recovery authority changed";

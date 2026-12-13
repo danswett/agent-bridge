@@ -82,7 +82,7 @@ Check 'a red sharded x64 self-test is not waived' (Pick @((Run 'sha103' 103 -ful
 Check 'the notice names a sharded Arm64 self-test that was red' ((Format-WaivedNotice (Run 'sha103' 103 -fullConclusion failure -fullMore @{ 'app-selftest (win-arm64) 2/3' = 'failure' })) -match 'app-selftest \(win-arm64\) 2/3: failure') $true
 # The x64 package is what the version is read from: without it the packages are incomplete (red), whatever else is there.
 Check 'FULL packages: no x64 package is incomplete' ((Get-FullPackages (@('agent-bridge-windows-arm64-0.1.103', 'sbom-win-x64-0.1.103', 'sbom-win-arm64-0.1.103')) 103).Complete) $false
-# The wiring of Get-ReleaseRuns, with a mock gh: a FULL run counts only if it is for this commit (head_sha), a push or workflow_run run on main, with its
+# The wiring of Get-ReleaseRuns, with a mock gh: a FULL run counts only if it is for this commit (its title, or a push's head_sha), a push or workflow_run run on main, with its
 # packages and SBOMs (paginated) complete. A dispatch for another commit made at this head has this head_sha and fails closed (the go-live proof covers it).
 $script:mockFullRows = @()
 $script:mockArtifacts = @()
@@ -109,7 +109,8 @@ Check 'wiring: a by-hand (workflow_dispatch) run on main at the commit is accept
 Check 'wiring: a by-hand run on a BRANCH at the commit is not accepted' ((Gather @("200`tsuccess`tsha103`tworkflow_dispatch`tfeature") $good).Full -eq $null) $true
 Check 'wiring: a scheduled run is not accepted' ((Gather @("200`tsuccess`tsha103`tschedule`tmain") $good).Full -eq $null) $true
 Check 'wiring: a run on another branch is not accepted' ((Gather @("200`tsuccess`tsha103`tpush`tfeature") $good).Full -eq $null) $true
-Check 'wiring: a workflow_run run on main is accepted' ((Gather @("200`tsuccess`tsha103`tworkflow_run`tmain") $good).Full -ne $null) $true
+Check 'wiring: a workflow_run run on main is accepted for the commit its title names' ((Gather @("200`tsuccess`tshaTip`tworkflow_run`tmain`t`tFull sha103") $good).Full -ne $null) $true
+Check 'wiring: an untitled workflow_run run names no commit' ((Gather @("200`tsuccess`tsha103`tworkflow_run`tmain") $good).Full -eq $null) $true
 Check 'wiring: the first valid row is used when a newer one is not' ((Gather @("201`tfailure`tsha103`tworkflow_dispatch`tfeature", $rowPush) $good).Full.Id) '200'
 Check 'wiring: no FULL run at all is no Full' ((Gather @() $good).Full -eq $null) $true
 Check 'an Arm64 pack that was skipped is not publishable' (Pick @((Run 'sha103' 103 -fullMore @{ 'app-pack (win-arm64)' = 'skipped' }), (Run 'sha102' 102))) 'sha102'

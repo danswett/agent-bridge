@@ -14,6 +14,8 @@ public sealed class ScriptCredentialsView : UserControl
     readonly SettingsListView list = new() { Title = "Script credentials" };
     readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
     readonly TextBox name = new() { PlaceholderText = "Script name, for example pump-wake", MaxLength = 64 };
+    // A name typed and not yet added (#7004): a quit would lose it.
+    internal bool HasDraft => name.Text.Length > 0;
     readonly Button add = new() { Content = "Add script credential" };
     readonly List<Button> actionButtons = [];
     readonly List<(ScriptCredentialRow Row, TextBlock Text)> rowTexts = [];

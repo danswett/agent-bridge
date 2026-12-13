@@ -53,10 +53,10 @@ public sealed class ProductShardGateCommandTests
         {
             var index = 0;
             foreach (var os in JsonSerializer.Deserialize<string[]>(env["PRODUCT_OS"]!)!)
-                foreach (var shard in Enumerable.Range(1, os == "windows-11-arm" ? 1 : os == "windows-latest" ? 6 : 4))
+                foreach (var shard in Enumerable.Range(1, os == "windows-11-arm" ? 1 : os == "windows-latest" ? 9 : 4))
                 {
                     if (scenario is "unselected" or "selected-skip" || scenario == "missing-os" && os == "windows-latest" ||
-                        scenario == "missing-shard" && os == "windows-latest" && shard == 6) continue;
+                        scenario == "missing-shard" && os == "windows-latest" && shard == 9) continue;
                     var row = new Dictionary<string, object?>
                     {
                         ["os"] = os,

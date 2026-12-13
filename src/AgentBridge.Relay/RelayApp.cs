@@ -69,7 +69,7 @@ public static class RelayApp
         builder.Services.AddSingleton(new RoleSeatBackend(options));
         var messageStore = RelayMessageIngress.CreateStore(options.Messages);
         builder.Services.AddSingleton(sp => new RelayMessageIngress(messageStore, sp.GetRequiredService<DeviceRoster>(),
-            sp.GetRequiredService<ILogger<RelayMessageIngress>>(), sp.GetRequiredService<ILogger<RelayMessageQueue>>()));
+            sp.GetRequiredService<ILogger<RelayMessageIngress>>(), sp.GetRequiredService<ILogger<RelayMessageQueue>>(), seats: sp.GetRequiredService<RoleSeatBackend>()));
         builder.Services.AddSingleton(sp => new RelayMessageSockets(sp.GetRequiredService<RelayMessageIngress>(), messageStore,
             sp.GetRequiredService<ILoggerFactory>(), sp.GetRequiredService<TimeProvider>()));
         // The slim builder's console logger stays on the simple formatter whatever the configuration
