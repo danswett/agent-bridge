@@ -547,6 +547,24 @@ mail already overdue in the mailbox expires first, and the move waits a millisec
 The mailbox retains the offer's sticky revocation fence through reads and replayable committed
 pages until their payload is trimmed; a failed trim retains the fence too.
 
+**Probe before typed delivery (mailbox-default PR2; owner GO Dec 12, 2026, via Chief S52: option A,
+T = 2 minutes, owner words never delayed).** When the setting covers a Copilot session, the mailbox
+is healthy and the session's live incarnation is not a proven reader, an agent or system item at
+the head of its typed lane does not type at once. The host first types one probe line,
+`[ab:inbox n=0 run: agent-bridge-host inbox read --session-id <id>]`, once per incarnation, at a
+typed handoff's safe point and under a doorbell's claim, typing slot and doubt fences, but with no
+ring record: it owes no sighting, parks nothing and never fences a later doorbell, and it never
+parses as a pointer. Its mail then waits up to 2 minutes from the probe's Enter (a busy composer
+retries later; a probe left whole in the box without its Enter stays owed and is submitted as the
+composer's own text first, as a ring's is, even ahead of owner words; a probe a fresh read shows
+cannot fit the console ends probing for that incarnation), and the lane pump wakes when that window closes. A read in the window proves the
+reader; its proof wakes the lane, migration files the held mail and the doorbell rings, so that
+mail is never typed. With no read it is typed exactly as before, and that incarnation is not probed
+again; a restarted process gets its own probe. Owner words never wait, and a granted urgent agent
+item, which stays typed even for a proven reader, does not wait either. Probe state is in memory,
+so a restarted host may probe a session once more. No `--profile` is named: only the `default`
+profile activates the mailbox.
+
 **Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
 `inbox.read`/`inbox.commit` pipe ops serve once the lane is up (`unavailable` before), a successful
 `inbox.read` proves that session's reader, and the Copilot CLI doorbell composer types the pointer.

@@ -110,7 +110,7 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
 internal static class MailboxRouting
 {
     // messageDelivery.mailbox covers Copilot CLI sessions only; any other mode string is off.
-    static bool Covers(string mode, AgentKind agent, bool fleetLaunched) =>
+    internal static bool Covers(string mode, AgentKind agent, bool fleetLaunched) =>
         agent == AgentKind.Copilot && mode switch
         {
             MessageDeliverySettings.All => true,

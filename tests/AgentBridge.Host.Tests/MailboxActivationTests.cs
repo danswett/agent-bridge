@@ -343,7 +343,8 @@ public sealed partial class MailboxActivationTests : IDisposable
         if (then == "notice-only") { source.Activity = new() { Turn = "before", UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)) }; }
         mode = setting; var (lane, pump) = Open(reader == "proven", then == "read-only"); using var owned = lane; await using var pumping = pump;
         Task Send(string words) => this.Send(lane, pump, words); await Send("private words");
-        if (reader != "proven" || setting == MessageDeliverySettings.Off || then == "read-only") { Assert.Equal([S], typed.Sent); Assert.Empty(console.Sent); return; }
+        if (reader != "proven") { Assert.Empty(typed.Sent); Assert.Equal(Doorbell.Probe(S), console.Sent[0].Text); return; } // mailbox-default PR2: probed first
+        if (setting == MessageDeliverySettings.Off || then == "read-only") { Assert.Equal([S], typed.Sent); Assert.Empty(console.Sent); return; }
         if (then == "narrow") { Assert.Empty(console.Sent); Assert.DoesNotContain(journal!.Rings(S), r => r.Pending);
             Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
             Assert.Contains("private words", opened!.Read(S, new([new PeerProcess(42, Started, "node.exe")], true)).Text);
