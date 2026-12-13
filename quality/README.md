@@ -1424,14 +1424,16 @@ Linux), `ha-integration`, the three `light-*` jobs, and `app (win-x64)` as a **b
 `app (win-arm64)`, `product (windows-11-arm)`, `pwa-ui` and `pwa-e2e` (Chromium and WebKit), `spikes` and `spikes-linux`, and an aggregate
 `full-gate` that, like `quality-gate`, fails when a job it selected was skipped (so a FULL run whose WebKit lane did not run is not a pass).
 * **When FULL is to run.** After each push to `main` whose FAST run passed (a `workflow_run` of `CI`, so it packs as
-  `0.1.<that run's number>` and the version stays above every release: a workflow of its own would count from 1, below them all); FULL's concurrency group `full-main` cancels by **arrival, not by commit**: a FULL run that starts later cancels the one in progress, so a slow older commit's FULL
-  can cancel the newest commit's, and then **the newest commit has no FULL run and Pages does not deploy it until the next push**. Only a CI push run joins `full-main`: any other CI completion (the daily whole
+  `0.1.<that run's number>` and the version stays above every release: a workflow of its own would count from 1, below them all), **and only when that commit is still main's tip**. Main's CI runs overlap and finish out of order, so a
+  push run for a commit main has moved past (`github.event.workflow_run.head_sha != github.sha`, main's tip for a `workflow_run`) gets a group of its own and its `trigger` and `full-gate` skip: it can never cancel a newer commit's FULL run, and
+  its run, whose `head_sha` would be the tip's, never passes for the tip's own FULL run (the catalog check, `FullLane`, pins the trigger's `if:`). A run for the tip joins `full-main` and cancels the one in progress, which is always for an
+  older commit, so the newest commit wins; a burst of merges is tested once, at its last commit. Any other CI completion (the daily whole
   ring, #2567) tests nothing here and has a group of its own, and its `trigger` and `full-gate` skip, so the run ends `skipped`; `release-full-run` passes over
   a skipped run, so it never shadows the commit's real FULL run (the catalog check requires the two guards together; a skipped run still fills the lookup's 20-run page, so only 20 such
   completions with no push to `main` between them, about 20 days, would hide it). To re-run it, dispatch FULL by hand on `main` while that commit is still
   main's tip: `gh workflow run full.yml --ref main` (no input: it tests the tip of `main`). A by-hand FULL run on `main` at the exact commit counts for Pages and the train (`release-full-run`: `head_branch` is `main`,
   `head_sha` is that commit), and one on any branch never counts; only people who can run workflows here (write access) can dispatch it. There is no scheduled sweep for a commit without a FULL run and the release train
-  does not dispatch FULL (neither exists yet); cancelling by commit in the workflow is a later follow-up, only if this shows in practice.
+  does not dispatch FULL (neither exists yet).
   **A FULL run that never starts, or is cancelled, is silent**: `full-red.yml` alerts on a red job, not on an absent run, and a Pages deploy that waits for it just waits. FULL's own run state is not watched, but the stale-PWA alarm (`stale-pwa.yml`, #4369/#4466, on main) notices the effect: it compares the served build's time with main's newest `pwa/` commit's time (not the clock), checked every four hours: it fires once that commit is dated more than 24 hours after the served build; a newest commit dated within 24 hours of the served build is not seen until a later `pwa/` commit widens the gap.
   It does not see a FULL run directly, and it is quiet when only a path Pages deploys but `pwa/` does not hold has changed. The PWA runbook (`ops/runbooks/pwa.md`) says how to unblock Pages by hand.
   **Only for a run it may follow, and on that commit** (enforced by the catalog check, `FullLane.Check`, once `full.yml` exists): every job but the
@@ -2229,7 +2231,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **Culprit auto-revert** ([issue 3211](https://github.com/danswett/agent-bridge/issues/3211)):
   `agent-bridge-quality revert-culprit --repository <owner/repo>` acts once main has been red for 15 minutes
   (`RedMinutesCommand`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no
-  open `quarantined` issue. Failures that name no test (infra, setup, build) do nothing. If one such test failed in
+  open `quarantined` issue. Main's CI runs overlap and finish out of order, so "newest", "last green" and "first red" go
+  by run id, and an older run that finishes after a newer one neither clears nor restarts the red spell. Failures that name no test (infra, setup, build) do nothing. If one such test failed in
   the current attempt of every red run since the spell's first (a run with no entry leaves the culprit unknown),
   and exactly one commit, from exactly one merged PR, separates the last
   green run from that first red run, it pushes a revert to its own `revert-culprit/<sha>` branch (never main)

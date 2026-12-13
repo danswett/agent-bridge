@@ -190,7 +190,7 @@ jobs:
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
           if ($env:EVENT -eq 'push') {
-            # First attempts serialize; the shortcut below can still use a parent's separate rerun.
+            # First attempts run at once, so the first parent's own run is often still in progress here; a rerun of it counts too.
             # While the first parent's own run is in progress it will test the parent's change (never cancelled by a later
             # push), so this run may test only its own diff, and then records the parent as what it relied on (the judges then count this run green only if
             # that parent is). A parent still running after 2 hours is a zombie, not relied on; one that failed or was cancelled carries its change

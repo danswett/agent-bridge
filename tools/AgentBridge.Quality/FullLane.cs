@@ -29,7 +29,8 @@ static class FullLane
     ];
     const string CommitRef = "${{ needs.trigger.outputs.tested }}";
     const string OnlyWhenOk = "needs.trigger.outputs.ok == 'true'";
-    const string OnlyPushRuns = "github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'";
+    // A push run for a commit main has moved past skips too: main's CI runs finish out of order, and its FULL run's head_sha would be the tip's.
+    const string OnlyPushRuns = "github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)";
     const string GateUnlessTriggerSkipped = "always() && needs.trigger.result != 'skipped'";
 
     public static IReadOnlyList<Problem> Check(Catalog catalog, string yaml)
@@ -89,7 +90,7 @@ static class FullLane
                 add($"{File}'s trigger ok output doesn't test {condition}, so the jobs could start for a run they must not follow");
             var skip = Collapse(Unwrap(Scalar(trigger, "if")));
             if (skip.Length != 0 && skip != OnlyPushRuns)
-                add($"{File}'s trigger if: may skip only a CI completion that wasn't a push ({OnlyPushRuns}), not {skip}");
+                add($"{File}'s trigger if: may skip only a CI completion that wasn't a push to main's tip ({OnlyPushRuns}), not {skip}");
         }
         foreach (var (id, job) in jobs.Where(j => j.Key is not ("trigger" or Gate)))
         {

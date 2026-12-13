@@ -111,27 +111,33 @@ public class FullWorkflowTests
     public void A_newer_main_run_cancels_the_older_one_and_a_run_by_hand_has_a_group_per_commit()
     {
         var concurrency = (YamlMappingNode)Load(".github/workflows/full.yml")["concurrency"];
+        object? Group(Dictionary<string, string?> context) => MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, "group")), context);
 
-        var run = MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, "group")), new Dictionary<string, string?> { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "push" });
-        var daily = MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, "group")), new Dictionary<string, string?> { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "schedule", ["github.run_id"] = "77" });
-        var hand = MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, "group")), new Dictionary<string, string?> { ["github.event_name"] = "workflow_dispatch", ["github.sha"] = "abc123" });
+        var run = Group(new() { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "push", ["github.event.workflow_run.head_sha"] = "abc123", ["github.sha"] = "abc123", ["github.run_id"] = "76" });
+        var daily = Group(new() { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "schedule", ["github.run_id"] = "77" });
+        var hand = Group(new() { ["github.event_name"] = "workflow_dispatch", ["github.sha"] = "abc123" });
+        // Main's CI runs finish out of order: an older commit's late finish (main's tip has moved on) never cancels the newer commit's FULL run.
+        var late = Group(new() { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "push", ["github.event.workflow_run.head_sha"] = "old456", ["github.sha"] = "abc123", ["github.run_id"] = "78" });
 
         Assert.Equal("full-main", run);
         Assert.Equal("full-run-77", daily);
         Assert.Equal("full-abc123", hand);
+        Assert.Equal("full-run-78", late);
         Assert.Equal("true", Scalar(concurrency, "cancel-in-progress"));
     }
 
     // #2567: a CI completion that wasn't a push skips every job, so the run ends skipped and never shadows the commit's real FULL run.
+    // So does a push run for a commit main has moved past: its FULL run's head_sha would be the tip's, not the commit it tested.
     [Theory]
     [InlineData("workflow_run", "push", true)]
     [InlineData("workflow_run", "schedule", false)]
     [InlineData("workflow_run", "workflow_dispatch", false)]
     [InlineData("workflow_dispatch", "", true)]
-    public void A_CI_completion_that_was_not_a_push_skips_the_trigger_and_the_gate(string eventName, string upstream, bool runs)
+    [InlineData("workflow_run", "push", false, "old456")]
+    public void A_CI_completion_that_was_not_a_push_skips_the_trigger_and_the_gate(string eventName, string upstream, bool runs, string tested = "abc123")
     {
         var jobs = Jobs("full.yml");
-        var context = new Dictionary<string, string?> { ["github.event_name"] = eventName, ["github.event.workflow_run.event"] = upstream };
+        var context = new Dictionary<string, string?> { ["github.event_name"] = eventName, ["github.event.workflow_run.event"] = upstream, ["github.event.workflow_run.head_sha"] = tested, ["github.sha"] = "abc123" };
 
         var trigger = MergeRuleTests.IfExpression.Evaluate(Expression(Scalar(jobs["trigger"], "if")), context);
         context["needs.trigger.result"] = trigger ? "success" : "skipped";
@@ -171,7 +177,8 @@ public class FullWorkflowTests
         Assert.Equal("read", Scalar(trigger["permissions"], "actions"));
         foreach (var part in new[] { "gh api \"repos/$REPO/actions/runs/$RUN_ID\"", "head_branch", "^[1-9][0-9]*$", "^[0-9a-f]{40}$", "echo \"tested=$sha\"" })
             Assert.Contains(part, script, StringComparison.Ordinal);
-        Assert.DoesNotContain("github.event.workflow_run.head_sha", text, StringComparison.Ordinal);
+        // The event's commit is only ever compared with main's tip (the trigger's if: and the concurrency group), never used.
+        Assert.DoesNotContain("github.event.workflow_run.head_sha", text.Replace("github.event.workflow_run.head_sha == github.sha", "", StringComparison.Ordinal), StringComparison.Ordinal);
     }
 
     [Fact]

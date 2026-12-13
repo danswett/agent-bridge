@@ -4,8 +4,9 @@ name: Full
 # and the only one the merge rule, main-red and the ruleset read; this workflow never gates a merge, so it has no pull_request,
 # merge_group or push trigger (quality/catalog.yml `lane: full`, and the catalog check enforces it). It runs after a push to main
 # whose FAST run finished green (a workflow_run of CI), or by hand for a commit (the release train dispatches it for one it wants
-# to publish). Every job tests the commit the FAST run passed on, never the branch tip. A newer push cancels an older run: the
-# latest wins. The spikes, pwa-e2e and pwa-ui are here (pieces 4, 5b and 5c); the app's self-test, pack and installers follow (piece 6).
+# to publish). Every job tests the commit the FAST run passed on, never the branch tip. Only a FAST run for main's tip tests anything
+# (main's CI runs overlap and finish in any order), and a newer one cancels an older one: the latest commit wins. The spikes,
+# pwa-e2e and pwa-ui are here (pieces 4, 5b and 5c); the app's self-test, pack and installers follow (piece 6).
 on:
   # Unlike main-red, this checks out the triggering run's commit: only main's own pushed commit, since the trigger job passes only for
   # a green push run on main (branches: [main] and the event and branch tests below), never a pull request's or a fork's code.
@@ -28,8 +29,10 @@ permissions:
 
 concurrency:
   # A CI completion that wasn't a push (the daily whole ring, #2567, or a critical release) tests nothing here, so it has a group
-  # of its own and never cancels a running FULL run.
-  group: ${{ github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'push' && 'full-main' || format('full-run-{0}', github.run_id)) || format('full-{0}', github.sha) }}
+  # of its own and never cancels a running FULL run. So does a push run for a commit main has moved past (github.sha is main's tip
+  # for a workflow_run): main's CI runs overlap and finish out of order, and an older commit's late finish must never cancel a newer
+  # commit's FULL run. Only a run for main's tip joins full-main, so the one it cancels is always for an older commit.
+  group: ${{ github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha && 'full-main' || format('full-run-{0}', github.run_id)) || format('full-{0}', github.sha) }}
   cancel-in-progress: true
 
 jobs:
@@ -37,8 +40,9 @@ jobs:
     # Whether there is anything to test: a run by hand, or a CI run that was a green push to main. Every other job needs this and
     # runs only when it says so, and full-gate says why when it didn't. A CI completion that wasn't a push (the daily whole ring, #2567,
     # or a critical release) skips every job, so the run ends skipped: a green no-op run would shadow the commit's real FULL run in
-    # release-full-run, which takes the newest run and passes over skipped ones.
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'
+    # release-full-run, which takes the newest run and passes over skipped ones. A push run for a commit main has already moved past
+    # skips too: its FULL run's head_sha would be main's tip, not the commit it tested, so it would pass for the tip's own FULL run.
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
