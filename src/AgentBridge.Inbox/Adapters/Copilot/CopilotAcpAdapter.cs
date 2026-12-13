@@ -64,7 +64,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         if (init.GetProperty("protocolVersion").GetInt32() != 1) { throw new NotSupportedException("acp:protocol-version"); }
         CanLoadSession = init.TryGetProperty("agentCapabilities", out var caps) && caps.TryGetProperty("loadSession", out var load) && load.ValueKind == JsonValueKind.True;
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
-        lock (gate) { sessionId = session.GetProperty("sessionId").GetString(); }
+        lock (gate) { sessionId = session.GetProperty("sessionId").GetString(); Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
     // Admitted only once session/prompt is written; until then the envelope waits in the FIFO and a caller cancel withdraws it without effect.
