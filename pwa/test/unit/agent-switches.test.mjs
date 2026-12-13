@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { AGENT_SWITCHES, AgentSwitchesControl, readSwitchResult, switchArgs, switchLine } from '../../js/agent-switches.js';
+import { createHash } from 'node:crypto';
+import { AGENT_SWITCHES, AgentSwitchesControl, readSwitchResult, rolesBeside, switchArgs, switchLine } from '../../js/agent-switches.js';
 
 const presence = [
   { id: 'me', kind: 'pwa', name: 'Phone' },
@@ -63,4 +64,28 @@ test('a machine with no proven key is never sent an unsigned press', async () =>
   });
   const [row] = await control.setEverywhere({ enabled: true });
   assert.equal(switchLine(row), 'Not set: not connected to that machine');
+});
+
+const CATALOG = '{"chief":{"kind":"lead","agent":"copilot","models":[{"model":"claude-opus-5.5"}]}}';
+
+test('a role catalog goes beside each press as typed, bound by the SHA-256 the press signs', async () => {
+  assert.equal(await rolesBeside('  '), null);
+  const beside = await rolesBeside(` ${CATALOG} `);
+  assert.deepEqual(beside, { roles: CATALOG, sha256: createHash('sha256').update(CATALOG, 'utf8').digest('hex') });
+  await assert.rejects(rolesBeside('{not json'), /not valid JSON/);
+  await assert.rejects(rolesBeside('[1]'), /object of roles/);
+
+  const sent = [];
+  const control = new AgentSwitchesControl({
+    connection: { presence: [presence[1]] }, me: 'me',
+    fleet: { call: async (_id, _op, data) => { sent.push(await data(new Uint8Array([1]))); return { outcome: 'done' }; } },
+    sign: async (_key, args) => ({ args }),
+  });
+  await control.setEverywhere({ enabled: true, roles: CATALOG });
+  assert.equal(sent[0].roles, CATALOG);
+  assert.equal(sent[0].command.args.rolesSha256, beside.sha256);
+
+  await assert.rejects(control.setEverywhere({ enabled: true, roles: '{bad' }));
+  assert.equal(control.pressing, false);
+  assert.equal(sent.length, 1);
 });
