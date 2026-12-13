@@ -1,6 +1,6 @@
 # Session adoption: one input path (ACP inbox), no typing
 
-Status: proposed for Engineering's ruling (LANE-NATIVE, Dec 13 2026). Owner ruling, Dec 13 13:18 PT (relayed by Chief S53):
+Status: **accepted by Engineering** (Dec 13 2026, 14:00 PT) with the answers and conditions in section 8 (LANE-NATIVE). Owner ruling, Dec 13 13:18 PT (relayed by Chief S53):
 "I don't want any typing anymore. It's too fragile and I don't want to maintain two paths. I want a durable way to adopt sessions
 into slipgates."
 
@@ -36,12 +36,12 @@ cannot stop a person resuming the same id in a terminal later; it detects that i
 
 Owned by LANE-NATIVE (action, keeper). MESSAGING owns and qualifies the ACP `session/load` adapter path.
 
-**Who may adopt.** A person, from the Windows app or PWA (a press on the session), for any session on that host. For migration,
-the Chief may adopt an agent-launched fleet session (never a lead) by the same rules as `fleet end` (exact launch record,
-signed for another host). *Ruling needed: whether the Chief may adopt person-started sessions.*
+**Who may adopt** (Eng, Q1). A person-started session is adopted only by that person's press, from the Windows app or PWA. The
+Chief may adopt only an agent-launched fleet session, never a lead, by the `fleet end` rules (exact launch record).
 
-**Where.** On the host that holds the session's files (Copilot `session-state`); a press from another device goes there, as
-`fleet end --target` does.
+**Where** (Eng, Q4). On the host that holds the session's files (Copilot `session-state`), by a local press first (A2). A remote
+adoption goes through the signed fleet path, as `fleet end --target` does, in A6, with the same exact-head fences and a
+same-account check.
 
 **Steps** (persisted as one record per logical session, so a host restart resumes or rolls back at the step it reached):
 
@@ -62,7 +62,7 @@ signed for another host). *Ruling needed: whether the Chief may adopt person-sta
      cannot fence.
    Wait for **proof of exit**: the exact pid and start time are gone, and no other holder appeared. A process whose start time
    cannot be read cannot prove exit, so adoption is refused.
-4. **Load.** Recheck that no process holds the id. Start the keeper through the durable launch-once record (`HeadlessLaunch`:
+4. **Load.** Recheck that no process holds the id, a person's included, from raw lock and process evidence (Eng, condition c). Start the keeper through the durable launch-once record (`HeadlessLaunch`:
    persisted request id and nonce, authenticated keeper registration, reattach and the 10 s replacement rule of inbox-contract
    §7.6). The adoption record names that request id, so a host restart reattaches the registered keeper, or reconciles an
    uncertain start; it never starts a second runtime for the id. The keeper starts `copilot --acp` in the session's working directory.
@@ -78,9 +78,9 @@ signed for another host). *Ruling needed: whether the Chief may adopt person-sta
    inbox delivery to the session, settles or reconciles work already in flight as inbox-contract §6 requires for a migration, and
    tells the person, rather than letting two runtimes prompt.
 
-**Failure after step 3.** The old process is gone, so there is no way back to typing. A failed load is retried by the keeper
-under the same record. If it still fails, the session stays `adopting` and unowned: nothing can type into it, the person is told,
-and the person can retry, or end it and relaunch. It never falls back to legacy input.
+**Failure after step 3** (Eng, condition b). The old process is gone, so there is no way back to typing. A failed load is retried
+by the keeper under the same record. If it still fails, the session shows a visible **adopting-failed** state; nothing can type
+into it, and a person retries or ends it. It never falls back to legacy input.
 
 **Refusals** (each a fixed reason, nothing changed):
 
@@ -120,8 +120,8 @@ Deleted after migration, not kept as a fallback. Inventory: console-input-retire
 - **Replies:** `ReplyService.cs`, `ReplyService.Clear.cs`, `ReplyService.Handoff.cs` (typed path), `OwnerReplyQueue.cs`, and the
   mailbox-versus-typing fork in `PersonReplyMailbox.cs` (its `null` typed fallback) consumed by `SessionService` reply ingress.
 - **Clear and send:** the `sessions.replyClear` capability, `ReplyClearWiring` and composer clearing.
-- **Home Assistant ingress:** `HaReplies.cs` and the `HaRunning.cs` answerer call the old replier and answerer directly. They move
-  to authenticated inbox operations, or are retired with the HA connector's reply and answer surface.
+- **Home Assistant ingress:** `HaReplies.cs` and the `HaRunning.cs` answerer call the old replier and answerer directly. They are
+  retired with the HA connector's reply and answer surface (Eng, condition d).
 - **Answers:** `AnswerService.cs` typed answers. Questions are answered through the runtime's own request (ACP
   `request_permission` and question callbacks).
 - **Doorbell and lanes:** `Doorbell.cs`, `IDoorbellComposer.cs`, `CopilotDoorbellComposer*.cs`, `Lite/LaneScreens.cs`, the typed
@@ -133,7 +133,7 @@ Deleted after migration, not kept as a fallback. Inventory: console-input-retire
 **Kept:** transcript parsing and discovery (read-only files), process-tree end for stop, and the person's own terminal input
 (outside Slipgates).
 
-## 6. Open questions for Engineering
+## 6. Questions put to Engineering (answered in section 8)
 
 1. May the Chief adopt person-started sessions, or only agent-launched ones (section 3)?
 2. A TUI-held session: is ending the terminal after the person's confirmation acceptable, or must adoption wait until the person
@@ -155,3 +155,30 @@ Deleted after migration, not kept as a fallback. Inventory: console-input-retire
 - **A7** Ingress route-off: the person-mailbox fork, `SessionService` reply ingress, HA replies and answers, clear-and-send, each
   moved to inbox operations or retired.
 - **A8** Delete legacy routing (section 5), per runtime, once the gate reports no legacy owner of that runtime.
+
+## 8. Engineering's ruling (Dec 13 2026, 14:00 PT)
+
+Accepted. Answers:
+
+1. **Q1, who adopts:** the Chief adopts only agent-launched fleet sessions, by the fleet-end rules (exact launch record, never a
+   lead). A person-started session is adopted only by that person's press.
+2. **Q2, TUI holder:** wait. The host never ends a person's terminal; the person closes it, then adopts ("resume into
+   Slipgates").
+3. **Q3, Claude and Codex:** they adopt later through their headless adapters, only when the adapter loads the **same** session
+   id with its history. Otherwise they are relaunched at idle under the section 4 proofs. Nothing is ended on a promise.
+4. **Q4, remote:** local press first (A2). Remote goes through the signed fleet path like `fleet end --target`, in A6, with the
+   same exact-head fences and a same-account check.
+
+Conditions:
+
+- **(a)** A8 deletion is per runtime. Typing core shared with Claude or Codex (injector, `SubmitGuard`, doorbell, reply typing)
+  stays until the **last** runtime's sessions have no legacy owner. Only Copilot-specific parts are deleted earlier, and each A8
+  PR states which. (The Chief tells the owner that Claude and Codex keep typing until their adapters qualify.)
+- **(b)** Failure after step 3 shows a visible adopting-failed state, and a person retries or ends it; never a fallback to typing.
+- **(c)** A person holder is checked before step 3 **and** before the load, both from raw lock and process evidence.
+- **(d)** The Home Assistant reply and answer surfaces are **retired**, not migrated.
+- **(e)** No session is ended with a promise of a headless successor.
+
+Order: A1, A2, A3, A4 (with MESSAGING's Load adapter), A5, A5b, A6 after r-t, A7, A8. Each slice is sensitive, under 460
+lines, read by two families, and dark until A4 qualifies live. MESSAGING tests a load with a live TUI holder before A5b closes,
+to confirm refusal rather than split brain.
