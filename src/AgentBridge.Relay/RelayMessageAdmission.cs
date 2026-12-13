@@ -5,7 +5,7 @@ namespace AgentBridge.Relay;
 public enum RelayMessageAdmissionReason
 {
     Queued, DeliveredToHost, Unsupported, NotApproved, BadRequest, RequestConflict,
-    QueueBound, AccountBound, Expired, ExpiredRetention, MigrationRequired, Unavailable
+    QueueBound, AccountBound, Expired, ExpiredRetention, MigrationRequired, Unavailable, RoleRefused
 }
 
 // TargetHost is null when the put named no valid host; Request is empty when it named no request.
@@ -46,6 +46,7 @@ public static class RelayMessageAdmission
         RelayMessageAdmissionReason.ExpiredRetention => "expired-retention",
         RelayMessageAdmissionReason.MigrationRequired => "migration-required",
         RelayMessageAdmissionReason.Unavailable => "unavailable",
+        RelayMessageAdmissionReason.RoleRefused => "role-refused",
         _ => throw new ArgumentOutOfRangeException(nameof(reason))
     };
 
@@ -61,6 +62,7 @@ public static class RelayMessageAdmission
             "queue-bound" => RelayMessageAdmissionReason.QueueBound,
             "account-bound" => RelayMessageAdmissionReason.AccountBound,
             "migration-required" => RelayMessageAdmissionReason.MigrationRequired,
+            "stale" or "no-holder" or "closed" or "killed" or "busy" or "unknown" => RelayMessageAdmissionReason.RoleRefused,
             _ => RelayMessageAdmissionReason.Unavailable
         }
         : receipt switch
