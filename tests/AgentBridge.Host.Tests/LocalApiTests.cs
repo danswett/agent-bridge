@@ -835,10 +835,12 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(config, File.ReadAllText(path));
     }
 
-    // A recorded kill with no remote own-account keeps messaging dead whatever the file says: off with the reason, never a toggle on over dead messaging.
+    // A recorded kill with no remote own-account keeps messaging dead whatever the file says: off with the reason, never a toggle on
+    // over dead messaging. A scope "off" the person set counts too, since the app's turn-on writes only scope and so could not take.
     [Theory]
     [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true}}""", "kill")]
-    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true,"scope":"off"}}""", null)]
+    [InlineData("""{"agentMessaging":{"allowAllLaunchedTargets":true,"scope":"off"}}""", "kill")]
+    [InlineData("""{"agentMessaging":{"allowAllTargetSessions":[7]}}""", "kill")]
     [InlineData("""{"agentMessaging":{"remote":"own-account"}}""", null)]
     public async Task A_recorded_kill_is_reported_as_off_with_its_reason_and_an_own_account_key_is_not_a_kill(string config, string? offBy)
     {
@@ -868,6 +870,44 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     List<string> ScopeLines() { lock (logged) { return logged.Where(l => l.Contains("agent messaging scope")).ToList(); } }
+
+    // P1 (DSWETT-HOME): with no kill record, an Off the app's switch cannot undo (remote "off" wins over scope) is reported with the reason,
+    // so the switch is disabled instead of flipping back after the save is refused; an Off it can undo keeps the switch enabled, and does turn on.
+    [Theory]
+    [InlineData("""{"agentMessaging":{"remote":"off"}}""", "kill")]
+    [InlineData("""{"agentMessaging":{"remote":"off","scope":"same-person"}}""", "kill")]
+    [InlineData("""{"agentMessaging":{"remote":"on"}}""", "config")]
+    [InlineData("""{"agentMesaging":{}}""", "config")]
+    [InlineData("""{"agentMessaging":{"scope":"off"},"name":"one","name":"two"}""", "config")]
+    [InlineData("""{"agentMessaging":{"scope":"off","allowAllTargetSessions":[7]}}""", null)]
+    [InlineData("""{"agentMessaging":{"scope":"off"}}""", null)]
+    [InlineData("""{"agentMessaging":{"remote":"own-account","scope":"off"}}""", null)]
+    public async Task An_off_the_apps_switch_cannot_undo_is_reported_with_its_reason_and_one_it_can_is_not(string config, string? offBy)
+    {
+        File.WriteAllText(Path.Combine(profile, "config.json"), config);
+        var ch = await ConnectAsync();
+
+        var view = (await ch.CallAsync<HostStatus>(HostOps.Status)).Settings;
+
+        Assert.Equal(("off", offBy), (view.AgentMessagingScope, view.AgentMessagingOffBy));
+        if (offBy is null)
+        {
+            var on = await ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "same-person" });
+            Assert.Equal("same-person", on.GetProperty("settings").GetProperty("agentMessagingScope").GetString());
+        }
+        else { await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Settings, new { agentMessagingScope = "same-person" })); }
+    }
+
+    [Fact]
+    public async Task A_config_json_that_is_a_folder_reports_a_config_problem_not_a_working_switch()
+    {
+        Directory.CreateDirectory(Path.Combine(profile, "config.json"));
+        var ch = await ConnectAsync();
+
+        var view = (await ch.CallAsync<HostStatus>(HostOps.Status)).Settings;
+
+        Assert.Equal(("off", "config"), (view.AgentMessagingScope, view.AgentMessagingOffBy));
+    }
 
     [Fact]
     public async Task A_scope_change_by_the_app_logs_exactly_one_line_and_the_same_scope_again_writes_and_logs_nothing()

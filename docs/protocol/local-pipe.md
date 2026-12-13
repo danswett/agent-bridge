@@ -914,7 +914,11 @@ sending an unsupported write.
 `agentMessaging.scope` key (docs/design/beta-messaging.md section 3). `HostSettingsView.agentMessagingScope`
 reports the effective scope in settings replies, `host.status` and subscription events: `off` also while a
 recorded kill (`lite-kill-epoch.json`) is in force without `agentMessaging.remote` set to `own-account`, with
-`agentMessagingOffBy: "kill"` saying so; `same-person` is refused then too. Unknown write values and an `agentMessaging` section that is not an object are
+`agentMessagingOffBy: "kill"` saying so; `same-person` is refused then too. While messaging is off, the host also
+reports why the app's turn-on (`agentMessagingScope: "same-person"`) would be refused, by the same read-back it makes
+before writing: `"kill"` when messaging would stay off (`agentMessaging.remote` set to anything but `own-account`,
+which a kill writes and which wins, or a recorded kill), `"config"` when config.json has a problem that refuses the write.
+So the app's switch is disabled with the reason instead of flipping back. Unknown write values and an `agentMessaging` section that is not an object are
 refused before any part of the request is saved. The host checks that the proposed file reads back as
 requested, so `same-person` is refused while `agentMessaging.remote` is `"off"` (a kill keeps it off until
 a person turns that back on with `config set`). The scope is read afresh for each message, so no restart is
