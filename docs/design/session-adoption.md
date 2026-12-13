@@ -144,14 +144,17 @@ the setting (`agents.headless.copilot is off on this host`), so the owner is not
 starts, LANE-NATIVE tells the Chief in one message which hosts need the person's edit, so the owner edits once. Claude and Codex
 have no headless mode until their adapters qualify (section 9).
 
-MESSAGING's delivery seams need no fleet switch: each keys off `IInputOwnership.InboxOwns(session)`, namely person replies
-(`ReplyOptions.InboxReply`), stop (`StopOptions.InboxEnd`), adapter answers and runtime state. Per headless session:
+MESSAGING's delivery seams need no fleet switch (MESSAGING, 14:55): each keys off `IInputOwnership.InboxOwns(session)`, which
+reports the **persisted** `inputOwner`, never whether a runtime is running. The seams are person replies (`ReplyOptions.InboxReply`),
+agent mail, stop (`StopOptions.InboxEnd`), adapter answers and runtime state. Per headless session:
 
-- every legacy route (doorbell, lanes, typed replies, typed answers, `/exit` stop) refuses a session from the moment
-  `inputOwner = inbox` is persisted, keyed off that persisted owner, never off `InboxOwns`;
-- `InboxOwns` reports true, and inbox delivery starts, only once that session's inbox host over its keeper is running;
-- in between, nothing is typed: agent mail stays queued, and a person reply or answer is refused with a retryable reason
-  rather than typed. Stop ends the keeper's process tree.
+- from the moment `inputOwner = inbox` is persisted, every legacy route (doorbell, lanes, typed replies, typed answers, `/exit`
+  stop) is closed to the session;
+- until that session's inbox host over its keeper is running, nothing is typed:
+  - a person reply gets a retryable Busy (`inbox:no-runtime`);
+  - agent mail stays Pending in the inbox;
+  - answers go through the inbox only;
+  - stop uses the keeper's end, or terminates the keeper, never `/exit`.
 
 A pilot with Allow all needs no permission answers (D4).
 
