@@ -675,7 +675,7 @@ public sealed class RelayFleetLink : IFleetLink
                 catch (OperationCanceledException) { break; }
                 continue;
             }
-            await WaitAsync(backoff.Next(endedWith, endedWhy), ct);
+            await WaitAsync(backoff.Next(), ct);
         }
     }
 

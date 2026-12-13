@@ -1,0 +1,106 @@
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host;
+
+// #5650, the parity slice (docs/design/native-launcher.md 4.6): the host itself ends a session an agent launched with
+// --end-when-idle, as fleet tooling's HA -EndWhenIdle watcher did from outside, so no shell has to outlive the launch.
+// A session ends at its first quiet idle after observed work, held for Grace with no turn in between: no question, no attention,
+// no background agent or shell (an agent whose end notice is still owed counts, #7072) and no deferred delivery.
+// eligible: the retained launch record says end-when-idle AND that request's own fleet launch provenance binds the session's current process, so a
+// resumed session (another process) never qualifies. veto: fleet end's own placement rules (approved workspace, exclusions, no
+// uncommitted or unpushed work). The switch, quiet, the turn evidence, eligible and veto are judged again at dispatch, after StopService has taken its turn and
+// before any key or termination; StopService's agent gates (personConfirmation off) then recheck the session and its process.
+// Audited under the host's own principal. Not yet here: the expects-reply marker and the reaper effect adapter (#4887).
+// Off unless the person sets agents.endWhenIdle.enabled.
+internal sealed class EndWhenIdleService(ISessionSource source, Func<string, bool> eligible, Func<Session, string?> veto, Func<bool> enabled,
+    Func<StopRequest, Func<int, DateTimeOffset, bool>, Task<StopResult>> stop, AgentAuditLog? audit, TimeProvider time, Action<string> log)
+{
+    public const string Principal = "host:end-when-idle";
+    public static readonly TimeSpan Grace = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan Poll = TimeSpan.FromSeconds(5);
+
+    sealed class Watch
+    {
+        public bool Worked;
+        public long? QuietFrom;
+        // Asked once per quiet spell; a refusal (person-required) waits for the session to work again.
+        public bool Asked;
+        // What the last poll saw of the session's turns: a whole turn between two polls still starts the grace again.
+        public (int? Turns, DateTimeOffset Since) Seen;
+    }
+
+    readonly Dictionary<string, Watch> watched = new(StringComparer.OrdinalIgnoreCase);
+
+    public async Task RunAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try { await PassAsync(); }
+            catch (Exception e) when (e is not OperationCanceledException) { log($"end when idle: pass failed: {e.GetType().Name}"); }
+            try { await Task.Delay(Poll, time, ct); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    internal async Task PassAsync()
+    {
+        if (!enabled()) { watched.Clear(); return; }
+        var now = time.GetTimestamp();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var session in source.Snapshot())
+        {
+            if (!eligible(session.Id)) { continue; }
+            seen.Add(session.Id);
+            var turns = (session.Activity.TurnCount, session.StatusSince);
+            if (!watched.TryGetValue(session.Id, out var watch)) { watched[session.Id] = watch = new() { Seen = turns }; }
+            var moved = turns != watch.Seen;
+            watch.Seen = turns;
+            // A turn shorter than a poll is still work: a launched session's first finished turn counts.
+            if (session.Status == SessionStatus.Working || (session.Activity.TurnCount ?? 0) > 0) { watch.Worked = true; }
+            if (moved || !Quiet(session)) { watch.QuietFrom = null; watch.Asked = false; }
+            if (!Quiet(session) || !watch.Worked || watch.Asked) { continue; }
+            watch.QuietFrom ??= now;
+            if (time.GetElapsedTime(watch.QuietFrom.Value, now) < Grace) { continue; }
+            watch.Asked = true;
+            if (veto(session) is { } kept) { log($"end when idle: {Short(session.Id)} kept ({kept})"); continue; }
+            await EndAsync(session.Id, watch);
+        }
+        foreach (var gone in watched.Keys.Where(id => !seen.Contains(id)).ToList()) { watched.Remove(gone); }
+    }
+
+    static bool Quiet(Session s) => s.Status == SessionStatus.Idle && s.Question is null && s.Attention is null
+        && s.Activity.Background is null && s.QueueDeferral is null;
+
+    async Task EndAsync(string session, Watch watch)
+    {
+        var request = Guid.NewGuid().ToString("D");
+        AgentAuditEntry Entry(string outcome, string reason) => new("local", request, Principal, [], Ops.SessionStop, session, outcome, reason);
+        var attempted = false;
+        // Written before anything is typed or terminated: an end the audit cannot record does not happen.
+        // StopService asks at each effect (before typing, inside the injection fence, before termination). The same turn evidence that
+        // earned the grace: a turn that ran while StopService waited for its slot ends nothing. The attempt is recorded once and stays
+        // recorded, so its outcome is written even when a later check refuses.
+        bool Dispatch(int pid, DateTimeOffset at)
+        {
+            if (!enabled() || source.GetForStop(session) is not { } current || !Quiet(current)
+                || (current.Activity.TurnCount, current.StatusSince) != watch.Seen || !eligible(session) || veto(current) is not null) { return false; }
+            return attempted || (attempted = audit?.Append(Entry("attempted", "")) != false);
+        }
+        StopResult result;
+        try { result = await stop(new StopRequest { Id = session, Request = request }, Dispatch); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            log($"end when idle: {Short(session)} not ended: {e.GetType().Name}");
+            return;
+        }
+        var outcome = result.Outcome switch { StopOutcome.Ended => "ended", StopOutcome.Failed => "unconfirmed", _ => "refused" };
+        if (attempted) { audit?.Append(Entry(outcome, result.Reason ?? "")); }
+        // Busy (another end or typing under way) is tried again at the next quiet spell; any other refusal waits for new work.
+        if (result.Outcome == StopOutcome.Busy) { watch.Asked = false; watch.QuietFrom = null; }
+        log($"end when idle: {Short(session)} {outcome}{(result.Reason is { } why ? $" ({why})" : "")}");
+    }
+
+    static string Short(string id) => id.Length > 8 ? id[..8] : id;
+}

@@ -144,7 +144,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     if (queue.IsExpired(delivery)) { continue; }
                     await peer.SendAsync(new { t = "message-deliver", request = offer.Request, host = peer.Device,
                         session = offer.Session, senderHost = offer.SenderHost, principal = offer.Principal,
-                        capsule = Convert.ToBase64String(offer.Capsule) }, send.Token).WaitAsync(send.Token);
+                        capsule = Convert.ToBase64String(offer.Capsule), acceptedAt = delivery.AcceptedAt.ToUnixTimeSeconds() }, send.Token).WaitAsync(send.Token);
                 }
                 catch (Exception e) when (e is WebSocketException or IOException or TimeoutException ||
                     e is OperationCanceledException && !lifetime.IsCancellationRequested)

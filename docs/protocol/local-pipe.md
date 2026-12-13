@@ -753,7 +753,7 @@ sends `hello`, then `inbox.read`. Before printing, it records each new frame in 
 (see below) and drops frames it already printed. It then prints the text to stdout, flushes stdout,
 and only then sends `inbox.commit` for the page it served. If the ingest log cannot be written, it
 prints nothing, commits nothing and exits 20. If printing fails, it commits nothing. A `--page`
-replay is printed as it is, is not logged and commits nothing. `--session-id` is required and is never taken from the environment. stderr carries
+replay is printed as it is, is not logged and commits nothing. `--session-id` is required and is never taken from the environment. It takes the full id or the 16-hex short id fleet tools print (its first 16 hex digits); the host binds either to the caller's own session, and the ingest log is keyed by the short id, so both forms share one log. `inbox show`, `spill`, `purge` and `ring` take either form too: a short id names the one session with mail it prefixes, and refuses `session-ambiguous` if two do. stderr carries
 fixed words only: never a body, a sender or host error text. Exit codes:
 
 | Code | Meaning |

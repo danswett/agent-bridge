@@ -163,9 +163,16 @@ Rules:
     all three have held for 120 s since the ring record or its last key (the existing unconfirmed
     window, covering a delayed transcript append). This covers a crash after the flush but before
     any key, a paste that never landed, and an interrupted prefix later cleared at the machine.
+  - Bounded park (owner P0, Dec 12, 2026): at a positively idle prompt with a positively empty
+    composer, a ring still pending 3 minutes after its record or last key retires even when the
+    transcript cannot say whether it was taken, and the doorbell rings afresh. The bound backs off
+    to 10 and then 30 minutes with each such retirement since the last committed read. It is
+    recorded as `lane-clear`, so an older host still replays the journal. A repeated pointer is
+    harmless; a mailbox stranded behind an unknown ring is not. The first bound stays above the
+    120 s window, so unknown evidence never retires a ring inside it.
   - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
     changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
-    as `doorbell-parked` with the #5527 reason. A person clears the draft at the machine or runs
+    as `doorbell-parked` with the #5527 reason (an unknown transcript alone only until the bounded park above). A person clears the draft at the machine or runs
     `inbox ring` (section 6), whose fresh ring is still refused until `lane-clear` holds.
   - `ring-retired` is flushed before the next `ring` record. Retirement changes no message state:
     nothing becomes read, settled or delivered.
@@ -484,10 +491,11 @@ session's incarnation: either a live attributed bridge MCP server that registere
 versioned reader (`inbox-reader v1`, sent by servers that implement `read_inbox`; the
 [`inbox.register`](../protocol/local-pipe.md#inboxregister-6156) pipe op, #6156), or a
 successful `inbox read` from that incarnation (a read with nothing unread also counts). Host
-capability advertisement and launch configuration alone never qualify. In `fleet` mode the launch
+capability advertisement and launch configuration alone never qualify. The launch
 prompt gives the agent its session id, asks it to run `inbox read --session-id <id>` once at
 start, and says the `owner` section carries its user's own words. (Built, #5942: `FleetInboxPrompt`
-opens a new fleet Copilot launch's non-empty prompt under `fleet` or `all`, adding `--profile <name>` on a host
+opens a new Copilot launch's non-empty prompt, every launch under `all` (owner GO, Dec 12, 2026: a person's launch too) and
+a fleet one under `fleet`, adding `--profile <name>` on a host
 serving a named profile; a restore types nothing,
 so a restored incarnation proves its reader only through MCP or an `inbox read` it runs itself.)
 Evidence ends with the

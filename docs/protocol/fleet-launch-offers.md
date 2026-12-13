@@ -17,6 +17,13 @@ No paths, executable names, extra arguments, profiles, resumables, trust questio
 prompts or credentials are published. Profile-requiring launchers are omitted.
 `launchRequest` reports native launcher availability, never permission to launch.
 
+An optional `"seatRoles":true` (present only as `true`) says the host opens the
+catalog role seat a fleet launch names in `seatRole`. Relays that accept it
+advertise `rosterLaunchSeatRolesV1`; an older relay refuses the whole record, and
+an older reader drops the machine's offers, so publishers add it only when the
+relay advertises it. Publishing stays dark until an SRE-confirmed reader floor.
+A caller sends `seatRole` only to a target whose offer carries it.
+
 The native producer reuses launcher tuning without session-history or Agency-profile
 scans; workspace probes apply the native existence/system-folder checks. Discovery
 and availability probes run single-flight off the publication path. Metadata is

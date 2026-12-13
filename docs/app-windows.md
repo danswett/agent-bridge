@@ -1213,8 +1213,14 @@ controls consume that same contract; this extraction does not disable or remove 
     keeps the update back, and one that does not go refuses it; either way a participant already
     stopped is started again at once). The transaction records it so the next start
     after the update starts its host again (its logon task, else its launcher) unless that profile
-    was stopped since or its pipe answers. Its app is not restored, so another profile's app
-    still refuses, as does a host no pipe proves.
+    was stopped since or its pipe answers. Its app, if open, is asked to quit first (#7004): a
+    request in that profile's folder and a named event, answered on its UI thread. It quits only
+    when nothing typed or on its way would be cut (a reply or answer being written, a file being
+    read, a failed one kept to send again, anything still on its way, or Launch, Settings or a
+    dialog open), and is recorded first so it is started again after the update (`--background`),
+    or at once if the update does not go ahead. One that says no keeps the update back, naming the
+    profile and why; one opened again during the update refuses it. A host no pipe proves still
+    refuses, as does any other profile's app.
     A durable probe owner is spared the hold, never the account check; one whose pipe is dead
     goes on as before but is not restored.
     A demo app is a separate blocking instance, even when it names the updating profile.

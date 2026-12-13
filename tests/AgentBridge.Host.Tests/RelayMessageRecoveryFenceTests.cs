@@ -25,14 +25,14 @@ public sealed class RelayMessageRecoveryFenceTests
         string? account = "account";
         var trusted = true;
         var item = Item(Guid.NewGuid(), new FakeTimeProvider()) with { Relay = true };
-        var fence = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => account, () => trusted);
+        var fence = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => account, _ => trusted);
         var (current, revoked) = fence(item);
 
         Assert.True(current());
         Assert.False(revoked());
         Assert.False(fence(item with { Relay = null }).Current());
         Assert.False(LiteComposition.RecoveryFence(source, LostLaunchRecords, () => account)(item).Current());
-        var admission = LiteComposition.RecoveryFence(source, _ => () => true, () => account, () => trusted, admission: true);
+        var admission = LiteComposition.RecoveryFence(source, _ => () => true, () => account, _ => trusted, admission: true);
         var legacy = LiteComposition.RecoveryFence(source, _ => () => true, () => account);
 
         trusted = false;
@@ -64,6 +64,51 @@ public sealed class RelayMessageRecoveryFenceTests
         Assert.True(revoked());
     }
 
+    // O1 follow-up (reader P1, #7051): the production relay trust the restart fence uses. A held relay item is current only while its
+    // sender host stays pinned (cleared: held; pinned again: current), and the saved item, not some other, is what is judged.
+    [Fact]
+    public void After_a_restart_a_held_relay_item_types_only_while_its_sender_host_is_still_pinned()
+    {
+        var source = new Source();
+        var item = Item(Guid.NewGuid(), new FakeTimeProvider()) with { Relay = true, Sender = new DeliverySender("agent:" + SenderHost + "/s-1") };
+        var pins = new Pins(SenderHost);
+        var on = true;
+        var fence = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account",
+            LiteComposition.RelayTrust(() => on, () => true, pins))(item);
+
+        Assert.True(fence.Current());
+        pins.Pinned = [];
+        Assert.False(fence.Current());
+        Assert.False(fence.Revoked());
+        pins.Pinned = [SenderHost];
+        Assert.True(fence.Current());
+        on = false;
+        Assert.False(fence.Current());
+        on = true;
+        Assert.False(LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", LiteComposition.RelayTrust(() => true, () => true, pins))
+            (item with { Sender = new DeliverySender("agent:" + new string('b', 32) + "/s-1") }).Current());
+    }
+
+    // The production wiring: LiteComposition.Create's restart fence judges relay trust by RelayTrust over this account's pinned own peers.
+    [Fact]
+    public void The_hosts_restart_fence_uses_the_relay_trust_over_the_accounts_pinned_own_peers()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var gate = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Lite", "LiteReplyGate.cs"));
+        Assert.Matches(@"var trusted = RelayTrust\(modeOn, \(\) => fenceSettings\(\)\.RemoteEnabled, new OwnLitePeers\(new OwnPeers\(folder, modeOn, account\)\)\);\s+var recovery = RecoveryFence\(source, targetFence, account, trusted\);", gate);
+    }
+
+    static readonly string SenderHost = new('a', 32);
+
+    sealed class Pins(params string[] pinned) : ILitePeers
+    {
+        public string[] Pinned = pinned;
+        public bool TryFind(string deviceId, out LitePeer peer)
+        { peer = Pinned.Contains(deviceId) ? new LitePeer(deviceId, new byte[65], "peer") : null!; return peer is not null; }
+        public IReadOnlyList<LitePeer> All() => [.. Pinned.Select(p => new LitePeer(p, new byte[65], "peer"))];
+    }
+
     [WindowsFact("durable lane custody uses the Windows journal")]
     public async Task A_relay_message_is_fenced_at_admission_and_drain_and_still_drains_after_a_restart_that_lost_launch_records()
     {
@@ -79,11 +124,11 @@ public sealed class RelayMessageRecoveryFenceTests
             LaneComposition Open() => new(
                 () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = true },
                 () => true, gate, replier, new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), clock),
-                root, _ => { }, clock, recovery: LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => trusted))
+                root, _ => { }, clock, recovery: LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => trusted))
             {
-                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => trusted, admission: true),
+                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => trusted, admission: true),
                 OpenMailbox = (journal, _) => Mailbox(root, journal, clock, source, replier, gate,
-                    LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => trusted), proven: false),
+                    LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => trusted), proven: false),
             };
             var message = Message(clock);
 
@@ -142,14 +187,14 @@ public sealed class RelayMessageRecoveryFenceTests
             var draft = !asking;
             var replier = new Replier();
             var gate = new DeliveryGate(clock);
-            var recovery = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => true);
+            var recovery = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => true);
             MailboxDelivery? mail = null;
             DeliveryJournal? opened = null;
             LaneComposition Open() => new(() => new AgentMessagingSettings { LaneDelivery = true }, () => true,
                 gate, replier, new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, !draft)), clock),
                 root, _ => { }, clock, recovery: recovery)
             {
-                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => true, admission: true),
+                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => true, admission: true),
                 OpenMailbox = (journal, _) => { opened = journal; return mail = Mailbox(root, journal, clock, source, replier, gate, recovery); },
             };
             var message = Message(clock);

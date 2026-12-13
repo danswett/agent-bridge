@@ -2363,6 +2363,15 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal("Check the relay.", card.PromptPreview);
     }
 
+    // Owner P1 (Dec 12): the bubble shows the person's words, not the delivery header the host typed before them.
+    [Fact]
+    public void A_delivered_message_shows_its_words_without_the_delivery_header()
+    {
+        var typed = DeliveryEnvelope.Format(new DeliveryHeader("owner:me", "r-1", "u1", DateTimeOffset.UnixEpoch, "urgent", 0), "Ship it now");
+        var card = new SessionCardViewModel(Make.Session() with { Activity = new Activity { UserMessage = typed, TurnCount = 1 } }, Context());
+        Assert.Equal((true, "Ship it now"), (card.HasUserMessage, card.UserMessage));
+    }
+
     [Fact]
     public void A_prompt_from_a_host_that_doesnt_say_who_sent_it_or_from_the_person_keeps_the_bubble()
     {
