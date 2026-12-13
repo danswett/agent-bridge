@@ -87,6 +87,7 @@ public class LiteReceiverTests
 
     [Theory]
     [InlineData("first", null)]
+    [InlineData("full", null)]           // #7151: the asker's full id, as a session-id send now targets, binds like its node
     [InlineData("second", "replyMarkerUsed")]
     [InlineData("busy", "replyMarkerUsed")]
     [InlineData("unknown", "replyMarkerUnknown")]
@@ -112,10 +113,10 @@ public class LiteReceiverTests
             }
             if (use == "expired") { time.Advance(TimeSpan.FromDays(1)); }
             var ack = await r.Send(ReplyTo(r.Request(id: Id("2"), session: use == "session" ? Asker : Answerer,
-                targetSession: HaContract.NodeId(use == "target" ? Answerer : Asker)), use == "unknown" ? Guid.NewGuid() : marker));
+                targetSession: use == "full" ? Asker : HaContract.NodeId(use == "target" ? Answerer : Asker)), use == "unknown" ? Guid.NewGuid() : marker));
             Assert.Equal(code is null ? "delivered" : "refused", ack.Status);
             Assert.Equal(code, ack.Code);
-            Assert.Equal(use is "first" or "second" or "busy" ? 1 : 0, r.Deliver.Calls);
+            Assert.Equal(use is "first" or "full" or "second" or "busy" ? 1 : 0, r.Deliver.Calls);
             if (code is null) { Assert.Equal(marker, ack.ReplyTo); Assert.False(markers.NotSent(marker)); }
         }
         finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }

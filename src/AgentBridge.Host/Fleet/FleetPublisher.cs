@@ -25,7 +25,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     bool invalidSessionHealthReported;
     bool invalidHealthReported;
     public int SkippedInvalidIds { get; private set; }
-    // Whether the last sent record omitted held agents; status must not reread a hold that cleared mid-publish.
+    // Whether the last sent record was published partial under a hold; status must not reread a hold that cleared mid-publish.
     internal bool LastSentHeld { get; private set; }
     internal TimeSpan UntilHeartbeat => lastSent is { } at ? TimeSpan.FromSeconds(20) - clock.GetElapsedTime(at) : TimeSpan.FromSeconds(20);
 
