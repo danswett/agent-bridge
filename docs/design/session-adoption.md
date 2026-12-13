@@ -157,7 +157,7 @@ Inventory: console-input-retirement.md.
 - **A6** Migration driver (Chief/fleet tooling, native verb `fleet adopt`), after r-t.
 - **A7** Ingress route-off: the person-mailbox fork, `SessionService` reply ingress and clear-and-send, each moved to inbox
   operations or retired; the HA reply and answer surfaces are retired only, never migrated (Eng, condition d).
-- **A8** After the reliability gate (owner, Dec 13 14:05; section 8), delete legacy routing (section 5): a runtime's own parts once the gate reports no legacy owner of that runtime; the shared
+- **A8** After the reliability gate (owner, Dec 13 14:05, gate approved 14:08; section 8), delete legacy routing (section 5): a runtime's own parts once the gate reports no legacy owner of that runtime; the shared
   typing core (injector, `SubmitGuard`, doorbell, reply typing) only once the **last** runtime has none (Eng, condition a).
 
 ## 8. Engineering's ruling (Dec 13 2026, 14:00 PT)
@@ -189,6 +189,16 @@ to confirm refusal rather than split brain.
 
 **Owner ruling (Dec 13, 14:05 PT):** "Don't delete the typing code until we're sure of the reliability of the new path." The
 headless path is built and sessions migrate to it, but the deletion slices (A8, section 5) wait for a **reliability gate** that
-Engineering defines and the owner accepts (for example, the whole fleet on headless for N days with zero lost, duplicated or
-stuck deliveries, and proven adopt, end and update recovery). Until then the typing code stays as dead-weight code: it is
-**never** an active fallback for an inbox-owned session.
+Engineering defines and the owner accepts. Until then the typing code stays as dead-weight code: it is **never** an active
+fallback for an inbox-owned session.
+
+**Reliability gate (Engineering's proposal, owner approved Dec 13, 14:08 PT).** Measured per runtime; all must hold:
+
+- 7 consecutive days on which every session of that runtime is inbox-owned;
+- at least 1000 deliveries in the window, 50 or more of them to busy sessions, with zero lost, duplicated or stuck;
+- every recovery case shown live;
+- any failure resets the 7-day clock.
+
+A8 dark-removal PRs for a runtime open only after Quality's evidence, Engineering's gate check and the owner's approval. Until
+then, the first slice that makes a session inbox-owned (L3 for new headless launches, A4 for adoption) carries a test proving
+that no typing path (injector, doorbell, reply typing, clear-and-send) acts on an inbox-owned session.
