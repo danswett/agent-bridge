@@ -8,7 +8,7 @@ public sealed partial class SlotPreparationTests
     const string CommitTxn = "fedcba9876543210fedcba9876543210";
     readonly FakeTimeProvider commitTime = new(DateTimeOffset.UtcNow);
 
-    UpdateCommitter.Request Admitted(SlotPointer.Target next, long generation, long? oldGeneration)
+    UpdateCommitter.Request Admitted(SlotPointer.Target next, long generation, long? oldGeneration, bool handoff = true)
     {
         using (var self = System.Diagnostics.Process.GetCurrentProcess())
         {
@@ -16,12 +16,19 @@ public sealed partial class SlotPreparationTests
             new UpdateObserver(Root).Ready(identity, identity);
         }
         var intents = new WriterIntent(Root, commitTime);
-        using (var held = intents.Lock(TimeSpan.FromSeconds(5))!) { intents.Register(held, 10, 20, CommitTxn, generation, () => null); }
-        return new(10, 20, CommitTxn, generation, oldGeneration, next, new(100, 200, 101, 201));
+        using (var held = intents.Lock(TimeSpan.FromSeconds(5))!)
+        {
+            var intent = intents.Register(held, 10, 20, CommitTxn, generation, () => null);
+            // A generation that is not newer cannot even be handed off; the committer refuses it first.
+            if (handoff) { new BaselineHandoff(Root, commitTime).Persist(held, intent, 10, 20, HandoffPair); }
+        }
+        return new(10, 20, CommitTxn, generation, oldGeneration, next);
     }
 
     UpdateTransaction.Record? Transaction => new UpdateTransaction(Root, commitTime).Read();
     static readonly UpdateObserver.Identity Acknowledger = new(41, 410);
+    static readonly UpdateTransaction.Pair HandoffPair = new(100, 200, 101, 201);
+    string HandoffFile => Path.Combine(Root, "baseline-handoff.json");
     static bool Running(int pid, long started) => new UpdateObserver.Identity(pid, started) == Acknowledger;
 
     [Fact]
@@ -44,7 +51,8 @@ public sealed partial class SlotPreparationTests
         Assert.Null(refusal);
         var committed = Transaction!;
         Assert.Equal(seen, committed);
-        Assert.Equal((UpdateTransaction.Phase.PendingHealth, 7L, old, next), (committed.Phase, committed.Generation, committed.Previous, committed.Next));
+        Assert.Equal((UpdateTransaction.Phase.PendingHealth, 7L, old, next, HandoffPair),
+            (committed.Phase, committed.Generation, committed.Previous, committed.Next, committed.OldPair));
         using var active = new SlotPointer(Root).Read()!;
         Assert.Equal((next, (long?)7), (active.Target, active.Generation));
     }
@@ -91,18 +99,29 @@ public sealed partial class SlotPreparationTests
     [InlineData("pointer-moved", "pointer-changed")]
     [InlineData("old-generation", "generation-not-newer")]
     [InlineData("not-ready", "watchdog-not-ready")]
+    [InlineData("no-handoff", "no-handoff")]
+    [InlineData("aborting-handoff", "handoff-aborting")]
+    [InlineData("other-handoff", "handoff-mismatch")]
     public void A_refused_commit_publishes_nothing(string change, string refusal)
     {
         var old = PointerTarget("old");
         new SlotPointer(Root).Publish(old);
         var next = PointerTarget("new");
-        var request = Admitted(next, change == "old-generation" ? 1 : 7, 1);
+        var request = Admitted(next, change == "old-generation" ? 1 : 7, 1, handoff: change != "old-generation");
         switch (change)
         {
             case "other-helper": request = request with { Pid = 11 }; break;
             case "writer-deadline": commitTime.Advance(WriterIntent.WriterBudget); break;
             case "pointer-moved": new SlotPointer(Root).Publish(PointerTarget("third")); break;
             case "not-ready": File.Delete(Path.Combine(Root, "watchdog-ready.json")); break;
+            case "no-handoff": File.Delete(HandoffFile); break;
+            case "aborting-handoff":
+                using (var held = new WriterIntent(Root, commitTime).Lock(TimeSpan.FromSeconds(5))!)
+                { var handoffs = new BaselineHandoff(Root, commitTime); handoffs.Abort(held, handoffs.Read()!); }
+                break;
+            case "other-handoff":
+                File.WriteAllText(HandoffFile, File.ReadAllText(HandoffFile).Replace("\"HelperStarted\":20", "\"HelperStarted\":21"));
+                break;
         }
         var acknowledged = false;
 

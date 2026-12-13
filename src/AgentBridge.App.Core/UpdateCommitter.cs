@@ -3,18 +3,18 @@ namespace AgentBridge.App.Core;
 // U2 of #6636 (no-restart-update-architecture.md section 5 step 2, "Commit"): the core of the isolated one-transaction
 // committer the root launcher image runs, so neither the UI nor a slot host ever holds the package lock while a
 // transaction is pending. Only the helper the durable intent admitted locks, within its writer deadline. Under the
-// lock it rechecks that intent and the old pointer, publishes the pending-health transaction record, needs the
+// lock it rechecks that intent, its own live baseline handoff (same identity and deadlines, not aborting) and the old
+// pointer that handoff recorded, publishes the pending-health transaction record with the handoff's old pair, needs the
 // observer's acknowledgment of that exact record (naming the observer instance), and only then publishes the pointer at
 // the transaction's generation: the single commit point. Immediately before that replacement, after the new slot is
 // verified, both inherited deadlines and the acknowledging observer's exact identity are checked again. Without
 // acknowledgment, past a deadline, with that observer gone or if the pointer cannot be published, the record moves to
 // aborting and the old pointer stays authoritative; a publication whose outcome cannot be read is left pending for
-// the observer to reconcile. Baseline handoff and effect fencing come with
-// their own slices. No caller yet.
+// the observer to reconcile. Effect fencing comes with its own slice. No caller yet.
 public sealed class UpdateCommitter(string root, TimeProvider? time = null)
 {
     public sealed record Request(int Pid, long Started, string Transaction, long Generation, long? OldGeneration,
-        SlotPointer.Target Next, UpdateTransaction.Pair OldPair);
+        SlotPointer.Target Next);
 
     readonly string root = Path.GetFullPath(root);
     readonly TimeProvider time = time ?? TimeProvider.System;
@@ -47,9 +47,22 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
         }
         if (request.Generation <= (request.OldGeneration ?? 0)) { return "generation-not-newer"; }
 
+        // Only the matching live owner advances its unexpired handoff, never an aborting one.
+        BaselineHandoff.Record? handoff;
+        try { handoff = new BaselineHandoff(root, time).Read(); }
+        catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
+        { return "handoff-unreadable"; }
+        if (handoff is null) { return "no-handoff"; }
+        if (handoff.Phase != BaselineHandoff.Phase.Handoff) { return "handoff-aborting"; }
+        if (handoff.Transaction != request.Transaction || handoff.Generation != request.Generation
+            || handoff.HelperPid != request.Pid || handoff.HelperStarted != request.Started
+            || handoff.UpdateDeadline != intent.UpdateDeadline || handoff.WriterDeadline != intent.WriterDeadline)
+        { return "handoff-mismatch"; }
+        if (handoff.OldPointerGeneration != request.OldGeneration) { return "pointer-changed"; }
+
         var transactions = new UpdateTransaction(root, time);
         var record = new UpdateTransaction.Record(request.Transaction, request.Generation, UpdateTransaction.Phase.PendingHealth,
-            request.Next.Slot.Version, request.Next, previous, request.OldPair, intent.UpdateDeadline);
+            request.Next.Slot.Version, request.Next, previous, handoff.OldPair, intent.UpdateDeadline);
         if (transactions.Read() is not null) { return "transaction-pending"; }
         transactions.Publish(held, intent, record);
 
