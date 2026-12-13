@@ -22,7 +22,8 @@ public sealed class InboxReplies(string account, Func<string, InboxHost?> hosts,
         if (request.Clear is not null) { return Refused("unsupported:clear"); }
         if (request.Attachments is { Count: > 0 }) { return Refused("unsupported:attachments"); }
         if (string.IsNullOrEmpty(request.Text)) { return Refused("unsupported:empty"); }
-        if (hosts(request.Id) is not { } host) { return Refused("inbox:no-runtime"); }
+        // inputOwner is inbox but its host is not running yet (launch, adoption or a host restart): no custody, retry; never typed.
+        if (hosts(request.Id) is not { } host) { return new(AnswerOutcome.Busy, "inbox:no-runtime"); }
         var bytes = Encoding.UTF8.GetBytes(request.Text);
         var origin = request.Sender is { Owner: false } agent
             ? new Origin(OriginKind.Agent, peer ?? "local", agent.Id) : new Origin(OriginKind.Person, peer ?? "local", null);

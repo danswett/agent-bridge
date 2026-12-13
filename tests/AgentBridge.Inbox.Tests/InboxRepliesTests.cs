@@ -100,6 +100,9 @@ public sealed class InboxRepliesTests : IDisposable
 
         Assert.Equal((AnswerOutcome.Busy, InboxHost.Updating), (result.Outcome, result.Reason));
         Assert.Empty(runtime.Sent);
+        // inputOwner is inbox but no host runs for it yet: retryable, never refused for good, never typed.
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "inbox:no-runtime"),
+            await new InboxReplies("acct", _ => null, () => now).ReplyAsync(Request(), null, default));
     }
 
     [Fact]
@@ -116,7 +119,6 @@ public sealed class InboxRepliesTests : IDisposable
     [InlineData("attachment", "unsupported:attachments")]
     [InlineData("empty", "unsupported:empty")]
     [InlineData("key", "request must be a UUID")]
-    [InlineData("no-runtime", "inbox:no-runtime")]
     public async Task What_the_inbox_cannot_carry_is_refused_before_custody(string kind, string reason)
     {
         var replies = await Replies();
@@ -125,8 +127,7 @@ public sealed class InboxRepliesTests : IDisposable
             "clear" => Request() with { Clear = new SignedCommand { Body = "b", By = "d", Mac = "m" } },
             "attachment" => Request() with { Attachments = [new AttachmentRef { Id = "a" }] },
             "empty" => Request(""),
-            "key" => Request(key: "not-a-uuid"),
-            _ => Request() with { Id = "other" },
+            _ => Request(key: "not-a-uuid"),
         };
 
         Assert.Equal(new ReplyResult(AnswerOutcome.Refused, reason), await replies.ReplyAsync(request, null, default));
