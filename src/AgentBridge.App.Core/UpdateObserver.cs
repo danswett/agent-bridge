@@ -29,7 +29,8 @@ public sealed class UpdateObserver(string root)
     {
         readonly Mutex mutex;
         Thread? owner = Thread.CurrentThread;
-        // Whether the previous observer died holding it: this one reconciles what it left.
+        // Whether the previous observer died holding it, as Windows reports (the root observer's platform; elsewhere a
+        // thread's end may not be reported, so this can be false). A hint only: startup reconciliation runs regardless.
         public bool TookOver { get; }
         internal Singleton(Mutex mutex, bool tookOver) { this.mutex = mutex; TookOver = tookOver; }
         public void Dispose()

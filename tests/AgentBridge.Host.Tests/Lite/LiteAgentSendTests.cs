@@ -90,6 +90,30 @@ public sealed class LiteAgentSendTests : IDisposable
         Assert.Equal(vouched, json.TryGetProperty("nothingSent", out var n) && n.GetBoolean());
     }
 
+    // R2b (#6866): a role send's seat reaches the sender with the input; roleId and epoch go together or not at all.
+    [Fact]
+    public async Task A_role_seat_reaches_the_sender_with_the_input()
+    {
+        const string roleId = "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", holder = "01234567-89ab-cdef-0123-456789abcdef";
+        await Send(hello, Body[..^1] + $",\"roleId\":\"{roleId}\",\"epoch\":5,\"sessionId\":\"{holder}\"}}");
+        Assert.Equal(new RoleSeatPut(roleId, 5, holder), Assert.Single(sender.Calls).Input.Seat);
+    }
+
+    [Theory]
+    [InlineData(",\"roleId\":\"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b\"")]
+    [InlineData(",\"epoch\":5")]
+    [InlineData(",\"roleId\":\"0F3C2A1B-4D5E-4F60-8A7B-9C8D7E6F5A4B\",\"epoch\":5")]
+    [InlineData(",\"roleId\":\"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b\",\"epoch\":0")]
+    [InlineData(",\"roleId\":\"chief\",\"epoch\":5")]
+    [InlineData(",\"roleId\":\"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b\",\"epoch\":5")]
+    [InlineData(",\"roleId\":\"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b\",\"epoch\":5,\"sessionId\":\"fedcba98-7654-3210-fedc-ba9876543210\"")]
+    public async Task A_half_or_malformed_role_seat_refuses_before_audit_or_sender(string seat)
+    {
+        var refused = await Assert.ThrowsAsync<ArgumentException>(() => Send(hello, Body[..^1] + seat + "}"));
+        Assert.StartsWith("refused: badRoleSeat", refused.Message);
+        Assert.Empty(sender.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
+    }
     [Fact]
     public async Task The_optional_caller_id_survives_local_pipe_parsing()
     {

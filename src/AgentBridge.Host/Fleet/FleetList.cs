@@ -545,7 +545,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             wait = TimeSpan.FromMilliseconds(ms);
         }
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
-        if (role is not null) { sessionId = await HolderAsync(role, ct); }
+        SeatHolder? seat = null;
+        if (role is not null) { seat = await HolderAsync(role, ct); sessionId = seat.HolderSessionId; }
         var clock = time ?? TimeProvider.System;
         var started = clock.GetTimestamp();
         var outcome = "unavailable";
@@ -577,6 +578,12 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     var result = snapshot.CompleteRead(() => Complete(caller, found));
                     if (result is FindRefusal refused) { throw new InvalidOperationException(refused.Reason); }
                     outcome = pending;
+                    // By role, the seat it was resolved through (R2b): a send carries it so the relay admits the put only for that seat.
+                    if (seat is not null && JsonSerializer.SerializeToNode(result, ProtocolJson.Options) is System.Text.Json.Nodes.JsonObject answer)
+                    {
+                        answer["seat"] = new System.Text.Json.Nodes.JsonObject { ["roleId"] = seat.RoleId, ["epoch"] = seat.Epoch };
+                        return answer;
+                    }
                     return result;
                 }
                 catch (Exception e) when (sessionId is not null && TransientLookup(e))
@@ -633,12 +640,12 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             : throw new InvalidOperationException("refused: fleet.find role needs one catalog role name (letters, digits and hyphens, up to 64) and no other selector");
     }
 
-    async Task<string> HolderAsync(string name, CancellationToken ct)
+    async Task<SeatHolder> HolderAsync(string name, CancellationToken ct)
     {
         if (Seats is null) { throw new InvalidOperationException("refused: fleet.find role: this host reads no role seats"); }
         var seat = await Seats.ReadAsync(name, ct);
         if (seat.Error is { } why) { throw new InvalidOperationException($"refused: fleet.find role {name}: seat {why}"); }
-        return seat.HolderSessionId is { } holder && FleetSessionMatch.IsId(holder) ? holder
+        return seat.HolderSessionId is { } holder && FleetSessionMatch.IsId(holder) && seat.Epoch >= 1 ? seat
             : throw new InvalidOperationException($"refused: fleet.find role {name} has no holder");
     }
 

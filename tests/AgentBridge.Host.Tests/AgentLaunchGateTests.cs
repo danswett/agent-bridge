@@ -246,7 +246,8 @@ public sealed class AgentLaunchGateTests : IDisposable
         var values = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(DefaultLimits)!;
         if (value is null) { values.Remove(key); }
         else { values[key] = JsonSerializer.Deserialize<JsonElement>(value); }
-        Write(Config(JsonSerializer.Serialize(values)));
+        // A missing limit is required only with restrictions on (#6382); a stated bad value refuses either way.
+        Write(Config(JsonSerializer.Serialize(values)).Replace("\"enabled\":true,\"launch\"", "\"enabled\":true,\"restrictions\":\"on\",\"launch\""));
         var settings = HostSettings.Load(folder).Settings;
         Assert.Contains(settings.AgentsProblems, p => p.Contains($"agents.limits.{key}"));
         var result = new AgentLaunchGate(folder).CheckPolicy();
@@ -254,6 +255,20 @@ public sealed class AgentLaunchGateTests : IDisposable
         Assert.Contains($"agents.limits.{key}", result.Reason);
         Assert.Null(result.Limits);
         Assert.False(new AgentLaunchGate(folder).CheckLaunch("a", "r", "hash").Allowed);
+    }
+
+    [Theory]
+    [InlineData("""{"agents":{"enabled":true,"launch":{"enabled":true}}}""")]
+    [InlineData("""{"agents":{"enabled":true,"restrictions":"off","launch":{"enabled":true},"limits":{"launchesPerOriginPerHour":5}}}""")]
+    public void With_restrictions_off_missing_limits_take_their_defaults_and_launch_is_on(string config)
+    {
+        Write(config);
+        Assert.Empty(HostSettings.Load(folder).Settings.AgentsProblems);
+        var result = new AgentLaunchGate(folder).CheckPolicy();
+        Assert.True(result.Allowed, result.Reason);
+        Assert.Equal((10, 6, 2), (result.Limits!.LaunchesPerMachinePerHour, result.Limits.LiveAgentLaunched, result.Limits.AgentLaunchedIdleHours));
+        Write("""{"agents":{"enabled":true,"launch":{"enabled":true},"limits":{"liveAgentLaunched":0}}}""");
+        Assert.False(new AgentLaunchGate(folder).CheckPolicy().Allowed);
     }
 
     [Fact]
@@ -299,7 +314,7 @@ public sealed class AgentLaunchGateTests : IDisposable
     }
 
     [Theory]
-    [InlineData("""{"agents":{"enabled":true,"launch":{"enabled":true}}}""", "agents.limits")]
+    [InlineData("""{"agents":{"enabled":true,"restrictions":"on","launch":{"enabled":true}}}""", "agents.limits")]
     [InlineData("""{"agents":{"enabled":true,"launch":{"enabled":true},"limits":null}}""", "agents.limits")]
     [InlineData("""{"agents":{"enabled":true,"launch":{"enabled":"true"}}}""", "agents.launch.enabled")]
     [InlineData("""{"agents":{"enabled":true,"launch":true}}""", "agents.launch")]

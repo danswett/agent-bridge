@@ -31,6 +31,8 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         public ILitePeers? Peers { get; init; }
         public TimeProvider Time { get; init; } = TimeProvider.System;
         public CancellationToken Stopping { get; init; }
+        // Whether the attached relay offers roleSendV1; the relay client's ready capabilities in production.
+        public Func<IRelayMessageSocket, bool> RoleSendOffered { get; init; } = socket => socket is RelayClient client && client.Capabilities.Contains(RoleSendCapability);
     }
 
     readonly Parts parts;
@@ -39,6 +41,11 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
     readonly ConcurrentDictionary<Guid, RelayMessageDelivery> pending = new();
     readonly ConcurrentDictionary<Guid, string> sessions = new();
     RelayMessageConnection? connection;
+    // Whether the bound relay offers roleSendV1 (RelayMessageIngress.RoleSendCapability): only then does a role put carry its seat, as an
+    // older relay ignores the members and would queue the put unadmitted. Kept per connection, so a put asks the socket of the very
+    // connection it goes on, never one a reconnect has since replaced.
+    internal const string RoleSendCapability = "roleSendV1";
+    readonly System.Runtime.CompilerServices.ConditionalWeakTable<RelayMessageConnection, Func<bool>> roleSend = new();
 
     internal RelayMessageSender Sender { get; }
     internal RelayMessageLane Lane { get; }
@@ -70,6 +77,7 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
     {
         if (parts.Account() is not { } account) { return; }
         var next = new RelayMessageConnection(account, self, _ => Task.FromResult<IRelayMessageSocket>(new Borrowed(socket)));
+        roleSend.AddOrUpdate(next, () => parts.RoleSendOffered(socket));
         next.Delivered += Received;
         if (Interlocked.Exchange(ref connection, next) is { } previous) { await previous.DisposeAsync(); }
         try
@@ -140,7 +148,10 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         public async Task<RelayMessageReceipt> PutAsync(RelayOutboxMessage message, CancellationToken ct)
         {
             var b = message.Binding;
-            var result = await owner.Bound().PutAsync(b.Request, b.TargetHost, b.TargetSession, b.SenderPrincipal, message.Capsule, ct);
+            // A role put whose relay does not offer roleSendV1 goes as today's put; the send was resolved and re-checked through the seat.
+            var bound = owner.Bound();
+            var seat = message.Seat is { } held && owner.roleSend.TryGetValue(bound, out var offered) && offered() ? held : null;
+            var result = await bound.PutAsync(b.Request, b.TargetHost, b.TargetSession, b.SenderPrincipal, message.Capsule, ct, seat?.RoleId, seat?.Epoch ?? 0, seat?.Holder);
             // The relay's answer is read by the strict S1 parser against the bound operation, never trusted as is.
             var frame = new Dictionary<string, string?>
             { ["t"] = "message-result", ["host"] = result.Host, ["request"] = result.Request.ToString("D"), ["state"] = result.State };

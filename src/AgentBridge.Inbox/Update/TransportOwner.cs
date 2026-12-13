@@ -5,7 +5,7 @@ public enum LeaseState { Held, Offered }
 // Who owns the logical host's one relay connection. Epoch fences every earlier owner; Successor is named only while Offered.
 public sealed record TransportLease(string Owner, long Epoch, LeaseState State, string? Successor = null);
 
-// Where the lease is kept: one record, replaced only by compare-and-set against the one read (durable storage is a later cut).
+// Where the lease is kept: one record, replaced only by compare-and-set against the one read (durably: InboxStore.Lease.cs, f-u5).
 public interface ITransportLeases
 {
     TransportLease? Current { get; }
@@ -13,7 +13,7 @@ public interface ITransportLeases
 }
 
 // f-u4 (§6: "transfer device identity/cursors under an exclusive transport-owner lease, never two relay connections"): the lease by which
-// one supervisor hands the logical host's relay connection to its successor. INERT: nothing constructs it yet; durable storage, the
+// one supervisor hands the logical host's relay connection to its successor. INERT: nothing constructs it yet; the
 // identity/cursor transfer itself and the supervisor process are later f-u cuts. Narrowest readings, open:
 // - only the holder at the current epoch may connect; while the lease is offered nobody may, so the holder offers it only after closing
 //   its connection, and the named successor connects only after accepting it at the next epoch, which fences the old owner for good;

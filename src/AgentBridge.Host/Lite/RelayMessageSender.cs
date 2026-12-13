@@ -35,7 +35,7 @@ internal sealed class RelayMessageSender(RelayMessageOutbox outbox, Func<string,
             AnyInstance, Guid.ParseExact(request, "D"));
         var body = Encoding.UTF8.GetBytes(input.Text);
         RelayOutboxMessage message;
-        try { message = outbox.Prepare(binding, body, () => Resolve(input.Machine), text => RelayMessageEvidence.Pack(seal(text, time.GetUtcNow().ToUnixTimeSeconds()), text)); }
+        try { message = outbox.Prepare(binding, body, () => Resolve(input.Machine), text => RelayMessageEvidence.Pack(seal(text, time.GetUtcNow().ToUnixTimeSeconds()), text), input.Seat); }
         catch (CapsuleException e) { return Out(LiteKind.Refused, Refusal(e.Code, binding.Request), nothingSent: true); }
         catch (AgentBridge.AgentEnvelope.EnvelopeException) { return Out(LiteKind.Refused, AgentLiteSender.Malformed, nothingSent: true); }
         catch (NoSignerException) { return Out(LiteKind.Refused, AgentLiteSender.NoSigner, nothingSent: true); }

@@ -249,4 +249,100 @@ public sealed class UpdateTransactionTests : IDisposable
         Assert.Equal("transaction-unreadable", Locked(held => txn.Clear(held, Pending(intent))));
         Assert.True(File.Exists(File_));
     }
+
+    Record Recovering()
+    {
+        var intent = Intent();
+        var txn = new UpdateTransaction(root, time);
+        var pending = Pending(intent);
+        Locked(held => txn.Publish(held, intent, pending));
+        var recovering = pending with { Phase = Phase.Recovering, RecoveryGeneration = 4 };
+        Locked(held => txn.Advance(held, pending, recovering));
+        return recovering;
+    }
+
+    [Fact]
+    public void Recovery_records_each_step_once_in_order()
+    {
+        var txn = new UpdateTransaction(root, time);
+        var current = Recovering();
+        Assert.False(UpdateTransaction.Done(current, UpdateTransaction.RecoveryStep.FailedPairStopped));
+
+        foreach (var step in Enum.GetValues<UpdateTransaction.RecoveryStep>())
+        {
+            Assert.ThrowsAny<Exception>(() => Locked(held => txn.Advance(held, current, current with { RecoverySteps = current.RecoverySteps + 2 })));
+            Assert.Equal(current, txn.Read());
+            var next = current with { RecoverySteps = (int)step };
+            Locked(held => txn.Advance(held, current, next));
+            Assert.Equal(next, txn.Read());
+            Assert.True(UpdateTransaction.Done(next, step));
+            current = next;
+        }
+        Assert.ThrowsAny<Exception>(() => Locked(held => txn.Advance(held, current, current with { RecoverySteps = current.RecoverySteps + 1 })));
+        Assert.Throws<InvalidOperationException>(() => Locked(held => txn.Advance(held, current, current with { RecoverySteps = 1 })));
+        Assert.Equal(current, txn.Read());
+    }
+
+    [Fact]
+    public void Terminal_failure_keeps_the_steps_recovery_completed()
+    {
+        var txn = new UpdateTransaction(root, time);
+        var recovering = Recovering();
+        var stopped = recovering with { RecoverySteps = 1 };
+        Locked(held => txn.Advance(held, recovering, stopped));
+
+        Assert.Throws<InvalidOperationException>(() => Locked(held =>
+            txn.Advance(held, stopped, stopped with { Phase = Phase.FailedRecovery, Reason = "rollback failed health", RecoverySteps = 2 })));
+        var failed = stopped with { Phase = Phase.FailedRecovery, Reason = "rollback failed health" };
+        Locked(held => txn.Advance(held, stopped, failed));
+
+        Assert.Equal(failed, txn.Read());
+    }
+
+    [Fact]
+    public void Recovery_starts_with_no_step_done()
+    {
+        var intent = Intent();
+        var txn = new UpdateTransaction(root, time);
+        var pending = Pending(intent);
+        Locked(held => txn.Publish(held, intent, pending));
+
+        Assert.Throws<InvalidOperationException>(() => Locked(held =>
+            txn.Advance(held, pending, pending with { Phase = Phase.Recovering, RecoveryGeneration = 4, RecoverySteps = 1 })));
+        Assert.Equal(pending, txn.Read());
+    }
+
+    [Theory]
+    [InlineData("pending", 1)]
+    [InlineData("recovering", 5)]
+    [InlineData("recovering", -1)]
+    public void Steps_outside_recovery_or_its_range_are_refused(string phase, int steps)
+    {
+        var intent = Intent();
+        Locked(held => new UpdateTransaction(root, time).Publish(held, intent, Pending(intent)));
+        var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(File_))!.AsObject();
+        if (phase == "recovering") { node["Phase"] = "recovering"; node["RecoveryGeneration"] = 4; }
+        node["RecoverySteps"] = steps;
+        File.WriteAllText(File_, node.ToJsonString(), new UTF8Encoding(false));
+
+        Assert.IsType<InvalidDataException>(Xunit.Record.Exception(() => new UpdateTransaction(root, time).Read()));
+    }
+
+    [Fact]
+    public void A_recovery_is_cleared_only_once_every_step_is_done()
+    {
+        var txn = new UpdateTransaction(root, time);
+        var current = Recovering();
+        for (var steps = 1; steps <= 4; steps++)
+        {
+            Assert.Equal("recovery-incomplete", Locked(held => txn.Clear(held, current)));
+            Assert.Equal(current, txn.Read());
+            var next = current with { RecoverySteps = steps };
+            Locked(held => txn.Advance(held, current, next));
+            current = next;
+        }
+
+        Assert.Null(Locked(held => txn.Clear(held, current)));
+        Assert.Null(txn.Read());
+    }
 }

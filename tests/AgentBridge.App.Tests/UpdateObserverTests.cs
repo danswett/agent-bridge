@@ -87,10 +87,13 @@ public sealed class UpdateObserverTests : IDisposable
         first.Join();
         var replacement = RunOnThread(() =>
         {
-            using var singleton = observers.Take(TimeSpan.FromSeconds(5))!;
-            return singleton.TookOver;
+            using var singleton = observers.Take(TimeSpan.FromSeconds(5));
+            return (Taken: singleton is not null, singleton?.TookOver);
         });
-        Assert.True(replacement);
+        Assert.True(replacement.Taken);
+        // Only Windows reliably reports a named mutex abandoned when its owner's thread ends; elsewhere the replacement
+        // still takes it, and startup reconciliation runs either way.
+        if (OperatingSystem.IsWindows()) { Assert.True(replacement.TookOver); }
         Assert.False(RunOnThread(() => { using var singleton = observers.Take(TimeSpan.FromSeconds(5))!; return singleton.TookOver; }));
     }
 

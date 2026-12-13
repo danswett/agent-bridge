@@ -328,6 +328,7 @@ public sealed class SendCommandsTests
     [InlineData("same", 0)]
     [InlineData("moved", 1)]
     [InlineData("vacated", 1)]
+    [InlineData("reheld", 1)]
     public async Task A_role_send_goes_to_its_seat_holder_and_refuses_if_the_seat_moves_before_delivery(string race, int exit)
     {
         var calls = new List<string>();
@@ -342,16 +343,27 @@ public sealed class SendCommandsTests
             {
                 Assert.Equal("chief", json.GetProperty("role").GetString());
                 Assert.False(json.TryGetProperty("sessionId", out _));
-                if (++finds == 1 || race == "same") { return Task.FromResult(Found(sessionId: FullId)); }
+                if (++finds == 1 || race == "same") { return Task.FromResult(Seated(Found(sessionId: FullId), 3)); }
+                if (race == "reheld") { return Task.FromResult(Seated(Found(sessionId: FullId), 4)); }
                 return race == "moved" ? Task.FromResult(Found("agent_bridge_fedcba9876543210", "fedcba98-7654-3210-fedc-ba9876543210"))
                     : throw new HostErrorException("refused: fleet.find role chief has no holder");
             }
             if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
             Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
+            Assert.Equal((RoleSeat, 3, FullId), (json.GetProperty("roleId").GetString(), json.GetProperty("epoch").GetInt32(), json.GetProperty("sessionId").GetString()));
             return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
         }));
         Assert.Equal(race == "same" ? 1 : 0, calls.Count(c => c == LiteAgentSend.Op));
         if (race != "same") { Assert.Equal("targetChanged", SingleReply(output).GetProperty("code").GetString()); }
+    }
+
+    const string RoleSeat = "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b";
+
+    static JsonElement Seated(JsonElement found, int epoch)
+    {
+        var reply = found.Deserialize<Dictionary<string, JsonElement>>()!;
+        reply["seat"] = JsonSerializer.SerializeToElement(new { roleId = RoleSeat, epoch });
+        return JsonSerializer.SerializeToElement(reply);
     }
 
     [Theory]

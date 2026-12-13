@@ -1,4 +1,5 @@
 using AgentBridge.App.Core;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -156,7 +157,7 @@ public sealed class WriterIntentTests : IDisposable
         Assert.NotNull(again);
     }
 
-    [Fact]
+    [WindowsFact("only Windows reliably reports a named mutex abandoned when its owner's thread ends; the root image is Windows")]
     public void An_abandoned_lock_stays_out_of_ordinary_writers_hands()
     {
         var intent = new WriterIntent(root, time);
@@ -223,7 +224,7 @@ public sealed class WriterIntentTests : IDisposable
         Assert.True(File.Exists(IntentFile));
     }
 
-    [Fact]
+    [WindowsFact("only Windows reliably reports a named mutex abandoned when its owner's thread ends; the root image is Windows")]
     public void Recovery_takes_an_abandoned_lock_once_the_registered_helper_has_exited()
     {
         var intent = new WriterIntent(root, time);
@@ -236,7 +237,7 @@ public sealed class WriterIntentTests : IDisposable
         Assert.Null(intent.Clear(recovered, record, Gone));
     }
 
-    [Fact]
+    [WindowsFact("only Windows reliably reports a named mutex abandoned when its owner's thread ends; the root image is Windows")]
     public void Recovery_leaves_an_abandoned_lock_quarantined_while_the_helper_may_run_or_no_intent_names_it()
     {
         var withHelper = new WriterIntent(root, time);
