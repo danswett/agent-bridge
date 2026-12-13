@@ -71,7 +71,7 @@ static class FullRedCommand
         var summary = new List<string>();
         string Body(Cause cause) => string.Join(Environment.NewLine, new[]
         {
-            $"<!-- full-red-job:{cause.Key} -->", $"<!-- full-red-last:{sha} -->", "<!-- full-red-state:red -->",
+            $"<!-- full-red-job:{cause.Key} -->", $"<!-- full-red-last:{sha} -->", "<!-- full-red-state:red -->", $"<!-- full-red-run:{runId} -->",
             $"FULL lane job **{cause.Key}** is red: [{cause.Result}]({cause.Url}) on commit [{shortSha}](https://github.com/{repository}/commit/{sha}), run [{runId}]({runUrl}).", "",
             cause.Waived ? "**Waived: the Arm64 self-test, tests and installer (owner, #2454). Recorded here, and publish continues.**"
                 : "**Blocking: the release train will not publish a commit this is red on.**"
@@ -106,11 +106,15 @@ static class FullRedCommand
         foreach (var issue in open)
         {
             var body = Text(issue, "body"); var key = Marker.Match(body).Groups[1].Value;
-            if (!green.Contains(key) || causes.Any(cause => cause.Key == key) || !body.Contains("<!-- full-red-state:red -->", StringComparison.Ordinal)) continue;
-            // FULL runs for different commits overlap: an older run finishing green after a newer one went red says nothing of now.
-            if (Recorded(body) > runId) continue;
+            if (!green.Contains(key) || causes.Any(cause => cause.Key == key)) continue;
+            // FULL runs for different commits overlap: an older run finishing green after a newer one went red says nothing of now,
+            // and a green run records its id too, so an older failure finishing later can't turn the issue red again.
+            if (Recorded(body) >= runId) continue;
             var number = issue.GetProperty("number");
-            Write("PATCH", $"{prefix}/issues/{number}", "body=" + body.Replace("<!-- full-red-state:red -->", "<!-- full-red-state:green -->", StringComparison.Ordinal));
+            var red = body.Contains("<!-- full-red-state:red -->", StringComparison.Ordinal);
+            var marked = RunMarker.IsMatch(body) ? RunMarker.Replace(body, $"<!-- full-red-run:{runId} -->") : body + $"{Environment.NewLine}<!-- full-red-run:{runId} -->";
+            Write("PATCH", $"{prefix}/issues/{number}", "body=" + marked.Replace("<!-- full-red-state:red -->", "<!-- full-red-state:green -->", StringComparison.Ordinal));
+            if (!red) continue;
             Write("POST", $"{prefix}/issues/{number}/comments",
                 $"body=Green again on [{shortSha}](https://github.com/{repository}/commit/{sha}), run [{runId}]({runUrl}). Close this if the cause is fixed.");
             summary.Add($"{key}: green again, commented on #{number}.");
@@ -121,7 +125,9 @@ static class FullRedCommand
         return 0;
     }
 
-    static long Recorded(string body) => Regex.Match(body, @"\), run \[(\d+)\]\(") is { Success: true } m ? long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
+    static readonly Regex RunMarker = new(@"<!-- full-red-run:(\d+) -->");
+    static long Recorded(string body) => (RunMarker.Match(body) is { Success: true } r ? r : Regex.Match(body, @"\), run \[(\d+)\]\(")) is { Success: true } m
+        ? long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
     static bool In(string value, params string[] choices) => choices.Contains(value, IgnoreCase);
     static string Text(JsonElement element, string property) =>
         element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : "";

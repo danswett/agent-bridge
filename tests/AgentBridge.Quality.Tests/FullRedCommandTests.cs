@@ -77,7 +77,7 @@ public sealed class FullRedCommandTests
             f.Execute(summary);
             var lines = new[]
             {
-                "<!-- full-red-job:spikes -->", $"<!-- full-red-last:{Sha} -->", "<!-- full-red-state:red -->",
+                "<!-- full-red-job:spikes -->", $"<!-- full-red-last:{Sha} -->", "<!-- full-red-state:red -->", "<!-- full-red-run:101 -->",
                 $"FULL lane job **spikes** is red: [failure]({RunUrl}/job/1) on commit [abcdef0](https://github.com/o/r/commit/{Sha}), run [101]({RunUrl}).", "",
                 "**Blocking: the release train will not publish a commit this is red on.**", "",
                 "A red FULL lane never holds a merge. Each later commit it is red on is a comment here; close this when the cause is fixed."
@@ -95,13 +95,13 @@ public sealed class FullRedCommandTests
     [InlineData(Other, "red", "failure", "spikes: commented on #7.", 2)]
     [InlineData(Sha, "red", "failure", "spikes: already recorded for abcdef0.", 0)]
     [InlineData(Other, "red", "success", "spikes: green again, commented on #7.", 2)]
-    [InlineData(Other, "green", "success", "No red job in run 101.", 0)]
+    [InlineData(Other, "green", "success", "No red job in run 101.", 1)]
     public void Later_red_commits_reruns_and_recovery_keep_one_issue(string last, string state, string result, string expected, int writes)
     {
         var f = new Fixture { Jobs = [Job("spikes", result)], Issues = [Issue(last: last, state: state)] };
         f.Run["conclusion"] = result; f.Execute();
         Assert.Equal(expected + Environment.NewLine, f.Output); Assert.Equal(writes, f.Writes.Length);
-        if (writes == 0) return;
+        if (writes < 2) return;
         Assert.Equal(["PATCH", "repos/o/r/issues/7"], f.Writes[0][2..4]);
         var comment = result == "failure"
             ? $"Red again on [abcdef0](https://github.com/o/r/commit/{Sha}): [failure]({RunUrl}/job/1), run [101]({RunUrl})."
@@ -123,6 +123,23 @@ public sealed class FullRedCommandTests
         var late = new Fixture { Jobs = [Job("spikes", "success")], Issues = [newerRed] };
         late.Run["conclusion"] = "success"; late.Execute();
         Assert.Empty(late.Writes);
+    }
+
+    // Failure 101, success 103, late failure 102: the green run recorded 103, so 102 only comments; a later success advances the record.
+    [Fact]
+    public void A_green_run_records_its_id_so_a_late_older_failure_never_turns_the_issue_red_again()
+    {
+        object Open(string body) => new { number = 7, user = new { login = "github-actions[bot]", type = "Bot" }, body };
+        var first = new Fixture { Jobs = [Job("spikes", "failure")] }; first.Execute();
+        var green = new Fixture { RunId = 103, Jobs = [Job("spikes", "success")], Issues = [Open(first.Writes[1][7]["body=".Length..])] };
+        green.Run["conclusion"] = "success"; green.Execute();
+        var body = green.Writes[0][5]["body=".Length..];
+        Assert.Contains("<!-- full-red-state:green -->", body); Assert.Contains("<!-- full-red-run:103 -->", body);
+        var late = new Fixture { RunId = 102, Jobs = [Job("spikes", "failure")], Issues = [Open(body)] }; late.Run["head_sha"] = Other; late.Execute();
+        Assert.Equal("POST", Assert.Single(late.Writes)[2]); Assert.StartsWith("body=Red again", late.Writes[0][5]);
+        var later = new Fixture { RunId = 104, Jobs = [Job("spikes", "success")], Issues = [Open(body)] };
+        later.Run["conclusion"] = "success"; later.Execute();
+        Assert.Contains("<!-- full-red-run:104 -->", Assert.Single(later.Writes)[5]);
     }
 
     // Run 103 records red; run 101 fails later and only comments, keeping 103 as the recorded run; so run 102's green never clears it.
