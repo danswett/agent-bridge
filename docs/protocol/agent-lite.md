@@ -304,8 +304,8 @@ first attempt became. The receiver journal/probe answers it; that alone does not
 
 **Two different things, never mixed (a, b).** A lookup can fail in two ways that look alike and mean opposite things.
 
-* **(a) The journaled outcome of the first attempt.** Only an answered receipt (`status: "receipt"`) carries it, in `code`. If that code
-  is `refused:<code>`, the first attempt really was refused and nothing was typed: this is the only case a sender may call "not delivered".
+* **(a) The journaled outcome of the first attempt.** `receipt` carries the outcome in `code`; only `receipt-refused` with its refusal
+  code proves "not delivered". An older `receipt` with `refused:<code>` may follow typing: a sender treats it as `unknown`.
 * **(b) Anything that goes wrong with the lookup itself.** A `refused` acknowledgement to the probe (`off` or killed, `rate`,
   `notPeer`, `notSameAccount`, `malformed`, `busy` (the replay memory is full), `peerError`, `lite-action` from a host that does not know the probe, any envelope code), a timeout, a lost
   channel, an offline host, an unreadable answer, or `status: "unknown"`. Nothing was learned and the text may have been typed: the send
@@ -318,7 +318,10 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    or is cancelled after keys may have gone, the journal records `unconfirmed` (code `deliveryFailed`), never `refused`. The same 150 s
    and 4,096 bounds; no text, no name. A refusal at the door, before an id is remembered (mode, channel, signature, lifetime), is not
    recorded, and a probe of it answers `unknown`. The journal entry also keeps the signed principal of the original request (the session,
-   or a script's identity), so only the same sender on the same peer host can read it, not another session on that host.
+   or a script's identity), account and target session: only that account's sender on that peer can read that target's receipt,
+   and an id reused by another sender or with other text is refused `replay` before it can answer for or advance the first receipt.
+   Older receivers do not bind the account/target and cannot prove that ownership. A refusal the replier does not prove sent no
+   keys (or a rate or reply-marker refusal before history is read) is journaled `unconfirmed`, never `refused`.
    Once recorded, `delivered` is terminal: an older overlapping delivery or replay result cannot replace that confirmation.
    Every completion is bound to the admitted entry's generation, so an expired delivery or replay cannot change a fresh entry reusing the same peer/request key.
 2. **A probe that never types.** A lookup is a new signed lite envelope carrying the existing `session.read` action (in the lite profile
@@ -328,9 +331,10 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    id up: it never reaches delivery, and never adds the id to the replay memory (a replayed probe only reads again). Probes have their
    own budget, 6 a minute per asking peer and request id, apart from the pair's delivery budget. An old host refuses the probe as
    `lite-action` (case b). A later change to the probe is a different action or answer status, never a silent reinterpretation.
-3. **The answer.** `status: "receipt"` with `code` the recorded outcome (`delivered`, `refused:<code>`, `pending`, `queued`,
-   `unconfirmed`, `in-flight`), or `status: "unknown"` with no code; `request` is the asked id. A receipt tells the same sender nothing the
-   original acknowledgement did not already, and exposes no session or text.
+3. **The answer.** `receipt` carries `delivered`, `pending`, `queued`, `unconfirmed` or `in-flight` in `code`; `receipt-refused` carries
+   a proven refusal code; `unknown` has no code. `request` is the asked id; no session or text is exposed. Unproven refusals, including
+   legacy restart/reoffers without history, stay `unconfirmed`. Answers carry the original signed `dataSha256`, unchanged by reoffers
+   or completion, so a sender can require it to match the text it sent.
 4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
    machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
    all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
@@ -339,7 +343,7 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    unknown and sent nowhere. See [agent operations](agent-operations.md) and [the pipe contract](local-pipe.md#agentreceipt-ap5-lite).
 5. **Fleet tool (deferred).** After `unconfirmed`, the planned `reply-session` lookup asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to
    10 s, while it holds its send lock; the whole lookup is capped at 45 s), and prints: delivered (confirmed by receipt); accepted when
-   the receipt is `queued` (exit 6, #3828); not delivered, with the code, only for a receipt `refused:<code>` (a); and for everything else
+   the receipt is `queued` (exit 6, #3828); not delivered, with the code, only for a `receipt-refused` answer (a); and for everything else
    (`in-flight`, `pending`, `unconfirmed`, `unknown`, no answer, any lookup failure, b) uncertain, exit 2, with today's sentence. `unknown`
    never means not delivered: the original may still arrive inside its 120 s. After 150 s, a host restart or no answer the send stays
    uncertain and is never resent. This is not an exactly-once guarantee.

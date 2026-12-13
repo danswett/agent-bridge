@@ -27,6 +27,7 @@ public interface ILitePeers { bool TryFind(string deviceId, out LitePeer peer); 
 public sealed record LiteDelivery(bool Typed, string? Code)
 {
     public LiteKind? Outcome { get; init; }
+    public bool MayHaveTyped { get; init; } // a replier refusal not proven NoKeysSent: still acks refused, but its receipt and rate never treat it as untyped (#3891)
     public DateTimeOffset? At { get; init; }
     // Set only by the lane's queued, which follows its protected payload and journal flush; Claude's own queue is memory only.
     public bool Durable { get; init; }
