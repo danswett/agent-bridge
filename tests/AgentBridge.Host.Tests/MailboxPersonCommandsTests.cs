@@ -116,6 +116,17 @@ public sealed class MailboxPersonCommandsTests : IDisposable
     }
 
     [Fact]
+    public void A_short_id_names_the_one_session_with_mail_it_prefixes_and_two_such_sessions_refuse()
+    {
+        Offer("agent", "words"); const string Short = "0f8e2c1a3b4d4e5f";
+        Assert.Contains("m1 class=agent", Run("show", session: Short).Text); Assert.Equal("rung\n", Run("ring", session: Short).Text);
+        Assert.Equal("no messages\n", Run("show", session: "0f8e2c1a3b4d4e50").Text);
+        var twin = new DeliveryQueueItem(Guid.NewGuid(), S[..^1] + "c", S[..^1] + "c", new("peer"), "twin", "account", new(43, time.GetUtcNow()), time.GetUtcNow());
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(twin, "agent", "normal"));
+        Assert.Equal("session-ambiguous", Run("show", session: Short).Refused); Assert.Contains("m1 class=agent", Run("show").Text);
+    }
+
+    [Fact]
     public void A_manual_ring_runs_expiry_first_sparing_served_pages_and_waits_out_a_deferred_expiry_so_a_message_past_its_ttl_never_rings()
     {
         Offer("agent", "stale", priority: "fyi"); served.Add(Offer("agent", "served", priority: "fyi").Request); time.Advance(TimeSpan.FromMinutes(61)); Offer("agent", "fresh");
