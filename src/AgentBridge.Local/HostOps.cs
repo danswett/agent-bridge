@@ -40,6 +40,9 @@ public static class HostOps
     public const string WorkspaceRemove = "host.workspace.remove";
     // The person reads or replaces the role catalog, fleet.roles (#6862 N8b). Person-only, like the workspace ops.
     public const string FleetRoles = "host.fleet.roles";
+    // Phase 1 (#6382): the agent switches and role catalog on this machine, from the person in the local app (as manage.agents.set
+    // from another device): data { args, roles? }, args as that press's signed args.
+    public const string AgentSwitches = "host.agents.switches";
 
     public const string Status = "host.status";
     // Answers with the status, then sends a host.status event whenever it changes.

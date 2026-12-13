@@ -202,6 +202,8 @@ public partial class App : Application
             recovery: options.SelfTest is null ? new SessionRecovery(Path.Combine(appData, $"{options.Profile}-reading.json"), AppLog.Write) : null);
         settings.PreferencesChanged += () => { foreach (var c in main.AllCards) { c.CapabilitiesChanged(); } };
         settings.FleetFlags.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Host.Hello?.Machine, !m.Offline && m.Host.State == LinkState.Connected));
+        settings.AgentSwitches.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Key, m.IsLocal, m.Host, !m.Offline && m.Host.State == LinkState.Connected));
+        settings.AgentSwitches.Sign = (key, machine, args, request) => main.SignAgents(key, machine, args, request);
         responder = new ToastResponder(key => main.MachineOf(key)?.Deliveries, sink, (machine, id) => ShowWindow(machine, id))
         {
             SessionOf = (key, id) => main.MachineOf(key)?.Host.Sessions.Get(id),

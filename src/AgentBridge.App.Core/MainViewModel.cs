@@ -262,6 +262,10 @@ public sealed partial class MainViewModel : Observable
 
     internal Fleet? Fleet => fleet;
 
+    // A manage.agents.set press for another machine (AgentSwitchesModel), signed for the key its channel proved; null without a fleet.
+    public AgentBridge.Protocol.SignedCommand? SignAgents(byte[]? machinePublic, string machine, System.Text.Json.JsonElement args, string request) =>
+        fleet?.SignAgents(machinePublic, machine, args, request);
+
     internal void AttachFleet(Fleet f)
     {
         fleet = f;

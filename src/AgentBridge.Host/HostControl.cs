@@ -109,6 +109,23 @@ public sealed class HostControl
         lock (settingsGate) { return FleetWorkerSettings.Handle(options.Folder, data, log); }
     }
 
+    // host.agents.switches: the same parse, catalog binding and write as manage.agents.set (ManageAgents), for the local app.
+    internal object AgentSwitches(JsonElement data, Action authorizeChange)
+    {
+        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("args" or "roles")))
+        { throw new InvalidOperationException("refused: host.agents.switches takes { args, roles? }"); }
+        var (change, reason, detail) = ManageAgents.Parse(data.TryGetProperty("args", out var args) ? args : null);
+        if (change is { } parsed) { (change, reason, detail) = ManageAgents.Bind(parsed, data); }
+        lock (settingsGate)
+        {
+            if (change is null) { return new { outcome = "refused", reason, detail }; }
+            authorizeChange();
+            var (outcome, refused, said) = ManageAgents.Apply(options.Folder, change);
+            log($"local pipe: {HostOps.AgentSwitches} by the local app: {outcome.ToString().ToLowerInvariant()}{(refused is null ? "" : $": {refused}")}: {said}");
+            return new { outcome = outcome.ToString().ToLowerInvariant(), reason = refused, detail = said };
+        }
+    }
+
     internal object FleetRoles(JsonElement data, Action authorizeChange)
     {
         lock (settingsGate) { return FleetRoleCatalogSettings.Handle(options.Folder, data, log, authorizeChange); }

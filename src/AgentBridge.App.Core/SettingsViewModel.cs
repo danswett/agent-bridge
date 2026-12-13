@@ -148,6 +148,8 @@ public sealed partial class SettingsViewModel : Observable
     public ScriptCredentialsModel ScriptCredentials { get; private set; } = null!;
     // Settings > Fleet flags (see FleetFlagsModel): set through this machine's host, each host's row from its own hello.
     public FleetFlagsModel FleetFlags { get; }
+    // Settings > Agents on every host (see AgentSwitchesModel): this machine through its host, the others with signed presses.
+    public AgentSwitchesModel AgentSwitches { get; } = new();
     // Settings > Agent send history (see SendHistoryModel); read from the host beside the app, so it works with the host stopped too.
     public SendHistoryModel SendHistory { get; }
     public RoleCatalogModel RoleCatalog => field ??= new(host);
