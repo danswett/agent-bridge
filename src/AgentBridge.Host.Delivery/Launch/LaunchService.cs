@@ -190,9 +190,10 @@ public sealed class LaunchServiceOptions
     public IWorktreeUsage? WorktreeUsage { get; init; }
     // The fleet route's limits in force now (null: not readable, so a fleet launch is refused); read fresh for each launch (#2770).
     public Func<FleetLimits?>? FleetAdmission { get; init; }
-    // Whether messageDelivery.mailbox covers a fleet-launched Copilot session now, so its prompt opens with FleetInboxPrompt (#5942);
-    // read fresh for each launch. Null: never.
-    public Func<bool>? FleetInboxRead { get; init; }
+    // Whether messageDelivery.mailbox covers a new Copilot launch now, fleet-launched or not (#5942; owner GO Dec 12: every host
+    // launch), so its prompt opens with FleetInboxPrompt and proves its reader before the first message comes. Read fresh for each
+    // launch; the argument is whether it is a fleet launch. Null: never.
+    public Func<bool, bool>? InboxReadAtLaunch { get; init; }
     // The profile this host serves; FleetInboxPrompt names it, since inbox read otherwise reaches the "default" profile's host (#5942).
     public string HostProfile { get; init; } = "default";
     public Func<WorkspaceConfig, WorktreeResult, string, string?>? AgentWorktreeCheck { get; init; }
@@ -861,8 +862,21 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             return Task.FromResult(Refused($"Verification cannot guarantee standard permissions with configured launch.agents.{agent.Id}.extraArgs. Remove those extra arguments at the machine before testing; nothing was started."));
         }
-        return LaunchAsync(request with { Permissions = LaunchProtocol.Ask }, peer, cancellationToken);
+        return Verify(request with { Permissions = LaunchProtocol.Ask });
+
+        // A verification's prompt must reach the session exactly as asked (AgentVerificationService matches it), so it never takes
+        // FleetInboxPrompt: its key is held here while it launches.
+        async Task<LaunchResult> Verify(LaunchRequest asked)
+        {
+            var key = Guid.TryParseExact(asked.Request, "D", out var parsed) ? parsed : Guid.Empty;
+            // Only the caller that marked the key unmarks it: a repeat of the same request never clears another's mark.
+            var mine = verifying.TryAdd(key, 0);
+            try { return await LaunchAsync(asked, peer, cancellationToken); }
+            finally { if (mine) { verifying.TryRemove(key, out _); } }
+        }
     }
+
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> verifying = new();
 
     public Func<LaunchRequest, string, Func<Task<LaunchResult>>, Task<LaunchResult>>? NamedLaunch { get; set; }
 
@@ -1575,10 +1589,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // checked before it is installed, so a refusal leaves no copy behind.
             var newId = fetched is not null ? Guid.NewGuid().ToString() : null;
             var sessionId = newId ?? plan.Resume?.Id ?? (plan.Launcher.ChoosesOwnSessionId ? "" : Guid.NewGuid().ToString());
-            // A new fleet Copilot session the mailbox covers is told its id and asked for one inbox read (#5942); a restore never
-            // carries a prompt, and an empty prompt keeps the session idle.
-            if (fleet && !restoring && plan.Resume is null && plan.Launcher.Kind == AgentKind.Copilot && prompt.Length > 0 && sessionId.Length > 0
-                && options.FleetInboxRead?.Invoke() == true) { prompt = FleetInboxPrompt.For(sessionId, options.HostProfile, prompt); }
+            // A new Copilot session the mailbox covers, a person's launch or a fleet one, is told its id and asked for one inbox read
+            // (#5942; owner GO Dec 12), so it is a proven reader before its first message; a restore never carries a prompt, and an
+            // empty prompt keeps the session idle.
+            if (!restoring && plan.Resume is null && plan.Launcher.Kind == AgentKind.Copilot && prompt.Length > 0 && sessionId.Length > 0
+                && !verifying.ContainsKey(key) && options.InboxReadAtLaunch?.Invoke(fleet) == true) { prompt = FleetInboxPrompt.For(sessionId, options.HostProfile, prompt); }
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
                 extras, plan.Profile, prompt, plan.OneShot);
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,

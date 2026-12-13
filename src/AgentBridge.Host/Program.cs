@@ -1492,7 +1492,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         // The fleet route's hourly and live caps, read fresh for each launch from the owner's config.json (#2770).
         FleetAdmission = () => serveFolder is null ? null : LimitRaise.Admission(serveFolder, DateTimeOffset.UtcNow, audit),
         // messageDelivery.mailbox, read fresh for each launch (#5942).
-        FleetInboxRead = () => serveFolder is not null && MailboxRouting.CoversFleetCopilot(HostSettings.Load(serveFolder).Settings.MessageDelivery.Mailbox),
+        InboxReadAtLaunch = fleet => serveFolder is not null && MailboxRouting.CoversCopilot(HostSettings.Load(serveFolder).Settings.MessageDelivery.Mailbox, fleet),
         // The inbox read that prompt asks for must reach this host, not the default profile's (#5942).
         HostProfile = profileName,
         HomeAssistantEnabled = settings.HomeAssistant.Enabled || settings.HomeAssistant.EnabledRequested,
