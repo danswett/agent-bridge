@@ -98,13 +98,20 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         return intents.Clear(held, intent, alive) is null ? "cleared" : "cleared-intent-held";
     }
 
-    // Recovery intent first (section 5 step 7): a published switch still pending health whose candidate failed (the
-    // caller's health gate or a crashed pair) or whose update deadline passed moves to recovering, with a rollback
-    // generation strictly newer than the pointer's, before any rollback is published. Persisting it leaves pending health
-    // irreversibly, so a late candidate success cannot clear the record. recovering (intent now durable), already-
-    // recovering, health-pending (neither failed nor expired) or why nothing changed.
-    public string BeginRecovery(WriterIntent.PackageLock held, bool candidateFailed)
+    // Evidence that this transaction's candidate failed (its health gate, or its pair crashed before passing).
+    public sealed record CandidateFailure(string Transaction, long Generation);
+
+    // Recovery intent first (section 5 step 7): a published switch still pending health whose candidate failed, or whose
+    // health cutoff passed, moves to recovering with a rollback generation strictly newer than the pointer's, before any
+    // rollback is published. The cutoff is the inherited update deadline less the rollback reserve (rollback, shutdown,
+    // reap and the watchdog's relaunch; U5 measures it), so recovery still finishes inside that deadline. Persisting it
+    // leaves pending health irreversibly, so a late candidate success cannot clear the record. recovering (intent now
+    // durable), already-recovering, health-pending (neither failed nor past the cutoff), stale-failure (evidence about
+    // another transaction or generation) or why nothing changed.
+    public string BeginRecovery(WriterIntent.PackageLock held, TimeSpan rollbackReserve, CandidateFailure? failed = null)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(rollbackReserve, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(rollbackReserve, WriterIntent.UpdateBudget);
         var transactions = new UpdateTransaction(root, time);
         UpdateTransaction.Record? transaction;
         long? pointer;
@@ -120,7 +127,9 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         if (transaction.Phase != UpdateTransaction.Phase.PendingHealth) { return "not-pending-health"; }
         // Unpublished is the abort path; a newer pointer belongs to a newer generation, never this one's to roll back.
         if (pointer != transaction.Generation) { return pointer < transaction.Generation || pointer is null ? "unpublished" : "superseded"; }
-        if (!candidateFailed && time.GetUtcNow() < transaction.UpdateDeadline) { return "health-pending"; }
+        if (failed is not null && (failed.Transaction != transaction.Transaction || failed.Generation != transaction.Generation))
+        { return "stale-failure"; }
+        if (failed is null && time.GetUtcNow() < transaction.UpdateDeadline - rollbackReserve) { return "health-pending"; }
         if (transaction.Generation == long.MaxValue) { return "generation-exhausted"; }
         transactions.Advance(held, transaction,
             transaction with { Phase = UpdateTransaction.Phase.Recovering, RecoveryGeneration = transaction.Generation + 1 });

@@ -316,7 +316,9 @@ public sealed class UpdateReconcilerTests : IDisposable
         Assert.Equal((aborting, pending), (HandoffNow, TransactionNow));
     }
 
-    string BeginRecovery(bool candidateFailed) => Locked(held => new UpdateReconciler(root, time).BeginRecovery(held, candidateFailed));
+    static readonly TimeSpan Reserve = TimeSpan.FromSeconds(20);
+    string BeginRecovery(bool candidateFailed, string transaction = Txn, long generation = 3) => Locked(held =>
+        new UpdateReconciler(root, time).BeginRecovery(held, Reserve, candidateFailed ? new(transaction, generation) : null));
 
     UpdateTransaction.Record Published()
     {
@@ -333,7 +335,8 @@ public sealed class UpdateReconcilerTests : IDisposable
     public void A_published_switch_that_failed_or_expired_records_recovery_intent_first(bool candidateFailed, bool expired)
     {
         var pending = Published();
-        if (expired) { time.Advance(WriterIntent.UpdateBudget); }
+        // The health cutoff keeps the rollback reserve inside the update deadline.
+        if (expired) { time.Advance(WriterIntent.UpdateBudget - Reserve); }
 
         Assert.Equal("recovering", BeginRecovery(candidateFailed));
 
@@ -349,6 +352,7 @@ public sealed class UpdateReconcilerTests : IDisposable
     public void A_healthy_candidate_inside_its_deadline_keeps_pending_health()
     {
         var pending = Published();
+        time.Advance(WriterIntent.UpdateBudget - Reserve - TimeSpan.FromTicks(1));
 
         Assert.Equal("health-pending", BeginRecovery(false));
 
@@ -388,5 +392,17 @@ public sealed class UpdateReconcilerTests : IDisposable
         Assert.Equal("idle", BeginRecovery(true));
         File.WriteAllText(Path.Combine(root, "update-txn.json"), "{}");
         Assert.Equal("unreadable", BeginRecovery(true));
+    }
+
+    [Theory]
+    [InlineData("fedcba9876543210fedcba9876543210", 3)]
+    [InlineData(Txn, 2)]
+    public void Failure_evidence_about_another_transaction_or_generation_changes_nothing(string transaction, long generation)
+    {
+        var pending = Published();
+
+        Assert.Equal("stale-failure", BeginRecovery(true, transaction, generation));
+
+        Assert.Equal(pending, TransactionNow);
     }
 }
