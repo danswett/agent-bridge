@@ -290,6 +290,13 @@ assignment cannot be resurrected by deletion. Class addressing adds no P/D right
 the resolver needs existing project and per-candidate delivery-summary read scopes
 for every load comparison; missing scope HOLDS, never authorizes wider disclosure.
 
+Phase 1 custody store ([issue 6865](https://github.com/danswett/agent-bridge/issues/6865), Eng ruling A, Dec 12 2026):
+`src/AgentBridge.Relay/SubjectCustodyRegistry.cs` keeps one record per account, class and typed subject.
+Assignment is compare-and-swap on the caller's revision, to an open seat of that class in the same
+account. Expiry reads unknown, a release proves no-match and keeps its former seat, and records are
+never deleted. It has no grants, permission or succession, and stays in memory and unwired until
+the projection and role routing (#6866) consume it.
+
 A class-addressed message carries the exact typed subject when applicable. Resolve
 that class/subject custody key first, then its seat's current verified active holder.
 Only a complete, authorized no-match permits fallback (or a class message with no

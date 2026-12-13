@@ -70,6 +70,6 @@ public sealed class SessionsGateTests : IDisposable
             Assert.Equal((4L, 0L), ((long)Sql("PRAGMA user_version")!, (long)Sql("SELECT count(*) FROM sqlite_schema WHERE name = 'sessions'")!));
         }
         using var migrated = Open(limits);
-        Assert.Equal(((object)5L, InputOwner.Legacy), (migrated.Pragma("user_version"), migrated.OwnerOf("any")));
+        Assert.Equal(((object)6L, InputOwner.Legacy), (migrated.Pragma("user_version"), migrated.OwnerOf("any")));
     }
 }

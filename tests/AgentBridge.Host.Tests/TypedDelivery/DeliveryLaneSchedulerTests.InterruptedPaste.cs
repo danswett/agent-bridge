@@ -123,10 +123,11 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal((0, "", DeliveryOfferState.Unconfirmed, true), (console.Submits, console.Text, scheduler.Query(original, id, sender).State, scheduler.HasPending(id)));
     }
 
-    // A park that lets its proof go on a box read empty while a turn runs, not emptied by us, says so once: if a redraw then
-    // shows ours again, only composerNotEmpty is left, and this line is what tells that apart (live, Dec 13, 00:49).
+    // TypedDelivery contract (live, Dec 13, 00:49): an interrupted paste's box read empty while a turn ran, and then showed ours
+    // again. The empty read under a turn no longer spends the proof, so once the turn ends and ours is drawn again, it is taken
+    // back out and the lane is freed, rather than left as composerNotEmpty for good. Nothing is typed or submitted.
     [Fact]
-    public async Task A_park_released_by_a_box_read_empty_under_a_turn_logs_why_once()
+    public async Task A_box_read_empty_under_a_turn_keeps_ours_owned_so_ours_drawn_again_is_taken_back_out()
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999996";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
@@ -141,14 +142,103 @@ public sealed partial class DeliveryLaneSchedulerTests
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
         scheduler.Offer(Guid.NewGuid(), id, new DeliverySender("agent"), "body text", () => true);
-        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id)); Assert.NotEmpty(console.Text);
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+        var partial = console.Text; Assert.NotEmpty(partial);
+        // Mid-turn, the box reads empty: ours stays owned, the lane stays parked, and nothing is released.
         Fixture.Append(events, Copilot.TurnStart(5)); console.Footer = " Working \u00B7 esc interrupt"; console.Text = "";
         await source.RefreshAsync(); await screens.RefreshAsync(id);
-        await scheduler.DeliverNextAsync(id); await scheduler.DeliverNextAsync(id);
-        Assert.Single(logs, l => l.Contains(" released: the box read empty under a turn, recorded not yet; session working", StringComparison.Ordinal));
-        Assert.Equal((0, (string?)null), (console.Submits, console.Cleared));
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        Assert.Single(logs, l => l.EndsWith(" refused=emptied-under-turn", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs, l => l.Contains(" released: ", StringComparison.Ordinal));
+        Assert.True(scheduler.CanResume(id));
+        // The turn ends and ours is drawn again: still ours, so it is taken back out, then the empty box frees the lane.
+        Fixture.Append(events, Copilot.TurnEnd(6)); console.Footer = null; console.Text = partial;
+        await source.RefreshAsync(); await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        Assert.Equal(("", "\u001b[1;5F\u0015", 0), (console.Text, console.Cleared, console.Submits));
+        Assert.Contains(logs, l => l.Contains($"removed {partial.Length} owned characters", StringComparison.Ordinal));
+        await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
+        Assert.Single(logs, l => l.Contains(" released: the box read empty after ours was taken out", StringComparison.Ordinal));
+        Assert.False(scheduler.CanResume(id));
     }
 
+    sealed class Residues : IPasteResidues
+    {
+        public readonly Dictionary<string, PasteResidue> Kept = [];
+        public void Save(PasteResidue residue) => Kept[residue.Request] = residue;
+        public void Drop(string session, string request) { if (Kept.TryGetValue(request, out var r) && r.Session == session) { Kept.Remove(request); } }
+        public IReadOnlyList<PasteResidue> All() => [.. Kept.Values];
+    }
+
+    // TypedDelivery contract (#6401): an interrupted paste's proof is kept on disk, so after a host restart a clear-only recovery restored for
+    // the same process takes exactly the host's words back out, never Enter, and frees the lane. "other": a record for another process start is
+    // dropped and nothing parks. "changed": the process changes after the restore, so the park lets go with no key. "unseen": a session not
+    // seen yet keeps its record for a later look. "raced": the process changes between the look's checks and the clear's keys, and the
+    // recovery's own target fence stops the clear with nothing typed.
+    [Theory, InlineData("same"), InlineData("other"), InlineData("changed"), InlineData("raced"), InlineData("unseen")]
+    public async Task After_a_host_restart_the_kept_proof_takes_the_hosts_words_back_out_of_the_same_process_only(string mode)
+    {
+        using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999995";
+        var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
+        fixture.Processes.Run(AgentKind.Copilot, 100); await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "") { InterruptPaste = true };
+        var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
+        await screens.RefreshAsync(id);
+        var kept = new Residues(); var logs = new List<string>();
+        ReplyService Replier(DeliveryGate gate) => new(gate, source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero }, log: logs.Add) { Residues = kept };
+        var first = Replier(new DeliveryGate());
+        using (var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }))
+        {
+            var scheduler = new DeliveryLaneScheduler(journal, new DeliveryGate(), screens.Get, (_, _, _) => throw new InvalidOperationException(),
+                _ => { }, fixture.Time) { Dispatch = (request, ct) => first.ReplyAsync(request, cancellationToken: ct) };
+            scheduler.Offer(Guid.NewGuid(), id, new DeliverySender("agent"), "body text", () => true);
+            Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+        }
+        var partial = console.Text; Assert.NotEmpty(partial);
+        var residue = Assert.Single(kept.Kept.Values);
+        Assert.Equal((id, 100, partial), (residue.Session, residue.ProcessId, residue.Words));
+        // The host restarts: the in-memory recovery is gone, and only the kept proof remains.
+        if (mode == "other") { kept.Kept[residue.Request] = residue = residue with { ProcessStarted = residue.ProcessStarted.AddSeconds(1) }; }
+        if (mode == "unseen") { kept.Kept[residue.Request] = residue = residue with { Session = "99999999-9999-4999-8999-999999999990" }; }
+        var gate = new DeliveryGate(); var restarted = Replier(gate);
+        using var after = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        var lane = new DeliveryLaneScheduler(after, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
+            _ => { }, fixture.Time) { Dispatch = (request, ct) => restarted.ReplyAsync(request, cancellationToken: ct) };
+        var (resume, unseen) = restarted.ResumeResidue(residue);
+        Assert.Equal(mode == "unseen", unseen);
+        if (mode is "other" or "unseen")
+        {
+            Assert.Null(resume); Assert.Equal(mode == "unseen", kept.Kept.ContainsKey(residue.Request));
+            Assert.Equal((partial, (string?)null), (console.Text, console.Cleared));
+            return;
+        }
+        Assert.True(lane.ParkResidue(id, resume!));
+        Assert.Contains(id, lane.PendingTargets());
+        if (mode == "changed") { fixture.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0.AddSeconds(-1)); await source.RefreshAsync(); }
+        await screens.RefreshAsync(id);
+        if (mode == "raced")
+        {
+            console.BeforeInject = () => { fixture.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0.AddSeconds(-1)); Task.Run(() => source.RefreshAsync()).GetAwaiter().GetResult(); };
+            Assert.Equal(LaneResult.Waiting, await lane.DeliverNextAsync(id));
+            Assert.Equal((partial, (string?)null, 0), (console.Text, console.Cleared, console.Submits));
+            Assert.Contains(logs, l => l.EndsWith(" refused=fence", StringComparison.Ordinal));
+            return;
+        }
+        await screens.RefreshAsync(id);
+        if (mode == "changed")
+        {
+            Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync(id));
+            Assert.Equal((partial, (string?)null, 0, false, 0), (console.Text, console.Cleared, console.Submits, lane.CanResume(id), kept.Kept.Count));
+            Assert.Contains(logs, l => l.Contains(" released: the session is in another process since the host restarted", StringComparison.Ordinal));
+            return;
+        }
+        Assert.Equal(LaneResult.Waiting, await lane.DeliverNextAsync(id));
+        Assert.Equal(("", "\u001b[1;5F\u0015", 0), (console.Text, console.Cleared, console.Submits));
+        Assert.Contains(logs, l => l.Contains($"removed {partial.Length} owned characters", StringComparison.Ordinal));
+        await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync(id));
+        Assert.Equal((false, 0), (lane.CanResume(id), kept.Kept.Count));
+    }
     // Real timers (the paste's own redraw waits run), with the clock read moved on: the recovery's ten-minute re-log is reached at once.
     sealed class ShiftedClock : TimeProvider
     {

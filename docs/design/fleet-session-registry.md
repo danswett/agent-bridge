@@ -462,7 +462,8 @@ views preserve the old file: at most 4 MiB, never silent truncation, and no row 
 roster of more than 1024 sessions still exports. An empty view publishes `rows: []` only when an online machine's
 complete registry record shows no sessions; with no such machine it preserves the old file.
 The legacy board allow-list is retained: short ID, sanitized role name, state,
-since, minutes/idle minutes, sanitized machine label, null model/compactions;
+since, minutes/idle minutes, sanitized machine label, and the model (a valid tuning
+id, else null) and compactions as `fleet.list` shows them (#6398);
 only `captured_at` and `rows` appear at the root. Offline rows say `unknown`,
 never live idle/working. Attempts, published/refused/unconfirmed writes, overlap
 and cleanup failures use the host log, without row contents or exception text.

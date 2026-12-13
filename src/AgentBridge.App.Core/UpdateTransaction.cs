@@ -17,7 +17,14 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
     // Previous is null for a first switch from the legacy layout (absent pointer, root\current).
     public sealed record Record(string Transaction, long Generation, Phase Phase, string Release,
         SlotPointer.Target Next, SlotPointer.Target? Previous, Pair OldPair, DateTimeOffset UpdateDeadline,
-        long? RecoveryGeneration = null, string? Reason = null);
+        long? RecoveryGeneration = null, string? Reason = null, int RecoverySteps = 0);
+
+    // Recovery's steps, in order (section 5 step 7). The record counts those completed, so after a crash recovery
+    // resumes at the next one: stop (no-op if ended), publish (no-op if the pointer has the rollback generation), start
+    // (no-op if the recorded pair serves), then account once.
+    public enum RecoveryStep { FailedPairStopped = 1, RollbackPublished, PreviousPairStarted, FailureAccounted }
+
+    public static bool Done(Record record, RecoveryStep step) => record.RecoverySteps >= (int)step;
 
     readonly string root = Path.GetFullPath(root);
     readonly TimeProvider time = time ?? TimeProvider.System;
@@ -48,12 +55,17 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
     {
         Held(held);
         Check(next);
-        if (next with { Phase = expected.Phase, RecoveryGeneration = expected.RecoveryGeneration, Reason = expected.Reason } != expected)
+        if (next with { Phase = expected.Phase, RecoveryGeneration = expected.RecoveryGeneration, Reason = expected.Reason,
+                RecoverySteps = expected.RecoverySteps } != expected)
         { throw new InvalidDataException("A transaction's identity and deadline never change."); }
         var allowed = (expected.Phase, next.Phase) switch
         {
-            (Phase.PendingHealth, Phase.Aborting or Phase.Recovering) => true,
-            (Phase.Recovering, Phase.FailedRecovery) => next.RecoveryGeneration == expected.RecoveryGeneration,
+            (Phase.PendingHealth, Phase.Aborting or Phase.Recovering) => next.RecoverySteps == 0,
+            (Phase.Recovering, Phase.FailedRecovery) => next.RecoveryGeneration == expected.RecoveryGeneration
+                && next.RecoverySteps == expected.RecoverySteps,
+            // One completed step at a time, never back.
+            (Phase.Recovering, Phase.Recovering) => next.RecoveryGeneration == expected.RecoveryGeneration
+                && next.Reason is null && next.RecoverySteps == expected.RecoverySteps + 1,
             _ => false,
         };
         if (!allowed) { throw new InvalidOperationException($"transaction-phase-refused {expected.Phase}->{next.Phase}"); }
@@ -67,6 +79,8 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
     {
         Held(held);
         if (expected.Phase == Phase.FailedRecovery) { return "transaction-failed-recovery"; }
+        // The journal is recovery's resume point: it stays until every step is done.
+        if (expected.Phase == Phase.Recovering && !Done(expected, RecoveryStep.FailureAccounted)) { return "recovery-incomplete"; }
         Record? record;
         try { record = Read(); }
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
@@ -138,7 +152,9 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
             || (record.Phase is Phase.Recovering or Phase.FailedRecovery) != record.RecoveryGeneration is not null
             || record.RecoveryGeneration <= record.Generation
             || (record.Phase == Phase.FailedRecovery) != record.Reason is not null
-            || record.Reason is { Length: 0 or > 512 })
+            || record.Reason is { Length: 0 or > 512 }
+            || record.RecoverySteps is < 0 or > (int)RecoveryStep.FailureAccounted
+            || (record.Phase is not (Phase.Recovering or Phase.FailedRecovery) && record.RecoverySteps != 0))
         { throw new InvalidDataException("Invalid transaction record."); }
         SlotPointer.CheckReference(record.Next);
         if (record.Previous is not null) { SlotPointer.CheckReference(record.Previous); }

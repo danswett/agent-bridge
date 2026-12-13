@@ -79,6 +79,48 @@ public sealed partial class ReplyService
 
     static readonly TimeSpan RefusalRelog = TimeSpan.FromMinutes(10);
 
+    // #6401: where interrupted pastes' proof is kept across a host restart; null keeps it in memory only.
+    public IPasteResidues? Residues { get; set; }
+
+    // #6401: a clear-only recovery for words an earlier host run left in this same process's box. It takes out only exactly those words,
+    // with the existing fenced Ctrl+End, Ctrl+U and every screen, question and worker check; never Enter or a redelivery, and the original
+    // send stays unconfirmed. Null, with the record dropped, once the session is seen in another process (or not as Copilot).
+    // Unseen: the session or its process is not known yet, so the record is kept and may be tried again once it is.
+    public (Func<Task<string?>>? Resume, bool Unseen) ResumeResidue(PasteResidue residue)
+    {
+        // Not seen yet (the lane can open before the first full session scan): kept for a later look, never dropped on absence alone.
+        if (source.GetForDelivery(residue.Session) is not { } live || source.ProcessOf(residue.Session) is not { } process) { return (null, true); }
+        if (live is not { Agent: AgentKind.Copilot, ProcessId: { } pid } session || pid != residue.ProcessId || process.Id != residue.ProcessId
+            || process.StartedAt is not { } started || started.UtcTicks != residue.ProcessStarted.UtcTicks
+            || !Guid.TryParseExact(residue.Request, "D", out _) || residue.Words.Length == 0)
+        {
+            try { Residues?.Drop(residue.Session, residue.Request); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"lane resume {residue.Request} stale proof not removed from disk ({e.GetType().Name})"); }
+            return (null, false);
+        }
+        var write = new InjectionResult(InjectionStatus.Interrupted, "restored after a host restart")
+        { TextWritten = residue.Words.Length, TextFingerprint = InjectionResult.Fingerprint(residue.Words), SubmitWritten = false };
+        log($"lane resume {residue.Request} restored after a host restart: {residue.Words.Length} owned characters");
+        // The same target fences a live send's final effect checks, at every look and both key fences: that session, as Copilot with no
+        // question, in this very process (id and start time, still running), and no launch hold, target guard or agent-ha-bridge probe.
+        bool Same() => source.GetForDelivery(residue.Session) is { ProcessId: { } p } && p == residue.ProcessId
+            && source.ProcessOf(residue.Session) is { Id: var id, StartedAt: { } s } && id == residue.ProcessId && s.UtcTicks == residue.ProcessStarted.UtcTicks;
+        string? Fence(bool _) => probe.Active() is not null || LaunchHeld?.Invoke(residue.Session) is not null || guard.Refuse(residue.ProcessId) is not null
+            || source.GetForDelivery(residue.Session) is not { Agent: AgentKind.Copilot, Question: null } || !Same()
+            || !processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == residue.ProcessId && p.StartedAt is { } t && t.UtcTicks == residue.ProcessStarted.UtcTicks)
+            ? "the session's process or state changed since the host restarted" : null;
+        var resume = ResumeHandoff(session, new ReplyRequest { Id = residue.Session, Request = residue.Request }, residue.Words, write, Fence, () => false, clearOnly: true);
+        // A session seen in another process since lets this proof go for good, so the lane is never held for words no longer in that box.
+        return (async () =>
+        {
+            if (source.GetForDelivery(residue.Session) is null || source.ProcessOf(residue.Session) is null || Same()) { return await resume(); }
+            log($"lane resume {residue.Request} released: the session is in another process since the host restarted");
+            try { Residues?.Drop(residue.Session, residue.Request); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"lane resume {residue.Request} stale proof not removed from disk ({e.GetType().Name})"); }
+            return null;
+        }, false);
+    }
+
     // The recovery Enter's ownership (owner decision 2026-12-06): the box must show exactly the typed words. One drawn row
     // only, so no hard newline can hide in a wrap, and only the renderer's glyph and one padding space may go, so typed
     // leading spaces count. A trailing space draws as nothing, so words ending in one are never owned.
@@ -140,6 +182,16 @@ public sealed partial class ReplyService
             : write.TextWritten is int length && length > 0 && length <= words.Length
             && (write.SubmitWritten ?? write.EnterWritten) == false && write.TextFingerprint == InjectionResult.Fingerprint(words[..length]) ? words[..length] : null;
         var reason = "composer-unverified";
+        // #6401: a partial paste's proof is kept on disk too, so a host restart that loses this closure can still take ours back out of
+        // the same process's box (ResumeResidue, clear-only). Dropped as soon as the proof is spent; a failed write only loses that.
+        var residue = owned is not null && unrecorded is null && Residues is not null
+            && source.ProcessOf(session.Id) is { Id: > 0, StartedAt: { } started } process && process.Id == session.ProcessId
+            ? new PasteResidue(session.Id, process.Id, started, request.Request, owned) : null;
+        if (residue is not null)
+        {
+            try { Residues!.Save(residue); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"lane resume {request.Request} proof not kept on disk ({e.GetType().Name})"); }
+        }
         // A proven-unsent owner steer must not sit pasted for the rest of a turn after a redraw.
         // An unrecorded Enter is uncertain, not unsent, and keeps its existing idle-only recovery.
         var workingSubmit = request is { Urgent: true, Sender.Owner: true, RequireIdle: false }
@@ -176,13 +228,24 @@ public sealed partial class ReplyService
         }
         return async () =>
         {
+            var result = await Next();
+            if (owned is null && residue is not null)
+            {
+                try { Residues!.Drop(residue.Session, residue.Request); residue = null; }
+                catch (Exception e) when (e is not OutOfMemoryException) { log($"lane resume {request.Request} spent proof not removed from disk ({e.GetType().Name})"); }
+            }
+            return result;
+        };
+        async Task<string?> Next()
+        {
             if (recorded() is var seen && (seen == true || released))
             {
-                if (seen == true) { Released("recorded in the transcript"); }
+                // Recorded: the agent took ours, so nothing is left to own here, on disk either.
+                if (seen == true) { owned = null; Released("recorded in the transcript"); }
                 return Observed(seen);
             }
             return await Look(seen);
-        };
+        }
         async Task<string?> Look(bool? seen)
         {
             using var admission = gate.TryEnterDelivery();
@@ -202,6 +265,12 @@ public sealed partial class ReplyService
                     if (screen.Box is not null)
                     {
                         var since = recorded();
+                        // An empty box under a turn does not spend the proof: the box read empty mid-turn and then showed ours again
+                        // (live, Dec 13, 00:49), and once let go, nothing could take ours back out. Ours stays owned until the box
+                        // reads empty at idle, the transcript records it, or we took it out ourselves; if ours shows again, the
+                        // next look takes it back out as before.
+                        if (owned is not null && since != true && screen.State is { Working: true })
+                        { return Refuse("emptied-under-turn", keep: true); }
                         owned = null; released = true;
                         Released($"the box read empty{(takenBack ? " after ours was taken out" : "")}{(screen.State?.Working == true ? " under a turn" : "")}, recorded {(since switch { true => "yes", false => "no", null => "not yet" })}");
                         return takenBack && since is null ? ReplyResult.ResumeCleared : Observed(since);
