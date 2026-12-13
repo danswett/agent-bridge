@@ -480,6 +480,8 @@ public class RelayMessageIngressTests
         Assert.Empty(store.Inner.Names);
     }
 
+    static string NodeOf(string holder) => "agent_bridge_" + holder.Replace("-", "")[..16];
+
     // #6866 role send: a put naming roleId and epoch is queued only through the seat store's S1 admission of that exact
     // binding (epoch, holder session, host); anything else is refused and nothing is queued, never sent unadmitted.
     [Fact]
@@ -493,10 +495,12 @@ public class RelayMessageIngressTests
         Assert.Null((await seats.Store.ClaimAsync("7", Seat, 0, Holder, "cccccccc-cccc-4ccc-8ccc-cccccccccccc", World.Id("T").ToLowerInvariant())).Error);
         var ingress = new RelayMessageIngress(store, app.Services.GetRequiredService<DeviceRoster>(), NullLogger<RelayMessageIngress>.Instance,
             NullLogger<RelayMessageQueue>.Instance, evidence, seats);
-        JsonElement RolePut(string session, int? epoch = 1, string? host = null)
+        // R2b: a role put routes to the holder's node (session) and names the holder's full session id (holder), which admission checks.
+        JsonElement RolePut(string holder, int? epoch = 1, string? host = null, string? node = null)
         {
-            var put = JsonNode.Parse(Put(Guid.NewGuid(), session).GetRawText())!.AsObject();
+            var put = JsonNode.Parse(Put(Guid.NewGuid(), node ?? NodeOf(holder)).GetRawText())!.AsObject();
             put["roleId"] = Seat;
+            put["holder"] = holder;
             if (epoch is { } e) { put["epoch"] = e; }
             if (host is not null) { put["host"] = host; }
             return JsonSerializer.SerializeToElement(put);
@@ -504,7 +508,8 @@ public class RelayMessageIngressTests
 
         // The holder's session at the right epoch, but on another approved host than the binding's: never admitted.
         foreach (var (put, code) in new[] { (RolePut(Holder, 2), "stale"), (RolePut("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"), "stale"),
-            (RolePut(Holder, host: World.Id("H")), "stale"), (RolePut(Holder, null), "bad-request") })
+            (RolePut(Holder, host: World.Id("H")), "stale"), (RolePut(Holder, null), "bad-request"),
+            (RolePut(Holder, node: NodeOf("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")), "bad-request") })
         {
             var (refused, record) = await Admit(ingress, evidence, put);
             Refused(refused, code);
@@ -539,8 +544,8 @@ public class RelayMessageIngressTests
         var ingress = app.Services.GetRequiredService<RelayMessageIngress>();
         async Task<JsonElement> Send()
         {
-            var put = JsonNode.Parse(Put(Guid.NewGuid(), Holder).GetRawText())!.AsObject();
-            put["roleId"] = Seat; put["epoch"] = 1;
+            var put = JsonNode.Parse(Put(Guid.NewGuid(), NodeOf(Holder)).GetRawText())!.AsObject();
+            put["roleId"] = Seat; put["epoch"] = 1; put["holder"] = Holder;
             return JsonSerializer.SerializeToElement(
                 await ingress.HandleAsync("7", World.Id("H"), true, JsonSerializer.SerializeToElement(put), CancellationToken.None));
         }

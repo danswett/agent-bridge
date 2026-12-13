@@ -93,8 +93,14 @@ ambiguous, incomplete, unverified or malformed matches never send.
 reads the holder's full session ID from the relay's role seat store and finds it as by that ID, and the fresh re-check
 asks the seat again, so a seat that moves to another session, or is vacated, before delivery refuses `targetChanged`
 and sends nothing. A role with no holder, or a seat the host cannot read, refuses `noRoleHolder` before any send. A
-role never combines with `--session-id` or `--session`. The put itself is not yet fenced by the seat at the relay
-(`roleId`/`epoch`, `roleSendV1`); that is the next slice, so a seat change after the fresh read is not detected here.
+role never combines with `--session-id` or `--session`. **The seat at the relay (R2b).** The send carries the seat it was
+resolved through (`agent.send` `roleId` and `epoch`, from `fleet.find`'s `seat`, with the holder's full `sessionId`; the fresh re-check also needs the same
+epoch). On the relay route (`relayMessages.enabled`, a plain message to another host) the host keeps that seat beside the
+sealed capsule in its outbox (its own file, so an earlier host still reads the record and puts it without the seat), and puts it on `message-put` only to a relay that offers `roleSendV1`: the relay then queues
+the message only if that seat, at that epoch, is still held by the target session on the target host, and refuses
+otherwise. A retry of the same request puts the seat its first attempt held, never one resolved again; the same request
+named under another role, or none, is a reuse. A relay without `roleSendV1`, the direct lite route, and a busy retry carry
+no seat: they rely on the re-check above. A put with no seat is byte for byte what it was.
 Every invocation writes exactly one JSON line, including failures, using the
 four CLI outcomes above with `code` and `request` fields. Failures before send
 are `refused`; a lost or invalid send reply is `unconfirmed`. Invalid arguments

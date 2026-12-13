@@ -47,8 +47,10 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
             if (message.TryGetProperty("roleId", out _) || message.TryGetProperty("epoch", out _))
             {
                 if (seats?.Store is not { } seatStore) { throw new RelayQueueException("unsupported"); }
+                // The seat binding is admitted by the holder's full session id (holder), which must be the put's routed node.
                 if (Text(message, "roleId") is not { } roleId || !message.TryGetProperty("epoch", out var e) || e.ValueKind != JsonValueKind.Number
-                    || !e.TryGetInt32(out var epoch) || epoch < 1) { throw new RelayQueueException("bad-request"); }
+                    || !e.TryGetInt32(out var epoch) || epoch < 1 || AgentBridge.Protocol.FleetSessionId.ForNode(Text(message, "holder"), session) is not { } holder)
+                { throw new RelayQueueException("bad-request"); }
                 // A retry of a put already committed gets its receipt (or request-conflict), whatever the seat holds now: that
                 // send was admitted and started. Only a new request is admitted, and with no unadmitted fallback: any refusal
                 // (stale, no-holder, closed, killed, busy, unknown, unavailable) is the answer. Hosts no longer approved when the
@@ -56,7 +58,7 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
                 receipt = await queue.BoundAsync(account, host, offer, ct);
                 if (receipt is null)
                 {
-                    var (refused, _) = await seatStore.AdmitAsync(account, roleId, ct, epoch, session, host, t => roster.HostsApprovedAsync(account, device, host, t));
+                    var (refused, _) = await seatStore.AdmitAsync(account, roleId, ct, epoch, holder, host, t => roster.HostsApprovedAsync(account, device, host, t));
                     if (refused is not null) { throw new RelayQueueException(refused == "not-allowed" ? "not-approved" : refused); }
                 }
             }
