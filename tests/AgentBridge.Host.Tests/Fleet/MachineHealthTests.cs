@@ -229,6 +229,32 @@ public sealed class MachineHealthTests
         Assert.Null(Assert.Single(RelayFleetRoster.Parse([Frame()], healthRoster: roster)).Health);
     }
 
+    // Roster cut 6 (#6121): a shard revision the live publication already read loses its rows once its host is revoked,
+    // even though its bytes are unchanged; the reducer never reuses a shard parse.
+    [Fact]
+    public async Task A_published_shard_revision_loses_its_rows_once_its_host_is_revoked()
+    {
+        var page = RosterShardAssemblyTests.Pages(RosterShardAssemblyTests.Roster(2), pages: 1, machine: world.Id("H"))[0];
+        page.Remove("sig");
+        page["at"] = time.GetUtcNow().UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(page), World.Keys("H").Sign.Sign);
+        var connection = new LocalFleetRegistryTests.Connection
+        {
+            RegistrySnapshot = new("0123456789abcdef", 1, [Frame(signed)]), RegistryStreamError = null,
+            Snapshot = new([new(world.Id("H"), "H", "host", time.GetUtcNow())], []),
+        };
+        // The own-account (lite) reader: signed health and shards verify against the roster, but membership is not filtered.
+        var reader = new RelayFleetRoster(time: time, verifiedHealth: () => roster);
+        reader.AttachRegistry(connection);
+        Assert.Equal(2, Assert.Single(await reader.ReadAsync(default)).Sessions.Count);
+        world.Remove("-H", "P", "H", "H");
+        Assert.All(world.Feed(roster, "-H"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
+        reader.Refresh();
+        var revoked = Assert.Single(await reader.ReadAsync(default));
+        Assert.Empty(revoked.Sessions);
+        Assert.True(revoked.Truncated);
+    }
+
     // Audit item 5: a stopped lane rides the signed health to fleet list as a host attention item, only to relays that accept it, and clears.
     [Fact]
     public async Task A_stopped_lane_is_a_signed_host_attention_item_only_for_relays_that_accept_it_and_clears_on_resume()

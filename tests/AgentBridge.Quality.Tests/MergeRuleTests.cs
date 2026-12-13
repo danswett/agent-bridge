@@ -187,6 +187,7 @@ public partial class MergeRuleTests
           workflow: CodeQL
           check: CodeQL
         ignore_workflows: [Merge rule]
+        ignore_workflow_paths: [.github/workflows/auto-arm.yml]
         main_green:
           workflow: ci.yml
           jobs: [quality-gate]
@@ -1664,6 +1665,30 @@ public partial class MergeRuleTests
         Assert.Equal(("someone", "failure", "spoofed"), (second.Creator, second.State, second.Description));
     }
 
+    // Auto arm waits on merge-rule, so its own runs are left out, but only by file path and only
+    // under events that run main's copy: a name anyone can take, or a pull_request run of an edited
+    // auto-arm.yml, still blocks.
+    [Theory]
+    [InlineData(".github/workflows/other.yml", "pull_request_target", true)]
+    [InlineData(".github/workflows/auto-arm.yml", "pull_request", true)]
+    [InlineData(".github/workflows/auto-arm.yml", "push", true)]
+    [InlineData(".github/workflows/auto-arm.yml", "workflow_dispatch", true)]
+    [InlineData(".github/workflows/auto-arm.yml", "pull_request_target", false)]
+    [InlineData(".github/workflows/auto-arm.yml", "workflow_run", false)]
+    public void Only_auto_arm_yml_run_from_main_is_left_out_of_the_checks(string path, string trigger, bool blocks)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, extraSuites:
+        [
+            Suite("github-actions", new { databaseId = 40L, @event = trigger, workflow = new { name = "Auto arm" }, file = new { path } },
+                "COMPLETED", "FAILURE", Job(400, "arm", "COMPLETED", "FAILURE")),
+        ]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(blocks, facts.Checks.Any(c => c.Name == "Auto arm" && c.State == "failure"));
+        Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(ConfigYaml.Replace(".github/workflows/auto-arm.yml", "../auto-arm.yml", StringComparison.Ordinal)));
+    }
+
     // apple.yml (#260) sits outside quality-gate: a red native-clients must hold the merge on its own.
     [Fact]
     public void A_red_native_clients_job_fails_the_merge_rule_though_quality_gate_passed()
@@ -1740,9 +1765,11 @@ public partial class MergeRuleTests
     public void A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var config = MergeRuleConfig.Load(Path.Combine(root, "quality", "merge-rule.yml"));
         var names = Directory.EnumerateFiles(Path.Combine(root, ".github", "workflows"), "*.yml")
+            .Where(f => !config.IgnoreWorkflowPaths.Contains(".github/workflows/" + Path.GetFileName(f)))
             .Select(f => LoadWorkflow(f).Children[new YamlScalarNode("name")].ToString())
-            .Where(n => n != "Merge rule" && !CannotReachAPullRequestHead.Contains(n) && !OnlyOnTheDefaultBranchOrByHand.Contains(n))
+            .Where(n => !config.IgnoreWorkflows.Contains(n) && !CannotReachAPullRequestHead.Contains(n) && !OnlyOnTheDefaultBranchOrByHand.Contains(n))
             .Order(StringComparer.Ordinal);
         var on = (YamlMappingNode)LoadWorkflow(Path.Combine(root, ".github", "workflows", "merge-rule.yml")).Children[new YamlScalarNode("on")];
         var listed = ((YamlSequenceNode)((YamlMappingNode)on.Children[new YamlScalarNode("workflow_run")])
@@ -4760,16 +4787,26 @@ public partial class MergeRuleTests
     [InlineData("renamed", "error")]
     [InlineData("missing", "error")]
     [InlineData("arm-renamed", "error")]
+    [InlineData("windows-four", "success")]
+    [InlineData("windows-six", "success")]
+    [InlineData("windows-seventh", "error")]
+    [InlineData("ubuntu-six", "error")]
     public void Expanded_product_shards_keep_strict_family_names_and_the_exact_Arm64_waiver(string scenario, string state)
     {
         var jobs = ProductRun();
         jobs.Remove("product (ubuntu-latest)");
         jobs.Remove("product (windows-latest)");
         foreach (var os in new[] { "ubuntu-latest", "windows-latest" })
-            foreach (var shard in Enumerable.Range(1, 4))
-                jobs[$"product ({os}, {shard}/4)"] = "success";
+        {
+            // Windows x64 legs were N/4 before Dec 12 and N/6 from #7095: main runs from before each change are still judged.
+            var of = os != "windows-latest" ? 4 : scenario switch { "windows-four" => 4, "windows-six" => 6, _ => 9 };
+            foreach (var shard in Enumerable.Range(1, of))
+                jobs[$"product ({os}, {shard}/{of})"] = "success";
+        }
         jobs["product (windows-11-arm)"] = "failure";
-        if (scenario == "failed") jobs["product (windows-latest, 3/4)"] = "failure";
+        if (scenario == "failed") jobs["product (windows-latest, 3/9)"] = "failure";
+        if (scenario == "windows-seventh") jobs["product (windows-latest, 10/9)"] = "success";
+        if (scenario == "ubuntu-six") jobs["product (ubuntu-latest, 5/6)"] = "success";
         if (scenario == "unknown") jobs["product (unknown, 1/4)"] = "success";
         if (scenario == "macos") jobs["product (macos-latest, 1/4)"] = "success";
         if (scenario == "arm-renamed")

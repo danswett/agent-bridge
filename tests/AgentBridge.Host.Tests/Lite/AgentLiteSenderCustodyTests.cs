@@ -28,6 +28,7 @@ public partial class AgentLiteSenderTests
         public void Attempting(Guid request) => Idled.Remove(request);
         public void Idle(Guid request) { if (Held.ContainsKey(request)) { Idled.Add(request); } }
         public bool IsIdle(Guid request) => Held.ContainsKey(request) && Idled.Contains(request);
+        public bool Holds(Guid request) => Held.ContainsKey(request);
     }
 
     static AgentLiteSender Custodial(Rig rig, ILiteSenderCustody custody) =>
@@ -108,7 +109,8 @@ public partial class AgentLiteSenderTests
     [InlineData("pending", true)]
     [InlineData("unconfirmed", true)]
     [InlineData("other-request", true)]
-    [InlineData("offline", false)]
+    // #6952: an agent's send that never left because its host is offline stays held for resend (answered pending).
+    [InlineData("offline", true)]
     public async Task Only_a_terminal_answer_or_a_send_that_never_left_releases_custody(string answer, bool held)
     {
         using var rig = new Rig();
@@ -135,7 +137,7 @@ public partial class AgentLiteSenderTests
         var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
 
         Assert.Equal(held, custody.Held.ContainsKey(Guid.Parse(outcome.Request)));
-        Assert.Equal(answer switch { "offline" => LiteKind.Undeliverable, "other-request" or "lost" => LiteKind.Unconfirmed, "queued-durable" => LiteKind.Queued, "refused-rate" or "off" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
+        Assert.Equal(answer switch { "offline" => LiteKind.Pending, "other-request" or "lost" => LiteKind.Unconfirmed, "queued-durable" => LiteKind.Queued, "refused-rate" or "off" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
     }
 
     // The receiver's hub writes the ack with ProtocolJson.Options; RelayChannelDelivery reads it with the defaults.
@@ -302,7 +304,8 @@ public partial class AgentLiteSenderTests
 
         var retry = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
 
-        Assert.Equal(LiteKind.Undeliverable, retry.Kind);
+        // #6952: the earlier attempt may have arrived, so this one is unconfirmed, never undeliverable (which would invite a fallback).
+        Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.OfflineKept), (retry.Kind, retry.Code));
         Assert.True(custody.Held.ContainsKey(Guid.Parse(request)));
     }
 
@@ -326,7 +329,7 @@ public partial class AgentLiteSenderTests
     }
 
     [Theory]
-    [InlineData("offline", false)]
+    [InlineData("offline", true)] // every attempt offline: held for resend (#6952)
     [InlineData("refused-rate", false)]
     [InlineData("refused-busy", true)]
     public async Task Overlapping_attempts_that_never_left_release_the_custody_they_took(string second, bool held)

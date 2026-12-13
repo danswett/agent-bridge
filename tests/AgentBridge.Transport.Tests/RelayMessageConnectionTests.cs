@@ -27,7 +27,7 @@ public sealed class RelayMessageConnectionTests
     static object Deliver(Guid request, string host = Device, byte[]? capsule = null, string session = "s", string principal = "p") => new
     {
         t = "message-deliver", request, host, session, senderHost = Target, principal,
-        capsule = Convert.ToBase64String(capsule ?? [1, 2, 3]),
+        capsule = Convert.ToBase64String(capsule ?? [1, 2, 3]), acceptedAt = 1_800_000_000L,
     };
 
     static Func<Task>[] Sends(RelayMessageConnection c) =>
@@ -148,7 +148,10 @@ public sealed class RelayMessageConnectionTests
         await Assert.ThrowsAsync<ArgumentException>(() => connection.PutAsync(Guid.NewGuid(), Target, new string('s', 257), "p", [1]));
         Assert.Empty(socket.Sent);
         socket.Raise(Deliver(Guid.NewGuid(), capsule: big));
-        socket.Raise(new { t = "message-deliver", request = Guid.NewGuid(), host = Device, session = "s", senderHost = Target, principal = "p", capsule = "%%" });
+        socket.Raise(new { t = "message-deliver", request = Guid.NewGuid(), host = Device, session = "s", senderHost = Target, principal = "p", capsule = "%%", acceptedAt = 1_800_000_000L });
+        // O1: without the relay's acceptance time a delivery cannot be judged fresh, so it is not raised (it stays queued at the relay).
+        socket.Raise(new { t = "message-deliver", request = Guid.NewGuid(), host = Device, session = "s", senderHost = Target, principal = "p", capsule = "AQID" });
+        socket.Raise(new { t = "message-deliver", request = Guid.NewGuid(), host = Device, session = "s", senderHost = Target, principal = "p", capsule = "AQID", acceptedAt = "1800000000" });
         foreach (var (s, p) in new[] { (" ", "p"), ("s", "\t"), (new string('s', 257), "p"), ("s", new string('p', 257)) }) { socket.Raise(Deliver(Guid.NewGuid(), session: s, principal: p)); }
         Assert.Empty(delivered);
     }

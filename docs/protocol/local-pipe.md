@@ -343,7 +343,8 @@ setting a name here does not yet make it discoverable through `fleet.find`.
 `{ "messaging": "on"|"off", "relay": "on"|"off" }` replaces the profile's fleet flags record with the next version and answers it
 (`{ "v": 1, "version", "messaging", "relay", "setAt", "origin" }`). Person-only: the app, or the host command line confirmed as the
 person (`agent-bridge-host fleet flags set`); an agent, a script, a credentialed or a remote caller is refused `person-only`. Peers
-learn it through `agent.fleet.flags` ([fleet-flags.md](../design/fleet-flags.md)).
+learn it through `agent.fleet.flags` ([fleet-flags.md](../design/fleet-flags.md)). The app sets it from Settings > Fleet flags and
+shows each host's own read from that host's hello, `machine.fleetFlags` ([v1-sessions.md](v1-sessions.md)); no read op is added.
 
 ## Script credential management (`scripts.add`, `scripts.revoke`, `scripts.grant-fleet`, `scripts.revoke-fleet`, `scripts.list`, `scripts.confirm`)
 
@@ -593,6 +594,7 @@ code in the message:
 | `session` | the receiver's roster node id: `agent_bridge_` and exactly 16 lowercase hex digits | `badSession` |
 | `text` | not empty, not blank, no control characters except tab, CR and LF | `badText` |
 | `text` | at most 4096 characters (UTF-16 code units, not bytes) | `textTooLong` |
+| `roleId`, `epoch` | optional, together (send `--role`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
 
 A body that isn't an object is refused with `badRequest`. Unknown or offline device IDs return
 `refused` with `noSuchMachine`, naming the ID, before signing or opening a channel. Invalid
@@ -606,7 +608,9 @@ sender, which answers
 |---|---|---|
 | `delivered` | the target host typed it into the session | done |
 | `refused` | the target or device selector refused; identity diagnostics name the ID, other receiver reasons include `notReplyTarget`, `busy`, `composerNotEmpty`, `noSuchSession`, `rate`, ... | identity or rate refusal is final, no HA fallback; legacy fallback on `notReplyTarget` or `busy` only |
-| `undeliverable` | no channel to the target; **the message was not queued anywhere** and is never retried | fall back to Home Assistant |
+| `undeliverable` | no channel to the target and not held; **the message was not queued anywhere** and is never retried | fall back to Home Assistant |
+| `pending` with code `held: ...` | an agent's send whose target host is offline, or absent but seen by this sender within 24 h: the sending host holds it and sends it again, same request id, when that host is back (docs/message-delivery.md, "Hold (#6952 slice 2)") | wait; never resend or fall back |
+| `pending` with code `pending: host-updating` | e-s (inbox-contract §7.2): the absent target's update supervisor answered a matching open update generation; held and resent the same way. Optional `retryAfter` is the supervisor's deadline in whole seconds (rounded up, at most 120), a hint only and never acceptance; it appears on no other outcome. No production supervisor answers yet | wait; never resend or fall back |
 | `unconfirmed` | sent, but no acknowledgement; it may or may not have arrived, and a queued prompt may still be taken later | terminal: never resent, no Home Assistant fallback (docs/message-delivery.md, "Busy sends to Claude") |
 | `off` | the mode is off, killed, or no sender is wired; no channel was opened | legacy fallback to Home Assistant |
 
@@ -626,8 +630,8 @@ relay is detached. A live, correctly bound script sending to a pinned peer then 
 The CLI `send` and MCP `send_to_agent_session` share a typed send operation.
 The CLI alone projects its result to the [four CLI outcomes and exits](../host-replies.md#native-send-outcomes).
 CLI `--priority normal|urgent` (legacy `--urgent` remains),
-`--reason`, `--expects-reply` and `--session-id` correspond to MCP `priority`,
-`reason`, `expects_reply` and `session_id`. MCP's optional `machine` is an exact
+`--reason`, `--expects-reply`, `--session-id` and `--role` correspond to MCP `priority`,
+`reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`). MCP's optional `machine` is an exact
 device-id pin. UUID/short-id and reply-requested sends resolve and freshly
 recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
 Both preserve `correlation`, `nothingSent`, `attention` and the request id.
@@ -751,7 +755,7 @@ sends `hello`, then `inbox.read`. Before printing, it records each new frame in 
 (see below) and drops frames it already printed. It then prints the text to stdout, flushes stdout,
 and only then sends `inbox.commit` for the page it served. If the ingest log cannot be written, it
 prints nothing, commits nothing and exits 20. If printing fails, it commits nothing. A `--page`
-replay is printed as it is, is not logged and commits nothing. `--session-id` is required and is never taken from the environment. stderr carries
+replay is printed as it is, is not logged and commits nothing. `--session-id` is required and is never taken from the environment. It takes the full id or the 16-hex short id fleet tools print (its first 16 hex digits); the host binds either to the caller's own session, and the ingest log is keyed by the short id, so both forms share one log. `inbox show`, `spill`, `purge` and `ring` take either form too: a short id names the one session with mail it prefixes, and refuses `session-ambiguous` if two do. stderr carries
 fixed words only: never a body, a sender or host error text. Exit codes:
 
 | Code | Meaning |

@@ -9,6 +9,28 @@ Session-state correction (#6566): lane evidence is independent metadata, never
 proof that the session failed. This supersedes the lane-derived `errored` state
 and its admission/drain proposals below, without waiving any recovery or input fence.
 
+## Owner decision, Dec 12 2026 (supersedes the lineage gate for these cases)
+
+After sessions c77c98a8, 1905f164, adadae21 and c1ed40b3 wedged with the host's own interrupted text in their boxes
+(`composerNotEmpty` at every safe point; nothing could feed or end them remotely), the owner ruled (relayed by the Chief, 13:3x PT):
+
+* **(A) Own stranded text.** The host clears its own interrupted text when the box shows exactly the prefix it
+  recorded typing, in that same session process (same PID and start time), and then redelivers the sends. Text
+  equality within the same process is sufficient proof of ownership here; the input-lineage producer below is not
+  required for this case. A box showing anything else (more, less, other words) is still never touched, and Enter
+  is never pressed on a partial prefix. Redelivery runs through the normal lane gates, with the original request
+  kept unconfirmed and recorded as cleared, never reported as delivered. Implementation: a follow-up slice.
+* **(B) End on an occupied box.** A native end of a session this host's launch record shows an agent started
+  (`LaunchService.IsAgentLaunched`) proceeds when the box is occupied or unverified: `/exit` is not typed and the
+  process is terminated, as for a session asking a question. A person-launched session's occupied box still refuses.
+  An agent's own `fleet end` keeps its existing idle and lane-error fences.
+* **Startup settle.** A launch never seen ready waits the same 10 s settle (`LateReadySettle`) when its first
+  transcript turn releases it, as one seen ready late already does
+  ([#7036](https://github.com/danswett/agent-bridge/pull/7036)).
+* **Unreadable stop audit (owner A, Chief 14:3x).** A person's End proceeds when the stop audit cannot be read or
+  written and is recorded unaudited, as an HA stop is ([HA gate counters](ha-gate-counters.md)). Why one host's audit
+  stays incomplete for good: [#7041](https://github.com/danswett/agent-bridge/issues/7041).
+
 ## Owner direction and scope
 
 The [latest owner direction](https://github.com/danswett/agent-bridge/issues/4791#issuecomment-7440724295)

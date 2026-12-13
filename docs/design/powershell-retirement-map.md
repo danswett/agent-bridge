@@ -115,8 +115,8 @@ Automation group:
 
 Execution/evidence group: `efficiency-active-session.ps1`,
 `nuget-mirror.ps1`, `plan.ps1`,
-`product-test-retry.ps1`, `product-test-shards.ps1`, `run.ps1`,
-`stage-test-results.ps1`, `watchdog.ps1`.
+`run.ps1`,
+`stage-test-results.ps1`.
 
 Native `stage-ci-diagnostics` rebuilds coverage/TRX and self-test evidence for
 `ci.yml` and `app-full.yml`, reusing `trx-sanitize`; native
@@ -127,8 +127,7 @@ Regression group: `efficiency-active-session.Tests.ps1`,
 `test-halts-upload.ps1`,
 `test-merge-rule-sweep.ps1`,
 `test-pages-workflow.ps1`, `test-post-receipt.ps1`,
-`test-product-crash.ps1`, `test-product-retry.ps1`,
-`test-product-shards.ps1`, `test-public-results.ps1`,
+`test-product-crash.ps1`, `test-public-results.ps1`,
 `test-red-minutes.ps1`,
 `test-revert-culprit.ps1`.
 
@@ -164,9 +163,9 @@ allow-listed artifact reconstruction and fixtures; preserve crash/timeout
 classification and refusal of incomplete evidence. Receipt ownership and
 publication authority do not change with a command port.
 
-### `quality/fixtures` and `quality/lab`: isolated verification (15)
+### `quality/fixtures` and `quality/lab`: isolated verification (14)
 
-Fixtures (2): `product-retry-trx.ps1`, `watchdog-logs.ps1`.
+Fixtures (1): `product-retry-trx.ps1`.
 
 Lab (13): `agent-sim.ps1`, `beta-acceptance.ps1`, `nightly-verdict.ps1`,
 `provision.ps1`, `release-gate.ps1`, `release-verify.ps1`, `run.ps1`,

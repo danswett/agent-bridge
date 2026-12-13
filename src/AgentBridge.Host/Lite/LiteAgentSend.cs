@@ -7,7 +7,7 @@ namespace AgentBridge.Host.Lite;
 
 // Correlation is the S12a reply marker id when the send asked for a reply and the marker remains (#5658).
 // NothingSent is true only on a refusal this host made before anything left it: an expects-reply one (#5910) or sender custody (#6399).
-public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null, DateTimeOffset? At = null, Guid? ReplyTo = null);
+public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null, DateTimeOffset? At = null, Guid? ReplyTo = null, int? RetryAfter = null);
 
 // The agent.send pipe op: an agent that passed agent.hello asks its host to send text to a
 // session on another of the person's machines (AP5-lite L7, #1355). The sender is whoever the
@@ -86,6 +86,21 @@ public static partial class LiteAgentSend
             throw new ArgumentException("refused: badSessionId: expectsReply needs the addressee's full sessionId for this session; nothing was sent");
         }
         if (expects && replies is null) { throw new InvalidOperationException("refused: replyUnavailable: this host keeps no reply markers; nothing was sent"); }
+        // send --role (#6866, R2b): the seat the caller resolved the target through. Not authority: the relay admits the put only if
+        // that seat, at that epoch, is held by this session on this host, and a send not carried by the relay route ignores it.
+        RoleSeatPut? seat = null;
+        var hasRole = data.TryGetProperty("roleId", out var roleId);
+        var hasEpoch = data.TryGetProperty("epoch", out var epochValue);
+        if (hasRole || hasEpoch)
+        {
+            if (!hasRole || !hasEpoch || roleId.ValueKind != JsonValueKind.String || roleId.GetString() is not { } seatId || !Guid.TryParseExact(seatId, "D", out var parsed)
+                || parsed.ToString("D") != seatId || epochValue.ValueKind != JsonValueKind.Number || !epochValue.TryGetInt32(out var epoch) || epoch < 1)
+            { throw new ArgumentException("refused: badRoleSeat: roleId and epoch go together, a lowercase role seat id and an epoch from 1; nothing was sent"); }
+            // The relay admits by the holder's full session id: the caller names it (sessionId), and it must be the routed node's.
+            if (FleetSessionId.ForNode(addressee, session) is not { } holder || !FleetSessionId.IsCanonical(holder))
+            { throw new ArgumentException("refused: badRoleSeat: a role seat needs the holder's full sessionId for this session; nothing was sent"); }
+            seat = new RoleSeatPut(seatId, epoch, holder);
+        }
         // This local audit attempt id remains distinct from the caller's optional relay request id.
         var attempt = new AgentAuditEntry("out", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(caller),
             caller.Chain, Op, $"{machine}/{session}", "attempted");
@@ -104,7 +119,7 @@ public static partial class LiteAgentSend
             }
         }
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic, replyTo), ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic, replyTo) { Seat = seat }, ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");
@@ -129,7 +144,7 @@ public static partial class LiteAgentSend
         // as unconfirmed unless this host vouches that nothing left it. A sender custody refusal (#6399) is vouched on every send.
         bool? nothingSent = outcome is { Kind: LiteKind.Refused, NothingSent: true } && (expects || LiteSenderOutbox.IsRefusal(outcome.Code)) ? true : null;
         return new LiteSendReply(name, outcome.Code, outcome.Request, correlation, outcome.Attention, nothingSent,
-            outcome.Kind == LiteKind.Delivered ? outcome.At?.ToUniversalTime() : null, outcome.ReplyTo);
+            outcome.Kind == LiteKind.Delivered ? outcome.At?.ToUniversalTime() : null, outcome.ReplyTo, outcome.Kind == LiteKind.Pending ? outcome.RetryAfter : null);
 
         void AppendTerminal(string terminal)
         {

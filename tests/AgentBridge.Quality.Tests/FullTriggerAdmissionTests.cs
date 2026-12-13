@@ -7,7 +7,7 @@ public class FullTriggerAdmissionTests
     [Theory]
     [InlineData("workflow_run", "success", "push", "main", true)]
     [InlineData("workflow_dispatch", null, null, null, true)]
-    [InlineData("workflow_run", "failure", "push", "main", false)]
+    [InlineData("workflow_run", "failure", "push", "main", true)]
     [InlineData("workflow_run", "cancelled", "push", "main", false)]
     [InlineData("workflow_run", "skipped", "push", "main", false)]
     [InlineData("workflow_run", "timed_out", "push", "main", false)]
@@ -31,6 +31,9 @@ public class FullTriggerAdmissionTests
             ["github.event.workflow_run.conclusion"] = conclusion,
             ["github.event.workflow_run.event"] = runEvent,
             ["github.event.workflow_run.head_branch"] = branch,
+            // A red run's commit step decides whether its red is the Arm64 waiver's alone (FullWorkflowTests); here it named a commit.
+            ["steps.commit.outputs.tested"] = "x",
+            ["steps.newer.outputs.newest"] = "true",
         };
         bool Value(string expression)
         {

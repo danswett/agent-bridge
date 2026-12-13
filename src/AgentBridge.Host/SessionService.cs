@@ -157,6 +157,11 @@ public sealed class SessionService
     // Whether the host's own launch record shows an agent started this session's current process through the fleet route (#2741).
     // Throws, so the caller refuses, when the record is unfinished or unreadable.
     internal bool IsFleetWorker(string session) => launcher?.IsFleetWorker(session, source.ProcessOf(session)) == true;
+    // That request's own fleet launch started the session's current process (not a resume of it).
+    internal bool LaunchedBy(Guid request, string session) => launcher?.LaunchedBy(request, session, source.ProcessOf(session)) == true;
+    // The exact process a stop bound, still provable after its root has left discovery (a held tree's recovery).
+    internal bool IsFleetWorker(Fleet.Grants.StopTarget target) => launcher?.IsFleetWorker(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
     internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
         && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
@@ -165,6 +170,8 @@ public sealed class SessionService
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal bool HoldRecoveryTree(Fleet.Grants.StopTarget target, bool pending) => launcher?.HoldRecoveryTree(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt), pending) == true;
+    internal bool RecoveryHeld(Fleet.Grants.StopTarget target) => launcher?.RecoveryHeld(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal Fleet.Grants.StopTarget? GrantTarget(string session) => source.Get(session) is not null
         && source.ProcessOf(session) is { Id: > 0, StartedAt: { } started } process ? new(session, new(process.Id, started)) : null;
     internal async Task<LaunchResult> LaunchAgentAsync(LaunchRequest request, string principal, AgentAuditLog audit, Func<string?> authorized, string? grant = null, Action<string>? confirmed = null, string[]? chain = null)
@@ -681,7 +688,7 @@ public sealed class SessionService
             return new(1, machine with
             {
                 Sessions = source.Snapshot().Count, ReadOnly = ReadOnly?.Invoke(), Restore = Restore?.Invoke(),
-                DiagnosticsReason = DiagnosticsReason(offered),
+                DiagnosticsReason = DiagnosticsReason(offered), FleetFlags = FleetFlags?.Reading(),
             }, offered);
         }
     }
@@ -712,9 +719,9 @@ public sealed class SessionService
     }
 
     // Only what a client acts on; machine.sessions changes all the time and is not a change here.
-    // machine.restore is: a session judged after its agent's discovery was held is offered later.
-    static string Said(string? readOnly, RestoreNotice? restore, string? diagnosticsReason, IEnumerable<string> offered) =>
-        (readOnly ?? "") + "\n" + Said(restore) + "\n" + (diagnosticsReason ?? "") + "\n" + string.Join("\n", offered);
+    // machine.restore is: a session judged after its agent's discovery was held is offered later. So is machine.fleetFlags (#6873).
+    static string Said(string? readOnly, RestoreNotice? restore, string? diagnosticsReason, IEnumerable<string> offered, FleetFlagsRead? flags) =>
+        (readOnly ?? "") + "\n" + Said(restore) + "\n" + (diagnosticsReason ?? "") + "\n" + flags + "\n" + string.Join("\n", offered);
 
     // The whole notice as shaped for the channel: its cause, its time and what each offer says change
     // too, with the counts the same (an uncertain session found live, the rest rebuilt; Copilot on
@@ -730,7 +737,7 @@ public sealed class SessionService
         });
         lock (watch)
         {
-            watch.Said = Said(hello.Machine.ReadOnly, hello.Machine.Restore, hello.Machine.DiagnosticsReason, hello.Capabilities);
+            watch.Said = Said(hello.Machine.ReadOnly, hello.Machine.Restore, hello.Machine.DiagnosticsReason, hello.Capabilities, hello.Machine.FleetFlags);
             watch.Shape = shape;
         }
         lock (helloGate) { helloTimer ??= Time.CreateTimer(_ => CheckHellos(), null, HelloCheck, HelloCheck); }
@@ -744,6 +751,8 @@ public sealed class SessionService
         {
             // One G5 look for every channel at this tick, not one each.
             using var once = G5?.Hold();
+            // One fleet flags read for every channel at this tick, too.
+            var flags = helloWatches.IsEmpty ? null : FleetFlags?.Reading();
             foreach (var (channel, watch) in helloWatches)
             {
                 if (channel.Closed.IsCompleted)
@@ -764,14 +773,14 @@ public sealed class SessionService
                 var offered = Offered(channel);
                 var diagnosticsReason = DiagnosticsReason(offered);
                 string said;
-                if (shape is null) { said = Said(readOnly, restore, diagnosticsReason, offered); }
+                if (shape is null) { said = Said(readOnly, restore, diagnosticsReason, offered, flags); }
                 else
                 {
                     var shaped = shape(new HelloResult(1, machine with
                     {
-                        ReadOnly = readOnly, Restore = restore, DiagnosticsReason = diagnosticsReason,
+                        ReadOnly = readOnly, Restore = restore, DiagnosticsReason = diagnosticsReason, FleetFlags = flags,
                     }, offered));
-                    said = Said(shaped.Machine.ReadOnly, shaped.Machine.Restore, shaped.Machine.DiagnosticsReason, shaped.Capabilities);
+                    said = Said(shaped.Machine.ReadOnly, shaped.Machine.Restore, shaped.Machine.DiagnosticsReason, shaped.Capabilities, shaped.Machine.FleetFlags);
                 }
                 lock (watch)
                 {

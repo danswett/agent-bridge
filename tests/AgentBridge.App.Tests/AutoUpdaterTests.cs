@@ -971,6 +971,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await using var elsewhere = new FakeHost();
         other.Start();
         elsewhere.Start();
+        other.StopsWhenAsked();
         var otherHolds = 0;
         var otherHoldsAtStop = -1;
         other.On(HostOps.ProbeHold, _ => new ProbeHoldResult(Interlocked.Increment(ref otherHolds) < 3, "finishing"));
@@ -988,9 +989,11 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         // Held again after this host stopped, just before the hand-over.
         if (abandon) { Assert.Empty(other.Sent(HostOps.ProbeHold)); }
         else { Assert.True(Volatile.Read(ref otherHolds) > otherHoldsAtStop); }
-        // Left running for the update to end, not stopped; and one not from the package is not asked.
-        Assert.Empty(other.Sent(HostOps.Stop));
+        // A same-account participant leaves by its own planned stop just before the hand-over (#6497);
+        // one not from the package is not asked.
+        Assert.Single(other.Sent(HostOps.Stop));
         Assert.Empty(elsewhere.Sent(HostOps.ProbeHold));
+        Assert.Empty(elsewhere.Sent(HostOps.Stop));
     }
 
     [Fact]
@@ -1002,6 +1005,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await using var idle = new FakeHost();
         slow.Start();
         idle.Start();
+        slow.StopsWhenAsked();
+        idle.StopsWhenAsked();
         slow.Status = FakeHost.StatusOf() with { ProcessId = 6161 };
         idle.Status = FakeHost.StatusOf() with { ProcessId = 7171 };
         var slowHolds = 0;
@@ -1037,6 +1042,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             return new ProbeHoldResult(n < 4, "finishing");
         });
         late.On(HostOps.ProbeHold, _ => new ProbeHoldResult(false));
+        busy.StopsWhenAsked();
+        late.StopsWhenAsked();
         host.StopsWhenAsked();
         var updating = Manager(others: [busy.Folder, late.Folder], packageNow: () => Volatile.Read(ref started) ? [4242, 6161, 7171] : [4242, 6161]);
         var applied = false;
@@ -1066,6 +1073,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await using var last = new FakeHost();
         first.Start();
         last.Start();
+        first.StopsWhenAsked();
+        last.StopsWhenAsked();
         first.Status = FakeHost.StatusOf() with { ProcessId = 6161 };
         last.Status = FakeHost.StatusOf() with { ProcessId = 7171 };
         first.On(HostOps.ProbeHold, _ => new ProbeHoldResult(false));
@@ -4938,12 +4947,14 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await StartAsync();
         processes.OnStart = () => host.Start();
         // Quit from another thread just as the update is applied, which then fails: the host comes
-        // back once, not twice.
-        updater.OnApply = () => _ = Task.Run(() => manager.Quit(TimeSpan.FromSeconds(10), log.Add));
+        // back once, not twice. Whichever of the two brings it back, Quit has waited for it.
+        Task? quit = null;
+        updater.OnApply = () => quit = Task.Run(() => manager.Quit(TimeSpan.FromSeconds(10), log.Add));
         updater.ApplyFails = new InvalidOperationException("Update.exe is missing");
 
         await auto.TickAsync();
         await auto.RestartToUpdateAsync();
+        await quit!.WaitAsync(TimeSpan.FromSeconds(30));
 
         Assert.Single(host.Sent(HostOps.Stop));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the host back");

@@ -1,0 +1,152 @@
+using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// #5650 parity slice: the host ends a session launched with --end-when-idle at its first quiet idle after work, held 30 s.
+public sealed class EndWhenIdleServiceTests
+{
+    const string Id = "6bae8de9-7ff1-4e9a-8d33-f68effa5e7be";
+
+    sealed class Rig
+    {
+        public readonly FakeTimeProvider Time = new(DateTimeOffset.Parse("2026-12-12T20:00:00Z"));
+        public Session Row = Make(SessionStatus.Working);
+        public bool EndsWhenIdle = true, Enabled = true;
+        public string? Veto;
+        // What StopService's dispatch callback sees when it differs from the snapshot.
+        public Session? AtDispatch;
+        public Action? BeforeDispatch;
+        public readonly List<(StopRequest Request, bool Dispatched)> Stops = [];
+        public StopOutcome Answer = StopOutcome.Ended;
+        public readonly EndWhenIdleService Service;
+
+        public Rig() => Service = new(new Source(this), _ => EndsWhenIdle, _ => Veto, () => Enabled, (request, dispatch) =>
+        {
+            BeforeDispatch?.Invoke();
+            Stops.Add((request, dispatch(1, Time.GetUtcNow())));
+            return Task.FromResult(new StopResult(Answer, Answer == StopOutcome.Confirm ? "person-required" : null));
+        }, null, Time, _ => { });
+
+        public async Task After(TimeSpan by) { Time.Advance(by); await Service.PassAsync(); }
+    }
+
+    static Session Make(SessionStatus status, Question? question = null, Background? background = null) => new()
+    {
+        Id = Id, Agent = AgentKind.Copilot, Status = status, Question = question,
+        StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new() { Background = background },
+    };
+
+    sealed class Source(Rig rig) : ISessionSource
+    {
+        public long Revision => 0;
+        public event EventHandler<SessionChange>? Changed { add { } remove { } }
+        public IReadOnlyList<Session> Snapshot() => [rig.Row];
+        public SessionProcess? ProcessOf(string id) => null;
+        public SessionList List(string? cursor = null) => new(Snapshot(), 0);
+        public Session? Get(string id) => rig.Row;
+        public Session? GetForStop(string id) => rig.AtDispatch ?? rig.Row;
+        public SessionSubscription Subscribe() => throw new NotSupportedException();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [Fact]
+    public async Task A_session_that_worked_is_ended_once_it_has_been_quiet_for_the_grace_and_not_before()
+    {
+        var rig = new Rig();
+        await rig.After(TimeSpan.Zero);
+        rig.Row = Make(SessionStatus.Idle);
+        await rig.After(TimeSpan.FromSeconds(5));
+        await rig.After(EndWhenIdleService.Grace - TimeSpan.FromSeconds(1));
+        Assert.Empty(rig.Stops);
+        await rig.After(TimeSpan.FromSeconds(1));
+        var (request, dispatched) = Assert.Single(rig.Stops);
+        Assert.Equal(Id, request.Id);
+        Assert.True(Guid.TryParseExact(request.Request, "D", out _));
+        Assert.True(dispatched);
+        await rig.After(EndWhenIdleService.Grace);
+        Assert.Single(rig.Stops);
+    }
+
+    [Fact]
+    public async Task A_turn_between_two_polls_starts_the_grace_again()
+    {
+        var rig = new Rig();
+        await rig.After(TimeSpan.Zero);
+        rig.Row = Make(SessionStatus.Idle) with { Activity = new() { TurnCount = 1 } };
+        await rig.After(TimeSpan.FromSeconds(5));
+        await rig.After(EndWhenIdleService.Grace - TimeSpan.FromSeconds(5));
+        // A whole turn ran and ended between this poll and the last: idle on both, but quiet only from now.
+        rig.Row = rig.Row with { Activity = new() { TurnCount = 2 }, StatusSince = DateTimeOffset.UnixEpoch.AddMinutes(1) };
+        await rig.After(TimeSpan.FromSeconds(5));
+        await rig.After(EndWhenIdleService.Grace - TimeSpan.FromSeconds(1));
+        Assert.Empty(rig.Stops);
+        await rig.After(TimeSpan.FromSeconds(1));
+        Assert.Single(rig.Stops);
+    }
+
+    [Theory]
+    [InlineData("veto")]
+    [InlineData("attention at dispatch")]
+    [InlineData("a turn at dispatch")]
+    [InlineData("switch off at dispatch")]
+    public async Task A_veto_or_a_change_seen_at_dispatch_ends_nothing(string why)
+    {
+        var rig = new Rig();
+        await rig.After(TimeSpan.Zero);
+        rig.Row = Make(SessionStatus.Idle);
+        if (why == "veto") { rig.Veto = "policy"; }
+        else if (why == "attention at dispatch") { rig.AtDispatch = Make(SessionStatus.Idle) with { Attention = new Attention { Kind = AttentionKind.NotResponding, Since = DateTimeOffset.UnixEpoch } }; }
+        else if (why == "a turn at dispatch") { rig.AtDispatch = Make(SessionStatus.Idle) with { Activity = new() { TurnCount = 9 }, StatusSince = DateTimeOffset.UnixEpoch.AddHours(1) }; }
+        else { rig.BeforeDispatch = () => rig.Enabled = false; }
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.Grace);
+        if (why == "veto") { Assert.Empty(rig.Stops); }
+        else { Assert.False(Assert.Single(rig.Stops).Dispatched); }
+    }
+
+    public static TheoryData<string> Holds => ["question", "background agent", "not launched to end", "switch off", "never worked"];
+
+    [Theory, MemberData(nameof(Holds))]
+    public async Task Nothing_is_ended_while_a_hold_lasts_however_long_it_is_idle(string hold)
+    {
+        var rig = new Rig();
+        if (hold == "never worked") { rig.Row = Make(SessionStatus.Idle); }
+        await rig.After(TimeSpan.Zero);
+        rig.Row = hold switch
+        {
+            "question" => Make(SessionStatus.Idle, new Question { Id = "q", Kind = QuestionKind.Approval, Message = "Run it?", AskedAt = DateTimeOffset.UnixEpoch }),
+            "background agent" => Make(SessionStatus.Idle, background: new Background { Agents = 1 }),
+            _ => Make(SessionStatus.Idle),
+        };
+        (rig.EndsWhenIdle, rig.Enabled) = (hold != "not launched to end", hold != "switch off");
+        for (var i = 0; i < 10; i++) { await rig.After(EndWhenIdleService.Grace); }
+        Assert.Empty(rig.Stops);
+    }
+
+    [Fact]
+    public async Task A_refusal_waits_for_new_work_and_a_busy_end_is_tried_again_at_the_next_quiet_spell()
+    {
+        var rig = new Rig { Answer = StopOutcome.Confirm };
+        await rig.After(TimeSpan.Zero);
+        rig.Row = Make(SessionStatus.Idle);
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.Grace);
+        await rig.After(EndWhenIdleService.Grace * 4);
+        Assert.Single(rig.Stops);
+
+        rig.Row = Make(SessionStatus.Working);
+        await rig.After(TimeSpan.FromSeconds(5));
+        rig.Row = Make(SessionStatus.Idle);
+        rig.Answer = StopOutcome.Busy;
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.Grace);
+        Assert.Equal(2, rig.Stops.Count);
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.Grace);
+        Assert.Equal(3, rig.Stops.Count);
+    }
+}

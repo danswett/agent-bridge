@@ -337,8 +337,9 @@ public sealed class StopFlowTests : IAsyncLifetime
         Assert.Equal(GateVerdictKind.Fail, GateVerdict.Evaluate(report, new GateMessageEvidence(500, 0)).Kind);
     }
 
+    // Owner decision (A), Dec 12: a person's End proceeds when the stop audit cannot be read, recorded as unaudited (as HA's is).
     [Fact]
-    public async Task An_unwritable_stop_intent_refuses_before_any_fake_process_effect()
+    public async Task An_unreadable_stop_audit_still_ends_a_persons_stop_and_records_it_unaudited()
     {
         var profile = Path.Combine(f.Root, "gate");
         Directory.CreateDirectory(profile);
@@ -346,10 +347,21 @@ public sealed class StopFlowTests : IAsyncLifetime
         await using var local = AuditedStops(profile);
         await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(f.Root));
         var response = await channel.RequestAsync(Ops.SessionStop, new { id = Id, request = Guid.NewGuid().ToString() });
-        Assert.Equal("refused", response.GetProperty("result").GetProperty("outcome").GetString());
-        Assert.Empty(injector.Plans);
-        Assert.Empty(control.Terminated);
-        Assert.Equal(SessionStatus.Idle, source.Get(Id)!.Status);
+        Assert.Equal("ended", response.GetProperty("result").GetProperty("outcome").GetString());
+        Assert.Contains(logged, l => l.StartsWith("audit_write_failed kind=stop ", StringComparison.Ordinal));
+    }
+
+    // The fallback still binds the request to its caller in memory: another person cannot join or read it.
+    [Fact]
+    public async Task An_unaudited_persons_stop_keeps_its_request_bound_to_its_caller()
+    {
+        Directory.CreateDirectory(StopAuditProfile);
+        File.WriteAllText(Path.Combine(StopAuditProfile, AgentAuditLog.FolderName), "blocked");
+        var stopper = Stopper();
+        var request = Guid.NewGuid().ToString();
+        Assert.Equal(StopOutcome.Ended, (await AuditStopAsync(stopper, request: request, principal: "person:a")).Outcome);
+        var other = await AuditStopAsync(stopper, request: request, principal: "person:b");
+        Assert.Equal((StopOutcome.Refused, "the stop request belongs to another operation"), (other.Outcome, other.Reason));
     }
 
     string StopAuditProfile => Path.Combine(f.Root, "gate");

@@ -19,6 +19,8 @@ sealed class MergeRuleConfig
     public SecurityMarksConfig SecurityMarks { get; set; } = new();
     public CodeQlConfig Codeql { get; set; } = new();
     public List<string> IgnoreWorkflows { get; set; } = [];
+    /// <summary>Workflow files whose runs are left out when they ran main's copy (IgnoredRun).</summary>
+    public List<string> IgnoreWorkflowPaths { get; set; } = [];
     public MainGreenConfig MainGreen { get; set; } = new();
     public Arm64WaiverConfig? Arm64Waiver { get; set; }
     public CodexWaiverConfig? CodexWaiver { get; set; }
@@ -38,6 +40,7 @@ sealed class MergeRuleConfig
         var config = deserializer.Deserialize<MergeRuleConfig?>(yaml) ?? throw new FormatException("quality/merge-rule.yml is empty.");
         config.HoldLabels ??= [];
         config.IgnoreWorkflows ??= [];
+        config.IgnoreWorkflowPaths ??= [];
         config.SensitivePaths ??= [];
         config.IndependentReview ??= new();
         config.IndependentReview.Posters ??= [];
@@ -73,6 +76,8 @@ sealed class MergeRuleConfig
         if (config.MainGreen.RelianceRecordFrom is { } recordFrom && !DateTimeOffset.TryParse(recordFrom, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out _))
             missing.Add("valid main_green.reliance_record_from");
         if (config.SensitivePaths.Count == 0) missing.Add("sensitive_paths");
+        if (config.IgnoreWorkflowPaths.Any(p => p is null || !System.Text.RegularExpressions.Regex.IsMatch(p, @"\A\.github/workflows/[\w.-]+\.ya?ml\z") || p.Contains("..", StringComparison.Ordinal)))
+            missing.Add("valid ignore_workflow_paths");
         // With nowhere to read the second review from, one review would stand in for two on a
         // sensitive change, so the config refuses to load rather than guess.
         if (string.IsNullOrWhiteSpace(config.CopilotWaiver.SecondReview))

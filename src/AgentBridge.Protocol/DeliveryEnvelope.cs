@@ -19,6 +19,10 @@ public static class DeliveryEnvelope
     static readonly TimeZoneInfo Pacific = TimeZoneInfo.FindSystemTimeZoneById("America/Los_Angeles");
     static readonly Regex Header = new(@"\[ab:from=(system|(?:owner|agent):[A-Za-z0-9%._~-]+(?: \([A-Za-z0-9 ._-]{1,48}\))?)\|id=([A-Za-z0-9_.-]+)\|seq=([uq][1-9][0-9]*)\|at=([^|\]\r\n]+)\|pri=(urgent|normal|fyi)\|n=([0-9]+)\] ",
         RegexOptions.CultureInvariant);
+    // A header as a conversation view meets it: the host's own ("[ab:from=") or one carried defused inside words ("(ab:from=", as
+    // NormalizeBody writes a second header), with what surrounds it.
+    static readonly Regex Shown = new(@"\s*[\[(]ab:from=(?:system|(?:owner|agent):[A-Za-z0-9%._~-]+(?: \([A-Za-z0-9 ._-]{1,48}\))?)\|id=[A-Za-z0-9_.-]+\|seq=[uq][1-9][0-9]*\|at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}\|pri=(?:urgent|normal|fyi)\|n=[0-9]+\] ?",
+        RegexOptions.CultureInvariant);
     static readonly Regex Boundary = new(@"(?:\A|(?<=\n\n))(?=\[ab:)", RegexOptions.CultureInvariant);
     static readonly Regex Marker = new(@"\[ab:", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
@@ -54,6 +58,25 @@ public static class DeliveryEnvelope
             throw new ArgumentException("Invalid delivery envelope metadata.", nameof(header));
         }
         return prefix + body;
+    }
+
+    // For a conversation view only (owner P1, Dec 12): the words a person reads, without the delivery headers the host typed before each
+    // message. Headers that start the text, or follow another, are dropped; one later in the text starts a new paragraph, as a batch's
+    // messages are. Display, never verification: nothing here attributes or authorizes, and text with no header is returned as it is.
+    public static string ForDisplay(string text)
+    {
+        if (string.IsNullOrEmpty(text) || text.IndexOf("ab:from=", StringComparison.Ordinal) < 0) { return text; }
+        var shown = new StringBuilder(text.Length);
+        var position = 0;
+        foreach (Match m in Shown.Matches(text))
+        {
+            shown.Append(text, position, m.Index - position);
+            if (shown.Length > 0 && !(shown.Length >= 2 && shown[^1] == '\n' && shown[^2] == '\n')) { shown.Append("\n\n"); }
+            position = m.Index + m.Length;
+        }
+        if (position == 0) { return text; }
+        shown.Append(text, position, text.Length - position);
+        return shown.ToString().Trim();
     }
 
     // Only the host's session-bound journal verifier may supply a positive verdict.

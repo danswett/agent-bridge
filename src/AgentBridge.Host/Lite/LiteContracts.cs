@@ -11,8 +11,16 @@ public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request, st
     public bool NothingSent { get; init; }
     public DateTimeOffset? At { get; init; }
     public Guid? ReplyTo { get; init; }
+    // e-s: whole seconds until the target's update deadline, only on a send held pending host-updating (inbox-contract §7.2).
+    public int? RetryAfter { get; init; }
 }
-public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null, string? Request = null, string? Topic = null, Guid? ReplyTo = null); // Text max 4096 chars
+public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null, string? Request = null, string? Topic = null, Guid? ReplyTo = null) // Text max 4096 chars
+{
+    // send --role (#6866, R2b): the seat this send was resolved through, so the relay route can have the put admitted by that seat.
+    public RoleSeatPut? Seat { get; init; }
+}
+// Holder: the seat holder's full session id, which the relay admits against; the put still routes to its node.
+public sealed record RoleSeatPut(string RoleId, int Epoch, string Holder);
 public interface ILiteMode { bool On { get; } long KillEpoch { get; } void TurnOff(string why); void RaiseEpoch(long epoch); } // wraps L1 settings; never turns itself ON from a peer
 public sealed record LitePeer(string DeviceId, byte[] SignPoint, string Name);           // SignPoint = peer's 65-byte P-256 agent signing point, pinned
 public interface ILitePeers { bool TryFind(string deviceId, out LitePeer peer); IReadOnlyList<LitePeer> All(); }  // L2b implements

@@ -110,6 +110,7 @@ public sealed partial class HostManagerTests
             return other.Status;
         });
         other.On(HostOps.ProbeHold, _ => new ProbeHoldResult(false, null));
+        other.StopsWhenAsked(_ => processes.Alive.Remove(4343));
         other.Start();
         processes.Alive.UnionWith([4242, 4343]);
         processes.StartTimes[4242] = Make.T0;
@@ -131,7 +132,8 @@ public sealed partial class HostManagerTests
 
         Assert.True(applied);
         Assert.NotEmpty(other.Sent(HostOps.ProbeHold));
-        Assert.Empty(other.Sent(HostOps.Stop));
+        // A same-account participant (both signed out) leaves by its own planned stop (#6497).
+        Assert.Single(other.Sent(HostOps.Stop));
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Empty(processes.Killed);
     }

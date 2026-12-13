@@ -115,7 +115,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
-        Func<bool>? fleetInboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null)
+        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -153,7 +153,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             AgentWorktreeCheck = agentWorktreeCheck,
             AgentWorktreeRefusalAudit = agentWorktreeRefusalAudit,
             FleetAdmission = () => new AgentBridge.Host.Delivery.Launch.FleetLimits(8, 6), // the host's defaults (#2770)
-            FleetInboxRead = fleetInboxRead,
+            InboxReadAtLaunch = inboxRead,
             HostProfile = hostProfile ?? "default",
             RecordOwner = recordOwner,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
@@ -871,6 +871,119 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         starter.Exit(starter.Pids[0] + 3000);
         await WaitAsync(async () => { await source.RefreshAsync(); return launcher.HeldForReply(id) is null; });
         Assert.Empty(screens.Typed);
+    }
+
+    // Session c77c98a8 (Dec 12): a Copilot window first seen ready only after ReadyWait was still drawing its start, and a reply typed at
+    // that moment was cut partway by the next redraw and left in the box, holding every later message. Replies to such a launch wait
+    // LateReadySettle after it shows ready; nothing is typed meanwhile.
+    [Fact]
+    public async Task A_reply_waits_for_a_Copilot_window_seen_ready_late_to_settle()
+    {
+        screens.Rows = null;
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50));
+        var o = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture");
+        Assert.Equal(LaunchOutcome.Unconfirmed, o.Outcome);
+        var id = o.Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("but its window was not seen ready within", StringComparison.Ordinal))));
+        screens.Rows = CopilotReady;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains($"registered as session {id[..8]} after", StringComparison.Ordinal))));
+        clock.Freeze();
+
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.NotNull(launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(launcher.HeldForReply(id));
+        Assert.Empty(screens.Typed);
+    }
+
+    // Session c1ed40b3 (Dec 12): a Copilot window never seen ready released its hold the moment its first turn showed in the
+    // transcript, and the reply typed into that turn was never recorded. With no question seen, that release settles too.
+    [Fact]
+    public async Task A_reply_waits_to_settle_when_a_never_seen_ready_Copilot_first_shows_a_turn()
+    {
+        screens.Rows = null;
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50));
+        var o = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture");
+        Assert.Equal(LaunchOutcome.Unconfirmed, o.Outcome);
+        var id = o.Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("but its window was not seen ready within", StringComparison.Ordinal))));
+        Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"),
+            Copilot.User("the launch prompt", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        clock.Freeze();
+
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.NotNull(launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(launcher.HeldForReply(id));
+        Assert.Empty(screens.Typed);
+    }
+
+    // #7036 review P1: every overlapping look while the first turn releases the hold (pending removed, status published) still
+    // finds it held: the settle replaces the pending hold in the same lock, and a look that loses the release reads it again.
+    [Fact]
+    public async Task An_overlapping_look_never_finds_a_never_seen_ready_launch_unheld_while_its_first_turn_releases_it()
+    {
+        screens.Rows = null;
+        var peek = new PeekClock(clock);
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50), time: peek);
+        var o = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture");
+        var id = o.Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("but its window was not seen ready within", StringComparison.Ordinal))));
+        Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"),
+            Copilot.User("the launch prompt", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        clock.Freeze();
+        List<string?> seen = [];
+        peek.Arm(() => seen.Add(launcher.HeldForReply(id)));
+        var released = launcher.HeldForReply(id);
+        peek.Arm(null);
+        Assert.NotEmpty(seen);
+        Assert.All(seen.Append(released), hold => Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), hold));
+        Assert.Empty(screens.Typed);
+    }
+
+    // #7036 review P2: the same settle once following has ended unready (neverReady); a startup question's contrast is
+    // A_reply_stays_held_after_following_ends_unready_until_a_turn_runs_at_the_machine, which still releases at once.
+    [Fact]
+    public async Task A_never_seen_ready_launch_settles_when_its_first_turn_shows_after_following_ended()
+    {
+        screens.Rows = null;
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50), follow: TimeSpan.FromSeconds(1));
+        var id = (await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture")).Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("wait for its own transcript activity", StringComparison.Ordinal))));
+        Assert.Equal(FirstReplyWords.NotSeenReady("Copilot"), launcher.HeldForReply(id));
+        Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"),
+            Copilot.User("the launch prompt", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        clock.Freeze();
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.NotNull(launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(launcher.HeldForReply(id));
+        Assert.Empty(screens.Typed);
+    }
+
+    // Runs Look, not nested, each time the launch service reads the time on the arming thread (never the follower's): a
+    // deterministic overlapping caller at every step of the release.
+    sealed class PeekClock(TimeProvider inner) : TimeProvider
+    {
+        Action? look;
+        int thread;
+        bool looking;
+        public void Arm(Action? action) { (look, thread) = (action, Environment.CurrentManagedThreadId); }
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (look is { } l && Environment.CurrentManagedThreadId == thread && !looking) { looking = true; try { l(); } finally { looking = false; } }
+            return inner.GetUtcNow();
+        }
+        public override long GetTimestamp() => inner.GetTimestamp();
+        public override long TimestampFrequency => inner.TimestampFrequency;
+        public override TimeZoneInfo LocalTimeZone => inner.LocalTimeZone;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) => inner.CreateTimer(callback, state, dueTime, period);
     }
 
     // A launch answered Unconfirmed (its window at folder trust) whose window is then seen ready while it

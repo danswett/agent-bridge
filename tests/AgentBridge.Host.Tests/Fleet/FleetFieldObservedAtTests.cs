@@ -94,6 +94,23 @@ public sealed class FleetFieldObservedAtTests
         Assert.Equal(time.GetUtcNow(), parsed.FieldObservedAt.Others!["since"]);
     }
 
+    // Eng flip (#6397): a relay without rosterFieldObservedAtV2 keeps the V1 change-based stamps, and a V1-shaped row (from an
+    // older host) still parses in this reader, alongside a widened one.
+    [Fact]
+    public async Task Without_V2_the_V1_stamps_stay_and_a_V1_row_still_parses()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var publisher = new FleetPublisher(source, "machine", _ => "Builder", time);
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsFieldObservedAt: true));
+        Assert.Equal(["name", "state"], Row.GetProperty("fieldObservedAt").EnumerateObject().Select(p => p.Name).Order());
+        var v1 = sent[^1];
+        time.Advance(TimeSpan.FromSeconds(20));
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsFieldObservedAt: true, relaySupportsFieldObservedAtV2: true));
+        var machines = RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new { machine = "machine", online = true, record = v1 }),
+            JsonSerializer.SerializeToElement(new { machine = "other", online = true, record = JsonSerializer.Deserialize<JsonElement>(sent[^1].GetRawText().Replace("\"machine\":\"machine\"", "\"machine\":\"other\"")) })]);
+        Assert.All(machines, m => Assert.NotNull(Assert.Single(m.Sessions).FieldObservedAt));
+    }
+
     [Theory]
     [InlineData("null")]
     [InlineData("{}")]
