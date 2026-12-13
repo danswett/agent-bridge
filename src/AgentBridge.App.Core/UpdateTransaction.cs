@@ -26,7 +26,7 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
     {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false,
         RespectRequiredConstructorParameters = true,
-        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.KebabCaseLower, allowIntegerValues: false) },
+        Converters = { new PhaseNames() },
     };
 
     // First publication: only the writer the durable intent admitted, for that transaction and generation, before the
@@ -111,6 +111,16 @@ public sealed class UpdateTransaction(string root, TimeProvider? time = null)
             else { File.Move(staging, TransactionFile, overwrite: false); }
         }
         finally { File.Delete(staging); }
+    }
+
+    // Exactly the four names: the stock enum converter would also take numbers and comma-joined names.
+    sealed class PhaseNames : JsonConverter<Phase>
+    {
+        static readonly string[] Names = ["pending-health", "aborting", "recovering", "failed-recovery"];
+        public override Phase Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) =>
+            reader.TokenType == JsonTokenType.String && Array.IndexOf(Names, reader.GetString()) is >= 0 and var index
+                ? (Phase)index : throw new JsonException("Invalid transaction phase.");
+        public override void Write(Utf8JsonWriter writer, Phase value, JsonSerializerOptions options) => writer.WriteStringValue(Names[(int)value]);
     }
 
     void Held(WriterIntent.PackageLock held)

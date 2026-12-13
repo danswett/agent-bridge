@@ -219,6 +219,7 @@ public sealed class UpdateTransactionTests : IDisposable
     [InlineData("release", typeof(InvalidDataException))]
     [InlineData("outside-slot", typeof(InvalidDataException))]
     [InlineData("no-phase", typeof(JsonException))]
+    [InlineData("composite-phase", typeof(JsonException))]
     [InlineData("no-deadline", typeof(JsonException))]
     [InlineData("no-previous", typeof(JsonException))]
     public void A_damaged_record_is_refused_not_trusted(string damage, Type refusal)
@@ -236,6 +237,7 @@ public sealed class UpdateTransactionTests : IDisposable
             case "recovery-generation": node["RecoveryGeneration"] = 4; break;
             case "release": node["Release"] = "0.3.0"; break;
             case "no-phase": node.Remove("Phase"); break;
+            case "composite-phase": node["Phase"] = "pending-health,aborting"; break;
             case "no-deadline": node.Remove("UpdateDeadline"); break;
             case "no-previous": node.Remove("Previous"); break;
             case "outside-slot": node["Next"]!["Slot"]!["RelativePath"] = "..\\outside"; break;
