@@ -97,4 +97,33 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         { return "cleared"; }
         return intents.Clear(held, intent, alive) is null ? "cleared" : "cleared-intent-held";
     }
+
+    // Recovery intent first (section 5 step 7): a published switch still pending health whose candidate failed (the
+    // caller's health gate or a crashed pair) or whose update deadline passed moves to recovering, with a rollback
+    // generation strictly newer than the pointer's, before any rollback is published. Persisting it leaves pending health
+    // irreversibly, so a late candidate success cannot clear the record. recovering (intent now durable), already-
+    // recovering, health-pending (neither failed nor expired) or why nothing changed.
+    public string BeginRecovery(WriterIntent.PackageLock held, bool candidateFailed)
+    {
+        var transactions = new UpdateTransaction(root, time);
+        UpdateTransaction.Record? transaction;
+        long? pointer;
+        try
+        {
+            transaction = transactions.Read();
+            pointer = new SlotPointer(root).Generation();
+        }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+        { return "unreadable"; }
+        if (transaction is null) { return "idle"; }
+        if (transaction.Phase is UpdateTransaction.Phase.Recovering or UpdateTransaction.Phase.FailedRecovery) { return "already-recovering"; }
+        if (transaction.Phase != UpdateTransaction.Phase.PendingHealth) { return "not-pending-health"; }
+        // Unpublished is the abort path; a newer pointer belongs to a newer generation, never this one's to roll back.
+        if (pointer != transaction.Generation) { return pointer < transaction.Generation || pointer is null ? "unpublished" : "superseded"; }
+        if (!candidateFailed && time.GetUtcNow() < transaction.UpdateDeadline) { return "health-pending"; }
+        if (transaction.Generation == long.MaxValue) { return "generation-exhausted"; }
+        transactions.Advance(held, transaction,
+            transaction with { Phase = UpdateTransaction.Phase.Recovering, RecoveryGeneration = transaction.Generation + 1 });
+        return "recovering";
+    }
 }

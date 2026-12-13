@@ -315,4 +315,78 @@ public sealed class UpdateReconcilerTests : IDisposable
 
         Assert.Equal((aborting, pending), (HandoffNow, TransactionNow));
     }
+
+    string BeginRecovery(bool candidateFailed) => Locked(held => new UpdateReconciler(root, time).BeginRecovery(held, candidateFailed));
+
+    UpdateTransaction.Record Published()
+    {
+        var intent = Intent();
+        Handoff(intent);
+        var pending = Pending(intent);
+        PointerAt(3);
+        return pending;
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void A_published_switch_that_failed_or_expired_records_recovery_intent_first(bool candidateFailed, bool expired)
+    {
+        var pending = Published();
+        if (expired) { time.Advance(WriterIntent.UpdateBudget); }
+
+        Assert.Equal("recovering", BeginRecovery(candidateFailed));
+
+        var recovering = pending with { Phase = UpdateTransaction.Phase.Recovering, RecoveryGeneration = 4 };
+        Assert.Equal(recovering, TransactionNow);
+        // A late candidate success cannot clear it, and recovery is not begun twice.
+        Assert.Equal("transaction-changed", Locked(held => new UpdateTransaction(root, time).Clear(held, pending)));
+        Assert.Equal("already-recovering", BeginRecovery(true));
+        Assert.Equal(recovering, TransactionNow);
+    }
+
+    [Fact]
+    public void A_healthy_candidate_inside_its_deadline_keeps_pending_health()
+    {
+        var pending = Published();
+
+        Assert.Equal("health-pending", BeginRecovery(false));
+
+        Assert.Equal(pending, TransactionNow);
+    }
+
+    [Theory]
+    [InlineData(null, "unpublished")]
+    [InlineData(2L, "unpublished")]
+    [InlineData(5L, "superseded")]
+    public void Only_this_generations_published_switch_is_recovered(long? pointer, string outcome)
+    {
+        var intent = Intent();
+        Handoff(intent);
+        var pending = Pending(intent);
+        if (pointer is { } generation) { PointerAt(generation); }
+
+        Assert.Equal(outcome, BeginRecovery(true));
+
+        Assert.Equal(pending, TransactionNow);
+    }
+
+    [Fact]
+    public void An_aborting_record_is_not_recovered()
+    {
+        Aborted();
+        var aborting = TransactionNow;
+
+        Assert.Equal("not-pending-health", BeginRecovery(true));
+
+        Assert.Equal(aborting, TransactionNow);
+    }
+
+    [Fact]
+    public void Nothing_or_unreadable_changes_nothing()
+    {
+        Assert.Equal("idle", BeginRecovery(true));
+        File.WriteAllText(Path.Combine(root, "update-txn.json"), "{}");
+        Assert.Equal("unreadable", BeginRecovery(true));
+    }
 }
