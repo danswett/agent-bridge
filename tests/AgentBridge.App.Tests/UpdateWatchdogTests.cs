@@ -116,22 +116,53 @@ public sealed class UpdateWatchdogTests : IDisposable
     {
         var observers = new UpdateObserver(root);
         observers.Ready(Watchdog, new(99, 990));
-        var started = new List<FakeObserver>();
+        var started = new List<(FakeObserver Process, long At)>();
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cancel = new CancellationTokenSource();
         var watching = UpdateWatchdog.WatchAsync(observers, Watchdog, () =>
         {
             var process = new FakeObserver(new(100 + started.Count, 1000 + started.Count))
             { Unwatchable = new System.ComponentModel.Win32Exception(5), Synchronously = synchronously };
-            started.Add(process);
+            lock (started) { started.Add((process, System.Diagnostics.Stopwatch.GetTimestamp())); if (started.Count == 2) { second.TrySetResult(); } }
             return process;
         }, cancel.Token, TimeSpan.FromMilliseconds(200));
 
-        await Task.Delay(300);
-
-        Assert.Null(observers.Read());
-        Assert.InRange(started.Count, 1, 3);
-        Assert.All(started, process => Assert.True(process.Disposed || process == started[^1]));
+        await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
         cancel.Cancel();
         await watching.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Null(observers.Read());
+        lock (started)
+        {
+            Assert.True(started[0].Process.Disposed);
+            Assert.True(System.Diagnostics.Stopwatch.GetElapsedTime(started[0].At, started[1].At) >= TimeSpan.FromMilliseconds(150));
+        }
+    }
+
+    [Fact]
+    public async Task Nothing_new_starts_until_an_unwatchable_observers_readiness_is_withdrawn()
+    {
+        var observers = new UpdateObserver(root);
+        observers.Ready(Watchdog, new(99, 990));
+        var starts = 0;
+        using var cancel = new CancellationTokenSource();
+        Task watching;
+        using (new FileStream(Path.Combine(root, ".watchdog-ready.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            watching = UpdateWatchdog.WatchAsync(observers, Watchdog, () =>
+            {
+                Interlocked.Increment(ref starts);
+                return new FakeObserver(new(100, 1000)) { Unwatchable = new System.ComponentModel.Win32Exception(5) };
+            }, cancel.Token, TimeSpan.FromMilliseconds(10));
+            // Each withdrawal attempt waits about 2 s for the gate, then fails and is retried.
+            await Task.Delay(TimeSpan.FromSeconds(2.5));
+            Assert.Equal(1, Volatile.Read(ref starts));
+            Assert.False(watching.IsCompleted);
+            Assert.NotNull(observers.Read());
+        }
+        for (var i = 0; i < 400 && observers.Read() is not null; i++) { await Task.Delay(10); }
+        Assert.Null(observers.Read());
+        cancel.Cancel();
+        await watching.WaitAsync(TimeSpan.FromSeconds(10));
     }
 }
