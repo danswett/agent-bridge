@@ -467,6 +467,39 @@ public class DriverTests
         Assert.False(d.PromptIsAgents);
     }
 
+    // #5942, owner GO Dec 12: a launch the mailbox covers opens with its inbox line; after that line, its words are still the agent's,
+    // and only the generated line is taken off (a prompt that merely mentions it, or other words after it, stays the person's).
+    [Theory]
+    [InlineData(true, "Fix the build", true)]
+    [InlineData(true, "Fix the build, but do not deploy", false)]
+    [InlineData(false, "Fix the build", false)]
+    public void A_launch_opening_with_its_inbox_line_is_still_the_agents_own_prompt(bool generated, string words, bool agents)
+    {
+        var drivers = new SessionDrivers();
+        var d = drivers.For(Id);
+        d.ArmLaunch(Fixture.T0, "Fix the build", resumed: false, Principal);
+        var shown = generated ? InboxLaunchPrompt.For(Id, "default", words) : "Your agent-bridge session id is me. " + words;
+
+        d.Observe(At(1, SessionStatus.Working, shown), Fixture.T0, drivers.Arm);
+
+        Assert.Equal(agents, d.PromptIsAgents);
+    }
+
+    // The shown prompt is cut to its limit with the inbox line in it: still the launch's own words, judged cut on the prompt as shown.
+    [Fact]
+    public void A_long_launch_cut_to_its_limit_after_its_inbox_line_is_still_the_agents_own_prompt()
+    {
+        var drivers = new SessionDrivers();
+        var d = drivers.For(Id);
+        var words = string.Join(' ', Enumerable.Repeat("build", 420));
+        d.ArmLaunch(Fixture.T0, words, resumed: false, Principal);
+        var shown = Limits.KeepStart(InboxLaunchPrompt.For(Id, "default", words), Limits.UserMessage)!;
+
+        d.Observe(At(1, SessionStatus.Working, shown), Fixture.T0, drivers.Arm);
+
+        Assert.True(d.PromptIsAgents);
+    }
+
     // Reported after the person's own prompt was seen, a launch whose words that prompt only begins
     // with: the arm is spent on it, but the prompt is still the person's.
     [Fact]

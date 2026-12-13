@@ -484,10 +484,11 @@ session's incarnation: either a live attributed bridge MCP server that registere
 versioned reader (`inbox-reader v1`, sent by servers that implement `read_inbox`; the
 [`inbox.register`](../protocol/local-pipe.md#inboxregister-6156) pipe op, #6156), or a
 successful `inbox read` from that incarnation (a read with nothing unread also counts). Host
-capability advertisement and launch configuration alone never qualify. In `fleet` mode the launch
+capability advertisement and launch configuration alone never qualify. The launch
 prompt gives the agent its session id, asks it to run `inbox read --session-id <id>` once at
 start, and says the `owner` section carries its user's own words. (Built, #5942: `FleetInboxPrompt`
-opens a new fleet Copilot launch's non-empty prompt under `fleet` or `all`, adding `--profile <name>` on a host
+opens a new Copilot launch's non-empty prompt, every launch under `all` (owner GO, Dec 12, 2026: a person's launch too) and
+a fleet one under `fleet`, adding `--profile <name>` on a host
 serving a named profile; a restore types nothing,
 so a restored incarnation proves its reader only through MCP or an `inbox read` it runs itself.)
 Evidence ends with the
