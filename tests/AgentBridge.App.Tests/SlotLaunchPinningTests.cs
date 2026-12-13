@@ -139,7 +139,29 @@ public sealed partial class SlotPreparationTests
         Assert.Throws<IOException>(() => SlotEntry.Resolve(Root, "AgentBridge.exe",
             () => new SlotPointer(Root).Publish((flip = !flip) ? next : old)));
 
-        // Every dropped lease was released: the pointer can be taken exclusively.
+        AssertReleased(old, next);
+    }
+
+    [Fact]
+    public void A_failed_recheck_drops_the_lease_it_took()
+    {
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+
+        Assert.Throws<IOException>(() => SlotEntry.Resolve(Root, "AgentBridge.exe", () => throw new IOException("injected")));
+
+        AssertReleased(old);
+    }
+
+    // A lease holds every slot file and the package shared for reading only; each must be writable exclusively again.
+    void AssertReleased(params SlotPointer.Target[] targets)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        foreach (var target in targets)
+        {
+            using (new FileStream(Path.Combine(Root, target.Slot.RelativePath, "AgentBridge.exe"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            using (new FileStream(Path.Combine(Root, target.Package), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+        }
         using (new FileStream(PointerFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
     }
 
