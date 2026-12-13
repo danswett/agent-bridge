@@ -44,6 +44,8 @@ public interface ILogonTasks
     bool ObserveRunning(string name) => Exists(name) && IsRunning(name);
     // Ends the task's running instance, if any.
     void Stop(string name);
+    // Whether the task would run at sign-in: false when there is no such task or a person disabled it.
+    bool IsEnabled(string name) => Exists(name);
 }
 
 // Starting and ending processes, behind an interface for the same reason.
@@ -255,6 +257,9 @@ public sealed partial class HostManager
     }
     public bool HostInstalled => File.Exists(layout.HostExe) && File.Exists(LauncherPath);
     public bool StartsAtSignIn => tasks.Exists(TaskName);
+
+    // Registered and not disabled in Task Scheduler.
+    public bool TaskEnabled => tasks.IsEnabled(TaskName);
 
     // The unattended-start switch (#1624). Null where it is not offered, which refuses like a laptop.
     public IUnattendedStart? Unattended { get; init; }
@@ -1512,6 +1517,16 @@ public sealed class WindowsLogonTasks : ILogonTasks
         try { Call(task!, "Stop", 0); }
         finally { Release(task); }
         return true;
+    });
+
+    // IRegisteredTask.Enabled: a person can disable the task in Task Scheduler. A task that is gone is not enabled.
+    public bool IsEnabled(string name) => Use(folder =>
+    {
+        object? task;
+        try { task = Call(folder, "GetTask", name); }
+        catch (Exception e) when (e is COMException or FileNotFoundException) { return false; }
+        try { return Convert.ToBoolean(Invoke(task!, "Enabled", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture); }
+        finally { Release(task); }
     });
 
     // IRegisteredTask.State: TASK_STATE_RUNNING while any instance of it runs.
