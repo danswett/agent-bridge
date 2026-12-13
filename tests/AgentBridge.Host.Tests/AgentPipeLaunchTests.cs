@@ -924,6 +924,31 @@ public sealed class AgentPipeLaunchTests : IDisposable
         }
     }
 
+    // Chief S52, Dec 12: a host had agents.enabled and agents.launch.enabled and nothing else, and every grantless fleet launch was refused "policy"
+    // because the launch limits were missing. With restrictions off a missing limit is its default; allowAll stays the owner's opt-in.
+    [Fact]
+    public async Task Phase1_a_grantless_launch_needs_no_limits_or_inbound_block_and_allowAll_stays_opt_in()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var text = File.ReadAllText(path);
+        File.WriteAllText(path, text[..text.IndexOf("\"agents\"", StringComparison.Ordinal)]
+            + "\"agents\":{\"enabled\":true,\"launch\":{\"enabled\":true},\"chiefRole\":\"chief\"},"
+            + text[text.LastIndexOf("\"launch\":{\"workspaces\"", StringComparison.Ordinal)..]);
+        var (loaded, unreadable) = HostSettings.Load(folder);
+        Assert.Null(unreadable);
+        Assert.Empty(loaded.SectionProblems);
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
+        var started = await GrantedLaunch(pipe, Ungranted());
+        Assert.Equal((LaunchOutcome.Started, (string?)null, 1), (started.Result.Outcome, started.Reason, launcher.Launches));
+        var allowAll = Ungranted("allowAll").Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Request = Guid.NewGuid() };
+        var refused = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(allowAll, ProtocolJson.Options));
+        Assert.Equal((LaunchOutcome.Refused, "scope", 1), (refused.Result.Outcome, refused.Reason, launcher.Launches));
+    }
+
     [Theory]
     [InlineData("kill-switch", false)]
     [InlineData("scope", false)]
