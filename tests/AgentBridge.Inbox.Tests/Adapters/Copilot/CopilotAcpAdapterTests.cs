@@ -173,4 +173,31 @@ public sealed class CopilotAcpAdapterTests
         agent.Say($$"""{"jsonrpc":"2.0","id":{{(await agent.Next()).GetProperty("id").GetInt64()}}}""");
         await Assert.ThrowsAsync<AcpException>(() => call.WaitAsync(TimeSpan.FromSeconds(5)));
     }
+
+    // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static async Task<WeakReference> SendAndFinish(CancellationToken longLived)
+    {
+        var agent = new FakeAgent();
+        var adapter = new CopilotAcpAdapter(new AcpClient(agent), @"C:\work");
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
+        await negotiate;
+        var admitted = adapter.SendAsync(Env("hello"), longLived);
+        agent.Reply(await agent.Next(), """{"stopReason":"end_turn"}""");
+        await admitted.WaitAsync(TimeSpan.FromSeconds(5));
+        agent.Close();
+        return new WeakReference(adapter);
+    }
+
+    [Fact]
+    public async Task A_sent_operation_releases_its_callers_token()
+    {
+        using var longLived = new CancellationTokenSource();
+        var adapter = await SendAndFinish(longLived.Token);
+        for (var i = 0; i < 50 && adapter.IsAlive; i++) { await Task.Delay(20); GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); }
+        Assert.False(adapter.IsAlive);
+        GC.KeepAlive(longLived);
+    }
 }
