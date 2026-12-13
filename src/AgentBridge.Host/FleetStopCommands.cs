@@ -18,6 +18,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     Func<int, GrantProcessObservation>? inspect = null, Func<string, bool>? unpushed = null, AgentAuditLog? stopAudit = null, Func<string, bool>? oneShot = null)
 {
     public const string Op = "fleet.end";
+    // Owner, Dec 13 (Phase 1 is grantless): an end by launch record whose --target is another host of this account is sent there (G10).
+    internal Func<string?, bool>? IsRemote { get; init; }
+    internal Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? RemoteEnd { get; init; }
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
     internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session) => EndWhenIdleRequest(requests, session) is not null;
     // The id of the session's latest launched request record when that record says end-when-idle; null otherwise or unreadable.
@@ -119,6 +122,15 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 || !(FleetSessionId.IsCanonical(input.Session) || input.Session is { Length: 16 }
                     && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
             { input = null; return Refused("bad-argument"); }
+            // It goes signed by this host, which attests its own Chief: the target cannot read this host's launch records. The target's own
+            // launch record, switches and rules then decide, as for a local end.
+            if (caller.Credential is { } sender && RemoteEnd is { } remoteEnd && IsRemote?.Invoke(input.Target) == true)
+            {
+                if (input.Grant != Guid.Empty) { return Refused("scope"); }
+                var chief = Chief();
+                if (input.ChiefOverride == true && !chief) { chiefDenied = true; return Refused("person-required"); }
+                return await remoteEnd(sender, input with { ChiefOverride = chief ? true : null });
+            }
             if (!ownsLeases)
             {
                 requestLease = await FleetEndGates.RequestAsync(folder, input.Request);
@@ -128,7 +140,6 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             var byRecord = input.Grant == Guid.Empty;
             var subject = caller.Remote is { } remote ? RemoteSubject(remote)
                 : FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller.Credential!, byRecord && HostSettings.RestrictionsOff(folder));
-            if (caller.Remote is not null && byRecord) { return Refused("scope"); }
             string? Machine()
             {
                 var (settings, problem) = HostSettings.Load(folder);
@@ -215,6 +226,8 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             // The Chief (#6860): agents.chiefRole, set by a person, names the role only a person's launch records on the caller's own session.
             bool Chief()
             {
+                // A remote caller is the Chief only as its own host, which signed this request, attested (above).
+                if (caller.Remote is not null) { return input?.ChiefOverride == true; }
                 try
                 {
                     return caller.Credential is { Kind: "session", Scope: AgentProtocol.ScopeReadReplyLaunch } c && c.LaunchId != AgentCredentials.AdoptedLaunch
@@ -240,6 +253,8 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 // Phase 1 is grantless (owner, Dec 13): a standing worker (#6860) is ended by the agent whose launch started this very process,
                 // or by the Chief, with no flag; any other agent is refused. A lead is never a fleet worker, so only a person ends one.
                 if (input.ChiefOverride == true && !Chief()) { chiefDenied = true; return "person-required"; }
+                // Another host's agent ends only a worker its launch started, or as that host's attested Chief, whatever the worker's standing.
+                if (caller.Remote is not null && !Launcher(found) && !Chief()) { return "scope"; }
                 if (chiefOverride = oneShot?.Invoke(found.Session) != true)
                 {
                     if (input.ChiefOverride != true && Launcher(found)) { standingBy = "launcher"; }

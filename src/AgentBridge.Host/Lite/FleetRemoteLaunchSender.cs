@@ -188,6 +188,51 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         (FleetLaunchReceipt, Pin?) Unconfirmed() => (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input, null), null);
     }
 
+    // Owner, Dec 13 (Phase 1 is grantless): `fleet end --target` by the target's own launch record (FleetStopCommands decides what is sent).
+    // Sealed and sent once like a launch, with the subject stated beside the envelope; no warm-up retry, the end being repeatable by request id.
+    // Anything after the send that is not a well-formed receipt is unconfirmed, never retried.
+    public async Task<FleetStopReceipt> SendEndAsync(AgentCredential caller, FleetStopInput input, CancellationToken ct)
+    {
+        FleetStopReceipt Done(string outcome, string? reason, string? session = null) => new(input.Request, input.Grant, 0, outcome, reason, session);
+        if (!On()) { return Done("refused", "kill-switch"); }
+        var account = link.Account;
+        var device = Resolve(input.Target);
+        if (string.IsNullOrEmpty(account) || device is null) { return Done("refused", "target-offline"); }
+        if (device == link.Self || input.Grant != Guid.Empty) { return Done("refused", "policy"); }
+        GrantSubject subject;
+        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, ungranted: true); }
+        catch (FleetLaunchDenied) { return Done("refused", "policy"); }
+        var signed = signer();
+        if (!On()) { return Done("refused", "kill-switch"); }
+        if (signed is not { } sign || !credentials.IsLive(caller) || link.Account != account) { return Done("refused", "policy"); }
+        // The receiver ends only on its own device id, so the payload it verifies names that, never a node id.
+        var end = input with { Target = device };
+        JsonElement request;
+        try
+        {
+            var body = new FleetActionBody(account, link.Self, FleetActionEnvelope.SubjectDigest(subject.Account, subject.SourceHost, subject.Session,
+                subject.Credential, subject.ProcessInstance.Pid, subject.ProcessInstance.StartedAt.UtcTicks), device, FleetActionEnvelope.EndAction,
+                end.Grant.ToString("D"), 0, end.Request, FleetActionEnvelope.NewNonce(), time.GetUtcNow() + Lifetime,
+                FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(end, ProtocolJson.Options)));
+            request = JsonSerializer.SerializeToElement(new { envelope = FleetActionEnvelope.Seal(body, sign.Sign), end, signPoint = Codec.Base64Url(sign.Point),
+                subject = FleetGrantLaunch.StatedSubject.Of(subject) }, ProtocolJson.Options);
+        }
+        catch (ArgumentException) { return Done("refused", "policy"); }
+        try
+        {
+            var r = (await link.RequestAsync(device, account, FleetRemoteEnd.Op, request, ct)).Deserialize<FleetStopReceipt>(ProtocolJson.Options);
+            string? session = r?.SessionId is { } full && Guid.TryParseExact(full, "D", out var id) && id != Guid.Empty ? id.ToString("D") : null;
+            // Fixed fields only: an outcome, a known refusal code and a canonical session id.
+            return r is null || r.Request != input.Request || r.Grant != input.Grant ? Done("unconfirmed", "unavailable")
+                : r.Outcome == "ended" && r.Reason is null ? Done("ended", null, session)
+                : r.Outcome == "refused" && r.Reason is { } why && FleetEndCommands.Reasons.Contains(why, StringComparer.Ordinal) ? Done("refused", why, session)
+                : Done("unconfirmed", "unavailable", session);
+        }
+        catch (LitePeerNotTrustedException) { return Done("refused", "peer-not-trusted"); }
+        catch (LitePeerOfflineException) { return Done("refused", "target-offline"); }
+        catch (Exception) { return Done("unconfirmed", "unavailable"); }
+    }
+
     static FleetLaunchReceipt? Normalize(FleetLaunchReceipt? r, FleetLaunchInput input)
     {
         if (r is null || r.Request != input.Request || r.Grant != input.Grant || r.Result is null || !Enum.IsDefined(r.Result.Outcome) || r.Generation < 0

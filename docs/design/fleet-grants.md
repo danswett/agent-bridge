@@ -588,9 +588,13 @@ documented reasons and has no side effect. The lite kill (`ILiteMode.On`, the sw
 Wire operation, end case (G10). `fleet.end` follows the same rules. Its receiver (`FleetRemoteEnd`) takes a required `ILiteMode` (no default) and refuses
 `kill-switch` before any parse or side effect. Nothing is written for a peer whose envelope did not verify; from verification on, every refusal (replay,
 a subject the grant does not name, a revoked or expired grant, a refusal of the shared stop gate) writes one refused audit row for the peer device, through
-the same function and hourly limiter as every other refused stop, and is `audit-unavailable` if that row cannot be written. A remote end always names a grant:
-ending on the host's own launch record alone is local-only. The receiver is dormant until the sender slice wires it; that wiring adds exactly one shared
-instance, reachable from the relay channel only.
+the same function and hourly limiter as every other refused stop, and is `audit-unavailable` if that row cannot be written. Phase 1 is grantless
+(owner, Dec 13): `fleet end --target <another host>` with no grant is sent by the source host (`FleetRemoteLaunchSender.SendEndAsync`) with the caller's
+subject stated beside the envelope, as for an ungranted launch, and the receiver believes it only when it hashes to the signed subject digest for this
+account and the authenticated peer. The target then ends on its own launch record under the local record rules (kill switch, placement, unpushed work,
+standing), and only a worker the caller's own launch started (its terminal `session.launch` row) or for an attested Chief, whatever the worker's standing. The source host alone can tell whether its caller is the Chief, so it attests that by sending `chiefOverride` (and refuses a non-Chief's
+override itself); the target treats a remote `chiefOverride` as that attestation. Only rejects are rate-capped. Exactly one shared receiver instance is
+wired, reachable from the relay channel only.
 
 Sender gates (G9c2), copied from `AgentLiteSender`, not a new check. The sending host checks `ILiteMode.On` (it reads the `agentMessaging.remote` setting and any
 recorded lite kill, the same switch lite messaging uses) before AND after signing, and rechecks the agent credential after the signer returns, so a kill, the setting
