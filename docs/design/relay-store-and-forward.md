@@ -127,6 +127,25 @@ allocating another lane item. The durable dedup/tombstone lifetime must cover
 the relay retry and receipt-retention horizons. Never retry a potentially typed
 handoff merely because its session receipt is missing.
 
+### Role-addressed puts (#6866)
+
+A relay with role seats and messaging on advertises `roleSendV1`; a sender must not
+send these members to a relay that does not, since an older relay ignores them and
+would queue the put unadmitted. A `message-put` may then add `roleId` (the seat) and
+`epoch` (an integer of at least 1), both or neither, naming the binding the sender
+resolved and sealed for: that epoch, the put's `session` as holder session and its
+`host` as the holder's host. Before queuing, the seat store admits that exact binding
+in one transaction that rewrites the fence, so no send is admitted after the holder's
+end, kill or revocation commits. Anything else refuses and queues nothing: `stale`
+(another epoch, session or host; resolve again), `no-holder`, `closed`, `killed`,
+`busy`, `unknown` and `unavailable`; a sender no longer approved when the
+transaction asks is `not-approved`. Admission records file the seat refusals as
+`role-refused`. One member without the other, or an invalid epoch, is `bad-request`;
+a relay without seats answers `unsupported`. A retry of an already-committed request
+gets its receipt first, whatever the seat holds now. Admission commits before the
+queue write, so a later queue refusal leaves a started send unqueued; a retry with
+the same request is admitted afresh against the binding as it then is.
+
 ## Deduplication, ordering and concurrency
 
 Within an account/target-host mailbox, request UUIDs are unique, including terminal

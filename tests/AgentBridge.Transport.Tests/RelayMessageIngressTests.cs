@@ -30,7 +30,7 @@ public class RelayMessageIngressTests
         return P256KeyPair.FromParameters([.. new byte[32 - d.Length], .. d], k.Public[1..33], k.Public[33..65]);
     }
 
-    static async Task<WebApplication> App(Store store, bool? enabled = true, bool enforce = true, Store? devices = null)
+    static async Task<WebApplication> App(Store store, bool? enabled = true, bool enforce = true, Store? devices = null, bool seats = false)
     {
         var app = RelayApp.Build([], o =>
         {
@@ -38,6 +38,7 @@ public class RelayMessageIngressTests
             if (enabled is { } on) { o.Messages.Enabled = on; }
             o.Messages.Store = store;
             if (devices is not null) { o.Roster.DevicesStore = devices; }
+            if (seats) { o.RoleSeats.Enabled = true; o.RoleSeats.Table = new RoleSeatTestTable(); }
         }, b => b.Logging.ClearProviders());
         var roster = app.Services.GetRequiredService<DeviceRoster>();
         await roster.AppendAsync("7", new[] { "G", "H", "T" }.Select(l => World.Entry(l).Canonical()).ToArray());
@@ -523,6 +524,44 @@ public class RelayMessageIngressTests
         Assert.Equal("queued", (await Admit(ingress, evidence, sent)).Reply.GetProperty("state").GetString());
         Refused((await Admit(Ingress(app, store, evidence), evidence, RolePut(Holder))).Reply, "unsupported");
     }
+
+    // The relay's own ingress (RelayApp wiring) admits role puts through its seat backend. A sender approved at the pre-check
+    // but not when the fenced attempt asks is refused not-approved, as by the pre-check, never a retryable unavailable.
+    [Fact]
+    public async Task The_relays_wired_ingress_admits_role_puts_and_refuses_a_sender_unapproved_at_the_fence()
+    {
+        const string Seat = "22222222-2222-4222-8222-222222222222", Holder = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        var store = new Store(); var devices = new Store();
+        await using var app = await App(store, devices: devices, seats: true);
+        var seats = app.Services.GetRequiredService<RoleSeatBackend>().Store!;
+        Assert.Null((await seats.OpenAsync("7", Seat, "builder")).Error);
+        Assert.Null((await seats.ClaimAsync("7", Seat, 0, Holder, "cccccccc-cccc-4ccc-8ccc-cccccccccccc", World.Id("T").ToLowerInvariant())).Error);
+        var ingress = app.Services.GetRequiredService<RelayMessageIngress>();
+        async Task<JsonElement> Send()
+        {
+            var put = JsonNode.Parse(Put(Guid.NewGuid(), Holder).GetRawText())!.AsObject();
+            put["roleId"] = Seat; put["epoch"] = 1;
+            return JsonSerializer.SerializeToElement(
+                await ingress.HandleAsync("7", World.Id("H"), true, JsonSerializer.SerializeToElement(put), CancellationToken.None));
+        }
+
+        Assert.Equal("queued", (await Send()).GetProperty("state").GetString());
+        devices.ReadsLeft = 1;
+        Refused(await Send(), "not-approved");
+        Assert.Single(await Queue(store).PendingAsync("7", World.Id("T")));
+    }
+
+    [Theory]
+    [InlineData("stale", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("no-holder", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("closed", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("killed", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("busy", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("unknown", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("unavailable", RelayMessageAdmissionReason.Unavailable)]
+    public void Each_seat_refusal_records_as_role_refused_and_an_unavailable_store_as_unavailable(string code, RelayMessageAdmissionReason reason) =>
+        Assert.Equal(reason, RelayMessageAdmission.Classify(null, code));
+
     static RelayMessageIngress Ingress(WebApplication app, Store? store, Evidence evidence) =>
         new(store, app.Services.GetRequiredService<DeviceRoster>(), NullLogger<RelayMessageIngress>.Instance,
             NullLogger<RelayMessageQueue>.Instance, evidence);
@@ -621,10 +660,16 @@ public class RelayMessageIngressTests
     {
         public readonly MemoryRosterStore Inner = new();
         public bool Fail, Block, FailReads;
+        // When set, that many more reads see the store; later reads find nothing, as if the roster were gone.
+        public int? ReadsLeft;
         public readonly TaskCompletionSource Writing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) =>
-            FailReads ? Task.FromException<StoredRoster?>(new IOException()) : Inner.ReadAsync(name, ct);
+        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)
+        {
+            if (FailReads) { return Task.FromException<StoredRoster?>(new IOException()); }
+            if (ReadsLeft is { } left && (ReadsLeft = left - 1) < 0) { return Task.FromResult<StoredRoster?>(null); }
+            return Inner.ReadAsync(name, ct);
+        }
         public async Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct)
         {
             if (Fail) { throw new IOException(); }
