@@ -142,7 +142,9 @@ jobs:
           IFS=$'\t' read -r sha branch event ci_id ci_number conclusion status workflow repository <<< "$run"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "the commit under test is not 40 lowercase hex characters"
           [ "$branch" = main ] && [ "$event" = push ] || fail "the FAST run is not a push to main"
-          [ "$status" = completed ] && { [ "$conclusion" = success ] || { [ "$EVENT" = workflow_run ] && [ "$conclusion" = failure ]; }; } || fail "the FAST run has not completed successfully"
+          if [ "$status" != completed ] || { [ "$conclusion" != success ] && { [ "$EVENT" != workflow_run ] || [ "$conclusion" != failure ]; }; }; then
+            fail "the FAST run has not completed successfully"
+          fi
           [ "$workflow" = .github/workflows/ci.yml ] && [ "$repository" = "$REPO" ] || fail "the FAST run is not this repository's CI workflow"
           [[ "$ci_id" =~ ^[1-9][0-9]*$ ]] && [[ "$ci_number" =~ ^[1-9][0-9]*$ ]] || fail "the FAST run has no positive ID or version number"
           if [ "$EVENT" = workflow_run ]; then
