@@ -569,7 +569,9 @@ internal sealed class BackgroundWork
     // a host that starts late counts a shell until it has itself watched the limit pass. Fails toward counted.
     public (int Agents, int Shells) Running(DateTimeOffset? processStartedAt, TimeProvider? time = null)
     {
-        var agents = _agents.Values.Count(a => a.Background && a.Working && Live(a.Since, processStartedAt));
+        var now = time?.GetUtcNow();
+        var agents = _agents.Values.Count(a => a.Background && Live(a.Since, processStartedAt)
+            && (a.Working || a.IdleOwed > 0 && now is { } at && a.EndedAt is { } ended && at - ended < Limits.BackgroundNoticeOwed));
         var shells = 0;
         foreach (var (id, since) in _shells)
         {
