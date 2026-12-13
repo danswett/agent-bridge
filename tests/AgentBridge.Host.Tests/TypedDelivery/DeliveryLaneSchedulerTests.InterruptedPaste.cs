@@ -106,8 +106,9 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (mode == "capped") { Assert.Contains(logs, l => l.EndsWith(" refused=busy", StringComparison.Ordinal)); }
         Assert.Equal(mode is "typed" or "lapsed-foreign" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
         if (!removed) { return; }
-        // The next pass finds the box empty and frees the lane; the words are never typed again.
+        // The next pass finds the box empty and frees the lane; the original stays unconfirmed and, by owner decision (A), its
+        // send waits to be offered again under a fresh id rather than being typed in that pass.
         await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
-        Assert.Equal((0, "", DeliveryOfferState.Unconfirmed), (console.Submits, console.Text, scheduler.Query(original, id, sender).State));
+        Assert.Equal((0, "", DeliveryOfferState.Unconfirmed, true), (console.Submits, console.Text, scheduler.Query(original, id, sender).State, scheduler.HasPending(id)));
     }
 }
