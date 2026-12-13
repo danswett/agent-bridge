@@ -374,7 +374,7 @@ public sealed partial class ReplyService
 
     // MSGREL-4B: the Claude/Codex recovery Enter owns only one drawn input row reading exactly the prompt glyph, one
     // padding space and the whole words, so no wrap, hard newline or trailing space can hide a difference.
-    static bool AgentExact(AgentKind agent, Composer box, string words) => words.Length > 0
+    internal static bool AgentExact(AgentKind agent, Composer box, string words) => words.Length > 0
         && words.IndexOfAny(['\n', '\r']) < 0 && !char.IsWhiteSpace(words[^1])
         && (agent == AgentKind.Claude
             ? box.Rows.Count == 3 && box.Rows[1].Text.Trim(' ') is { Length: > 2 } row && row[0] is '>' or '\u276F'
