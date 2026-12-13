@@ -1760,7 +1760,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     }
 
     // #4468 (owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between turns
-    // and the host's heal, goes only inside the update window, 02:00-05:00 Pacific Time by default. Outside it a
+    // and the host's heal, goes only inside the update window a person chose (02:00-05:00 Pacific Time as offered). Outside it a
     // ready release waits, and says why. A person's press is never held: Restart to update here, a device's Install.
     // A person who chose the update window in Settings, at its offered hours (no longer the default, which is any time).
     void DefaultWindow() => prefs = prefs with { InstallWindowStart = "02:00", InstallWindowEnd = "05:00", InstallWindowZone = null };

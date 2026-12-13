@@ -184,7 +184,7 @@ public sealed class AutoUpdater
     string? StatusRetryWaiting => statusReadRetryAt is not null
         ? $"{statusReadFailure}; {(Window.Held ? "updates are held on this machine"
             : !InUpdateWindow(time.GetUtcNow()) ? $"it waits for the update window {Window.Label}"
-            : "retrying inside the update window")}" : null;
+            : Window.AllDay ? "retrying" : "retrying inside the update window")}" : null;
     // When the refusal in force was last logged, and the owner last told of an update it holds.
     DateTimeOffset? saidAt;
     DateTimeOffset? neededYouAt;
@@ -1413,12 +1413,12 @@ public sealed class AutoUpdater
         {
             statusReadRetryAt = null;
             statusReadExhaustedAt = time.GetUtcNow();
-            log($"auto-update: {statusReadFailure}; all {StatusReadAttempts} attempts exhausted for this window");
+            log($"auto-update: {statusReadFailure}; all {StatusReadAttempts} attempts exhausted{(Window.AllDay ? "" : " for this window")}");
             return (statusReadFailure, ManageReason.Unavailable);
         }
         var backoff = TimeSpan.FromMinutes(1 << (statusReadFailures - 1));
         statusReadRetryAt = time.GetUtcNow() + backoff;
-        log($"auto-update: {statusReadFailure}; retrying in {backoff.TotalMinutes:0} minute(s) inside the update window");
+        log($"auto-update: {statusReadFailure}; retrying in {backoff.TotalMinutes:0} minute(s){(Window.AllDay ? "" : " inside the update window")}");
         throw new StatusReadDeferredException();
     }
 
