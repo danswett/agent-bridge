@@ -44,13 +44,14 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var elapsed = lastSent is { } sent ? clock.GetElapsedTime(sent) : TimeSpan.MaxValue;
             var heldBefore = share ? source.Held : null;
             IReadOnlyList<Session> snapshot = share ? source.Snapshot() : [];
-            // A hold on one agent kind must not starve the machine: the heartbeat, health and other kinds keep flowing past the
-            // relay's 60 s expiry. Held rows are omitted, never renewed with stale evidence, and truncated tells readers they are
-            // unknown rather than ended; total stays absent because the held count is unknown. A hold seen before or after the
-            // snapshot counts, so a hold that starts or clears mid-snapshot never publishes a partial discovery as complete.
+            // A hold on one agent kind must not starve the machine: the heartbeat, health and every session keep flowing past the
+            // relay's 60 s expiry. The held kind's sessions are still read from their transcripts each pass, so their rows stay
+            // published and findable (a 2-minute grace for a stray process otherwise made every send to that kind "incomplete");
+            // what the hold leaves unknown is absence, so truncated tells readers a missing row is unknown rather than ended, and
+            // total stays absent. A hold seen before or after the snapshot counts, so a hold that starts or clears mid-snapshot
+            // never publishes a partial discovery as complete.
             var heldAfter = share ? source.Held : null;
             var held = heldBefore is null && heldAfter is null ? null : (heldBefore?.Agents ?? []).Union(heldAfter?.Agents ?? []).ToHashSet();
-            if (held is not null) { snapshot = snapshot.Where(s => !held.Contains(s.Agent)).ToArray(); }
             var usable = snapshot.Select(s =>
             {
                 var form = s.Status != SessionStatus.Ending && s.Question is { Kind: QuestionKind.Form } ? s.Question : null;
