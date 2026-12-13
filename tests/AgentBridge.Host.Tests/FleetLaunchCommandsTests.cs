@@ -24,11 +24,11 @@ public sealed class FleetLaunchCommandsTests
         new([.. bom ? Encoding.UTF8.GetPreamble() : [], .. Encoding.UTF8.GetBytes(prompt)]);
     internal static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
         Func<string, object?, Task<JsonElement>> call, string? token = "fixture", string input = "",
-        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null, TimeProvider? time = null)
+        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null, TimeProvider? time = null, string root = "unused")
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        var exit = await FleetLaunchCommands.RunAsync(args, "unused", output, error, token, call, new StringReader(input),
+        var exit = await FleetLaunchCommands.RunAsync(args, root, output, error, token, call, new StringReader(input),
             openPromptFile, standardInput, time: time);
         using var parsed = JsonDocument.Parse(output.ToString());
         return (exit, parsed.RootElement.Clone(), error.ToString());
@@ -125,7 +125,41 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(wait ? "pending" : "unconfirmed", json.RootElement.GetProperty("outcome").GetString());
     }
 
-    sealed class SlowLaunchChannel(FakeTimeProvider time) : IClientChannel
+    // #6839: without --wait a remote launch is held past the sender's warm-up retries, not the 15-second pipe default.
+    [Fact]
+    public async Task A_remote_submission_without_wait_outlasts_the_senders_warm_up_retries()
+    {
+        var time = new FakeTimeProvider();
+        await using var channel = new SlowLaunchChannel(time);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var running = FleetLaunchCommands.RunAsync([.. Flags, "--target", new string('b', 32)], "unused", output, error,
+            "fixture", null, new StringReader(""), connect: _ => Task.FromResult<IClientChannel>(channel));
+        time.Advance(AgentBridge.Host.Lite.FleetRemoteLaunchSender.WarmUpRetryBudget + TimeSpan.FromSeconds(60));
+        channel.Response.SetResult(JsonSerializer.SerializeToElement(new { ok = true, result = Receipt(true) }, ProtocolJson.Options));
+        Assert.Equal(0, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+        using var json = JsonDocument.Parse(output.ToString());
+        Assert.Equal("started", json.RootElement.GetProperty("outcome").GetString());
+    }
+
+    // A target naming the connected host itself (device id or node id) is a local launch: it keeps the 15-second pipe default.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_launch_naming_this_host_keeps_the_ordinary_call_timeout(bool node)
+    {
+        var self = new string('c', 32);
+        var time = new FakeTimeProvider();
+        await using var channel = new SlowLaunchChannel(time, self);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var running = FleetLaunchCommands.RunAsync([.. Flags, "--target", node ? "agent_bridge_" + self[..16] : self], "unused", output, error,
+            "fixture", null, new StringReader(""), connect: _ => Task.FromResult<IClientChannel>(channel));
+        time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Equal(7, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    sealed class SlowLaunchChannel(FakeTimeProvider time, string id = "fixture") : IClientChannel
     {
         public readonly TaskCompletionSource<JsonElement> Response = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Watches { get; private set; }
@@ -140,7 +174,7 @@ public sealed class FleetLaunchCommandsTests
         {
             if (op == LaunchProtocol.Launch) { return Response.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), time, ct); }
             if (op == LaunchWatch.Op) { Watches++; }
-            object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), [])
+            object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo(id, "Fixture", "windows", "0.1.0"), [])
                 : op == LaunchWatch.Op ? new AgentLaunchStatus(Request.ToString("D"), "launched", Session.ToString("D"), null,
                     time.GetUtcNow(), time.GetUtcNow(), null) : new { };
             return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result }, ProtocolJson.Options));
@@ -380,6 +414,97 @@ public sealed class FleetLaunchCommandsTests
             openPromptFile: _ => throw new Exception("must not open"));
         Assert.Equal(2, result.Exit);
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+    }
+
+    // Chief S52, Dec 12: every call without --grant or --workspace said only "error=JsonException". Phase 1 is grantless, so no --grant is
+    // the all-zero grant; any other missing required flag is named, before a host call.
+    [Theory]
+    [InlineData("--grant", 0, null)]
+    [InlineData("--workspace", 2, "missing --workspace")]
+    [InlineData("--name", 2, "missing --name")]
+    [InlineData("--request", 2, "missing --request")]
+    [InlineData("--agent", 2, "missing --agent")]
+    public async Task A_missing_required_flag_is_named_and_a_missing_grant_is_the_grantless_launch(string left, int exit, string? said)
+    {
+        var args = new List<string>(Flags);
+        args.RemoveRange(args.IndexOf(left), 2);
+        JsonElement? sent = null;
+        var result = await Run([.. args], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty }) : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(exit, result.Exit);
+        if (said is null) { Assert.Equal(Guid.Empty, sent!.Value.GetProperty("grant").GetGuid()); }
+        else { Assert.Null(sent); Assert.Contains($"fleet launch: {said}", result.Error); }
+    }
+    // #6862 N8c: --role takes the class's launch settings from fleet.roles; any refusal is before a host call.
+    [Theory]
+    [InlineData(new string[0], 0, "claude-opus-5.5/medium/long_context/builder")]
+    [InlineData(new[] { "--model", "claude-opus-5.5", "--display-role", "builder" }, 0, "claude-opus-5.5/medium/long_context/builder")]
+    [InlineData(new[] { "--effort", "high" }, 2, "role builder launches with effort medium, not high")]
+    [InlineData(new[] { "--role", "tester" }, 2, "role tester is not in the role catalog (fleet.roles)")]
+    [InlineData(new[] { "--role", "broken" }, 2, "role catalog unavailable: fleet.roles")]
+    [InlineData(new[] { "--json", "-" }, 2, "stage=arguments reason=bad-argument")]
+    public async Task Role_takes_the_catalogs_launch_settings_or_refuses_before_any_host_call(string[] extra, int exit, string expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "fleet-launch-role-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "default"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName), extra.Contains("broken")
+                ? """{ "fleet": { "roles": { "broken": {} } } }"""
+                : """{ "fleet": { "roles": { "builder": { "kind": "builder", "models": [ { "model": "claude-opus-5.5", "effort": "medium", "context": "long_context" } ] } } } }""");
+            JsonElement? sent = null;
+            string[] args = extra.Contains("--json") ? ["fleet", "launch", "--role", "builder", .. extra]
+                : [.. Flags, .. extra.Contains("--role") ? extra : ["--role", "builder", .. extra]];
+            var result = await Run(args, (op, data) =>
+            {
+                if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+            }, root: root);
+            Assert.Equal(exit, result.Exit);
+            if (exit == 0)
+            {
+                Assert.Equal(expected, string.Join('/', new[] { "model", "effort", "context", "displayRole" }.Select(f => sent!.Value.GetProperty(f).GetString())));
+                Assert.False(sent!.Value.TryGetProperty("role", out _));
+            }
+            else { Assert.Equal((null, "bad-argument"), (sent, result.Json.GetProperty("reason").GetString())); Assert.Contains(expected, result.Error); }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // #6071 (N9): --role puts the class's brief ahead of the prompt the caller gives (inline or from a file); the two over the prompt
+    // limit together refuse before any host call.
+    [Theory]
+    [InlineData("--prompt", "Fix #42.", 0, "Work your lane.\n\nFix #42.")]
+    [InlineData("--prompt-file", "Fix #42.", 0, "Work your lane.\n\nFix #42.")]
+    [InlineData(null, null, 0, "Work your lane.")]
+    [InlineData("empty-brief", null, 0, null)]
+    [InlineData("--prompt-file", "long", 2, "role brief and prompt together are over 16384 bytes")]
+    public async Task Role_puts_the_class_brief_ahead_of_the_prompt(string? flag, string? prompt, int exit, string? expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "fleet-launch-brief-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "default"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName),
+                flag == "empty-brief" ? """{ "fleet": { "roles": { "builder": { "kind": "builder", "models": [ { "model": "m" } ], "brief": "" } } } }"""
+                : """{ "fleet": { "roles": { "builder": { "kind": "builder", "models": [ { "model": "m" } ], "brief": "Work your lane." } } } }""");
+            var text = prompt == "long" ? new string('a', LaunchProtocol.MaxPrompt - 4) : prompt;
+            JsonElement? sent = null;
+            string[] given = flag is null or "empty-brief" ? [] : flag == "--prompt" ? [flag, text!] : [flag, "fixture.txt"];
+            string[] args = [.. Flags, "--role", "builder", .. given];
+            var result = await Run(args, (op, data) =>
+            {
+                if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+            }, root: root, openPromptFile: _ => PromptStream(text!, false));
+            Assert.Equal(exit, result.Exit);
+            if (exit == 0) { Assert.Equal(expected, sent!.Value.TryGetProperty("prompt", out var p) ? p.GetString() : null); }
+            else { Assert.Null(sent); Assert.Contains(expected!, result.Error); }
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Theory]

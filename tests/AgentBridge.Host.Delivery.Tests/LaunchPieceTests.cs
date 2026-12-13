@@ -1557,4 +1557,17 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.False(Config("""{ "transfer": { "maxBytes": 209715201 } }""").Item1.Enabled);
         Assert.False(Config("""{ "transfer": { "serve": "no" } }""").Item1.Enabled);
     }
+
+    // #5551 (Q5): 32 queued and 10 minutes by default; a setting may lower either, never raise it.
+    [Fact]
+    public void The_start_queue_defaults_to_32_launches_and_10_minutes_and_stays_within_those_caps()
+    {
+        var config = LaunchConfig.Read(null).Config;
+        Assert.Equal((32, TimeSpan.FromMinutes(10)), (config.QueueMax, config.QueueWait));
+        var (set, problems) = Config("""{ "queue": { "maxQueued": 4, "waitSeconds": 90 } }""");
+        Assert.Empty(problems);
+        Assert.Equal((4, TimeSpan.FromSeconds(90), true), (set.QueueMax, set.QueueWait, set.Enabled));
+        foreach (var bad in new[] { """{ "maxQueued": 33 }""", """{ "maxQueued": 0 }""", """{ "waitSeconds": 601 }""", """{ "waitSeconds": 0 }""", "[]" })
+        { Assert.False(Config($$"""{ "queue": {{bad}} }""").Item1.Enabled, bad); }
+    }
 }

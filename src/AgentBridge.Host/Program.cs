@@ -129,6 +129,8 @@ if (command == "fleet" && args.Length > 1 && args[1] == "options") { return awai
 if (command == "fleet" && args.Length > 1 && args[1] == "end") { return await FleetEndCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "list") { return await FleetListCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "resume") { return await AgentDoorCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "fleet" && args.ElementAtOrDefault(1) == "roles") { return await FleetRoleCatalog.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "fleet" && args.ElementAtOrDefault(1) == "flags") { return await FleetFlagsCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet") { return await FleetLaunchCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "launches")
 {
@@ -582,6 +584,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
+    Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation) => plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation);
     async Task StopOnCancelAsync()
     {
         try { if (await PrepareStop() is not null) { stop.Cancel(); } }
@@ -736,8 +739,11 @@ async Task<int> ServeAsync(HostHandover handover)
     launcher.StartScanning();
     // One kill switch feeds receiving, sending and the final typing fences.
     var liteKill = new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);
+    // Every messaging gate reads the kill and the fleet flags together (#6873); only the kill's own push and handler take liteKill.
+    var fleetFlags = new AgentBridge.Host.Lite.FleetFlags(identity.Folder, machine.Id) { Log = Log };
+    var liteMode = new AgentBridge.Host.Lite.FleetMode(liteKill, fleetFlags);
     using var replyMarkers = new AgentBridge.Host.Lite.ReplyMarkers(identity.Folder, () => identity.Account?.AccountId);
-    var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteKill.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
+    var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteMode.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
         options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes);
     // S6: the lane pump stops draining once a stop holds the delivery fence (or a restart commits), never before: a refused stop
     // leaves the host running and the pump must go on. It and its composition end with the host run, the pump first.
@@ -765,7 +771,11 @@ async Task<int> ServeAsync(HostHandover handover)
         OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => identity.Account?.AccountId,
         proof => proof.Current(trustedPeers, identity.Account?.AccountId), ServeReadOnly, launcher.HeldForReply, Log);
     // Nor /exit, whose Enter would answer it the same way: such a session is terminated untyped (#855).
-    if (stops is StopService stopper) { stopper.LaunchHeld = launcher.HeldForReply; }
+    if (stops is StopService stopper)
+    {
+        stopper.LaunchHeld = launcher.HeldForReply;
+        stopper.AgentLaunched = id => launcher.IsAgentLaunched(id, source.ProcessOf(id));
+    }
     // A Copilot session whose host stopped taking messages (#687) is ended and resumed when that
     // costs nothing (docs/host-launch.md); never when anything is running or typed.
     if (OperatingSystem.IsWindows() && replies is ReplyService deafReplies)
@@ -786,6 +796,8 @@ async Task<int> ServeAsync(HostHandover handover)
         ? $"an approval with escaped characters is approved from a device by a two-step confirmation, from {(settings.EscapedApprovalDevices is null ? "the folder-trust devices while folder trust is on (launch.remoteFolderTrustDevices)" : $"{settings.EscapedApprovalDevices.Count} device(s) (permissions.escapedApprovalDevices)")}"
         : "an approval with escaped characters is approved only at the machine (permissions.escapedApproval)");
     // Clear and send (#804): the same approved devices, and off unless replies.clearAndSend is confirm.
+    // #6866 step 4: a session launched into a catalog role claims its seat through this (the launch hook, LANE-NATIVE).
+    using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
     // Before the connector, which launches from the card through it.
@@ -797,7 +809,7 @@ async Task<int> ServeAsync(HostHandover handover)
         () => new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), stop.Cancel), Log,
             ready: ct => HostUpdateGate.ReadyAsync(HostUpdateGate.OtherHosts, usageMonitor is null ? null : usageMonitor.SettleProbesAsync, ct,
                 ownsProbes: HostUpdateGate.OwnsProbes(Identity.DefaultRoot, identity.Folder, Log)),
-            prepareStop: PrepareStop));
+            prepareStop: () => PrepareUpdateStop(default)));
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
@@ -866,6 +878,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var updates = new UpdateService(HostVersion(), Log)
     {
         ReadHaltPolicy = haltSource.ReadSnapshotAsync,
+        Stopping = stop.Token,
         ReadOnly = ServeReadOnly,
         OfferedReadOnly = OfferedReadOnly,
         Now = composed.UpdateNow(source, identity.Folder),
@@ -899,7 +912,11 @@ async Task<int> ServeAsync(HostHandover handover)
             DevBoxKeepAwake = DevBoxCommands.RosterHealth(keepAwake?.State, now),
         },
         // Cut 22: the lane's own fresh screen reads ride the row; each read that changes them wakes the publication.
-        screen: (id, process) => laneComposition?.Screens.Proof(id, process));
+        screen: (id, process) => laneComposition?.Screens.Proof(id, process),
+        // #6398: the activation and durable-error stores; used only with a relay advertising rosterDurableErrorV1, and they
+        // write nothing until then.
+        activations: new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, TimeProvider.System, Log),
+        errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, TimeProvider.System, Log));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
@@ -932,10 +949,11 @@ async Task<int> ServeAsync(HostHandover handover)
         SignInDevices = self => PersonDevices.View(personRoster, rosterAccount(), self),
         Manage = manage,
         Diagnostics = diagnostics,
-        LiteReceiver = new AgentBridge.Host.Lite.LiteReceiver(liteKill, liteDeliver, log: Log)
+        LiteReceiver = new AgentBridge.Host.Lite.LiteReceiver(liteMode, liteDeliver, log: Log)
         { ClaimReply = (reply, marker, replay) => replyMarkers.Claim(marker, reply, source.ProcessOf, replay),
             AuthenticatedActivity = recentFleetActivity.Observe },
         LiteKill = liteKill,
+        FleetFlags = fleetFlags,
     };
     Log(settings.LoadStatus);
     // Who is on the other end of the pipe: the app beside this host, or something inside an
@@ -1050,6 +1068,7 @@ async Task<int> ServeAsync(HostHandover handover)
             return enrollment;
         }
     }
+    var senderOutbox = OperatingSystem.IsWindows() ? new AgentBridge.Host.Lite.LiteSenderOutbox(identity.Folder) : null;
     var control = new HostControl(new HostControlOptions
     {
         Profile = profile,
@@ -1080,6 +1099,7 @@ async Task<int> ServeAsync(HostHandover handover)
         ReadOnlyNow = ServeReadOnly,
         Disk = new ProfileDisk(serveFolder!, log: Log).StatusLine,
         PathWarning = () => PathHealth.Capture().Warning,
+        SenderCustody = () => senderOutbox?.StatusLine(),
         Agents = agentReadiness,
         AgentSetup = agentSetup,
         AgentInstall = agentInstall,
@@ -1119,6 +1139,8 @@ async Task<int> ServeAsync(HostHandover handover)
         Stop = () => stop.Cancel(),
         AbandonUsageProbes = () => usageMonitor?.AbandonProbesForUpdate(),
         PrepareStop = PrepareStop,
+        PrepareUpdateStop = PrepareUpdateStop,
+        PrepareReplacement = () => runningIntake?.PrepareForReplacement(),
         Restart = () => RestartHost(),
         RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
@@ -1136,9 +1158,12 @@ async Task<int> ServeAsync(HostHandover handover)
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
     var fleetRoster = new AgentBridge.Host.Fleet.RelayFleetRoster(fleetTrust.Membership, accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId);
     var liteRegistry = new AgentBridge.Host.Fleet.RelayFleetRoster(accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId,
-        verifiedHealth: fleetTrust.VerifiedRoster);
+        verifiedHealth: fleetTrust.VerifiedRoster, checkpointPath: Path.Combine(identity.Folder, "fleet-reader-checkpoint.json"));
     hostRoster.Changed += fleetRoster.Refresh;
-    var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteKill, () => identity.Account?.AccountId, samePcPin.AccountGate, recentFleetActivity);
+    // Its shard rows verify against the device roster at assembly, so a revocation must republish them (roster cut 6).
+    hostRoster.Changed += liteRegistry.Refresh;
+    var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteMode, () => identity.Account?.AccountId, samePcPin.AccountGate,
+        recentFleetActivity, displayRoster: liteRegistry);
     launcher.NamedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log).RunAsync;
     AgentPipeLaunch? grantPipe = null;
     FleetStopCommands? fleetStop = null;
@@ -1147,9 +1172,12 @@ async Task<int> ServeAsync(HostHandover handover)
     if (agentCredentials is { } grantCredentials)
     {
         // Gated like AgentLiteSender: ILiteMode.On (the agentMessaging.remote setting and any lite kill) before and after signing, and the source host audits its own refusals.
-        remoteLaunch = new AgentBridge.Host.Lite.FleetRemoteLaunchSender(liteLink, grantCredentials, liteKill,
-            AgentBridge.Host.Lite.AgentLiteSender.HostSigner(identity.Folder, liteKill), audit: agentAudit)
-            { AvailabilityRoster = liteFleetRoster };
+        // S3 row 2: answers a target's slot revalidation for a launch this host forwarded, with the same host key and kill gate.
+        var hostSigner = AgentBridge.Host.Lite.AgentLiteSender.HostSigner(identity.Folder, liteMode);
+        var slotResponder = new AgentBridge.Host.Lite.LaunchSlotResponder(grantCredentials, liteMode, hostSigner);
+        service.LaunchSlotResponder = slotResponder;
+        remoteLaunch = new AgentBridge.Host.Lite.FleetRemoteLaunchSender(liteLink, grantCredentials, liteMode, hostSigner, audit: agentAudit)
+            { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder };
         var (grantRequests, grantRequestsProblem) = homeAssistant is { } ha ? (ha.LaunchRequests, ha.LaunchRequestsProblem)
             : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, TimeProvider.System);
         grantPipe = new AgentPipeLaunch(identity.Folder, grantCredentials, service, agentAudit, grantRequests, grantRequestsProblem,
@@ -1162,7 +1190,7 @@ async Task<int> ServeAsync(HostHandover handover)
         try { FleetAutoLaunch.Restore(placementRequests); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { placementRequests = null; }
         if (placementProblem is not null || placementRequests is null) { Log("fleet placement ledger could not be opened; auto placement is refused"); }
-        service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteKill, agentAudit, placementRequests, async (query, ct) =>
+        service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteMode, agentAudit, placementRequests, async (query, ct) =>
         {
             var (current, problem) = HostSettings.Load(identity.Folder);
             var offered = await launcher.NewLaunchOptionsAsync(ct);
@@ -1179,20 +1207,38 @@ async Task<int> ServeAsync(HostHandover handover)
             : grantPipe.LaunchGrantedAsync(caller, JsonSerializer.SerializeToElement(input, ProtocolJson.Options)), log: Log, stopping: stop.Token)
             { BuildRoster = liteFleetRoster };
         // Serve fleet.launch from another host of this account: ONE receiver per host (shared replay cache and warm-up), gated by the same lite kill.
-        FleetRemoteLaunch.Wire(service, grantPipe, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteKill);
+        FleetRemoteLaunch.Wire(service, grantPipe, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteMode);
         if (homeAssistant is not null && !ReferenceEquals(grantPipe.Requests, homeAssistant.LaunchRequests))
         { throw new InvalidOperationException("HA and grant launches must share one request-store writer."); }
         if (stops is StopService fleetStopper)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
-                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper);
+                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper,
+                oneShot: session => FleetStopCommands.EndsWhenIdle(grantRequests, session));
+            var endWhenIdle = new EndWhenIdleService(source, session =>
+                {
+                    try { return source.Held is null && FleetStopCommands.EndWhenIdleRequest(grantRequests, session) is { } record && AgentPipeLaunch.LaunchIdOfRecord(record) is { } request && service.LaunchedBy(request, session); }
+                    catch (InvalidOperationException) { return false; }
+                },
+                observed => FleetStopCommands.IdleEndVeto(identity.Folder, observed),
+                () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: { Enabled: true, EndWhenIdleEnabled: true } },
+                (request, dispatch) => fleetStopper.StopAuditedAsync(request, dispatch, principal: EndWhenIdleService.Principal, personConfirmation: false),
+                agentAudit, TimeProvider.System, Log);
+            _ = endWhenIdle.RunAsync(stop.Token);
         }
         // Resume in place for a coordinator (#4318): the launch record decides who is a coordinator and what the session was.
         fleetResume = new FleetResumeCommands(identity.Folder, grantCredentials, launcher.LaunchRole, launcher.WasFleetLaunched,
             id => source.Get(id) is not null, restore.RecordedLaunch, (ask, ct) => launcher.ResumeFleetAsync(ask, ct));
     }
     await using var placementLifetime = service.FleetAutoLaunch;
-    try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, AgentBridge.Host.Lite.AgentLiteSender.ForHost(identity.Folder, liteKill, liteLink, agentCredentials, identity.Key.Public), new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
+    // relayMessages.enabled (#5671, X2): null while off, so the sender below is exactly AgentLiteSender.ForHost and no relay socket is subscribed.
+    await using var relayMessages = AgentBridge.Host.Lite.RelayMessageComposition.Create(settings, new(identity.Folder, identity.Key, () => identity.Account?.AccountId,
+        liteMode, source.ProcessOf, Log) { Handoff = laneComposition is null ? null : new AgentBridge.Host.Lite.LaneCompositionRelayHandoff(laneComposition), Stopping = stop.Token,
+        Peers = new AgentBridge.Host.Lite.OwnLitePeers(new OwnPeers(identity.Folder, () => liteMode.On, () => identity.Account?.AccountId)) });
+    var liteSender = AgentBridge.Host.Lite.RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink, agentCredentials, identity.Key.Public, senderOutbox);
+    // #6952: held cross-machine sends proven never to have left go again, same request id, once their host is back.
+    if (senderOutbox is not null) { _ = new AgentBridge.Host.Lite.LiteSenderResend(liteSender, senderOutbox.Resendable, Log).RunAsync(TimeSpan.FromSeconds(5), TimeProvider.System, stop.Token); }
+    try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))
             .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), mailbox: liteDeliver.Inbox, replyMarkers: replyMarkers), Log); }
@@ -1267,7 +1313,8 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             control.SetRelay(RelayState.Connecting, reconnects > 0 ? $"reconnecting (attempt {reconnects})" : null);
             attempt.Restart();
-            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true);
+            // Roster cut 6 (#6121): this host assembles shard pages (RelayFleetRoster.Shards), so it says so; publishing stays a separate flag.
+            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true);
             diagnosticsJournal.Record(JournalEvents.RelayConnected(attempt.Elapsed, HostVersion()));
             var remote = trustedPeers.Handler(service, agentAudit);
             var hub = new ChannelHub(relay, identity.Key, name, "host", trustedPeers.Allows)
@@ -1291,20 +1338,13 @@ async Task<int> ServeAsync(HostHandover handover)
             relayBlobs.Attach(relay);
             transfers.Attach(relay, hub);
             liteLink.Attach(relay, hub);
+            if (relayMessages is not null) { _ = relayMessages.AttachAsync(relay, current.Token); }
             // L6: tells the other pinned hosts of a newer kill, including one `agents lite kill` made in another process.
-            _ = Task.Run(async () =>
-            {
-                using var tick = new PeriodicTimer(TimeSpan.FromSeconds(5));
-                try
-                {
-                    while (!relay.Completion.IsCompleted && await tick.WaitForNextTickAsync(current.Token))
-                    {
-                        try { await liteKill.PushAsync(relay, hub, current.Token); }
-                        catch (Exception e) when (e is not OperationCanceledException) { Log($"lite: kill push failed ({e.GetType().Name})"); }
-                    }
-                }
-                catch (OperationCanceledException) { }
-            });
+            _ = Task.Run(() => AgentBridge.Host.Lite.PushLoop.RunAsync(TimeSpan.FromSeconds(5), t => liteKill.PushAsync(relay, hub, t),
+                () => relay.Completion.IsCompleted, e => Log($"lite: kill push failed ({e.GetType().Name})"), current.Token));
+            // #6873: the fleet flags record on its own loop, so a slow flag peer never delays a kill; a peer that reconnects learns it.
+            _ = Task.Run(() => AgentBridge.Host.Lite.PushLoop.RunAsync(TimeSpan.FromSeconds(5), t => fleetFlags.PushAsync(relay, hub, t),
+                () => relay.Completion.IsCompleted, e => Log($"fleet flags: push failed ({e.GetType().Name})"), current.Token));
             fleetRoster.Attach(relay);
             liteRegistry.Attach(relay);
             Volatile.Write(ref pinRelay, relay);
@@ -1312,6 +1352,7 @@ async Task<int> ServeAsync(HostHandover handover)
             trustAnswers.Attach(relay);
             escapedApprovals.Attach(relay);
             replyClear.Attach(relay);
+            roleSeats.Attach(relay);
             updates.Attach(relay);
             manage.Attach(relay);
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
@@ -1333,7 +1374,17 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsAwaitingAnswer: relay.Capabilities.Contains(RegistrySessionStates.RelayCapability),
                 relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability),
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
-                relaySupportsPages: false, // Keep the producer dark until relay/readers #6395, #6397 and #6398 land.
+                // Eng flip (#6397): every online roster reader runs #6947 or later (v0.1.13043; host floors met per the owner, Dec 12), so widened stamps break none.
+                relaySupportsFieldObservedAtV2: relay.Capabilities.Contains(RosterFieldObservedAt.WidenedCapability),
+                // Owner flip (#6397 slice 7): every host reads the wait axis (v0.1.13138 or later; all hosts at or above 0.1.13155, Dec 12).
+                relaySupportsWait: relay.Capabilities.Contains(RosterWait.RelayCapability),
+                relaySupportsShards: false, // Dark until hosts read shard pages (roster cut 6, #6121); every other reader refuses them.
+                // Dark (R1b): readers before FleetLaunchOffers.SeatRoles drop an offer carrying seatRoles, and the seat launch hook (#7059)
+                // must be wired; flip to relay.Capabilities.Contains(FleetLaunchOffers.SeatRolesCapability) after an SRE-confirmed reader floor.
+                relaySupportsLaunchSeatRoles: false,
+                // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
+                relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
+                relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
                 relaySupportsSessionHealth: relay.Capabilities.Contains(RosterSessionHealth.RelayCapability),
                 relaySupportsScreenProof: relay.Capabilities.Contains(RosterScreenProof.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);
@@ -1388,17 +1439,18 @@ async Task<int> ServeAsync(HostHandover handover)
             trustAnswers.Attach(null);
             escapedApprovals.Attach(null);
             replyClear.Attach(null);
+            roleSeats.Attach(null);
             updates.Attach(null);
             manage.Attach(null);
         }
         reconnects++;
         // A sign-in during the wait goes straight to connecting.
-        try { await wake.WaitAsync(backoff.Next(endedWith, endedWhy), stop.Token); }
+        try { await wake.WaitAsync(backoff.Next(), stop.Token); }
         catch (OperationCanceledException) { break; }
     }
     }
     catch (Exception e) { stoppedBy = e; throw; }
-    finally { diagnosticsJournal.Record(JournalEvents.HostStopped(stoppedBy, hostVersion)); }
+    finally { await liteRegistry.FlushCheckpointAsync(); diagnosticsJournal.Record(JournalEvents.HostStopped(stoppedBy, hostVersion)); }
     Log("stopped");
     return 0;
 
@@ -1457,7 +1509,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         // The fleet route's hourly and live caps, read fresh for each launch from the owner's config.json (#2770).
         FleetAdmission = () => serveFolder is null ? null : LimitRaise.Admission(serveFolder, DateTimeOffset.UtcNow, audit),
         // messageDelivery.mailbox, read fresh for each launch (#5942).
-        FleetInboxRead = () => serveFolder is not null && MailboxRouting.CoversFleetCopilot(HostSettings.Load(serveFolder).Settings.MessageDelivery.Mailbox),
+        InboxReadAtLaunch = fleet => serveFolder is not null && MailboxRouting.CoversCopilot(HostSettings.Load(serveFolder).Settings.MessageDelivery.Mailbox, fleet),
         // The inbox read that prompt asks for must reach this host, not the default profile's (#5942).
         HostProfile = profileName,
         HomeAssistantEnabled = settings.HomeAssistant.Enabled || settings.HomeAssistant.EnabledRequested,

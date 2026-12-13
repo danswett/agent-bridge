@@ -237,6 +237,10 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal("kill-switch", (await Receiver(gate: gate).ReceiveAsync(PeerChannel(), JsonSerializer.SerializeToElement(new { }))).Reason);
         Assert.Equal("kill-switch", (await Receiver(gate: gate).ReceiveAsync(PeerChannel(), Sealed(subject, EndData()))).Reason);
         Assert.Equal((0, before), (injector.Calls, RefusedRows().Length));
+        var flags = new FleetFlags(Folder, new string('a', 32));
+        flags.Set(false, true, DateTimeOffset.UtcNow, new string('a', 32));
+        Assert.Equal("kill-switch", (await new FleetRemoteEnd(Open(), new GrantStore(Folder, key, new(Folder), new([], [], [], [], [], [], [], [])), new FleetMode(new LiteGate(true), flags))
+            .ReceiveAsync(PeerChannel(), Sealed(subject, EndData()))).Reason);
         gate.On = true;
         Assert.Equal("ended", (await Receiver(gate: gate).ReceiveAsync(PeerChannel(), Sealed(subject, EndData()))).Outcome);
     }
@@ -1010,12 +1014,95 @@ public sealed partial class FleetStopTests : IDisposable
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     int pendingReads;
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
-        StopService? stopper = null) => new(Folder, key, () => "123", Device, credentials,
+        StopService? stopper = null, Func<string, bool>? oneShot = null) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
-        unpushed: _ => { pendingReads++; return pending; }, stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null);
+        unpushed: _ => { pendingReads++; return pending; }, stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null, oneShot: oneShot ?? (_ => true));
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null) => handler.HandleAsync(caller,
         JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id), ProtocolJson.Options));
+    // N4 (#6860): a worker is standing unless its retained launch request record says end-when-idle.
+    readonly Microsoft.Extensions.Time.Testing.FakeTimeProvider requestClock = new(DateTimeOffset.UtcNow);
+    Func<string, bool> Launched(bool? endWhenIdle, TimeSpan age = default)
+    {
+        var requests = AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(Folder, requestClock).Store!;
+        requests.Enqueue("n4", "launch", new LaunchRequest { Request = "n4", EndWhenIdle = endWhenIdle });
+        Assert.True(requests.Begin("n4") && requests.Launched("n4", id));
+        requestClock.Advance(age);
+        return session => FleetStopCommands.EndsWhenIdle(requests, session);
+    }
+    [Theory]
+    [InlineData(null, 0, "standing")]
+    [InlineData(false, 0, "standing")]
+    [InlineData(true, 0, null)]
+    [InlineData(true, 25, "standing")]
+    public async Task A_record_backed_end_refuses_a_standing_worker_unless_its_retained_launch_said_end_when_idle(bool? endWhenIdle, int hours, string? reason)
+    {
+        var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 }, oneShot: Launched(endWhenIdle, TimeSpan.FromHours(hours))));
+        Assert.Equal((reason is null ? "ended" : "refused", reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    // An agent has no override: only a person ends a standing worker (#6860); an includeStanding field is an unknown one.
+    [Fact]
+    public async Task An_agent_cannot_override_standing_and_an_include_standing_field_is_refused()
+    {
+        var receipt = await Provenance((_, process) => process is { Id: 700 }, oneShot: _ => false).HandleAsync(caller, JsonSerializer.SerializeToElement(
+            new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, session = id, includeStanding = true }, ProtocolJson.Options));
+        Assert.Equal(("refused", "bad-argument", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    [Fact]
+    public async Task A_one_shot_record_expiring_between_prepare_and_dispatch_is_refused_standing_at_dispatch()
+    {
+        var oneShot = Launched(true);
+        var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 },
+            oneShot: session => { var was = oneShot(session); requestClock.Advance(TimeSpan.FromHours(25)); return was; }));
+        Assert.Equal(("refused", "standing", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    [Fact]
+    public async Task A_person_ending_from_the_app_still_ends_a_standing_worker()
+    {
+        Assert.Equal("standing", (await EndByRecord(Provenance((_, process) => process is { Id: 700 }, oneShot: Launched(false)))).Reason);
+        Assert.Equal(StopOutcome.Ended, (await stops.StopAsync(new() { Id = id, Request = Guid.NewGuid().ToString() })).Outcome);
+        Assert.Equal(1, injector.Calls);
+    }
+    // #6860: the Chief is the session a person launched with the role agents.chiefRole names; only it overrides standing, audited.
+    void ChiefRole(string role = "chief")
+    {
+        var path = Path.Combine(Folder, HostSettings.FileName);
+        File.WriteAllText(path, File.ReadAllText(path).Replace("\"agents\":{", $"\"agents\":{{\"chiefRole\":\"{role}\","));
+    }
+    FleetStopCommands Caller(Func<string, string?> role) => Provenance((_, _) => true, oneShot: _ => false,
+        launcher: new Worker((_, process) => process is { Id: 700 }) { Role = s => s == caller.Session ? role(s) : null, SessionRole = s => s == caller.Session ? "lead" : null });
+    Task<FleetStopReceipt> Override(FleetStopCommands handler) => handler.HandleAsync(caller, JsonSerializer.SerializeToElement(
+        new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, session = id, chiefOverride = true }, ProtocolJson.Options));
+    AuditCommands.Row[] OverrideRows() => [.. GateAuditProjection.Load(Folder).Rows.Where(r => r.Action == "fleet.end.chief-override")];
+    [Fact]
+    public async Task The_chief_override_ends_a_standing_worker_and_audits_the_chief_and_target()
+    {
+        ChiefRole();
+        var receipt = await Override(Caller(_ => "chief"));
+        Assert.Equal(("ended", null, 1), (receipt.Outcome, receipt.Reason, injector.Calls));
+        var row = Assert.Single(OverrideRows());
+        Assert.Equal((credentials.PrincipalOf(caller), id, "attempted"), (row.Principal, row.Target, row.Outcome));
+    }
+    [Theory]
+    [InlineData("chief", null)]        // the setting is absent: nobody is the Chief
+    [InlineData("quality", "chief")]   // a lead with another recorded role
+    [InlineData(null, "chief")]        // no recorded role
+    [InlineData("chief at prepare", "chief")]  // the recorded role changed before dispatch
+    public async Task Anyone_but_the_chief_sending_the_override_is_refused_person_required_audited_and_nothing_stops(string? role, string? setting)
+    {
+        if (setting is not null) { ChiefRole(setting); }
+        var reads = 0;
+        var receipt = await Override(Caller(_ => role == "chief at prepare" ? reads++ == 0 ? "chief" : "quality" : role));
+        Assert.Equal(("refused", "person-required", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Contains(OverrideRows(), r => r.Outcome == "refused" && r.Principal == credentials.PrincipalOf(caller) && r.Target == id);
+        Assert.DoesNotContain(OverrideRows(), r => r.Outcome == "attempted");
+    }
+    [Fact]
+    public async Task A_session_without_agent_launch_provenance_is_refused_as_before_whatever_its_standing()
+    {
+        Assert.Equal("scope", (await EndByRecord(Provenance((_, _) => false, oneShot: _ => false))).Reason);
+        Assert.Equal(0, injector.Calls);
+    }
     [Fact]
     public async Task An_agent_ends_a_session_the_launch_record_shows_an_agent_started()
     {
@@ -1156,6 +1243,19 @@ public sealed partial class FleetStopTests : IDisposable
             (receipt.Outcome, receipt.Reason));
         Assert.Equal((1, change is "ended" or "child" ? 1 : 0), (injector.Calls, control.Trees));
         Assert.Contains(GateAuditProjection.Load(Folder).Rows, r => r.Request == request.ToString() && r.Gate?.Phase == "terminal" && r.Outcome == receipt.Outcome);
+    }
+    // A grantless recovery keeps its held child's cleanup once the root has exited and left discovery, as a grant's does.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_grantless_recovery_cleans_up_a_held_child_after_its_root_leaves_discovery(bool childExits)
+    {
+        Own(); Hung();
+        control.ProvesRootExit = true;
+        control.BeforeWait = () => { source.Sessions.Clear(); source.Binding = _ => null; f.Processes.Exit(AgentKind.Copilot, 700); };
+        control.TreeExited = false;
+        control.BeforeTree = () => control.TreeExited = childExits;
+        var receipt = await EndByRecord(Recorded());
+        Assert.Equal(childExits ? ("ended", null) : ("unconfirmed", "still-running"), (receipt.Outcome, receipt.Reason));
+        Assert.Equal((1, 1), (injector.Calls, control.Trees));
     }
     [Theory]
     [InlineData(false)]
@@ -1331,7 +1431,6 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Contains(GateAuditProjection.Load(Folder).Rows, row => row.Gate?.Phase == "terminal" && row.Outcome == "ended");
     }
     [Theory]
-    [InlineData("no-grant", "grant-missing")]
     [InlineData("person", "scope")]
     [InlineData("unreadable", "scope")]
     [InlineData("healthy", "person-required")]
@@ -1344,8 +1443,21 @@ public sealed partial class FleetStopTests : IDisposable
         if (state == "healthy") { source.Sessions[0] = source.Sessions[0] with { Attention = null }; }
         if (state == "question") { Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"), Copilot.ToolStart("q9", "ask_user", new { message = "Which?" }, 5)); }
         if (state == "trust") { stops.LaunchHeld = _ => "folder trust"; }
-        var receipt = state == "no-grant" ? await EndByRecord(handler) : await End(handler);
+        var receipt = await End(handler);
         Assert.Equal(("refused", reason, 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
+    }
+
+    // Phase 1 (#6381, Chief S52 Dec 12): a not-responding or errored fleet worker is recovered on its launch record alone, no grant.
+    [Theory]
+    [InlineData(AttentionKind.NotResponding, "ended")]
+    [InlineData(AttentionKind.Error, "ended")]
+    [InlineData(AttentionKind.NotResponding, "person")]
+    public async Task A_hung_or_errored_worker_is_recovered_on_its_launch_record_without_a_grant(AttentionKind kind, string expect)
+    {
+        Own(); Hung(kind);
+        control.ExitOnTyping = false;
+        var receipt = await EndByRecord(Provenance((_, process) => expect != "person" && process is { Id: 700 }));
+        Assert.Equal(expect == "person" ? ("refused", "scope", 0) : ("ended", null, 1), (receipt.Outcome, receipt.Reason, control.Trees));
     }
     [Theory]
     [InlineData("recovered")]
@@ -1463,6 +1575,10 @@ public sealed partial class FleetStopTests : IDisposable
     }
     sealed class Worker(Func<string, SessionProcess?, bool> fleetWorker) : ISessionLauncher
     {
+        public Func<string, string?> Role { get; init; } = _ => null;
+        public Func<string, string?> SessionRole { get; init; } = _ => null;
+        public string? LaunchRole(string session) => Role(session);
+        public string? SessionRoleOf(string session, SessionProcess? process) => process is { Id: 100 } ? SessionRole(session) : null;
         public bool Available => false;
         public bool IsFleetWorker(string session, SessionProcess? process) => fleetWorker(session, process);
         public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => fleetWorker(session, process);

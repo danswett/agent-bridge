@@ -194,7 +194,12 @@ Future long-lived workers drain and restart individually and receive a §6 row.
      triggers recovery. It must confirm the old pair ended before starting either replacement.
      A normal switch reads the pointer once and starts the new slot's hostw, then its host.
    - **Ownership.** HostJob ties each host to its own slot hostw (#420), so the old pair has fully
-     ended first. **The exit code value** is U2's to fix.
+     ended first. **The exit code value** is `HostLauncherContract.Switch` (76). The root alias
+     marks the slot hostw it starts with `AGENT_BRIDGE_STABLE_ENTRY` (`1`, or `switch` for the
+     one started after a switch, which leaves a stop marker standing rather than clearing it as a
+     start on purpose would). Only a hostw so marked passes 75 up as 76; on 76 the root alias reads
+     the pointer once and starts the active slot's hostw, once per switch. The app's root
+     `AgentBridge.exe` returns any code unchanged.
    - **First switch on a legacy machine.** The legacy `HostSupervisor` restarts the host itself
      on 75, from its own folder (HostSupervisor.cs, `HostLauncherContract.Restart`). So the first
      switch must not use 75. U3 instead:
@@ -329,7 +334,10 @@ mid-flight on the target host. Required behavior, with no new vendor hooks (toda
 - **Test (tests slice).** A red-first fake-host restart test drops the host mid-send and
   mid-launch and brings it back: one delivery and one launch, with the same ids, including drops
   just before and just after the irreversible effect but before it is journaled. It lands with the
-  durable receiver journal, sender outbox and launch queue, not in this doc PR. Keep an old worker
+  durable receiver journal, sender outbox and launch queue, not in this doc PR. First cut:
+  `tests/AgentBridge.Host.Tests/HostUpdateRestartTests.cs` drives the real relay sender, outbox,
+  lane and `LaunchStartQueue`; relay queue, receiver journal, outbox retry and launch queue are
+  fakes pending their lanes. Keep an old worker
   alive across candidate AND rollback start; a different-ID request cannot overlap its effects.
   Include missing acknowledgment/legacy-first-switch and PID reuse; complete census clears unknown,
   partial census cannot. Cleanup retains fencing; no draft submission/deletion/replay or update wait.
@@ -396,6 +404,7 @@ Rows cover the package and external deployments. "Restart now" and "Target" mean
 | `AgentBridge.FeedbackEnvelope` | library | with AgentBridge.App | with AgentBridge.App | Feedback bundle encryption, in the app. |
 | `AgentBridge.FeedbackInbox` | cloud worker | no | no | A separate worker outside the machine package (docs/feedback-inbox.md). |
 | `AgentBridge.ScriptRun` | library | no | no | Only tests reference it today. It gets a real row when a shipped exe loads it. |
+| `AgentBridge.Inbox` | library | no | no | The Copilot ACP inbox adapter (#6432). Only tests reference it today. It gets a real row when a shipped exe loads it. |
 | `AgentBridge.Relay` | cloud service | no | no | An Azure Container Apps revision swap with staging, prod and smoke rollback (docs/relay-deploy.md). Hosts reconnect. |
 | `pwa` | web assets | no | no | Pages. The new service worker fills its cache whole, then the app offers Reload (pwa/sw.js). |
 | `release-feed` | cloud worker | no | no | The Cloudflare release relay (infra/cloudflare/release-feed). Not on the machine. |

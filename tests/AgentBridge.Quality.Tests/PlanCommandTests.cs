@@ -144,9 +144,7 @@ public sealed class PlanCommandTests : GitRepoTestBase
         if (eventName == "push") native.Add("--main-push");
         if (ring is "2" or "3" or "4") native.Add("--compare-ring1");
         if (eventName is "pull_request" or "push" && ringOverride != "fast")
-            native.AddRange(["--narrow", "app,app-installer"]);
-        if (eventName == "pull_request" && ringOverride != "fast")
-            native.AddRange(["--exclude-platform", "win-arm64"]);
+            native.AddRange(["--narrow", "app,app-installer", "--exclude-platform", "win-arm64"]);
         var actual = Path.Combine(Repo, "native-output");
         var actualSummary = Path.Combine(Repo, "native-summary");
         if (variant == "append")

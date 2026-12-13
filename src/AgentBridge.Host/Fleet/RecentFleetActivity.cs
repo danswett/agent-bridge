@@ -8,7 +8,7 @@ namespace AgentBridge.Host.Fleet;
 internal sealed class RecentFleetActivity(Func<string?> identityAccount, object accountGate, TimeProvider? time = null)
 {
     internal static readonly TimeSpan Window = TimeSpan.FromMinutes(15);
-    internal const string State = "recentlyActive";
+    internal const string Source = "authenticated-message";
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly Dictionary<(string Machine, string Node), (FleetSession Session, long Seen)> seen = [];
     string? account;
@@ -34,7 +34,8 @@ internal sealed class RecentFleetActivity(Func<string?> identityAccount, object 
             var since = DateTimeOffset.FromUnixTimeSeconds(envelope.Body.IssuedAt);
             if (seen.TryGetValue((from.PeerId, node), out var prior) && prior.Session.SessionId == full && prior.Session.Since > since)
             { since = prior.Session.Since; }
-            seen[(from.PeerId, node)] = (new(node, null, State, since, SessionId: full), clock.GetTimestamp());
+            // Decision 4 (#6397): not a state. The row is unknown, with the activity as a routing hint.
+            seen[(from.PeerId, node)] = (new(node, null, "unknown", since, SessionId: full) { Activity = new(Source, since) }, clock.GetTimestamp());
         }
     }
 

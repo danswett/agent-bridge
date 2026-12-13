@@ -211,6 +211,8 @@ revision at the stop effect fence; a changed binding keeps the session.
 not parsing error text. `state` has exactly six values; consumers normalize every
 absent or unrecognised state to `unknown` and fail closed. Producers older than
 this contract publish only working/waiting/idle/ending; none proves health by itself.
+Lookup activity is a hint, not a state: a host-minted `fleet.find` row known only from
+authenticated message activity reads `unknown` with `activity` ([Decision 4][d4]).
 
 Apply these rules in order at one scope/view/activation and producer revision:
 
@@ -230,6 +232,9 @@ Apply these rules in order at one scope/view/activation and producer revision:
    general health; only then may a fresh working/waiting/idle/ending observation
    determine state. Omitted error remains unknown even with declared support;
    explicit null and its known host observation are required, never a side read.
+5. A legacy `awaitingAnswer` state is an alias for `waiting` with a form `wait`
+   axis ([Decision 4](roster-enrichment-decisions.md#decision-4-state-vocabulary));
+   readers normalize it, and it never adds a seventh state.
 
 The owning host persists `{kind,category,code,since}` and its committed revision
 in a durable record keyed by `activationId`, under the existing execution binding.
@@ -237,6 +242,16 @@ Commit error and derived state coherently before publication. Preserve the recor
 across host restart and registry replay; a surviving process must retain its
 durably proven activation. A new/uncertain activation cannot inherit that error
 or a prior no-error observation. Consumers still read only the roster.
+The host-local mint/persist store exists:
+`src/AgentBridge.Host/Fleet/FleetActivations.cs` keys by pid and exact start.
+The host-local durable error store exists too: `DurableSessionErrors.cs` beside
+it keys `{kind,category,code,since}` and revision by `activationId`; only Clear clears.
+The publisher fills both and publishes them under `rosterDurableErrorV1` (roster.md "Durable errors"), dark in production.
+Its revisions never fall below Unix ms x 1000, but once its file is lost the fence is only
+as good as the clock (a reopen within the same millisecond, or a clock moved backwards, can
+regress it). So the store carries a random generation, saved before use and new whenever its file is missing or unusable,
+and each activation records the generation it was minted under: one minted under another generation (its record may be
+what was lost) never gets an initial no-error-known and stays unknown until a new process.
 
 Clear an existing error only on an explicit structured recovery observation for
 that same activation, durably committing a later recovery revision before
@@ -259,7 +274,7 @@ They use V fences and per-field observations; a missing holder is not a missing 
 
 | Field | Type | Producer / freshness / privacy | Today and source |
 |---|---|---|---|
-| `S.roleId`, `S.roleClass`, `S.state` | `uuid` v4; `id`; open/closing/closed | R from committed seat registry / V / C | G [seat-decision]; many seats per class, stable across successors, one class per seat. No seat creation/scaling authority is supplied here. |
+| `S.roleId`, `S.roleClass`, `S.state` | `uuid` v4; `id`; open/closing/closed | R from committed seat registry / V / C | G [seat-decision]; many seats per class, stable across successors, one class per seat. A person device opens a seat, and so may a host for a catalog role at launch (owner ruling, Dec 12; #6866): its `roleId` is `RoleSeatId.For(roleName)`, a v4-shaped UUID from SHA-256 of the trimmed, case-folded catalog role name, so every host opens the same seat. No other scaling authority is supplied here. |
 | `S.roleBinding` | same closed object as session `roleBinding`, with matching `roleId` | R canonical adoption/continuation projection / V / C | G [role][seat-decision]; one live holder per seat, not per class. Session and seat projections must agree at the binding revision. |
 | `S.load` | `{assignedSubjects:n32,queuedMessages:n32}` | R complete custody index plus H current-holder delivery summary / E / P plus D | G [seat-decision]; count distinct known assigned C subject keys and current-holder queued messages at the view revision; incomplete/gated/stale counts are unknown, never zero. Counts do not declassify contributing records. |
 | `C.roleClass`, `C.subject` | `id`; `{kind:pr/issue,provider:github/ado/other,repository:id,number:n32>0}` or `{kind:lane,namespace:id,key:id}` | R committed subject-custody registry / V / P | G [seat-decision]; exact class-qualified subject key, not title regex, bare PR number or session-local owner map. Lane namespaces are scope-qualified. |
@@ -552,6 +567,7 @@ Each row is a separately reviewable planned cut, **at most 360 WHOLE changed lin
 measured diffs or implementation admission. Split an oversized cut before coding.
 Coordinate existing [anchor implementation owners][anchor]; do not create a
 parallel engine or claim the rest of the epic is delivered by this document.
+Rows 1, 3-6, 10 and 14a follow the [enrichment decisions](roster-enrichment-decisions.md), ruled by the owner on Dec 11 2026.
 
 | Order | Bounded cut (dependencies) | Required proof / deleted gap |
 |---|---|---|
@@ -567,7 +583,7 @@ parallel engine or claim the rest of the epic is delivered by this document.
 | 10 | Bounded list pages and aggregate cache (6-8) | Split a large single machine; Get-FleetList pages preserve projection; M.sessionsByState from complete discovery. |
 | 11 | Friendly name/source producer (1,5,7) | Explicit capture/person override, no workspace/title routing; anchor R3a and durable R3b prerequisites. |
 | 12 | Name index and send re-fence (9,11) | Authorized names, duplicate/incomplete key HOLD; zero full scans. |
-| 13 | Health counters/model/context projection (1,5,7) | 13a: compactions/transcriptBytes/unavailable and model/effort/contextTier reach fleet list JSON; contextUse still G (no structured measurement producer), observation envelopes pending; no byte-to-token inference. |
+| 13 | Health counters/model/context projection (1,5,7) | 13a: compactions/transcriptBytes/unavailable, model/effort/contextTier and a measured contextUse reach fleet list JSON; contextUse still G (no structured measurement producer), observation envelopes pending; no byte-to-token inference. |
 | 14 | Activity/tool/turn/wait/error producer (13) | lastActivityAt/lastReplyAt/lastProgressAt, attention/openAsks/error/lastTool/turn/wait; original event times. |
 | 14a | Host closed-state/durable-error rollout (1,5,7,14; schema/relay capability admission) | Implement errorSupport, six-state normalization, bounded kind/category/code and activation-keyed persistence; prove error overrides working/idle/ending, restart/replay retains error/since, explicit recovery fences old replay, expiry preserves error but yields unknown, new activation isolation and legacy/unknown fail-closed mapping. Update state aggregates coherently; no Reaper, Chief/watcher or messaging state cutover before these proofs. This docs-only amendment implements none of it. |
 | 15 | Background/permission producer (7,14) | background unaged counts and permissionMode, 3-second safety expiry. |
@@ -660,3 +676,4 @@ parallel engine or claim the rest of the epic is delivered by this document.
 [alarm]: https://github.com/danswett/slipgates-fleet/blob/375fdb644e10cbe9ee745f1bdba43900502c12e7/alarm/stall_alarm.py#L273-L296
 [alarm-role]: https://github.com/danswett/slipgates-fleet/blob/375fdb644e10cbe9ee745f1bdba43900502c12e7/alarm/stall_alarm.py#L140-L150
 [lead-launch]: https://github.com/danswett/slipgates-fleet/blob/375fdb644e10cbe9ee745f1bdba43900502c12e7/tools/launch-lead.ps1#L44-L51
+[d4]: roster-enrichment-decisions.md#decision-4-state-vocabulary

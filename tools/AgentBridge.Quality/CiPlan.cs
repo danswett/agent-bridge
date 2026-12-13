@@ -20,8 +20,8 @@ static partial class CiPlan
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
     const string WholeRing = "whole-ring";
-    // Jobs that deliver rather than check, so quality-gate doesn't wait on them, each with the jobs
-    // it follows.
+    // Jobs that deliver or report rather than check, so quality-gate doesn't wait on them, each with
+    // the jobs it follows.
     static readonly Dictionary<string, string[]> DeliveryNeeds = new(StringComparer.Ordinal)
     {
         [PublishGate] = [Gate],
@@ -29,15 +29,18 @@ static partial class CiPlan
         ["publish"] = [PublishGate, "sign"],
         ["attest"] = ["publish"],
         ["relay-image-sarif"] = ["product"],
+        ["ring-drift"] = [Gate, AppGate],
     };
     static readonly HashSet<string> Delivery = new(DeliveryNeeds.Keys, StringComparer.Ordinal);
     static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
-    // A pull request's whole ring leaves windows-11-arm to main (#1249).
+    // A pull request's or main push's whole ring leaves windows-11-arm to the schedule (#1249, #6331 R2).
     static string RunnerList(IEnumerable<string> runners) => $"'[{string.Join(",", runners.Select(r => $"\"{r}\""))}]'";
     static readonly string ProductOsBinding =
-        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && (github.event_name == 'pull_request' && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
+        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
-    internal const string ProductShardName = "product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})";
+    // Windows x64 runs quality/test-shards-windows.json's nine shards; Linux runs quality/test-shards.json's four.
+    internal static int ProductShards(string os) => os == "windows-latest" ? 9 : 4;
+    internal const string ProductShardName = "product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/{2}', matrix.os, matrix.shard, matrix.os == 'windows-latest' && 9 || 4) }})";
 
     // Any read of the plan in a job's if:, in either property syntax and with or without a
     // comparison: a bare needs.plan.outputs.x once escaped a match that wanted "== 'true'" (#523).
@@ -60,7 +63,7 @@ static partial class CiPlan
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
     const string AppStepRun = "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"";
     const string ConcurrencyGroup =
-        "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'ci-main' || format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
+        "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
     const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
     // publish's own group, keeping every waiting publish (queue: max) where the default lets the
     // next to arrive replace the one waiting: a re-run of an old run could otherwise replace a
@@ -246,11 +249,11 @@ static partial class CiPlan
             {
                 var shards = matrix is null ? null : Child(matrix, "shard") as YamlSequenceNode;
                 var excluded = matrix is null ? null : Child(matrix, "exclude") as YamlSequenceNode;
-                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["1", "2", "3", "4"])
-                    || Normalize(Scalar(product, "name") ?? "") != ProductShardName || excluded?.Children.Count != 3
+                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"])
+                    || Normalize(Scalar(product, "name") ?? "") != ProductShardName || excluded?.Children.Count != 13
                     || !excluded.Children.OfType<YamlMappingNode>().All(e => e.Children.Count == 2)
-                    || !excluded.Children.OfType<YamlMappingNode>().Select(e => $"{Scalar(e, "os")}/{Scalar(e, "shard")}").SequenceEqual(["windows-11-arm/2", "windows-11-arm/3", "windows-11-arm/4"]))
-                    Add("ci.yml product must have exactly four named shards and one legacy Arm64 leg");
+                    || !excluded.Children.OfType<YamlMappingNode>().Select(e => $"{Scalar(e, "os")}/{Scalar(e, "shard")}").SequenceEqual(["windows-11-arm/2", "windows-11-arm/3", "windows-11-arm/4", "windows-11-arm/5", "windows-11-arm/6", "windows-11-arm/7", "windows-11-arm/8", "windows-11-arm/9", "ubuntu-latest/5", "ubuntu-latest/6", "ubuntu-latest/7", "ubuntu-latest/8", "ubuntu-latest/9"]))
+                    Add("ci.yml product must have exactly four named Linux shards, nine named Windows shards and one legacy Arm64 leg");
                 if (!jobs.TryGetValue("product-complete", out var complete) || !Needs(complete).SetEquals([Plan, "product"])
                     || Expression(Scalar(complete, "if") ?? "") != "always()")
                     Add("ci.yml product-complete must always check plan and product");
@@ -561,7 +564,7 @@ static partial class CiPlan
         {
             var sharded = Child(job, "strategy") is YamlMappingNode productStrategy && Child(productStrategy, "matrix") is YamlMappingNode m && Child(m, "shard") is not null;
             var runners = ProductRunners.SelectMany(r => sharded && r != "windows-11-arm"
-                ? Enumerable.Range(1, 4).Select(n => $"product ({r}, {n}/4)") : [$"product ({r})"]).ToList();
+                ? Enumerable.Range(1, ProductShards(r)).Select(n => $"product ({r}, {n}/{ProductShards(r)})") : [$"product ({r})"]).ToList();
             return (runners, runners.Where(r => r != "product (windows-11-arm)").ToList());
         }
         var name = Scalar(job, "name") ?? id;

@@ -322,6 +322,68 @@ public sealed class SendCommandsTests
         Assert.StartsWith("send: refused; targetChanged", error.ToString());
     }
 
+    // R2 (#6866): --role sends to the catalog role's seat holder. Every look names the role, so the fresh re-check asks the seat
+    // again; the holder's published full ID is what the row is matched against.
+    [Theory]
+    [InlineData("same", 0)]
+    [InlineData("moved", 1)]
+    [InlineData("vacated", 1)]
+    [InlineData("reheld", 1)]
+    public async Task A_role_send_goes_to_its_seat_holder_and_refuses_if_the_seat_moves_before_delivery(string race, int exit)
+    {
+        var calls = new List<string>();
+        var finds = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--role", "chief", "--text", "hello"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            calls.Add(op);
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == "fleet.find")
+            {
+                Assert.Equal("chief", json.GetProperty("role").GetString());
+                Assert.False(json.TryGetProperty("sessionId", out _));
+                if (++finds == 1 || race == "same") { return Task.FromResult(Seated(Found(sessionId: FullId), 3)); }
+                if (race == "reheld") { return Task.FromResult(Seated(Found(sessionId: FullId), 4)); }
+                return race == "moved" ? Task.FromResult(Found("agent_bridge_fedcba9876543210", "fedcba98-7654-3210-fedc-ba9876543210"))
+                    : throw new HostErrorException("refused: fleet.find role chief has no holder");
+            }
+            if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
+            Assert.Equal((RoleSeat, 3, FullId), (json.GetProperty("roleId").GetString(), json.GetProperty("epoch").GetInt32(), json.GetProperty("sessionId").GetString()));
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }));
+        Assert.Equal(race == "same" ? 1 : 0, calls.Count(c => c == LiteAgentSend.Op));
+        if (race != "same") { Assert.Equal("targetChanged", SingleReply(output).GetProperty("code").GetString()); }
+    }
+
+    const string RoleSeat = "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b";
+
+    static JsonElement Seated(JsonElement found, int epoch)
+    {
+        var reply = found.Deserialize<Dictionary<string, JsonElement>>()!;
+        reply["seat"] = JsonSerializer.SerializeToElement(new { roleId = RoleSeat, epoch });
+        return JsonSerializer.SerializeToElement(reply);
+    }
+
+    [Theory]
+    [InlineData("refused: fleet.find role chief has no holder")]
+    [InlineData("refused: fleet.find role chief: seat unavailable")]
+    [InlineData("refused: fleet.find role: this host reads no role seats")]
+    public async Task A_role_with_no_holder_refuses_before_sending(string refusal)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(["send", "--role", "chief", "--text", "hello"], "unused", output, error, "fixture-only", (op, _) =>
+        {
+            Assert.NotEqual(LiteAgentSend.Op, op);
+            return op == "fleet.find" ? throw new HostErrorException(refusal)
+                : Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+        }));
+        Assert.Equal("noRoleHolder", SingleReply(output).GetProperty("code").GetString());
+        Assert.Contains(refusal["refused: ".Length..], error.ToString());
+    }
+
     [Fact]
     public async Task A_display_label_rename_alone_is_not_a_target_change()
     {
@@ -578,6 +640,9 @@ public sealed class SendCommandsTests
     [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--priority", "invalid")]
     [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--priority", "urgent")]
     [InlineData("--session-id", "0123456789abcdef", "--text", "hello", "--priority", "normal", "--urgent")]
+    [InlineData("--role", "chief", "--session-id", "0123456789abcdef", "--text", "hello")]
+    [InlineData("--role", "chief", "--machine", "33333333333333333333333333333333", "--session", "agent_bridge_0123456789abcdef", "--text", "hello")]
+    [InlineData("--role", "not a role", "--text", "hello")]
     public async Task Conflicting_or_invalid_selectors_and_sources_never_connect(params string[] options)
     {
         using var output = new StringWriter();
@@ -679,6 +744,41 @@ public sealed class SendCommandsTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // #6873: each busy retry is a fresh agent.send, so the host's sender reads the fleet flag again; turned off during the wait, nothing more is sent.
+    [Fact]
+    public async Task A_fleet_flag_turned_off_during_a_busy_wait_refuses_the_next_attempt()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "fleet-busy-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var point = key.ExportParameters(false).Q;
+            var link = new TimedReceiver(true, "delivered", null);
+            var credentials = new AgentCredentials(folder, link.Self);
+            var channel = new AgentPipeLaunchTests.Chan();
+            var started = DateTimeOffset.UtcNow;
+            credentials.Accept(channel, credentials.Check(credentials.Mint("sender-session", "fixture", 100, started, AgentProtocol.ScopeRead),
+                new ProcessAncestry([new PeerProcess(100, started, "agent.exe")], true)).Accepted!);
+            var flags = new FleetFlags(folder, link.Self);
+            var sender = new AgentLiteSender(new FleetMode(link, flags), link, credentials.IsLive,
+                () => (new EcdsaEnvelopeSigner(key), [4, .. point.X!, .. point.Y!]), TimedReceiver.Static);
+            var attempts = 0;
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            var exit = await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", async (op, data) =>
+            {
+                if (op != LiteAgentSend.Op) { return JsonSerializer.SerializeToElement(new { }); }
+                if (attempts++ == 0) { return JsonSerializer.SerializeToElement(new LiteSendReply("refused", LiteCodes.Busy, Guid.NewGuid().ToString("D"), NothingSent: true), ProtocolJson.Options); }
+                return JsonSerializer.SerializeToElement(await LiteAgentSend.HandleAsync(credentials, sender, channel,
+                    JsonSerializer.SerializeToElement(data, ProtocolJson.Options), windows: true, appendAttempt: (_, _) => true), ProtocolJson.Options);
+            }, busyRetryDelay: _ => { flags.Set(false, true, DateTimeOffset.UtcNow, link.Self); return Task.CompletedTask; });
+            Assert.Equal((1, 2, 0), (exit, attempts, link.Sent));
+            Assert.Equal(("refused", "off"), (SingleReply(output).GetProperty("outcome").GetString(), SingleReply(output).GetProperty("code").GetString()));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     sealed class TimedReceiver(bool withTime, string status, string? code) : ILiteLink, ILiteMode
     {
         public static readonly byte[] Static = new byte[32];
@@ -689,8 +789,10 @@ public sealed class SendCommandsTests
         public long KillEpoch => 0;
         public void TurnOff(string why) => throw new InvalidOperationException("unexpected kill");
         public void RaiseEpoch(long epoch) => throw new InvalidOperationException("unexpected epoch");
+        public int Sent;
         public Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
         {
+            Sent++;
             var body = JsonSerializer.SerializeToElement(request);
             Assert.True(Codec.TryBase64Url(body.GetProperty("envelope").GetString()!, out var bytes));
             var envelope = Envelope.Parse(bytes);

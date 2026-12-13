@@ -33,6 +33,9 @@ public partial class App : Application
     MainViewModel? main;
     ToastResponder? responder;
     RegisteredWaitHandle? showWait;
+    EventWaitHandle? updateQuit;
+    LaunchViewModel? launch;
+    RegisteredWaitHandle? updateQuitWait;
     bool quitting;
     readonly UiExceptionGuard uiGuard = new(TimeProvider.System);
     readonly HttpClient feedbackHttp = BlobHttp.CreateClient();
@@ -45,6 +48,8 @@ public partial class App : Application
         UnhandledException += (_, e) =>
         {
             CrashLog.Write(e.Exception);
+            // A layout cycle is raised by the XAML layout pass with no managed frames, so record where the UI was instead.
+            if (LayoutReset.IsLayoutCycle(e.Exception)) { LogLayoutCycleState(); }
             if (options.SelfTest is not null) { ExitCode = 2; }
             else if (uiGuard.Allow())
             {
@@ -56,10 +61,23 @@ public partial class App : Application
         InitializeComponent();
     }
 
-    internal static HostManager ManagerFor(string profile, string? dataRoot = null, ILogonTasks? tasks = null, IProcesses? processes = null) =>
+    void LogLayoutCycleState()
+    {
+        try
+        {
+            var size = window?.AppWindow.Size;
+            AppLog.Write($"layout cycle at window {size?.Width}x{size?.Height}, scale {window?.Content?.XamlRoot?.RasterizationScale:R}: "
+                + UiStateReader.Read(window?.Content?.XamlRoot));
+        }
+        catch (Exception error) { AppLog.Write($"layout cycle state not read: {error.GetType().Name}"); }
+    }
+
+    internal static HostManager ManagerFor(string profile, string? dataRoot = null, ILogonTasks? tasks = null, IProcesses? processes = null, bool profileApps = false) =>
         new(new InstallLayout(AppContext.BaseDirectory, dataRoot ?? Paths.DataRoot, profile), tasks ?? new WindowsLogonTasks(), processes ?? new SystemProcesses())
         {
             Log = AppLog.Write,
+            // Other same-account profiles' apps, quit for an update and started again after (#7004).
+            ProfileApps = profileApps ? new ProfileApps(() => Paths.Exe, () => PackageProcesses.Apps(AppContext.BaseDirectory, Environment.ProcessId)) : null,
         };
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
@@ -92,7 +110,7 @@ public partial class App : Application
         else
         {
             appData = Paths.AppData;
-            manager = ManagerFor(options.Profile);
+            manager = ManagerFor(options.Profile, profileApps: options.SelfTest is null);
             connection = HostConnection.ForProfile(manager.Layout.ProfileFolder, ui, AppLog.Write);
         }
 
@@ -183,6 +201,7 @@ public partial class App : Application
         main = self = new MainViewModel(localMachine, new UsageViewModel(cache: new UsageCache(Path.Combine(appData, $"{options.Profile}-usage.json"))), settings, new SessionOrder(Path.Combine(appData, $"{options.Profile}-order.json")),
             recovery: options.SelfTest is null ? new SessionRecovery(Path.Combine(appData, $"{options.Profile}-reading.json"), AppLog.Write) : null);
         settings.PreferencesChanged += () => { foreach (var c in main.AllCards) { c.CapabilitiesChanged(); } };
+        settings.FleetFlags.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Host.Hello?.Machine, !m.Offline && m.Host.State == LinkState.Connected));
         responder = new ToastResponder(key => main.MachineOf(key)?.Deliveries, sink, (machine, id) => ShowWindow(machine, id))
         {
             SessionOf = (key, id) => main.MachineOf(key)?.Host.Sessions.Get(id),
@@ -204,7 +223,7 @@ public partial class App : Application
             fleet.Start();
         }
         else { _ = StartFleetAsync(connection, ui, Remote, l => link = l); }
-        var launch = new LaunchViewModel(main, ui);
+        var launch = this.launch = new LaunchViewModel(main, ui);
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
         var feedbackMain = main;
@@ -281,6 +300,12 @@ public partial class App : Application
         // A toast click: open its session, or answer it without opening anything.
         ToastActivator.Attach((arguments, inputs) => queue.TryEnqueue(() => _ = responder.HandleAsync(arguments, inputs)));
         showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueue(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
+        // Another same-account profile's update asks this app to quit (#7004): answered on the UI thread.
+        if (manager.ProfileApps is not null)
+        {
+            updateQuit = new EventWaitHandle(false, EventResetMode.AutoReset, ProfileApps.QuitEventName(options.Profile));
+            updateQuitWait = ThreadPool.RegisterWaitForSingleObject(updateQuit, (_, _) => queue.TryEnqueue(AnswerUpdateQuit), null, Timeout.Infinite, executeOnlyOnce: false);
+        }
 
         if (!options.Background && !options.ToastActivated) { window.Activate(); }
         if (!options.Demo) { _ = StartHostAsync(); }
@@ -292,9 +317,10 @@ public partial class App : Application
         {
             var announced = AutoUpdater.Announce(Prefs, SavePrefs, updater, sink, AppLog.Write, blockers: InstallBlockers.Find);
             MainWindow shownIn = window;
-            autoUpdater = new AutoUpdater(updater, connection, manager, Prefs, SavePrefs, AppLog.Write, pid => PackageProcesses.Others(options.Profile, pid), ui: ui, preflight: InstallBlockers.Find)
+            autoUpdater = new AutoUpdater(updater, connection, manager, Prefs, SavePrefs, AppLog.Write, pid => PackageProcesses.Others(options.Profile, pid, manager.Participants, appsJoin: manager.ProfileApps is not null), ui: ui, preflight: InstallBlockers.Find)
             {
                 WindowOpen = () => shownIn.IsOpen,
+                SaveTaken = next => { next.Save(prefsFile); prefs = next; },
                 // After an update that took, the new host is watched for ten minutes (#1308).
                 Watch = announced is { Took: true }
                     ? new HostWatch(() => connection.Status?.Relay.State, () => manager.StartFailures,
@@ -328,7 +354,15 @@ public partial class App : Application
         // What this machine's updater is doing, for the account's other devices to see, and their
         // presses of Check and Install (#51). A copy the updater cannot update says so.
         if (!options.Demo) { updateReporter = new UpdateReporter(connection, autoUpdater, AppLog.Write); }
-        if (autoUpdater is { } auto) { main.CheckLocal = () => _ = auto.Ask(UpdateAskKind.Check, Guid.NewGuid().ToString()); }
+        if (autoUpdater is { } auto)
+        {
+            // A press is saved before it is taken: a local Check that can't be saved is not run.
+            main.CheckLocal = () =>
+            {
+                try { _ = auto.Ask(UpdateAskKind.Check, Guid.NewGuid().ToString()); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"update: the check was not run, as it could not be saved: {e.Message}"); }
+            };
+        }
     }
 
     // The app starts the host when it is not running: at first run, after an update, or after
@@ -482,6 +516,21 @@ public partial class App : Application
 
     void CompleteRun() => Program.CompleteRun();
 
+    // #7004: quits only when nothing typed or on its way would be cut (UpdateQuit), answering first,
+    // then at once on this thread, so nothing can be typed between the answer and the quit.
+    void AnswerUpdateQuit()
+    {
+        if (quitting || manager is null) { return; }
+        var folder = manager.Layout.ProfileFolder;
+        if (ProfileApps.TakeRequest(folder) is not { } request) { return; }
+        var why = main is null ? "it is still starting"
+            : UpdateQuit.Refusal(main.AllCards, main.AllMachines.Select(m => m.Deliveries), window?.EditorOpen == true || launch?.HasDraft == true || main.Settings?.HasDraft == true ? ["something is being edited in it (Launch, Settings, a dialog or a text box)"] : null);
+        // What was sent: an acceptance its asker can no longer see is a refusal, and nothing quits.
+        why = ProfileApps.Answer(folder, request, why);
+        AppLog.Write(why is null ? "update: closing for another profile's update of this installation" : $"update: not closing for another profile's update: {why}");
+        if (why is null) { Quit(); }
+    }
+
     void Quit()
     {
         if (quitting) { return; }
@@ -496,6 +545,8 @@ public partial class App : Application
         // start does it.)
         manager?.Quit(TimeSpan.FromSeconds(25), AppLog.Write);
         showWait?.Unregister(null);
+        updateQuitWait?.Unregister(null);
+        updateQuit?.Dispose();
         tray?.Dispose();
         tray = null;
         var c = connection;

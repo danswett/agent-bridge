@@ -65,6 +65,52 @@ public sealed class FleetFieldObservedAtTests
         Assert.Equal(time.GetUtcNow(), Row.GetProperty("fieldObservedAt").GetProperty("state").GetDateTimeOffset());
     }
 
+    // #6397 Decision 1: rosterFieldObservedAtV2 stamps every member this publish re-read with the publish time, on what is sent only.
+    [Fact]
+    public async Task Widened_observations_restamp_every_sent_member_each_publish_without_an_extra_republish()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var publisher = new FleetPublisher(source, "machine", _ => "Builder", time);
+        Task<bool> Publish() => publisher.PublishAsync(Put, relaySupportsEvidence: true, relaySupportsFieldObservedAt: true, relaySupportsFieldObservedAtV2: true);
+        void AllStamped()
+        {
+            var stamps = Row.GetProperty("fieldObservedAt");
+            Assert.Equal(Row.EnumerateObject().Select(p => p.Name).Where(n => n is not ("id" or "node" or "fieldObservedAt")).Order(),
+                stamps.EnumerateObject().Select(p => p.Name).Order());
+            Assert.All(stamps.EnumerateObject(), p => Assert.Equal(time.GetUtcNow(), p.Value.GetDateTimeOffset()));
+        }
+        Assert.True(await Publish());
+        AllStamped();
+        Assert.True(Row.GetProperty("fieldObservedAt").TryGetProperty("attention", out _));
+        var since = Row.GetProperty("since").GetString();
+        time.Advance(TimeSpan.FromSeconds(5));
+        Assert.False(await Publish());
+        time.Advance(TimeSpan.FromSeconds(15));
+        Assert.True(await Publish());
+        AllStamped();
+        Assert.Equal(since, Row.GetProperty("since").GetString());
+        var parsed = Assert.Single(RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new { machine = "machine", online = true, record = sent[^1] })])).Sessions[0];
+        Assert.Equal(time.GetUtcNow(), parsed.FieldObservedAt!.State);
+        Assert.Equal(time.GetUtcNow(), parsed.FieldObservedAt.Others!["since"]);
+    }
+
+    // Eng flip (#6397): a relay without rosterFieldObservedAtV2 keeps the V1 change-based stamps, and a V1-shaped row (from an
+    // older host) still parses in this reader, alongside a widened one.
+    [Fact]
+    public async Task Without_V2_the_V1_stamps_stay_and_a_V1_row_still_parses()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var publisher = new FleetPublisher(source, "machine", _ => "Builder", time);
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsFieldObservedAt: true));
+        Assert.Equal(["name", "state"], Row.GetProperty("fieldObservedAt").EnumerateObject().Select(p => p.Name).Order());
+        var v1 = sent[^1];
+        time.Advance(TimeSpan.FromSeconds(20));
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsFieldObservedAt: true, relaySupportsFieldObservedAtV2: true));
+        var machines = RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new { machine = "machine", online = true, record = v1 }),
+            JsonSerializer.SerializeToElement(new { machine = "other", online = true, record = JsonSerializer.Deserialize<JsonElement>(sent[^1].GetRawText().Replace("\"machine\":\"machine\"", "\"machine\":\"other\"")) })]);
+        Assert.All(machines, m => Assert.NotNull(Assert.Single(m.Sessions).FieldObservedAt));
+    }
+
     [Theory]
     [InlineData("null")]
     [InlineData("{}")]

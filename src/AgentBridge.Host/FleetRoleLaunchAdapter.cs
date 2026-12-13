@@ -84,7 +84,7 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
                 if (fresh.Policy.LivePerMachine < admitted.Policy.LivePerMachine
                     || fresh.Policy.LaunchesPerCallerPerHour < admitted.Policy.LaunchesPerCallerPerHour)
                 { return "policy"; }
-                var decision = Authorize(fresh, asked);
+                var decision = Authorize(fresh, asked, look: LaunchService.WaitingLook);
                 return decision.Allowed ? null : decision.Reason;
             }
             catch (FleetLaunchDenied e) { audit.Say($"fleet role dispatch refused: {e.Message}"); return e.Message; }
@@ -101,7 +101,8 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
             }
         }
         var result = await sessions.LaunchAgentAsync(request, principal, audit, Check, Marker, Confirm, admitted.Caller.Chain);
-        if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy)
+        // A start turn that never came (#5551) is a proven no-start too; any other failure is not.
+        if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy || result is { Outcome: LaunchOutcome.Failed, Code: "queue-timeout" })
         {
             lock (admission)
             {
@@ -112,9 +113,14 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
             ? new(LaunchOutcome.Unconfirmed, "accounting-unavailable") : result;
     }
 
-    FleetRoleDecision Authorize(FleetRoleLaunchEvidence evidence, FleetRoleRequest request) =>
-        FleetRoleAuthorization.CheckMachine(evidence.Caller, request, evidence.Policy, evidence.Machine,
+    // A look while queued (LaunchService.WaitingLook) records only a refusal; admission and the slot record every decision.
+    FleetRoleDecision Authorize(FleetRoleLaunchEvidence evidence, FleetRoleRequest request, bool look = false)
+    {
+        if (look && FleetRoleAuthorization.CheckMachine(evidence.Caller, request, evidence.Policy, evidence.Machine,
+            evidence.HostAllowed, null, _ => true, replay: true) is { Allowed: true } quiet) { return quiet; }
+        return FleetRoleAuthorization.CheckMachine(evidence.Caller, request, evidence.Policy, evidence.Machine,
             evidence.HostAllowed, null, entry => audit.Append(entry), replay: true);
+    }
 
     string? Reconcile()
     {

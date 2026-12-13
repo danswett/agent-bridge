@@ -337,6 +337,8 @@ internal sealed partial class DeliveryLaneScheduler
             }
             finally { lock (sync) { dispatching.Remove(session); LatchJournalUncertainty(); } }
         }
+        if (Mailbox is not null && ProbeReady(session, admission is not null && !cancellation.IsCancellationRequested) is { } probe &&
+            ProbeNow(session, probe.Target, probe.Fresh, Fenced) is { } probed) { return probed; }
         var attempt = Guid.NewGuid();
         Item item; Item[] batch; SubmitKey submit; Authority authority; AgentKind agent; (string, string)[] admitted;
         List<LaneNotice> notices = [];
@@ -385,6 +387,8 @@ internal sealed partial class DeliveryLaneScheduler
                     Demote(session, sessions[session], head, "priority no longer current", "lapsed priority", notices);
                     return LaneResult.Waiting;
                 }
+                // Mailbox-default PR2: agent and system mail waits for its probe (ProbeReady types it) and through the probe's window.
+                if (Probing(session) is not null) { return LaneResult.Waiting; }
                 var box = screen(session);
                 agent = Adapter(session);
                 var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
@@ -440,6 +444,15 @@ internal sealed partial class DeliveryLaneScheduler
                      QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
             }
         }
+        bool OwnerWaiting()
+        {
+            lock (sync)
+            {
+                using var snapshot = BeginFence?.Invoke();
+                return !uncertain && !cancellation.IsCancellationRequested && Head(session) is { Sender: DeliveryClass.Owner } owner
+                    && ItemCurrent(session, owner);
+            }
+        }
         string Handoff()
         {
             lock (sync)
@@ -476,7 +489,7 @@ internal sealed partial class DeliveryLaneScheduler
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
                 RequireEmptyBox = true, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
-                StillCurrent = Current, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
+                StillCurrent = Current, OwnerWaiting = OwnerWaiting, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
                 LimitHandoff = fits => { lock (sync) { geometry = fits; batch = BatchFor(session, item, batch, fits, checkAuthority: false);
                     // #6158: trimmed members may be superseded again; Claude's and Codex's fit is advisory, never too large.
                     inFlight.ExceptWith(admitted.Where(a => !batch.Any(member => member.Header.Id == a.Item2)));

@@ -202,6 +202,11 @@ public sealed class MachineHealthTests
         oldRecord["at"] = Start.ToString("O");
         var oldSigned = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(oldRecord), World.Keys("H").Sign.Sign);
         Assert.Null(Listed(new(() => roster, time), Frame(oldSigned)));
+        // #6394: a `head` cannot lend another order's signed health to a newer unsigned record.
+        var forged = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        forged["seq"] = forged["seq"]!.GetValue<long>() + 1;
+        forged["head"] = JsonNode.Parse(oldSigned.GetRawText());
+        Assert.Null(Listed(new(() => roster, time), Frame(JsonSerializer.SerializeToElement(forged))));
         var stale = JsonNode.Parse(sent.GetRawText())!.AsObject();
         stale["health"]!["hostVersion"]!["observedAt"] = Start.ToString("O");
         var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(stale), World.Keys("H").Sign.Sign);
@@ -222,6 +227,32 @@ public sealed class MachineHealthTests
         world.Remove("-H", "P", "H", "H");
         Assert.All(world.Feed(roster, "-H"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
         Assert.Null(Assert.Single(RelayFleetRoster.Parse([Frame()], healthRoster: roster)).Health);
+    }
+
+    // Roster cut 6 (#6121): a shard revision the live publication already read loses its rows once its host is revoked,
+    // even though its bytes are unchanged; the reducer never reuses a shard parse.
+    [Fact]
+    public async Task A_published_shard_revision_loses_its_rows_once_its_host_is_revoked()
+    {
+        var page = RosterShardAssemblyTests.Pages(RosterShardAssemblyTests.Roster(2), pages: 1, machine: world.Id("H"))[0];
+        page.Remove("sig");
+        page["at"] = time.GetUtcNow().UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(page), World.Keys("H").Sign.Sign);
+        var connection = new LocalFleetRegistryTests.Connection
+        {
+            RegistrySnapshot = new("0123456789abcdef", 1, [Frame(signed)]), RegistryStreamError = null,
+            Snapshot = new([new(world.Id("H"), "H", "host", time.GetUtcNow())], []),
+        };
+        // The own-account (lite) reader: signed health and shards verify against the roster, but membership is not filtered.
+        var reader = new RelayFleetRoster(time: time, verifiedHealth: () => roster);
+        reader.AttachRegistry(connection);
+        Assert.Equal(2, Assert.Single(await reader.ReadAsync(default)).Sessions.Count);
+        world.Remove("-H", "P", "H", "H");
+        Assert.All(world.Feed(roster, "-H"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
+        reader.Refresh();
+        var revoked = Assert.Single(await reader.ReadAsync(default));
+        Assert.Empty(revoked.Sessions);
+        Assert.True(revoked.Truncated);
     }
 
     // Audit item 5: a stopped lane rides the signed health to fleet list as a host attention item, only to relays that accept it, and clears.

@@ -371,7 +371,11 @@ public static class ProtocolVectors
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
-            .Valid("minimal", new MachineInfo(MachineId, "DEV-MAC", "macos", "0.1.200"));
+            .Valid("minimal", new MachineInfo(MachineId, "DEV-MAC", "macos", "0.1.200"))
+            .Valid("fleet-flags", Machine with { FleetFlags = new("set", 3, "off", "on", MachineId) });
+        f.Record<FleetFlagsRead>(Host)
+            .Valid("set", new("set", 3, "off", "on", MachineId))
+            .Valid("unreadable", new("unreadable", 0, "off", "off"));
         f.Record<HealthObservation>(HostToHost)
             .Valid("host-version", new("0.1.200", T0));
         f.Record<LaneDeliveryStop>(HostToHost)

@@ -158,16 +158,21 @@ public static class McpTools
             : new JsonObject { ["status"] = "unknown", ["reason"] = "No launch with that request id was made through this server." };
     }
 
-    public static async Task<JsonObject> LaunchAsync(IMcpCalls host, LaunchLedger ledger, JsonObject options, CancellationToken ct = default)
+    public static async Task<JsonObject> LaunchAsync(IMcpCalls host, LaunchLedger ledger, JsonObject options, CancellationToken ct = default,
+        FleetRoleLaunch? role = null)
     {
         var request = options["request"] is JsonValue rq && rq.TryGetValue<string>(out var key) && key.Length > 0 ? key : Guid.NewGuid().ToString();
         // Keep legacy MCP request keys stable across reconnects; the native route requires a UUID.
         var id = Guid.TryParseExact(request, "D", out var uuid) && uuid != Guid.Empty ? uuid : AgentPipeLaunch.LaunchId("mcp", request);
         var permissions = (string?)options["permissions"] switch { null or "Ask permission" => "ask", "Allow all" => "allowAll", var p => p };
+        // #6071 (N9): the role class's brief goes first; refused before anything is sent when the two together are too long.
+        var (prompt, tooLong) = FleetRoleCatalog.WithBrief(role, (string?)options["prompt"]);
+        if (tooLong is not null) { throw new McpToolException(tooLong, McpFailure.Refused); }
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
-            (string)options["workspace"]!, (string)options["agent"]!, Model: (string?)options["model"],
-            LaunchProfile: (string?)options["profile"], Effort: (string?)options["effort"], Context: (string?)options["context"],
-            Permissions: permissions, Prompt: (string?)options["prompt"]);
+            (string)options["workspace"]!, (string)options["agent"]!, Model: role is null ? (string?)options["model"] : role.Model,
+            LaunchProfile: (string?)options["profile"], Effort: role is null ? (string?)options["effort"] : role.Effort,
+            Context: role is null ? (string?)options["context"] : role.Context, Permissions: permissions, Prompt: prompt,
+            DisplayRole: role?.Kind);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         try
         {
@@ -202,16 +207,19 @@ public static class McpTools
     // #5882: a message to a session on one of this person's machines, this one or another, through the local host's agent.send. The host
     // signs it as this session's credential, judges the target by the same-person rule (#5881) and audits it; every rule and code is the
     // host's. The common mapper preserves its evidence; MCP stays single-attempt so a caller timeout cannot leave a retry running.
-    public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string session, string text, CancellationToken ct = default,
-        string priority = "normal", string? reason = null, bool expectsReply = false)
+    public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string? session, string text, CancellationToken ct = default,
+        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null)
     {
-        var byId = machine is null || expectsReply || session.Length != 29;
+        // By role (R2, #6866) the target is the role's seat holder, resolved like an ID; the typed send checks the role.
+        var byId = role is not null || machine is null || expectsReply || session!.Length != 29;
         using var error = new StringWriter();
-        var result = await SendCommands.ExecuteAsync(new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply),
+        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, Role: role)
+            : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply),
             "", "default", null, CallAsync, error, ct: ct, retryBusy: false);
         var answer = JsonSerializer.SerializeToNode(result.Reply, ProtocolJson.Options)!.AsObject();
         answer["machine"] = machine;
         answer["session_id"] = session;
+        if (role is not null) { answer["role"] = role; }
         answer["exit_code"] = result.Exit;
         if (error.GetStringBuilder().Length > 0) { answer["reason"] = error.ToString().TrimEnd(); }
         return answer;

@@ -55,6 +55,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     int probeHolds;
     int probesAbandoned;
     Func<Task<IDisposable?>> prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
+    Func<CancellationToken, Task<IDisposable?>>? prepareUpdateStop;
 
     public LocalApiTests()
     {
@@ -110,7 +111,9 @@ public sealed class LocalApiTests : IAsyncLifetime
             SignedIn = (account, relay) => saved = (account, relay),
             Stop = () => Interlocked.Increment(ref stops),
             AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
+            PrepareReplacement = () => Interlocked.Increment(ref replacementsPrepared),
             PrepareStop = () => prepareStop(),
+            PrepareUpdateStop = ct => prepareUpdateStop is { } update ? update(ct) : prepareStop(),
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
         }, m => { lock (logged) { logged.Add(m); } });
@@ -191,6 +194,27 @@ public sealed class LocalApiTests : IAsyncLifetime
             Assert.Empty(changed);
             Assert.Equal(before, credentials.Count);
         }
+    }
+
+    [Theory]
+    [InlineData("agent", false)]
+    [InlineData("credential", false)]
+    [InlineData("remote", false)]
+    [InlineData("app", true)]
+    public async Task Fleet_flags_are_set_only_by_the_uncredentialed_person(string reason, bool accepted)
+    {
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        var credentials = new AgentCredentials(profile, "machine");
+        var flags = new AgentBridge.Host.Lite.FleetFlags(profile, new string('a', 32));
+        var sessions = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0")) { FleetFlags = flags };
+        var handler = LocalApi.Handler(sessions, control, new FixedCallerGuard(new Caller(reason == "agent" ? CallerKind.Agent : CallerKind.App, "fixture")), credentials: credentials);
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "credential") { credentials.Accept(local, credentials.Check(credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var body = JsonSerializer.SerializeToElement(new { messaging = "off", relay = "on" });
+        if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body))).Message); }
+        else { await handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body); }
+        Assert.Equal(!accepted, flags.MessagingOn);
     }
 
     [DesktopPriorityFact]
@@ -1092,15 +1116,17 @@ public sealed class LocalApiTests : IAsyncLifetime
     {
         var ch = await ConnectAsync();
 
-        var stopping = await ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = update });
+        var stopping = await ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = update, plannedReplacement = update });
         Assert.True(stopping.GetProperty("stopping").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the stop to follow its response", Patience);
         Assert.Equal(update ? 1 : 0, Volatile.Read(ref probesAbandoned));
+        Assert.Equal(update ? 1 : 0, Volatile.Read(ref replacementsPrepared));
         var restarting = await ch.CallAsync(HostOps.Restart);
         Assert.True(restarting.GetProperty("restarting").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref restarts) == 1, "the restart to follow its response", Patience);
     }
 
+    int replacementsPrepared;
     // #4134: the action a client asked for and the host accepted does not depend on the client hearing the answer. The client hangs up while the
     // host is still preparing its stop, so the answer cannot be sent; the host stops all the same.
     [Theory]
@@ -1168,6 +1194,72 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(0, Volatile.Read(ref probesAbandoned));
         using var next = gate.TryEnterDelivery();
         Assert.NotNull(next);
+    }
+
+    [Fact]
+    public async Task An_update_stop_holds_new_deliveries_and_waits_out_one_a_planned_stop_would_refuse_for()
+    {
+        var gate = new DeliveryGate();
+        var delivery = gate.TryEnterDelivery();
+        Assert.NotNull(delivery);
+        prepareStop = () => gate.PrepareStopAsync(TimeSpan.FromMilliseconds(50));
+        prepareUpdateStop = ct => gate.PrepareStopAsync(Patience, ct);
+        var ch = await ConnectAsync();
+
+        var stopping = ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = true, plannedReplacement = true });
+        await HostWait.UntilAsync(() => { var probe = gate.TryEnterDelivery(); probe?.Dispose(); return probe is null; }, "the update's stop to hold new deliveries", Patience);
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        Assert.False(stopping.IsCompleted, "the update's stop waits past a planned stop's bound for the delivery in flight");
+        delivery.Dispose();
+
+        Assert.True((await stopping).GetProperty("stopping").GetBoolean());
+        await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the update's stop once the delivery finished", Patience);
+    }
+
+    [Fact]
+    public async Task An_update_stop_whose_app_goes_while_it_waits_leaves_the_host_up_and_deliveries_open()
+    {
+        var gate = new DeliveryGate();
+        var delivery = gate.TryEnterDelivery();
+        Assert.NotNull(delivery);
+        prepareUpdateStop = ct => gate.PrepareStopAsync(TimeSpan.FromMinutes(5), ct);
+        var ch = await ConnectAsync();
+
+        var asked = ch.RequestAsync(HostOps.Stop, new { abandonUsageProbes = true, plannedReplacement = true });
+        await HostWait.UntilAsync(() => { var probe = gate.TryEnterDelivery(); probe?.Dispose(); return probe is null; }, "the update's stop to hold new deliveries", Patience);
+        await ch.DisposeAsync();
+        try { await asked; } catch (IOException) { }
+
+        await HostWait.UntilAsync(() => { var probe = gate.TryEnterDelivery(); probe?.Dispose(); return probe is not null; }, "deliveries to open again once the app went", Patience);
+        delivery.Dispose();
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
+    [Fact]
+    public async Task An_update_stop_granted_only_after_its_app_went_is_given_back()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lease = new CancellationTokenSource();
+        prepareUpdateStop = async _ => { entered.TrySetResult(); await release.Task; return lease; };
+        var ch = await ConnectAsync();
+
+        var asked = ch.RequestAsync(HostOps.Stop, new { abandonUsageProbes = true, plannedReplacement = true });
+        await entered.Task.WaitAsync(Patience);
+        await ch.DisposeAsync();
+        try { await asked; } catch (IOException) { }
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        release.SetResult();
+
+        await HostWait.UntilAsync(() => lease.IsCancellationRequested || IsDisposed(lease), "the late lease to be given back", Patience);
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
+    static bool IsDisposed(CancellationTokenSource source)
+    {
+        try { _ = source.Token; return false; }
+        catch (ObjectDisposedException) { return true; }
     }
 
     // ---- §6.3 invariant 13: no agent session stops or restarts its host ----

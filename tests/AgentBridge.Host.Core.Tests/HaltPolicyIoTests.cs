@@ -142,6 +142,34 @@ public sealed class HaltPolicyIoTests : IDisposable
         Assert.Equal(2, handler.Requests);
     }
 
+    // #6516: a caller that stops waiting mid-renewal leaves the last good policy fresh and a bounded retry, not the hourly reservation.
+    [Fact]
+    public async Task A_renewal_whose_caller_stops_waiting_keeps_the_good_policy_and_retries_after_a_backoff()
+    {
+        using var discovery = Discovery();
+        var original = await discovery.ReadHaltPolicyAsync((_, _) => Verify(Original));
+        time.Advance(ReleaseDiscovery.PolicyInterval);
+        using var closed = new CancellationTokenSource();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => discovery.ReadHaltPolicyAsync((_, ct) =>
+        {
+            closed.Cancel();
+            ct.ThrowIfCancellationRequested();
+            return Verify(Replacement);
+        }, closed.Token));
+
+        using var peer = Discovery();
+        var kept = await peer.ReadHaltPolicyAsync((_, _) => throw new InvalidOperationException("retry is not due"));
+        AssertPolicy(Original, kept.Policy);
+        Assert.True(kept.Fresh);
+        Assert.Equal(original.At, kept.At);
+        Assert.Equal((HaltPolicyPhase.RetryPending, time.GetUtcNow() + ReleaseDiscovery.FirstBackoff), (kept.Phase, kept.RetryAt));
+        time.Advance(ReleaseDiscovery.FirstBackoff);
+        var renewed = await discovery.ReadHaltPolicyAsync((_, _) => Verify(Replacement));
+        AssertPolicy(Replacement, renewed.Policy);
+        Assert.True(renewed.Fresh);
+    }
+
     sealed class Replies : HttpMessageHandler
     {
         public int Requests;

@@ -26,7 +26,7 @@ public static class FleetLaunchCommands
     }
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
-        "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow"];
+        "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout"];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In,
@@ -44,7 +44,7 @@ public static class FleetLaunchCommands
         TimeSpan? wait = null;
         try
         {
-            var (launch, profile, requestedWait) = await ParseAsync(args, input, openPromptFile, standardInput);
+            var (launch, profile, requestedWait) = await ParseAsync(args, input, openPromptFile, standardInput, root);
             wait = requestedWait;
             view = view with { Request = launch.Request, Grant = launch.Grant, Target = launch.Target ?? "local" };
             if (string.IsNullOrWhiteSpace(token)) { view = view with { Reason = "person-required" }; exit = 4; }
@@ -54,9 +54,20 @@ public static class FleetLaunchCommands
                 await using var channel = exchange is not null ? null : connect is not null
                     ? await connect(LocalEndpoint.For(Path.Combine(root, profile)))
                     : await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
-                exchange ??= async (op, data) => op == Ops.Hello
-                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
-                    : await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp ? Timeout.InfiniteTimeSpan : null);
+                // The connected host's device id (hello's machine id): a target naming this host is local and keeps the ordinary call timeout.
+                var self = "";
+                exchange ??= async (op, data) =>
+                {
+                    if (op == Ops.Hello)
+                    {
+                        var hello = await channel!.HelloAsync();
+                        self = hello.Machine?.Id ?? "";
+                        return JsonSerializer.SerializeToElement(hello, ProtocolJson.Options);
+                    }
+                    return await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp ? Timeout.InfiniteTimeSpan
+                        : op == LaunchProtocol.Launch && launch.Target is not "auto" && AgentBridge.Host.Lite.FleetRemoteLaunchSender.IsRemote(self, launch.Target)
+                        ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait : null);
+                };
                 stage = Ops.Hello;
                 await exchange(Ops.Hello, null);
                 stage = AgentProtocol.Hello;
@@ -92,6 +103,7 @@ public static class FleetLaunchCommands
             or HostErrorException or TimeoutException or System.Security.Cryptography.CryptographicException)
         {
             error.WriteLine($"fleet launch: stage={stage} error={e.GetType().Name}");
+            if (e is ArgumentRefused) { error.WriteLine("fleet launch: " + e.Message); }
             if (stage != "complete")
             {
                 var invalid = stage == "arguments" && e is JsonException or ArgumentException or FleetLaunchDenied;
@@ -106,8 +118,10 @@ public static class FleetLaunchCommands
         return exit;
     }
 
+    sealed class ArgumentRefused(string why) : ArgumentException(why);
+
     static async Task<(FleetLaunchInput Input, string Profile, TimeSpan? Wait)> ParseAsync(IReadOnlyList<string> args, TextReader input,
-        Func<string, Stream>? openPromptFile, Func<Stream>? standardInput)
+        Func<string, Stream>? openPromptFile, Func<Stream>? standardInput, string root)
     {
         void Invalid() => throw new FleetLaunchDenied("bad-argument");
         if (args.Count < 2 || args[0] != "fleet" || args[1] != "launch") { Invalid(); }
@@ -116,6 +130,7 @@ public static class FleetLaunchCommands
         var profile = "default";
         string? file = null;
         string? promptFile = null;
+        string? role = null;
         TimeSpan? wait = null;
         for (var i = 2; i < args.Count; i++)
         {
@@ -137,6 +152,7 @@ public static class FleetLaunchCommands
             if (i + 1 >= args.Count) { Invalid(); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
+            else if (flag == "--role") { role = value; }
             else if (flag == "--json") { if (value.Length == 0) { Invalid(); } file = value; }
             else if (flag == "--prompt-file")
             {
@@ -148,8 +164,23 @@ public static class FleetLaunchCommands
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
             else { Invalid(); }
         }
-        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null)
+        if (file is null)
+        {
+            // Phase 1 is grantless (#6381): no --grant is the all-zero grant. A missing required flag is named, not a bare JsonException.
+            values.TryAdd("grant", Guid.Empty);
+            if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}"); }
+        }        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null)
             || promptFile is not null && values.ContainsKey("prompt")) { Invalid(); }
+        FleetRoleLaunch? roleLaunch = null;
+        if (role is not null)
+        {
+            string? Given(string key) => values.GetValueOrDefault(key) as string;
+            var (settings, problem) = FleetRoleCatalog.ForLaunch(Path.Combine(root, profile), role, Given("agent"), Given("model"),
+                Given("effort"), Given("context"), Given("displayRole"));
+            if (settings is null) { throw new ArgumentRefused(problem!); }
+            (values["model"], values["effort"], values["context"], values["displayRole"]) = (settings.Model, settings.Effort, settings.Context, settings.Kind);
+            roleLaunch = settings;
+        }
         if (promptFile is not null)
         {
             using var promptReader = promptFile == "-" ? null
@@ -165,6 +196,12 @@ public static class FleetLaunchCommands
             var prompt = new string(buffer, start, count - start);
             if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { Invalid(); }
             values.Add("prompt", prompt);
+        }
+        if (roleLaunch?.Brief is { Length: > 0 })
+        {
+            var (composed, tooLong) = FleetRoleCatalog.WithBrief(roleLaunch, values.GetValueOrDefault("prompt") as string);
+            if (tooLong is not null) { throw new ArgumentRefused(tooLong); }
+            values["prompt"] = composed!;
         }
         JsonElement data;
         if (file is null) { data = JsonSerializer.SerializeToElement(values, ProtocolJson.Options); }

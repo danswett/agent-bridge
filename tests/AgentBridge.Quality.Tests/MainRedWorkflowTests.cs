@@ -47,7 +47,7 @@ public class MainRedWorkflowTests
         Assert.Equal(new[] { "main" }, ((YamlSequenceNode)trigger["branches"]).Children.Select(n => n.ToString()));
         Assert.Single(((YamlMappingNode)workflow["on"]).Children);
         Assert.Equal(new[] { "contents=read" }, ((YamlMappingNode)workflow["permissions"]).Children.Select(p => $"{p.Key}={p.Value}"));
-        Assert.Equal("main-red", ((YamlMappingNode)workflow["concurrency"])["group"].ToString());
+        Assert.Equal("${{ github.event.workflow_run.event == 'push' && 'main-red' || format('main-red-{0}', github.run_id) }}", ((YamlMappingNode)workflow["concurrency"])["group"].ToString());
         Assert.Equal("false", ((YamlMappingNode)workflow["concurrency"])["cancel-in-progress"].ToString());
         var job = (YamlMappingNode)((YamlMappingNode)workflow["jobs"])["detect"];
         Assert.Equal("github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'", job["if"].ToString());

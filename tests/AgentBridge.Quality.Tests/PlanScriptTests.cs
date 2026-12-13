@@ -140,6 +140,10 @@ public class PlanScriptTests
     public Task A_push_without_a_proven_base_packages_an_earlier_untested_app_change(
         string changed, bool runsUnreadable) => CheckPlan("push", changed, true, true, runsUnreadable);
 
+    // The daily run (#2567) has no base to prove: the whole ring, the app jobs and product's windows-11-arm leg included.
+    [Fact]
+    public Task A_scheduled_run_on_main_is_the_whole_ring_with_the_Arm64_legs() => CheckPlan("schedule", "docs/guide.md", true, true, runsUnreadable: false);
+
     static async Task CheckPlan(
         string eventName, string changed, bool packages, bool wholeRing, bool? runsUnreadable = null, string? anotherFile = null, bool unpaidApp = false, bool docsOnly = false)
     {
@@ -170,7 +174,7 @@ public class PlanScriptTests
                     platforms: [linux-x64, win-x64, win-arm64]
                     runner: hosted
                     command: see ci.yml
-                    where: ci.yml product, ha-integration, light
+                    where: ci.yml product, ha-integration, light-node, light-dotnet, light-pwa
                     status: exists
                   - id: docs
                     validation_plan: native
@@ -180,8 +184,8 @@ public class PlanScriptTests
                     platforms: [linux-x64]
                     runner: hosted
                     triggers: [docs/**]
-                    command: see ci.yml light
-                    where: ci.yml light
+                    command: see ci.yml light-pwa
+                    where: ci.yml light-pwa
                     status: exists
                   - id: app
                     validation_plan: native
@@ -303,7 +307,7 @@ public class PlanScriptTests
                     : job == "product" && eventName == "push" && changed.StartsWith("tests/", StringComparison.Ordinal)
                     && !wholeRing && anotherFile is null && !unpaidApp && changed != "tests/Example.Tests/Shared.cs" ? "false"
                     : wholeRing || unpaidApp || changed != "docs/guide.md" ? "true" : "false", outputs[job]);
-            Assert.Equal("true", outputs["light"]);
+            Assert.Equal("true", outputs["light-pwa"]);
             // An unknown tier (app's post_merge) plans as blocking; only exact post-merge names are listed.
             Assert.Equal(new Dictionary<string, string> { ["app-pack"] = "blocking", ["app"] = "blocking", ["app-installer"] = "blocking", ["app-installer (win-arm64)"] = "post-merge" },
                 JsonSerializer.Deserialize<Dictionary<string, string>>(outputs["tiers"])!.Where(t => t.Key.StartsWith("app", StringComparison.Ordinal)).ToDictionary());
@@ -313,10 +317,16 @@ public class PlanScriptTests
                 Assert.Contains("Validation plans (reporting only): native=4, ha-compatibility=1.",
                     File.ReadAllText(Path.Combine(folder, "summary")), StringComparison.Ordinal);
             if (outputs["product"] == "true")
-                Assert.Equal(eventName == "pull_request"
+            {
+                // What the matrix reads: the whole ring's binding, or the native plan's list (#6331 R2: Arm64 on the schedule, not on push).
+                var binding = ((YamlMappingNode)((YamlMappingNode)jobs["plan"])["outputs"])["product-os"].ToString().Trim()[3..^2];
+                var productOs = wholeRing ? (string)MergeRuleTests.IfExpression.Value(binding, new Dictionary<string, string?>
+                    { ["github.event_name"] = eventName, ["steps.whole-ring.outputs.whole-ring"] = "true" })! : outputs["product-os"];
+                Assert.Equal(eventName is "pull_request" or "push"
                         ? new[] { "ubuntu-latest", "windows-latest" }
                         : new[] { "ubuntu-latest", "windows-latest", "windows-11-arm" },
-                    JsonSerializer.Deserialize<string[]>(outputs["product-os"]));
+                    JsonSerializer.Deserialize<string[]>(productOs));
+            }
             Assert.Equal("!cancelled() && (needs.plan.outputs.app == 'true')", ((YamlMappingNode)jobs["app"])["if"].ToString());
             Assert.Equal("!cancelled() && github.event_name != 'pull_request' && (needs.plan.outputs.app-installer == 'true')",
                 ((YamlMappingNode)jobs["app-installer"])["if"].ToString());

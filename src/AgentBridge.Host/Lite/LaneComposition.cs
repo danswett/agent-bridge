@@ -430,7 +430,9 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); } }
     void ReaderChanged(string session)
     {
-        lock (sync) { if (disposed || mailbox?.Owed(session) is null) { return; } }
+        bool owed; DeliveryLaneScheduler? lane;
+        lock (sync) { if (disposed || mailbox is null) { return; } (owed, lane) = (mailbox.Owed(session) is not null, scheduler); }
+        if (!owed && lane?.Probed(session) != true) { return; }
         Raise(Offered, session);
     }
     void StopSweep()

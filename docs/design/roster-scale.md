@@ -13,7 +13,7 @@ Related: [fit-before-sign](https://github.com/danswett/agent-bridge/issues/2837)
 
 ## Current limits and failure
 
-**Publication update (#6394):** discovery no longer caps at 250 rows. Production retains legacy row/byte fitting and keeps page publication dark, even with `registryPagesV1`, pending reader assembly. The unwired page publisher is lossless; the production limits and deferred v2 sketch below still apply.
+**Publication update (#6394):** discovery no longer caps at 250 rows. Readers can now assemble page sets: the relay streams and reads each committed set as one frame per page to readers that send `registry.pages`, and `RelayRegistryCache` assembles a machine's set into one record before `FleetList` reads it. Production page publication was held dark until (1) readers without `registry.pages` (the PWA, older hosts) degrade to the legacy path per machine instead of `update-needed` for the account, (2) the reader's 256-frame / 8 MiB baseline budget, which counts pages, scales or degrades an over-budget machine to a heartbeat-only record, and (3) a machine above 32 pages keeps heartbeating. Condition (3) is met: above 32 pages the host publishes one signed heartbeat-only record (`sessions: []`, `truncated: true`, `total`, health kept) that counts as a successful heartbeat, so `fleet list` shows the machine online with `complete: false` and `fleet.find` returns `registryIncomplete` for an absent id. Condition (2) is met for reads: each paged revision also carries a host-signed legacy companion (the newest fitting rows, at most 64, within 16 KiB, `truncated: true`), and a page-aware read past the budget reads paged machines as their companion, in machine id order, instead of failing (roster.md, "Dual view"). Condition (1) is met the same way: a reader without `registry.pages` reads a paged machine as its companion, and its stream gets the companion on each of the set's revisions; a set without a companion (recovered after a relay restart) reads offline to it until the next publish. With all three met, a host pages when its relay advertises both `registryPagesV1` and `registryDualViewV1` (an older relay refuses the companion); otherwise the production limits below still apply.
 
 `src/AgentBridge.Host/Fleet/FleetPublisher.cs`, `PublishAsync`, selects
 `Take(64)` and removes trailing sessions until the signed record fits 16 KiB.
@@ -27,9 +27,9 @@ large machine deny all fleet lookups, including matches on other machines.
 
 ## Chosen publication scheme (subsequent slices, not shipped here)
 
-Superseded for now by the Dec 2 negotiated cap raise (96 KiB records, 128 KiB
-registry frames): sharding is dropped unless measured need returns above 64
-sessions per machine. The paging sketch below is deferred, not the current plan.
+The Dec 2 negotiated cap raise (96 KiB records, 128 KiB registry frames) carries
+up to 64 fully enriched rows in one record; above that, legacy page sets (#6394,
+above) will carry the rest once enabled. The v2 sketch below remains deferred.
 The R1 full-enrichment vector needs 73,417 signed bytes reserved at 64 rows, so
 all 64 rows fit under the negotiated record cap.
 Use capability-negotiated `rosterPages`, with independently signed v2 records:
@@ -133,8 +133,11 @@ admission. These issue-specific SLO assertions use wall time for CPU work, not
 fake zero-duration measurements; they are not load/soak tests or end-to-end proof.
 Published-scale probes also run through the actual publisher and relay, pinning
 the same latency thresholds over twenty directed samples per operation. Their
-five-nines assertion alone is explicitly skipped against the parent epic's
-64-row completeness gap; measurements still run and report failures, not green SLOs.
+five-nines assertion now runs: paged publication (#6394) removed the 64-row
+completeness gap. `FleetListTests.The_first_page_meets_its_latency_target_end_to_end_at_scale`
+(#6878) times the paged first page through the real operation, authorization and audit
+included, at 1500 and 5000 sessions against p95 < 300 ms (measured on a dev VM: 21 ms
+and 55 ms).
 
 Output starts `OFFLINE`, identifies scope/counts, reports correct/total reads,
 availability against 99.999%, fractional allowed/remaining read-error budget,
@@ -156,18 +159,21 @@ including captured messaging-connection reads, in one process-memory counter per
 reader. Each miss writes one `roster read miss read=<count> cause=<fixed-code>`
 host-log line; it contains no account, machine, session, message or exception text.
 Causes distinguish disconnection, unavailable/invalid publication, account or
-connection change, pending publication, membership change, cancellation, timeout
-and read failure. A late completion-fence refusal charges the
-original read at most once. Existing returned rows and refusal behavior stay intact.
+connection change, pending publication, membership change, cancellation, timeout,
+read failure, truncation and expiry. A late completion-fence refusal charges the
+original read at most once. Existing returned rows and refusal behavior stay intact;
+ordinary offline/known-only rows and absence from a complete, unexpired view are
+not read failures; a fresh online record refused as out of order is charged as
+stale. An incomplete peer never charges a positive exact-ID match.
 An invalid-record cause applies only to the connection and registry snapshot that
-failed; a reset or new connection reads as unavailable. Pin refusals charge the original read,
+failed; a reset or new connection reads as unavailable. Absent-ID expiry checks use current
+membership, machine scope and freshness; pin refusals charge the original read,
 but consumer result-building failures do not.
 
 `RosterSloMeasurements` uses the same counter and five-nines budget arithmetic.
 Zero observations are unknown, not a passing SLO; at 100,000 reads one miss
 exhausts the budget. These counters reset with the reader/process, not a durable
 fleet-wide production window. The remainder of
-[5563](https://github.com/danswett/agent-bridge/issues/5563) is truncated/expired
-publication accounting, consumer-level
+[5563](https://github.com/danswett/agent-bridge/issues/5563) is consumer-level
 incorrect/timeout accounting outside this relay-local boundary and a production
-availability-window/export check; this slice claims none of them.
+availability-window/export check; this slice claims neither.

@@ -39,7 +39,10 @@ public sealed class HostControlOptions
     public required Action<SignInResult, Uri> SignedIn { get; init; }
     public required Action Stop { get; init; }
     public Action? AbandonUsageProbes { get; init; }
+    public Action? PrepareReplacement { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
+    // An update's stop (PlannedReplacement): the same fence, waiting longer (HostStopRequest.ReplacementFence).
+    public Func<CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
     public required Action Restart { get; init; }
     // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
     public Action? RestartAsked { get; init; }
@@ -69,6 +72,7 @@ public sealed class HostControlOptions
     // HostStatus.Disk: what ProfileDisk says of the profile's disk; null when fine.
     public Func<string?> Disk { get; init; } = () => null;
     public Func<string?> PathWarning { get; init; } = () => null;
+    public Func<string?> SenderCustody { get; init; } = () => null;
     public AgentReadinessService? Agents { get; init; }
     public AgentSetupService? AgentSetup { get; init; }
     public AgentInstallService? AgentInstall { get; init; }
@@ -103,6 +107,11 @@ public sealed class HostControl
     internal object WorkspaceFleetWorkers(JsonElement data)
     {
         lock (settingsGate) { return FleetWorkerSettings.Handle(options.Folder, data, log); }
+    }
+
+    internal object FleetRoles(JsonElement data, Action authorizeChange)
+    {
+        lock (settingsGate) { return FleetRoleCatalogSettings.Handle(options.Folder, data, log, authorizeChange); }
     }
 
     internal object WorkspaceAdd(JsonElement data)
@@ -215,6 +224,7 @@ public sealed class HostControl
             ReadOnly = fresh && options.ReadOnlyNow is { } afresh ? afresh() : options.ReadOnly(),
             Disk = options.Disk(),
             PathWarning = options.PathWarning(),
+            SenderCustody = options.SenderCustody(),
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,
             AgentInstallation = options.AgentInstall?.Snapshot,
@@ -296,16 +306,42 @@ public sealed class HostControl
             case HostOps.Stop:
                 log("stopping: asked by the app");
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
-                var prepared = options.PrepareStop is { } prepare ? await prepare() : null;
-                if (options.PrepareStop is not null && prepared is null)
+                var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
+                IDisposable? prepared;
+                if (replacement && options.PrepareUpdateStop is { } updateStop)
                 {
-                    throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    // An update's stop waits longer (HostStopRequest.ReplacementFence); if the app that asked
+                    // goes meanwhile, nothing will install or restore, so the fence is given back and the host stays up.
+                    using var gone = new CancellationTokenSource();
+                    _ = channel.Closed.ContinueWith(_ => { try { gone.Cancel(); } catch (ObjectDisposedException) { } }, TaskScheduler.Default);
+                    try { prepared = await updateStop(gone.Token); }
+                    catch (OperationCanceledException) when (gone.IsCancellationRequested)
+                    {
+                        log("not stopping for the update: the app that asked went before deliveries here finished");
+                        throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    }
+                    if (prepared is null) { throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }
+                    if (gone.IsCancellationRequested || channel.Closed.IsCompleted)
+                    {
+                        prepared.Dispose();
+                        log("not stopping for the update: the app that asked went before deliveries here finished");
+                        throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    }
+                }
+                else
+                {
+                    prepared = options.PrepareStop is { } prepare ? await prepare() : null;
+                    if (options.PrepareStop is not null && prepared is null)
+                    {
+                        throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+                    }
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
                 return new ChannelReply(new { stopping = true }, _ =>
                 {
                     if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }
+                    if (replacement) { options.PrepareReplacement?.Invoke(); }
                     options.Stop(); return Task.CompletedTask;
                 }, RunsIfUnsent: true);
             case HostOps.Restart:

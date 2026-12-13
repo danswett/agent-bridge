@@ -277,4 +277,19 @@ public sealed partial class MailboxActivationTests
         Assert.Empty(typed.Sent); Assert.Empty(console.Sent);
     }
 
+    // Mailbox-default PR2: a read answering the probe wakes the mail it held, which migrates and rings instead of being typed.
+    [Fact]
+    public async Task A_read_answering_the_probe_moves_the_held_mail_to_the_mailbox_and_rings()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: false); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "private words");
+        Assert.Equal<(string?, bool)>([(Doorbell.Probe(S), false), ("", true)], console.Sent.Select(s => ((string?)s.Text, s.Enter)));
+        adverts.Read(First); await pump.WhenIdleAsync();
+        Assert.Equal("mailboxed", Assert.Single(journal!.Mailbox(S)).State);
+        Assert.Equal(Doorbell.Format(new(0, 1, 1, 1, S)), console.Sent[2].Text);
+        time.Advance(TimeSpan.FromSeconds(150)); source.Change(); await pump.WhenIdleAsync(); // past the probe's window, inside the ring's park bound
+        Assert.Empty(typed.Sent); Assert.Empty(journal.PendingRecords(S)); Assert.Equal(4, console.Sent.Count);
+    }
+
 }

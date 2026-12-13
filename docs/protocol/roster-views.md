@@ -38,11 +38,23 @@ alongside at most one committed set that passed the same cap. A page that would 
 refused with `backpressure`: arrived pages stay, nothing is trimmed or dropped to fit,
 the committed set stays visible and the host must publish a smaller revision. One
 account's machine never spends another's budget, even with the same machine ID.
-It does NOT establish assembled group validity, full part/group coverage or minted
-projection cursors; a retained envelope is not an admitted cut-1 roster row.
-Until cut 4 supplies shard-aware readers, reads and streams refuse with `update-needed`
-even for a single shard page. No shard capability is advertised and sharing defaults
-are unchanged. The unrestricted logical contract and vectors below remain the target.
+A retained envelope is not an admitted cut-1 roster row.
+
+**Cut 4 ([issue 6128](https://github.com/danswett/agent-bridge/issues/6128)).** A shard set
+commits only whole: when its last page arrives the relay checks
+[assembled group validity and full part/group coverage](#lossless-field-groups) (every
+part once under one `parts`, the joined bytes strict UTF-8 JSON, and exactly `groups`
+distinct groups when `view.complete`). Anything less refuses that put `bad-record`, commits
+nothing and drops the arriving set, so the host can resend the revision whole. A reader
+whose `hello.registry` says both `pages` and `shards` is a shard-aware reader: reads include
+shard pages, and a committed set streams as one `registry-changed` frame per page, in page
+order, on consecutive stream revisions under the account gate, so a set's coverage is contiguous
+and of one view revision. A gap in stream revisions makes the reader resync from a baseline
+read, and after a disconnect the baseline read returns the whole committed set. Every other
+reader and subscriber is served the revision's signed legacy companion instead (`registryShardsV1`, see roster.md Shard companion), reads the machine offline when there is none, and only a subscriber with no companion to receive is refused with `update-needed`.
+Minted projection cursors remain later work; the relay advertises the carrier as `registryShardsV1`,
+which the host shard publisher (cut 5) requires; sharing defaults are unchanged. The unrestricted logical
+contract and vectors below remain the target.
 
 ## View fence
 
@@ -68,7 +80,7 @@ integers retain their declared representable range; implementations process page
 incrementally, never allocate by an untrusted advertised count.
 The vectors use readable `page-N` cursor stand-ins, not a production cursor codec.
 Account/projection/credential change or revocation invalidates every cached page
-and continuation immediately. Subscribe-before-baseline and gap resync are cut 4.
+and continuation immediately. Subscribe-before-baseline and gap resync (cut 4) reuse the registry stream's watermark: changes that arrive before the baseline are buffered and replayed, and any skipped revision forces a fresh baseline.
 
 ## Lossless field groups
 
@@ -106,6 +118,20 @@ caps in [roster.md](roster.md#negotiated-registry-caps); they do not require neg
 Measure final serialized envelopes; reject oversize rather than trimming groups.
 Four descriptors/shards per page is a bound, not a minimum or a total roster cap.
 
+## Host page assembler (cut 6)
+
+[Issue 6121](https://github.com/danswett/agent-bridge/issues/6121): the host reads a machine's shard pages as one
+immutable unit of one revision (`RelayFleetRoster.Shards.cs`). The registry cache assembles a set only from
+pages sharing `epoch`, `seq`, `at`, `groups` and the view's `scope`, `generation`, `revision`, `complete` and
+`page.snapshot`, in index order and with no fixed page count (the pending frame and byte bounds still apply).
+A mixed set makes the reader resync. Assembly then requires every page to pass the carrier check at its own
+index, the projection scope `fleet-roster` (scope fence) and, when the device roster is known, a signature
+under the machine's serving host key (revocation fence: a revoked or unknown signer admits no page).
+Every group must be whole and every session group a row that passes the relay's own legacy row checks (catalog members and values, a string `node` and `since`) before any row is shown. A shard revision is re-assembled on every publication, never reused by bytes, and a device-roster change republishes, so a later revocation removes rows the reader already showed. Any refusal leaves the machine with no rows and
+incomplete, never a negative answer. Completeness is recorded per machine (`truncated`, from `view.complete`
+and the group count) and per page (`PageComplete`), never fleet-wide. Session groups become rows and the
+`launch` group the machine's launch offers; the `health` group is not yet read.
+
 ## Replay
 
 [roster-views.json](vectors/roster-views.json) is a hand-maintained oracle with one
@@ -118,3 +144,20 @@ and measures the established registry envelope plus reply and manifest overhead.
 A four-full-shard recipe exercises the maximum page payload, not just small rows.
 Its assembler is test-only: C# contract replay, not production admission proof.
 PWA/Swift replay and worst-case signed-envelope admission remain later work.
+
+## Host shard publisher (cut 5)
+
+[Issue 6129](https://github.com/danswett/agent-bridge/issues/6129): when the relay flag is on, the host
+publishes its roster on this carrier with no row or page cap (`FleetPublisher.Shards.cs`). Each
+session row, and the launch offers and machine health, is one field group of its exact bytes
+(`session-<SHA-256 of the full session ID>`, since row ids are not unique; `launch`; `health`), split into parts of at most 8 KiB and packed at most four to a
+signed page of at most 16 KiB. Nothing is dropped to fit and no cap evicts a row, idle or not; a
+session that ended is absent from the next revision. `view` is scope `fleet-roster`, the host
+epoch as generation and the publication sequence as revision; `complete` is false (and
+`truncated` true) only while an agent kind's discovery is held. Past the relay's 3 MiB
+arriving-set budget the host publishes one empty incomplete page, never a trimmed view.
+
+Each shard revision is preceded by its signed legacy companion (roster.md, Shard companion), so readers without `registry.shards` keep reading the machine. A host whose signer has no enrolled custody keeps the legacy publication: every signed page must pass the relay's envelope check first. Publishing stays dark (`relaySupportsShards: false`) until hosts read shard pages (cut 6,
+[issue 6121](https://github.com/danswett/agent-bridge/issues/6121)); every other reader refuses them.
+A relay that has held a shard revision refuses later legacy records from the same host epoch as
+stale until the host reconnects (which drops its held revision), so turning the flag off again, or a host losing signing custody after it has published shards, refuses its legacy heartbeat until then. So a host that loses the carrier after putting a shard page on a connection ends that connection rather than fall back (`ShardFallbackReconnectException`), and the next connection publishes legacy records.

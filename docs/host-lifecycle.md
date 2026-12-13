@@ -76,7 +76,7 @@ This is separate from the committed lifecycle guard below.
 
 Quiet means **no delivery/mutation in flight and no typing now**. Running turns,
 questions and session `Working`/`Idle` state are not consulted. #819 and #801
-must not add an `AutoUpdater.IdleFor`/whole-session idle test or another fence.
+must not add a whole-session idle test (the removed `AutoUpdater.IdleFor`) or another fence.
 
 ## API (`AgentBridge.Host`)
 

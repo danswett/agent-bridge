@@ -590,6 +590,26 @@ public sealed partial class SettingsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_unsaved_name_or_role_catalog_edit_keeps_an_update_from_quitting_the_app()
+    {
+        await Connected();
+        host.On(HostOps.Settings, _ => new SettingsResult(FakeHost.StatusOf().Settings, false));
+        Assert.False(settings.HasDraft);
+
+        settings.MachineName = "Renamed";
+        Assert.True(settings.HasDraft);
+        await settings.SaveNameAsync();
+        Assert.False(settings.HasDraft);
+
+        Assert.True(settings.RoleCatalog.Add("lead"));
+        Assert.True(settings.HasDraft);
+
+        var relay = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        Assert.False(relay.HasDraft);
+        relay.RelayUrl = "https://relay.example";
+        Assert.True(relay.HasDraft);
+    }
+    [Fact]
     public async Task A_lost_install_reply_keeps_cancellation_visible_and_recovers_host_progress_on_reconnect()
     {
         await Connected();
@@ -3438,7 +3458,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task An_update_from_Settings_that_fails_is_reported_to_the_devices_and_leaves_their_press_to_the_app()
     {
         await Connected();
-        prefs = prefs with { UpdateInstallAsked = "a-device-press" };
+        prefs = prefs with { UpdateInstallPress = new("a-device-press") };
         updater.ApplyFails = new InvalidOperationException("no downloaded update to install; check for updates again");
         // The host the failed update stopped is started again, as its launcher would. Without
         // it, the start waited out its 5 s of wall time; its timeout is now on a clock that never moves.
@@ -3890,7 +3910,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task An_update_from_Settings_answers_the_install_a_device_pressed_and_the_app_had_not_yet_carried_out()
     {
         await Connected();
-        prefs = prefs with { UpdateInstallAsked = "a-device-press" };
+        prefs = prefs with { UpdateInstallPress = new("a-device-press") };
 
         await settings.CheckForUpdatesAsync();
         await settings.InstallUpdateAsync();

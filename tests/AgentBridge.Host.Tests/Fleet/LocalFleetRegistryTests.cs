@@ -99,7 +99,14 @@ public sealed class LocalFleetRegistryTests
         await back.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
         await Wait.UntilAsync(() => phone.Relay.RegistrySnapshot!.Frames.Any(f =>
             f.TryGetProperty("record", out var r) && r.ValueKind == JsonValueKind.Object && r.GetProperty("seq").GetInt64() == 1), "host confirmation");
+        // The registry snapshot shows the confirming record before the roster's change callback publishes it, so read until
+        // the roster does (a loaded CI runner read the previous, recovered view); a broken publication still fails below.
         var confirmed = Assert.Single(await reader.ReadAsync(default));
+        for (var deadline = DateTime.UtcNow.AddSeconds(10); !(confirmed.Online && confirmed.HasRegistryRecord && confirmed.Order?.Seq == 1) && DateTime.UtcNow < deadline;)
+        {
+            await Task.Delay(20);
+            confirmed = Assert.Single(await reader.ReadAsync(default));
+        }
         Assert.Single(confirmed.Sessions);
         Assert.True(confirmed.Online);
         Assert.True(confirmed.HasRegistryRecord);

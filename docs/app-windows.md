@@ -887,7 +887,7 @@ controls consume that same contract; this extraction does not disable or remove 
     its sessions not read in full, or one read past a field); after six hours the log and update
     state's `waiting` say "Needs you: …", at most daily in the log.
     An Install pressed on another
-    device keeps its own rule in either mode (the host idle for two minutes). Changing the setting takes
+    device goes at once in either mode, over turns and questions (#6504, #6496). Changing the setting takes
     effect at once (the app looks again). Setting it from the phone is #801's.
     **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): automatic updates
     install only between 02:00 and 05:00 Pacific Time by default (`AppPreferences.InstallWindowStart`/`End`/`Zone`, read
@@ -1040,7 +1040,12 @@ controls consume that same contract; this extraction does not disable or remove 
     at the machine. It asks last, after any download and every check, just before the host stops,
     so a session that became busy since the press is counted (and a host reconnecting, or refusing
     the app, is warned of too, since it may carry a question the app can't see); Not now leaves the release offered
-    and says nothing went wrong. After Restart to update is chosen, another profile running from
+    and says nothing went wrong. Only that decline (or cancelling its delivery wait) is logged `reason=cancelled`, and it
+    ends the press the restart was answering as `cancelled`; a bare `not now` hold logs `reason=interrupted`. A check,
+    download or install cancelled from within the app (not an HTTP timeout, still a failure) keeps its press, counts
+    no failure and is retried after a minute (`interrupted`). A departed Update now so interrupted before hand-over
+    departs again for the same request once quiet (never before a delivery retry): the same live host answers
+    `committed`, a restarted one `changed`, which ends it. After Restart to update is chosen, another profile running from
     the installation is looked for again, since the dialog may have stayed open a while. A turn,
     question or session that comes or goes after the person chose Restart to update does not undo
     it or ask again during that install attempt. Persisting the accepted operation and reconciling
@@ -1053,7 +1058,21 @@ controls consume that same contract; this extraction does not disable or remove 
     starts the host again and keeps the release offered, to be tried again only when the person
     presses again. Then the host is stopped over the pipe, and `Update.exe` started with the
     checked copy and `--background --profile <profile>` (above), whose new version
-    starts the host again. **What the person sees** (#1167): with the window open (on screen,
+    starts the host again. The stop has a flushed, atomically replaced, profile-local
+    `host.update.json` transaction bound to the Windows user, installation, profile,
+    machine and signed-in account when a host is present. The reservation and initial Stop
+    marker are captured before reading live identity; an unreadable identity refuses install
+    rather than being taken for an absent host. A replacement PID/instance is reidentified through the
+    same user-checked profile pipe, with fresh executable/start-time evidence, and held
+    and stopped again before another file scan. An unrelated or unidentifiable host,
+    changed authority or a later Stop refuses apply. A Stop after the transaction
+    is reserved also prevents recovery restart, even while the update is still
+    waiting for other profiles before its first host stop. The normal next-app host start
+    clears the transaction; it never replays the install or grants an old press authority.
+    Ownership reads use the bounded status-pipe recovery too: identity comes from the
+    recovered connection's handshake and status, never the disconnected host's handshake.
+    Recovery repeats no probe-hold or stop command.
+    **What the person sees** (#1167): with the window open (on screen,
     neither hidden in the tray nor minimised) as the install begins, its content becomes one
     centred state while the host stops and `Update.exe` takes over: an indeterminate progress ring,
     "Updating to version *v*" (a heading, which takes keyboard focus so a screen reader reads it,
@@ -1130,11 +1149,12 @@ controls consume that same contract; this extraction does not disable or remove 
     New hosts can skip their shutdown probe drain for a verified install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
-    because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
+    because a delivery or typing outlasted its fence (90 s for an update's stop, which holds new
+    deliveries from its start; 15 s for any other planned stop) is still running and nothing it typed
     is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
     This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
-    never its private location or a process-local change counter, separately from failed-update backoff; old device
-    presses still end on app restart rather than authorizing an install over unobserved sessions.
+    never its private location or a process-local change counter, separately from failed-update backoff; an accepted
+    device press survives an app restart (D2), however old, and goes through every install check.
     Local Restart to update releases the updater while waiting, pins its release and source, and
     retries once after at most five minutes, checking the package and machine and asking for fresh
     confirmation. Cancel restart in the banner ends that wait without stopping the host.
@@ -1169,7 +1189,11 @@ controls consume that same contract; this extraction does not disable or remove 
   * **A failed download** is tried again in the background, without asking the feed again, ten
     minutes after it failed, then after twice as long each time it fails again in a row, up to
     four hours (`ObservedUpdater.HoldAfter`); the app keeps running throughout, and a check finding
-    another release starts the count again.
+    another release starts the count again. A connection that failed or timed out (an HTTP timeout
+    included, still logged as a failure) under an accepted Install or Update now keeps the press and
+    its release (#6525): its check and download are tried again by themselves after two minutes,
+    doubling to thirty, plus up to a quarter more at random, saved with the press so a restart
+    keeps the wait. A refusal (4xx), TLS, a checksum mismatch or a halt still ends the press.
   * A read-only host (`delivery.readOnly`) and one beside a running agent-ha-bridge (G5) update
     like any other: those rules guard what other devices may do (the Home Assistant Install
     button below), and replacing the app and host touches neither the agents' consoles nor
@@ -1179,7 +1203,26 @@ controls consume that same contract; this extraction does not disable or remove 
     host launchers are identified by a held process handle, creation time, executable folder and
     command-line profile, never a cached host PID alone: this
     profile's host/launcher pair is not another profile, even without a connected host PID.
-    Leftover profile markers alone never block; unreadable process identity still refuses.
+    Leftover profile markers alone never block; unreadable process identity still refuses,
+    unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
+    another profile's signed in to the same account (or both signed out), whose launcher then goes
+    with it. Such a profile joins the one transaction: its host is held, any other account's host
+    refuses before anything is held or stopped, and just before the hand-over its host is asked
+    to stop as a planned replacement, as this profile's is, so its delivery/typing stop lease is
+    taken and nothing it is typing is cut (one that refuses because a delivery outlasted its fence
+    keeps the update back, and one that does not go refuses it; either way a participant already
+    stopped is started again at once). The transaction records it so the next start
+    after the update starts its host again (its logon task, else its launcher) unless that profile
+    was stopped since or its pipe answers. Its app, if open, is asked to quit first (#7004): a
+    request in that profile's folder and a named event, answered on its UI thread. It quits only
+    when nothing typed or on its way would be cut (a reply or answer being written, a file being
+    read, a failed one kept to send again, anything still on its way, or Launch, Settings or a
+    dialog open), and is recorded first so it is started again after the update (`--background`),
+    or at once if the update does not go ahead. One that says no keeps the update back, naming the
+    profile and why; one opened again during the update refuses it. A host no pipe proves still
+    refuses, as does any other profile's app.
+    A durable probe owner is spared the hold, never the account check; one whose pipe is dead
+    goes on as before but is not restored.
     A demo app is a separate blocking instance, even when it names the updating profile.
     An Install pressed on
     another device also waits while the host is not running or its sessions are not yet read in
@@ -1247,7 +1290,8 @@ controls consume that same contract; this extraction does not disable or remove 
     downloaded target stay queued while discovery retries; nothing installs on the strength
     of the failed recheck. A successful fresh check resumes the ordinary download and install
     guards, and a source change drops the old source's hold. An accepted Update now stays queued
-    past its 15 minutes; an app restart still refuses an unfinished press rather than replaying it.
+    past its 15 minutes, across an app restart too: it is carried out from its one saved record (D2),
+    departing once.
     Rate-limit refusals still answer a device's Check immediately, as above. Discovery's
     existing validation and verified-fallback rules are unchanged.
   * Settings and the background updates share one updater, and only the release actually
@@ -1299,10 +1343,8 @@ controls consume that same contract; this extraction does not disable or remove 
   host serves to the account's devices as `update.*`, and takes the presses the host carries in
   its status (`updateAsks`), each once. A check is made at once. A plain Install is refused at once
   if another profile's app or host runs from this installation, or the host is gone; otherwise
-  the latest release is found, downloaded and installed once this machine's host has been idle
-  (no session with a turn running or a question waiting) for two minutes without a break, seen at
-  every minute's tick and every session change, and since its sessions were last read in full (a
-  reconnect starts the wait again), however long that takes, with "Download updates
+  the latest release is found, downloaded and installed at once, over turns running and questions
+  waiting (#6504, #6496), once its sessions are read in full, with "Download updates
   automatically" off too: being asked stands in
   for the switch, for that release. The Windows app sends signed Update now instead (above);
   confirmed turns and questions never hold it. How it ended is kept in the profile's settings
@@ -1386,7 +1428,7 @@ a merge. The release train never rebuilds; #3769 (merged) is only its commit sel
 package artifacts (the Arm64 jobs may be red). **Proposed, a separate change:** the train installs and self-tests those exact
 bytes before it publishes, and a failure publishes nothing and raises an alert, so a bad installer blocks the release, not a
 merge. `publish` is then the train's, and release order is the train's. Until that is built, what follows is what runs. The speed plan and the main concurrency
-change (one running push plus the latest pending push) are in quality/README.md, "CI: speed, runners and what gates main".
+change (every push to main runs at once, in a group of its own) are in quality/README.md, "CI: speed, runners and what gates main".
 
 CI's `publish` job (`.github/workflows/ci.yml`) makes every push to `main` whose CI built the
 app a GitHub pre-release, `v0.1.<n>`, of the whole package. A change the app's jobs don't
@@ -1412,8 +1454,8 @@ connector's Install button on a machine the dashboard drives.
   uploads the relay image's scan to code scanning), and runs one at a time (concurrency group
   `publish-prerelease`), and publishes each version once, never one older than any already
   out and never from a commit that doesn't hold the latest release's commit, so release order
-  doesn't rest on the order main's CI runs go in (first attempts share `ci-main`,
-  while reruns keep separate groups): a run publishes even after `main` has moved on, app changes
+  doesn't rest on the order main's CI runs go in (every push and re-run has its own group and
+  they run at once): a run publishes even after `main` has moved on, app changes
   or not, as long as its commit is on main's line as `publish` reads it under the lock; main's later run then publishes its own
   higher version over it (#4104: standing aside whenever main had since changed the app left every 40-60 minute run stale while
   merges kept coming). The trade (#938): when GitHub numbered a descendant's run lower, that version is refused once this one is
@@ -1601,6 +1643,8 @@ pre-releases" in Settings stops it finding them until there are full releases.
 
 ### The release train (#2225)
 
+A newer proposal places this train after the R1 ring, with a meaningful-change gate and set cadences: [validation rings and release train](design/validation-rings-and-release-train.md).
+
 **Design, not yet built here:** `.github/workflows/release-train.yml` has never existed on `main`; what exists is the commit selector,
 `build/select-release-commit.ps1`, and its fixtures. The train is to be a second way to publish, apart from merging: it is to run hourly
 (and by hand, `workflow_dispatch`) and publish the newest `main` commit whose FAST lane and FULL lane both passed (below).
@@ -1609,8 +1653,8 @@ Merging is never to wait for it, and it is never to block a merge. Everything be
 **Why.** Each push to `main` used to cancel the run waiting before it (the shared group `ci-main`), and a
 superseded run that went green published nothing when `main`'s head had since changed the
 app. While merges arrive faster than the app's CI finishes, nothing was released: none was from
-15:36 PT on Nov 22. The train is to publish what was verified, whatever has merged since. Main now keeps
-one running push and only the latest pending push; a coalesced commit's app changes reach a later run's
+15:36 PT on Nov 22. The train is to publish what was verified, whatever has merged since. Every push to main now runs
+at once, in a group of its own; app changes a failed or unpublished run left reach a later run's
 cumulative plan. Since #4104 `ci.yml`'s `publish` no longer stands aside for a later app change,
 so a green run publishes its own commit without waiting for the train.
 
@@ -2141,7 +2185,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   `installed/distribution-evidence.json` records the installer and archive SHA-256 values,
   exact archive file lists, installed file hashes and source identity, but is no longer published.
   The hosted `app-installer-self-test-<runtime>` artifact contains only `attempt-1.json`,
-  reconstructed by `quality/stage-ci-diagnostics.ps1` with typed `failed`, `exitCode`,
+  reconstructed by native `stage-ci-diagnostics` with typed `failed`, `exitCode`,
   `failedCheckCount` and `resultPresent` fields, not the raw self-test or distribution evidence.
   The native Quality tool's `app-ci-sbom`
   command scans the existing publish folder with Trivy (no PowerShell child), validates its

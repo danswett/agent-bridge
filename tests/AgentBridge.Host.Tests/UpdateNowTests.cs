@@ -57,6 +57,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     string folder = "";
     HaltPolicySnapshot? policy;
     Exception? policyFailure;
+    Func<CancellationToken, Task<HaltPolicySnapshot>>? readPolicy;
 
     public async Task InitializeAsync()
     {
@@ -91,7 +92,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
         updates = new UpdateService("0.4.0", Log, time)
         {
             ReadOnly = () => readOnly,
-            ReadHaltPolicy = _ => policyFailure is { } error ? Task.FromException<HaltPolicySnapshot>(error)
+            ReadHaltPolicy = ct => readPolicy is { } read ? read(ct) : policyFailure is { } error ? Task.FromException<HaltPolicySnapshot>(error)
                 : Task.FromResult(policy ?? new(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow(), true)),
             Now = composed.UpdateNow(sessions, folder),
             DepartWait = TimeSpan.Zero,
@@ -344,6 +345,111 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.False(restarted.Task.IsCompleted);
     }
 
+    // #6516: a caller that stops waiting never cancels the host's renewal, nor spends the accepted
+    // press: the renewal finishes, and the next departure goes on that press with no second one.
+    [Fact]
+    public async Task A_departure_whose_caller_stops_waiting_keeps_the_renewal_and_the_press()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        var renewal = new TaskCompletionSource<HaltPolicySnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var given = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        readPolicy = ct => { given.TrySetResult(ct); return renewal.Task; };
+        using var closed = new CancellationTokenSource();
+        var leaving = updates.DepartAsync(RequestOf(press), closed.Token);
+        var token = await given.Task.WaitAsync(Bound);
+
+        closed.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaving.WaitAsync(Bound));
+        Assert.False(token.IsCancellationRequested);
+        readPolicy = null;
+        var again = updates.DepartAsync(RequestOf(press));
+        Assert.False(again.IsCompleted);
+        renewal.SetResult(new(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow(), true));
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await again.WaitAsync(Bound)).Outcome);
+    }
+
+    // #6516: an accepted press whose departure finds a renewal failed for now (a timeout) waits for
+    // its retry and goes on with no second press; a known halt refuses at once, and a batch never
+    // goes on a policy that stays stale past PolicyWait. Reads: the retry's, and the last before commit.
+    [Theory]
+    [InlineData("recovers")]
+    [InlineData("halted")]
+    [InlineData("stays-stale")]
+    public async Task A_departure_waits_for_a_renewal_due_again_and_goes_on_without_a_second_press(string then)
+    {
+        var (phone, ch) = await OpenAsync();
+        var args = Args();
+        args["batch"] = true;
+        var press = Sign(phone.Key, args);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        var reads = 0;
+        readPolicy = _ => Task.FromResult(++reads > 1 && then == "recovers" ? new HaltPolicySnapshot(new(1, "{}", []), time.GetUtcNow(), true)
+            : new HaltPolicySnapshot(new(1, "{}", then == "halted" ? [Release] : []), Now.AddHours(-7), false)
+            { Phase = HaltPolicyPhase.RetryPending, RetryAt = time.GetUtcNow() + ReleaseDiscovery.FirstBackoff });
+
+        var leaving = updates.DepartAsync(RequestOf(press));
+        for (var i = 0; i < 60 && !leaving.IsCompleted; i++) { time.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(20); }
+        var result = await leaving.WaitAsync(Bound);
+
+        Assert.Equal(then switch { "recovers" => (UpdateDepartureOutcome.Committed, (string?)null, 3), "halted" => (UpdateDepartureOutcome.Refused, "halted", 1),
+            _ => (UpdateDepartureOutcome.Refused, "policy-unreadable", 3) }, (result.Outcome, result.Code, reads));
+    }
+
+    // #6516: a cancellation the lease answers as a result, before any commit, gives the accepted
+    // press back as a thrown one does: the next departure goes on it with no second press.
+    [Fact]
+    public async Task A_departure_cancelled_as_its_lease_is_asked_for_gives_the_press_back()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        using var closed = new CancellationTokenSource();
+        readPolicy = _ =>
+        {
+            closed.Cancel();
+            return Task.FromResult(new HaltPolicySnapshot(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow(), true));
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => updates.DepartAsync(RequestOf(press), closed.Token));
+
+        Assert.False(restarted.Task.IsCompleted);
+        readPolicy = null;
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press))).Outcome);
+    }
+
+    // #6516: a retry due near PolicyWait's edge whose renewal runs past DepartBound never commits
+    // after the app stops waiting: the press goes back to waiting, kept, and the next attempt goes on.
+    [Fact]
+    public async Task A_departure_that_would_outrun_the_apps_wait_goes_back_to_waiting_with_its_press()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        var reads = 0;
+        async Task<HaltPolicySnapshot> Slow()
+        {
+            await Task.Delay(TimeSpan.FromSeconds(40), time);
+            return new(new(1, "{}", []), time.GetUtcNow(), true);
+        }
+        readPolicy = _ => ++reads == 1
+            ? Task.FromResult(new HaltPolicySnapshot(new(1, "{}", []), Now.AddHours(-7), false)
+                { Phase = HaltPolicyPhase.RetryPending, RetryAt = time.GetUtcNow() + TimeSpan.FromSeconds(115) })
+            : Slow();
+
+        var leaving = updates.DepartAsync(RequestOf(press));
+        for (var i = 0; i < 60 && !leaving.IsCompleted; i++) { time.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(20); }
+        var result = await leaving.WaitAsync(Bound);
+
+        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.Unknown, 2), (result.Outcome, result.Code, reads));
+        Assert.False(restarted.Task.IsCompleted);
+        readPolicy = null;
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press)).WaitAsync(Bound)).Outcome);
+    }
+
     [Fact]
     public async Task Update_now_on_a_quiet_machine_is_accepted_on_one_press()
     {
@@ -369,7 +475,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task The_apps_departure_op_answers_committed_with_the_departure_and_a_press_already_gone_refused_changed()
+    public async Task The_apps_departure_op_answers_committed_with_the_departure_and_again_for_the_same_press()
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
@@ -379,7 +485,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         Assert.Equal(UpdateDepartOutcome.Committed, left.Outcome);
         Assert.False(string.IsNullOrEmpty(left.Transition));
-        Assert.Equal(new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Changed), await updates.DepartForAppAsync(RequestOf(press)));
+        Assert.Equal(left, await updates.DepartForAppAsync(RequestOf(press)));
         // The app's host.stop, which follows, still takes the host's stop fence: the departure's
         // own fence doesn't keep the host from stopping.
         using var stop = await gate.PrepareStopAsync(TimeSpan.FromSeconds(5));
@@ -841,7 +947,8 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Compose();
         Assert.Empty(updates.Asks);
         Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
-        Assert.Equal(UpdateDepartureOutcome.Refused, (await updates.DepartAsync(request)).Outcome);
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -983,8 +1090,9 @@ public sealed class UpdateNowTests : IAsyncLifetime
         updates.Report(app, new UpdateReport(Reported, null, true));
 
         Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
-        // Replayed, it does no work twice.
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+        // Replayed, it is answered the same and does no work twice.
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -1033,9 +1141,26 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         Assert.Null(gate.TryEnterDelivery());
         await Assert.ThrowsAsync<InvalidOperationException>(gate.WaitToTypeAsync);
-        // Nor does the same press leave twice.
+        // The same press asked again (its answer lost) is answered committed again, never leaving twice.
         var again = await updates.DepartAsync(request);
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(again));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(again));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+    }
+
+    // The re-answer holds only while this host's departure is in progress: a host restarted since
+    // (its departure fence gone) answers the same press changed, so a fresh press is needed.
+    [Fact]
+    public async Task A_committed_answer_is_not_repeated_by_a_restarted_host()
+    {
+        var (phone, ch) = await OpenAsync();
+        var request = await UpdateNowAsync(phone, ch);
+
+        Compose();
+        updates.Report(app, new UpdateReport(Reported, null, true));
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(request)));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+        AssertServing();
     }
 
     [Fact]
