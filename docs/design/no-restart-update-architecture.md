@@ -206,6 +206,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
      - write `HostLauncherContract.StopMarker` after publication; the observer's deadline fallback
        writes it and stops only the recorded legacy pair if needed;
      - only after both legacy launcher and host exit may the observing root alias start the slot pair.
+       `LegacySwitch` (U3) does this with a marker naming the switch's generation: it clears only its own marker before
+       starting the root alias, so a person's Stop written meanwhile stands and nothing starts.
 5. **Re-adopt.** The new host loads the restore file. It finds the same consoles by pid and start
    time, so the instance ids (agent-principals.md:156) and session ids are unchanged. It
    reconnects to the relay with its machine identity and sends a roster heartbeat that advances
