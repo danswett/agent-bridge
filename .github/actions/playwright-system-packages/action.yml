@@ -4,7 +4,7 @@ description: >
   network retries and Canonical mirror fallback (download.sh says why). Non-forced
   debs cache hits verify package hashes against live signed indexes before installing offline.
   Jobs then run browser-only `playwright install`, without another apt update. Linux runners only.
-  It only RESTORES the archives cache and never writes one: full.yml (a workflow_run, in the default branch's context) uses only this action;
+  It only RESTORES the archives cache and never writes one: full.yml (main pushes and runs by hand, in the default branch's context) uses only this action;
   ci.yml saves with ../playwright-system-packages-save.
 
 inputs:

@@ -46,12 +46,12 @@ static class FullRedCommand
         var status = Text(run, "status"); var conclusion = Text(run, "conclusion");
         var branch = Text(run, "head_branch"); var eventName = Text(run, "event");
         if (!IgnoreCase.Equals(status, "completed") || In(conclusion, "cancelled", "skipped") ||
-            head.ValueKind != JsonValueKind.Object || headRepository != repository || branch != "main" || eventName is not ("workflow_run" or "workflow_dispatch"))
+            head.ValueKind != JsonValueKind.Object || headRepository != repository || branch != "main" || eventName is not ("push" or "workflow_dispatch" or "workflow_run"))
         {
             output.WriteLine($"Passed over: run {runId} is {status}/{conclusion}, event {eventName}, on {branch} of {headRepository}.");
             return 0;
         }
-        // A workflow_run's head_sha is main's tip when it started; its title (full.yml's run-name) names the commit it tested.
+        // Full's title (its run-name) names the commit it tested; a by-hand run's head_sha is that commit too.
         var sha = ReleaseFullRunCommand.Tested(Text(run, "display_title")) ?? Text(run, "head_sha");
         if (!Regex.IsMatch(sha, @"\A[0-9a-fA-F]{40}\z")) throw new InvalidOperationException($"run {runId} has no commit sha: '{sha}'");
         var shortSha = sha[..7]; var runUrl = Text(run, "html_url");
