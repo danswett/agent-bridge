@@ -142,6 +142,9 @@ public sealed class StopService : ISessionStopper
     // Set once the launcher exists.
     public Func<string, string?>? LaunchHeld { get; set; }
 
+    // Whether this host's launch record shows an agent started the session (LaunchService.IsAgentLaunched). Set once the launcher exists.
+    public Func<string, bool>? AgentLaunched { get; set; }
+
     public Task<StopResult> StopAsync(StopRequest request, CancellationToken cancellationToken = default)
         => StopAuditedAsync(request, null, cancellationToken);
 
@@ -344,35 +347,54 @@ public sealed class StopService : ISessionStopper
                     StopResult? fenceRefusal = null;
                     // Enter would submit a person's draft. Authorization has run, so a refusal proven to have sent no key voids its intent and hold.
                     StopResult Void() { voidDispatch?.Invoke(); return Refused(ComposerRefusal); }
-                    ConsoleScreen screen;
+                    // Owner Dec 12 (B): an agent-launched session whose box is occupied or unreadable is ended untyped, as one asking is,
+                    // rather than refused: no key reaches the box, so no draft is submitted, and a parked lane cannot pin it.
+                    StopResult? Occupied()
+                    {
+                        if (AgentLaunched?.Invoke(session.Id) != true) { return Void(); }
+                        log($"{Short(session.Id)} (pid {pid}) has an occupied or unverified input box and was started by an agent, so /exit is not typed");
+                        return null;
+                    }
+                    ConsoleScreen? screen = null;
                     try { screen = await injector.ReadScreenAsync(pid, deadline.Token); }
-                    catch (Exception e) { log($"end of {Short(session.Id)} could not verify its input box: {e.GetType().Name}"); return Void(); }
-                    if (screen.Rows is not { } rows || SubmitGuard.ForStop(now.Agent, rows) is not { } box) { return Void(); }
-                    string? Proceed()
+                    catch (Exception e) { log($"end of {Short(session.Id)} could not verify its input box: {e.GetType().Name}"); }
+                    if (screen?.Rows is not { } rows || SubmitGuard.ForStop(now.Agent, rows) is not { } box)
                     {
-                        fenceRefusal = CheckAgent();
-                        // CheckAgent refuses an ordinary end's lane error; recovery accepts one, but must never type into it.
-                        if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
-                        { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
-                        return fenceRefusal is null ? null : "agent-stop-refused";
+                        if (Occupied() is { } occupied) { return occupied; }
                     }
-                    // Screen reads share the injector's slot, so the earlier check can be stale.
-                    var plan = ExitKeys.Pinned(box) with { Proceed = personConfirmation ? null : Proceed };
-                    try { typing = await injector.InjectAsync(pid, plan, deadline.Token); }
-                    catch (InjectorWorkerException e) when (e.Exited.IsCompletedSuccessfully)
-                    { typing = new InjectionResult(InjectionStatus.Interrupted, e.Message); }
-                    catch (Exception e)
+                    else
                     {
-                        pendingWorker = e is InjectorWorkerException worker ? worker.Exited : Task.FromException(e);
-                        hold = true;
-                        log($"end of {Short(session.Id)} retains its injector fence and PID handle: {e.Message}");
-                        typing = new InjectionResult(InjectionStatus.Interrupted, e.Message);
+                        string? Proceed()
+                        {
+                            fenceRefusal = CheckAgent();
+                            // CheckAgent refuses an ordinary end's lane error; recovery accepts one, but must never type into it.
+                            if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
+                            { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
+                            return fenceRefusal is null ? null : "agent-stop-refused";
+                        }
+                        // Screen reads share the injector's slot, so the earlier check can be stale.
+                        var plan = ExitKeys.Pinned(box) with { Proceed = personConfirmation ? null : Proceed };
+                        try { typing = await injector.InjectAsync(pid, plan, deadline.Token); }
+                        catch (InjectorWorkerException e) when (e.Exited.IsCompletedSuccessfully)
+                        { typing = new InjectionResult(InjectionStatus.Interrupted, e.Message); }
+                        catch (Exception e)
+                        {
+                            pendingWorker = e is InjectorWorkerException worker ? worker.Exited : Task.FromException(e);
+                            hold = true;
+                            log($"end of {Short(session.Id)} retains its injector fence and PID handle: {e.Message}");
+                            typing = new InjectionResult(InjectionStatus.Interrupted, e.Message);
+                        }
+                        if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
+                        if (typing is { Status: InjectionStatus.NothingTyped, Detail: Windows.WorkerInjector.ScreenChanged } && pendingWorker is null)
+                        {
+                            if (Occupied() is { } occupied) { return occupied; }
+                        }
+                        else
+                        {
+                            typed = pendingWorker is null && typing.Status != InjectionStatus.NothingTyped;
+                            log($"typed /exit into {Short(session.Id)} (pid {pid}) -> {typing.Status} {typing.Detail}");
+                        }
                     }
-                    if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
-                    if (typing is { Status: InjectionStatus.NothingTyped, Detail: Windows.WorkerInjector.ScreenChanged } && pendingWorker is null)
-                    { return Void(); }
-                    typed = pendingWorker is null && typing.Status != InjectionStatus.NothingTyped;
-                    log($"typed /exit into {Short(session.Id)} (pid {pid}) -> {typing.Status} {typing.Detail}");
                 }
                 else if (ownsTyping)
                 {
