@@ -164,6 +164,55 @@ public sealed class RelayMessageCompositionTests : IDisposable
         Assert.Equal(0, composed.RoutingHeld);
     }
 
+    // R2b (#6866): a role send's seat goes on the put only to a relay that offers roleSendV1, and a retry of the same request re-puts
+    // the seat its first attempt held, never one resolved again; a put without a seat is today's frame exactly.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_role_put_carries_its_first_seat_only_to_a_relay_that_offers_role_sends(bool offered)
+    {
+        // The relay sender outbox requires Windows DPAPI.
+        if (!OperatingSystem.IsWindows()) { return; }
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts() with { RoleSendOffered = _ => offered })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        const string roleId = "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b";
+        var put = Guid.NewGuid().ToString("D");
+        const string holder = "00000000-0000-00c1-8000-000000000001";
+        LiteSendInput Input(int epoch) => new(Wire.DeviceId(target.Public), TargetSession, "out", Request: put) { Seat = new RoleSeatPut(roleId, epoch, holder) };
+
+        Assert.Equal(LiteKind.Queued, (await composed.Sender.SendAsync(Account, Self, SenderSession, Input(3), put, (_, _) => [1], () => true, () => true, CancellationToken.None)).Kind);
+        Assert.Equal(LiteKind.Queued, (await composed.Sender.SendAsync(Account, Self, SenderSession, Input(4), put, (_, _) => [1], () => true, () => true, CancellationToken.None)).Kind);
+        var puts = socket.Sent.Where(f => f.GetProperty("t").GetString() == "message-put").ToArray();
+        Assert.Equal(2, puts.Length);
+        foreach (var frame in puts)
+        {
+            Assert.Equal(offered, frame.TryGetProperty("roleId", out var id) && id.GetString() == roleId);
+            Assert.Equal(offered, frame.TryGetProperty("epoch", out var epoch) && epoch.GetInt32() == 3);
+            Assert.Equal(offered, frame.TryGetProperty("holder", out var named) && named.GetString() == holder);
+            Assert.Equal(TargetSession, frame.GetProperty("session").GetString());
+        }
+
+        var plain = Guid.NewGuid().ToString("D");
+        await composed.Sender.SendAsync(Account, Self, SenderSession, new LiteSendInput(Wire.DeviceId(target.Public), TargetSession, "out", Request: plain),
+            plain, (_, _) => [1], () => true, () => true, CancellationToken.None);
+        var last = socket.Sent.Last(f => f.GetProperty("t").GetString() == "message-put");
+        Assert.Equal(["t", "request", "host", "session", "principal", "capsule"], last.EnumerateObject().Select(p => p.Name));
+        // The seat is its own file beside the unchanged v1 record, which an earlier host still reads (and puts without the seat).
+        var outbox = Path.Combine(folder, "relay-message-outbox");
+        Assert.True(File.Exists(Path.Combine(outbox, Guid.Parse(put).ToString("N") + ".seat")));
+        Assert.False(File.Exists(Path.Combine(outbox, Guid.Parse(plain).ToString("N") + ".seat")));
+        // A seat written for another capsule (an orphan beside a record made without one) is not taken: the retry puts no seat.
+        File.Copy(Path.Combine(outbox, Guid.Parse(put).ToString("N") + ".seat"), Path.Combine(outbox, Guid.Parse(plain).ToString("N") + ".seat"));
+        Assert.Equal(LiteKind.Queued, (await composed.Sender.SendAsync(Account, Self, SenderSession, new LiteSendInput(Wire.DeviceId(target.Public), TargetSession, "out", Request: plain),
+            plain, (_, _) => [1], () => true, () => true, CancellationToken.None)).Kind);
+        Assert.False(socket.Sent.Last(f => f.GetProperty("t").GetString() == "message-put").TryGetProperty("roleId", out _));
+
+        // The same request under no role is another send, refused as a reuse; nothing more is put.
+        var reused = await composed.Sender.SendAsync(Account, Self, SenderSession, new LiteSendInput(Wire.DeviceId(target.Public), TargetSession, "out", Request: put),
+            put, (_, _) => [1], () => true, () => true, CancellationToken.None);
+        Assert.Equal(LiteKind.Refused, reused.Kind);
+        Assert.Equal(4, socket.Sent.Count(f => f.GetProperty("t").GetString() == "message-put"));
+    }
     [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
     public async Task A_refused_offer_leaves_no_routing_behind_and_is_not_acknowledged()
     {

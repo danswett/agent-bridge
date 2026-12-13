@@ -131,10 +131,12 @@ handoff merely because its session receipt is missing.
 
 A relay with role seats and messaging on advertises `roleSendV1`; a sender must not
 send these members to a relay that does not, since an older relay ignores them and
-would queue the put unadmitted. A `message-put` may then add `roleId` (the seat) and
-`epoch` (an integer of at least 1), both or neither, naming the binding the sender
-resolved and sealed for: that epoch, the put's `session` as holder session and its
-`host` as the holder's host. Before queuing, the seat store admits that exact binding
+would queue the put unadmitted. A `message-put` may then add `roleId` (the seat),
+`epoch` (an integer of at least 1) and `holder` (the holder's full session id), all or
+none, naming the binding the sender resolved and sealed for: that epoch, `holder` as the
+holder session and the put's `host` as the holder's host. The put's `session` stays the
+routed node and must be `holder`'s (`agent_bridge_` and its first 16 hex digits), or the
+put is `bad-request`. Before queuing, the seat store admits that exact binding
 in one transaction that rewrites the fence, so no send is admitted after the holder's
 end, kill or revocation commits. Anything else refuses and queues nothing: `stale`
 (another epoch, session or host; resolve again), `no-holder`, `closed`, `killed`,

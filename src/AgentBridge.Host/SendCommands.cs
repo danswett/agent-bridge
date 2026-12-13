@@ -161,6 +161,9 @@ public static class SendCommands
                     await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
                 }
                 Func<Task<LiteSendReply?>>? recheckTarget = null;
+                // By role, the seat the target was resolved through (R2b): sent with the message so the relay admits it only for that seat.
+                string? seatId = null;
+                int? seatEpoch = null;
                 if (byId)
                 {
                     var pin = machine;
@@ -191,6 +194,7 @@ public static class SendCommands
                             error.WriteLine("send: refused; badSessionId: fleet.find published no session id for the role's holder; nothing was sent");
                             return new("refused", "badSessionId", "");
                         }
+                        (seatId, seatEpoch) = Seat(found);
                     }
                     var target = Target(found);
                     if (await RecheckAsync() is { } changed) { return changed; }
@@ -245,9 +249,16 @@ public static class SendCommands
                         return (scope, match.Machine, match.Node, Optional(row, "sessionId"), Optional(row, "startedAt"));
                     }
 
+                    // A host before R2b answers no seat: the send then carries none, as before.
+                    static (string?, int?) Seat(JsonElement reply) =>
+                        reply.TryGetProperty("seat", out var s) && s.ValueKind == JsonValueKind.Object && s.TryGetProperty("roleId", out var id)
+                            && id.ValueKind == JsonValueKind.String && Guid.TryParseExact(id.GetString(), "D", out _) && s.TryGetProperty("epoch", out var e)
+                            && e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out var epoch) && epoch >= 1 ? (id.GetString(), epoch) : (null, null);
+
                     bool Same(JsonElement reply)
                     {
-                        try { return SessionsFindCommands.Text(reply, "result") == "found" && Target(reply) == target; }
+                        // By role the seat must also be the same one: a new epoch is a new holding, even of the same session.
+                        try { return SessionsFindCommands.Text(reply, "result") == "found" && Target(reply) == target && (role is null || Seat(reply) == (seatId, seatEpoch)); }
                         catch (Exception e) when (e is InvalidDataException or HostErrorException or KeyNotFoundException or InvalidOperationException)
                         { return false; }
                     }
@@ -293,7 +304,7 @@ public static class SendCommands
                 for (var attempt = 0; ; attempt++)
                 {
                     var sentAt = attempt == 0 ? (long?)null : firstSent;
-                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId, replyTo };
+                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo, roleId = seatId, epoch = seatEpoch } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId, replyTo, roleId = seatId, epoch = seatEpoch, sessionId = seatId is null ? null : sessionId };
                     sent = true;
                     var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
                         ?? throw new JsonException();

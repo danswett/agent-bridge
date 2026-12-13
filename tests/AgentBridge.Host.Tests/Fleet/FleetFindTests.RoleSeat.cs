@@ -30,6 +30,8 @@ public sealed partial class FleetFindTests
         Assert.Equal("found", result.GetProperty("result").GetString());
         Assert.Equal(Node, result.GetProperty("session").GetProperty("node").GetString());
         Assert.Equal(["chief"], seats.Read);
+        // R2b: the seat it was resolved through, for the send to carry.
+        Assert.Equal((RoleSeatId.For("chief"), 3), (result.GetProperty("seat").GetProperty("roleId").GetString(), result.GetProperty("seat").GetProperty("epoch").GetInt32()));
     }
 
     [Theory]

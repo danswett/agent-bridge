@@ -2,6 +2,8 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text.Json;
 
+using AgentBridge.Protocol;
+
 namespace AgentBridge.Transport;
 
 // Why a relay message connection carries no traffic; None while it is bound and open.
@@ -98,13 +100,20 @@ internal sealed class RelayMessageConnection(string account, string device,
         return RelayMessageClose.None;
     }
 
-    public Task<RelayMessageResult> PutAsync(Guid request, string host, string session, string principal, byte[] capsule, CancellationToken ct = default)
+    // roleId and epoch (#6866, roleSendV1): a role-addressed put the relay admits through its seat store before queuing it. Send them
+    // only to a relay that offers roleSendV1; without them the frame is exactly the unaddressed put.
+    public Task<RelayMessageResult> PutAsync(Guid request, string host, string session, string principal, byte[] capsule, CancellationToken ct = default,
+        string? roleId = null, int epoch = 0, string? holder = null)
     {
+        if (roleId is not null && (!Guid.TryParseExact(roleId, "D", out _) || epoch < 1 || FleetSessionId.ForNode(holder, session) is null))
+        { throw new ArgumentException("a role put needs a role id, an epoch from 1 and the full session id of its node"); }
         if (request == Guid.Empty || !Wire.IsDeviceId(host)) { throw new ArgumentException("not a request to a device id"); }
         if (!Named(session) || !Named(principal)) { throw new ArgumentException("no session or principal, or too long"); }
         if (capsule.Length > DurableMessageCapsule.MaxBytes) { throw new ArgumentException("capsule too large", nameof(capsule)); }
         host = host.ToLowerInvariant();
-        return RequestAsync(request, host, new { t = "message-put", request, host, session, principal, capsule = Convert.ToBase64String(capsule) }, ct);
+        var encoded = Convert.ToBase64String(capsule);
+        return RequestAsync(request, host, roleId is null ? new { t = "message-put", request, host, session, principal, capsule = encoded }
+            : new { t = "message-put", request, host, session, principal, capsule = encoded, roleId, epoch, holder }, ct);
     }
 
     // The relay answers a subscribe with no request id or host.
