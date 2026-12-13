@@ -360,6 +360,30 @@ public sealed partial class FleetListTests
         Assert.Equal(["fleet.find outcome=found"], lookupLines);
     }
 
+    // #6877 client slice: the host's own sessions find opts in, so a 20-second outage is waited out and the session is found,
+    // where the 1/2/4 s backoff alone would refuse after 7 s.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task Sessions_find_waits_out_a_twenty_second_outage()
+    {
+        roster.Machines = [new(Device, true, [new(Node, "s", "idle", Started)], Verified: true, HasRegistryRecord: true)];
+        var clock = new FakeTimeProvider(Started);
+        var source = new LookupRoster(async () => clock.GetUtcNow() < Started.AddSeconds(20)
+            ? throw new IOException("relay down") : await roster.ReadScopedAsync(default));
+        var op = Waiting(source, clock);
+        var caller = Hello(AgentProtocol.ScopeRead);
+        async Task<JsonElement> Request(string method, object? data) => method == FleetList.FindOp
+            ? JsonSerializer.SerializeToElement(await op.FindAsync(caller, JsonSerializer.SerializeToElement(data, Web)), Web) : Body("{}");
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var lookup = SessionsFindCommands.ExecuteAsync(["sessions", "find", "--session-id", Node, "--json"], output, error, "fixture-token", Request);
+        await Until(() => Delays() == 1);
+        for (var s = 0; s < 6 && !lookup.IsCompleted; s++) { await Step(clock, 5, lookup); }
+        await lookup.WaitAsync(TimeSpan.FromSeconds(5));
+        // The lookup itself ends found, after waiting past the 7 s the backoff alone allows (the CLI then reads the row as usual).
+        Assert.Equal(["fleet.find outcome=found"], lookupLines);
+        Assert.True(clock.GetUtcNow() - Started >= TimeSpan.FromSeconds(20));
+    }
+
     // The opted-in fallback poll waits on the lookup's own clock, not real time, so the deadline and the poll agree.
     [WindowsFact("Lookup uses Windows credential attribution")]
     public async Task An_opted_in_wait_polls_on_the_lookup_clock_without_a_delay_override()

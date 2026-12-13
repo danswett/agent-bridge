@@ -437,6 +437,11 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     internal Func<Task>? LookupChanged { get; init; }
     // fleet.find's optional waitMs cap (#6877): longer than a relay blip, inside a client's reply wait.
     public const int MaxFindWaitMs = 35_000;
+
+    // What this host's own sessions find asks for (#6877): one wait that rides out a 30-second relay or host outage, and a reply
+    // wait with room for it (a local request otherwise gives up after 15 s). An outage that outlasts it still refuses, never notFound.
+    public const int ClientFindWaitMs = 30_000;
+    public static readonly TimeSpan ClientFindReplyTimeout = TimeSpan.FromMilliseconds(MaxFindWaitMs + 10_000);
     static readonly TimeSpan FindWaitPoll = TimeSpan.FromSeconds(2);
 
     // Notification only: the required audit append succeeds before this hook or any roster read.
