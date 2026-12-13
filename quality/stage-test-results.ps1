@@ -117,7 +117,6 @@ function Convert-Run([IO.FileInfo]$File) {
         $kept[$counter] = $value
     }
     $null = Add-Element $end 'Counters' $kept
-    # Run messages are free text. What the readers look for is written again in fixed words (quality/watchdog.ps1).
     $messages = @(foreach ($text in $summary.SelectNodes('t:RunInfos/t:RunInfo/t:Text', $names)) {
             if ($text.InnerText -match "\AData collector 'Blame' message: The specified inactivity time of (?<time>[0-9]+(?:\.[0-9]+)? (?:minute|second)s?) has elapsed") {
                 "Data collector 'Blame' message: The specified inactivity time of $($Matches['time']) has elapsed"

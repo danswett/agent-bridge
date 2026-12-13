@@ -234,8 +234,8 @@ public sealed class TypedDeliveryContractTests
         var request = Guid.NewGuid();
         var sender = new DeliverySender("agent:sender");
         var item = new DeliveryQueueItem(request, id, id, sender, Body, "acct", source.ProcessOf(id)!, fixture.Time.GetUtcNow()) { Relay = true };
-        var drain = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", () => true)(item);
-        var admission = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", () => true, admission: true)(item);
+        var drain = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", _ => true)(item);
+        var admission = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", _ => true, admission: true)(item);
         Assert.Equal(DeliveryOfferState.Pending, scheduler.Offer(request, id, sender, Body, drain.Current,
             revoked: drain.Revoked, admissionCurrent: admission.Current).State);
         await screens.RefreshAsync(id);

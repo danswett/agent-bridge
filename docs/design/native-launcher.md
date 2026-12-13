@@ -282,7 +282,7 @@ The host's supervisor ends the session at its first fresh Idle after observed Wo
 
 An outstanding reply older than 24 hours (proposed) is surfaced once to the launching lead and still not ended. Unknown evidence means keep.
 
-This reuses the supervisor's one-shot and reviewer completion policy and adds no second reaper. The supervisor's effect adapter does not exist yet: S3b is dry-run only ([SessionReaperService.cs:83-87](../../src/AgentBridge.Host/Reaping/SessionReaperService.cs)). End-when-idle therefore waits for that adapter, which is separately reviewed under [#4887](https://github.com/danswett/agent-bridge/issues/4887) and not part of this plan. Q4 approves the launch-grant authority binding, not activation or a waiver of existing end gates.
+This reuses the supervisor's one-shot and reviewer completion policy and adds no second reaper. The supervisor's effect adapter does not exist yet: S3b is dry-run only ([SessionReaperService.cs:83-87](../../src/AgentBridge.Host/Reaping/SessionReaperService.cs)). The full policy therefore waits for that adapter, which is separately reviewed under [#4887](https://github.com/danswett/agent-bridge/issues/4887) and not part of this plan. **Parity slice (shipped, dark):** `EndWhenIdleService`, behind `agents.endWhenIdle.enabled`, ends such a session at its first quiet idle after work plus the 30 s grace. It goes through StopService's agent gates and audits as `host:end-when-idle`. This matches the HA `-EndWhenIdle` watcher it replaces; the expects-reply marker and the adapter above are still to come. Q4 approves the launch-grant authority binding, not activation or a waiver of existing end gates.
 
 ### 4.7 Lookup, send and launch permissions without HA (scope addition)
 

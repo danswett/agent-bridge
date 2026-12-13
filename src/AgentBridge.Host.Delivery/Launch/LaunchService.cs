@@ -46,8 +46,11 @@ public interface ISessionLauncher
     Task<LaunchResult> LaunchFleetAsync(LaunchRequest request, string principal, Func<Guid, Action<string>?> prepare,
         CancellationToken cancellationToken = default) => Task.FromResult(new LaunchResult(LaunchOutcome.Refused, "fleet launch is unavailable"));
     bool IsFleetWorker(string session, SessionProcess? process) => false;
+    // #5650: that request's own fleet launch started this exact process (never a resume of it).
+    bool LaunchedBy(Guid request, string session, SessionProcess? process) => false;
     bool IsAgentLaunched(string session, SessionProcess? process) => IsFleetWorker(session, process);
     bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => false;
+    bool RecoveryHeld(string session, SessionProcess? process) => false;
     bool WasFleetLaunched(string session) => false;
     bool HasFleetLaunchProvenance(string session) => WasFleetLaunched(session);
     string? LaunchRole(string session) => null;
@@ -189,9 +192,10 @@ public sealed class LaunchServiceOptions
     public IWorktreeUsage? WorktreeUsage { get; init; }
     // The fleet route's limits in force now (null: not readable, so a fleet launch is refused); read fresh for each launch (#2770).
     public Func<FleetLimits?>? FleetAdmission { get; init; }
-    // Whether messageDelivery.mailbox covers a fleet-launched Copilot session now, so its prompt opens with FleetInboxPrompt (#5942);
-    // read fresh for each launch. Null: never.
-    public Func<bool>? FleetInboxRead { get; init; }
+    // Whether messageDelivery.mailbox covers a new Copilot launch now, fleet-launched or not (#5942; owner GO Dec 12: every host
+    // launch), so its prompt opens with FleetInboxPrompt and proves its reader before the first message comes. Read fresh for each
+    // launch; the argument is whether it is a fleet launch. Null: never.
+    public Func<bool, bool>? InboxReadAtLaunch { get; init; }
     // The profile this host serves; FleetInboxPrompt names it, since inbox read otherwise reaches the "default" profile's host (#5942).
     public string HostProfile { get; init; } = "default";
     public Func<WorkspaceConfig, WorktreeResult, string, string?>? AgentWorktreeCheck { get; init; }
@@ -271,7 +275,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Alive: the launcher's process, or, once that handed the session on and exited, the session's own
     // (AgentHeld). Transcript: only this session's Copilot events.jsonl.
-    sealed record Unready(Func<bool> Alive, string Label, bool RegistersBeforeReady, CopilotInput? Transcript, DateTimeOffset StartedAt);
+    sealed record Unready(Func<bool> Alive, string Label, bool RegistersBeforeReady, CopilotInput? Transcript, DateTimeOffset StartedAt, bool Settle = false);
+
+    // A window never seen ready and never seen asking: its first transcript turn says the agent started, not that its screen has
+    // finished drawing, so the first reply waits LateReadySettle (c1ed40b3, Dec 12). A person past a question has used the window.
+    bool SettlesOnActivity(Pending p) =>
+        p.ReadyMissed && p.Question == StartupQuestion.None && p.Launcher.RegistersBeforeReady && options.LateReadySettle > TimeSpan.Zero;
     readonly ILaunchCredentials? credentials;
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
@@ -855,8 +864,21 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             return Task.FromResult(Refused($"Verification cannot guarantee standard permissions with configured launch.agents.{agent.Id}.extraArgs. Remove those extra arguments at the machine before testing; nothing was started."));
         }
-        return LaunchAsync(request with { Permissions = LaunchProtocol.Ask }, peer, cancellationToken);
+        return Verify(request with { Permissions = LaunchProtocol.Ask });
+
+        // A verification's prompt must reach the session exactly as asked (AgentVerificationService matches it), so it never takes
+        // FleetInboxPrompt: its key is held here while it launches.
+        async Task<LaunchResult> Verify(LaunchRequest asked)
+        {
+            var key = Guid.TryParseExact(asked.Request, "D", out var parsed) ? parsed : Guid.Empty;
+            // Only the caller that marked the key unmarks it: a repeat of the same request never clears another's mark.
+            var mine = verifying.TryAdd(key, 0);
+            try { return await LaunchAsync(asked, peer, cancellationToken); }
+            finally { if (mine) { verifying.TryRemove(key, out _); } }
+        }
     }
+
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> verifying = new();
 
     public Func<LaunchRequest, string, Func<Task<LaunchResult>>, Task<LaunchResult>>? NamedLaunch { get; set; }
 
@@ -906,8 +928,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public Task<LaunchResult> LaunchFleetAsync(LaunchRequest request, string principal, Func<Guid, Action<string>?> prepare,
         CancellationToken cancellationToken = default) => LaunchOnceAsync(request, principal, prepare, fleet: true);
     public bool IsFleetWorker(string session, SessionProcess? process) => provenance.IsFleetWorker(session, process);
+    public bool LaunchedBy(Guid request, string session, SessionProcess? process) => provenance.LaunchedBy(request, session, process);
     public bool IsAgentLaunched(string session, SessionProcess? process) => provenance.IsAgentLaunched(session, process);
     public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => provenance.HoldRecoveryTree(session, process, pending);
+    public bool RecoveryHeld(string session, SessionProcess? process) => provenance.RecoveryHeld(session, process);
     public bool WasFleetLaunched(string session) => provenance.WasFleetLaunched(session);
     public bool HasFleetLaunchProvenance(string session) => provenance.HasFleetLaunchProvenance(session);
     public string? LaunchRole(string session) => provenance.RoleOf(session);
@@ -1568,10 +1592,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // checked before it is installed, so a refusal leaves no copy behind.
             var newId = fetched is not null ? Guid.NewGuid().ToString() : null;
             var sessionId = newId ?? plan.Resume?.Id ?? (plan.Launcher.ChoosesOwnSessionId ? "" : Guid.NewGuid().ToString());
-            // A new fleet Copilot session the mailbox covers is told its id and asked for one inbox read (#5942); a restore never
-            // carries a prompt, and an empty prompt keeps the session idle.
-            if (fleet && !restoring && plan.Resume is null && plan.Launcher.Kind == AgentKind.Copilot && prompt.Length > 0 && sessionId.Length > 0
-                && options.FleetInboxRead?.Invoke() == true) { prompt = FleetInboxPrompt.For(sessionId, options.HostProfile, prompt); }
+            // A new Copilot session the mailbox covers, a person's launch or a fleet one, is told its id and asked for one inbox read
+            // (#5942; owner GO Dec 12), so it is a proven reader before its first message; a restore never carries a prompt, and an
+            // empty prompt keeps the session idle.
+            if (!restoring && plan.Resume is null && plan.Launcher.Kind == AgentKind.Copilot && prompt.Length > 0 && sessionId.Length > 0
+                && !verifying.ContainsKey(key) && options.InboxReadAtLaunch?.Invoke(fleet) == true) { prompt = FleetInboxPrompt.For(sessionId, options.HostProfile, prompt); }
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
                 extras, plan.Profile, prompt, plan.OneShot);
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
@@ -1978,7 +2003,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (unready is not null && alive is not null && !p.RegisteredLate)
                 {
                     neverReady[unready] = new Unready(alive, p.Launcher.Label, p.Launcher.RegistersBeforeReady,
-                        string.Equals(p.SessionId, unready, StringComparison.OrdinalIgnoreCase) ? p.Transcript : null, p.Started.StartedAt);
+                        string.Equals(p.SessionId, unready, StringComparison.OrdinalIgnoreCase) ? p.Transcript : null, p.Started.StartedAt, SettlesOnActivity(p));
                     holding = true;
                 }
             }
@@ -2106,21 +2131,34 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var state = p.Transcript?.Read();
             var active = state?.StartedSince(p.Started.StartedAt) == true;
             var working = WorkingAndAsking(state, p.Started.StartedAt);
+            var now = options.Time.GetUtcNow();
+            var lost = false;
             lock (pendingGate)
             {
-                if (!active || p.Question != StartupQuestion.None)
+                // One read of the question for both the guard and the settle: the follower writes it without this lock.
+                var question = p.Question;
+                if (!active || question != StartupQuestion.None)
                 {
-                    return working && p.Question == StartupQuestion.None ? FirstReplyWords.WaitingForAnAnswer(p.Launcher.Label) : Waiting(p.Launcher.Label, p.Question);
+                    return working && question == StartupQuestion.None ? FirstReplyWords.WaitingForAnAnswer(p.Launcher.Label) : Waiting(p.Launcher.Label, question);
                 }
-                if (!pending.Remove(p)) { return null; }
-                p.Ready = true;
-                p.RegisteredLate = true;
-                neverReady.Remove(sessionId);
+                // Another caller took this launch meanwhile: what holds now is whatever it left, read again outside the lock (#7036 review, P1).
+                lost = !pending.Remove(p);
+                if (!lost)
+                {
+                    p.Ready = true;
+                    p.RegisteredLate = true;
+                    neverReady.Remove(sessionId);
+                    // Its own transcript shows a turn since it started: past its start, so no settle, unless its window was never seen.
+                    // The settle replaces the pending hold in this same lock, before Decide publishes anything, so no overlapping
+                    // caller ever finds the session unheld in between.
+                    if (p.ReadyMissed && p.Launcher.RegistersBeforeReady && options.LateReadySettle > TimeSpan.Zero) { settling[sessionId] = (now, p.Launcher.Label); }
+                    else { settling.Remove(sessionId); }
+                }
             }
+            if (lost) { return HeldForReply(sessionId); }
             Decide(p, new LaunchResult(LaunchOutcome.Started) { Session = sessionId, Launched = p.Launched });
-            // Its own transcript shows a turn since it started: past its start, so no settle.
-            lock (pendingGate) { settling.Remove(sessionId); }
-            return null;
+            // Whatever settle stands now, not eligibility read again: the follower may draw a question meanwhile.
+            lock (pendingGate) { return Settling(sessionId); }
         }
         // session.resume alone is not activity, and an old resumed transcript is not this launch.
         var heldState = held!.RegistersBeforeReady ? held.Transcript?.Read() : null;
@@ -2128,11 +2166,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             ? heldState?.StartedSince(held.StartedAt) == true
             : source.Get(sessionId) is not null;
         var alive = held.Alive();
+        var at = options.Time.GetUtcNow();
         lock (pendingGate)
         {
             if (alive && !past) { return WorkingAndAsking(heldState, held.StartedAt) ? FirstReplyWords.WaitingForAnAnswer(held.Label) : FirstReplyWords.NotSeenReady(held.Label); }
             neverReady.Remove(sessionId);
-            return null;
+            if (!alive || !held.Settle) { return null; }
+            settling[sessionId] = (at, held.Label);
+            return Settling(sessionId);
         }
     }
 

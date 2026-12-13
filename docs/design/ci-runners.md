@@ -1,8 +1,8 @@
 # CI runner reservation and Linux overflow
 
 Windows main product pushes require `[self-hosted, windows, x64, ab-ci, ab-ci-main]`;
-same-repository PR shards 3-4 require the disjoint `ab-ci-pr` label only while
-`AB_CI_PR_SHARDS` is `true`; Windows PR shards 1-2, forks, manual runs, Arm64 and app jobs stay
+same-repository PR Windows shards 5-6 (of six) require the disjoint `ab-ci-pr` label only while
+`AB_CI_PR_SHARDS` is `true`; Windows PR shards 1-4, forks, manual runs, Arm64 and app jobs stay
 hosted; `AB_CI_SELF_HOSTED` not `true` sends everything hosted.
 
 Main push planning and Merge rule's main-sourced backstop also use `ab-ci-main`
@@ -123,13 +123,13 @@ claimed here.
    to the exact value `true`. Self-hosted admission also requires
    `AB_CI_SELF_HOSTED=true`; do not silently enable it. Preserve the approved
    `AB_CI_PR_SHARDS` value: only `true` admits same-repository, non-draft PR
-   shards 3-4 to the PR pool. Forks, draft PRs and the other hosted jobs stay
+   Windows shards 5-6 to the PR pool. Forks, draft PRs and the other hosted jobs stay
    hosted. A missing prerequisite stops activation pending owner/SRE action.
 
 5. **Verify routing on ordinary qualifying runs.** The CI owner checks a new
    main product push and, if PR shards are enabled, a same-repository,
    non-draft PR product run. Inspect the `Runner pool:` summary, selected
-   shards and actual job labels: main uses `ab-ci-main`, PR shards 3-4 use
+   shards and actual job labels: main uses `ab-ci-main`, PR shards 5-6 use
    `ab-ci-pr`, and excess or unavailable capacity selects hosted Windows.
    `unknown` inventory is not zero or passing capacity evidence. Record any
    fallback reason; do not force a push or rerun merely to manufacture proof.
@@ -157,7 +157,7 @@ claimed here.
 8. **Roll back through the owner, then verify new routing.** The owner sets
    `AB_CI_RUNNER_POOLS` to `false`, or removes it if the baseline was unset.
    This disables product's idle-capacity snapshot, not the pool reservation:
-   main still requires `ab-ci-main`, and opted-in PR shards 3-4 require `ab-ci-pr`.
+   main still requires `ab-ci-main`, and opted-in PR shards 5-6 require `ab-ci-pr`.
    Main planning and Merge rule's backstop keep their reserved control route; the evaluator stays hosted. If all-hosted
    operation is needed, the owner separately authorizes setting
    `AB_CI_SELF_HOSTED` to a value other than `true`. Leave other variables,
