@@ -47,7 +47,7 @@ public sealed class RoleSeatAdmissionTests(ITestOutputHelper output)
         table.Now += RoleSeatRegistry.Lease;
         Assert.Equal("no-holder", (await Store.AdmitAsync(Account, Seat)).Error);
         Assert.Null((await Store.ClaimAsync(Account, Seat, 2, A, ActA, "host-a")).Error);
-        Assert.Null((await Store.KillAsync(Account, 1)).Error);
+        Assert.Null((await Store.KillAsync(Account, "host-a", 1)).Error);
         Assert.Equal("killed", (await Store.AdmitAsync(Account, Seat)).Error);
         Assert.Null((await Store.UnkillAsync(Account)).Error);
         Assert.Null((await Store.CloseAsync(Account, Seat, final: false)).Error);

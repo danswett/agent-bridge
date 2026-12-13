@@ -116,22 +116,25 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
         }, ct);
     }
 
-    // The account kill with the host's kill epoch: applied once (killEpoch watermark), vacates every held seat and refuses
-    // claims and renewals until a person unkills. An equal or older epoch, retried or delayed, is a no-op.
-    public Task<Result> KillAsync(string account, long killEpoch, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
+    // The account kill issued by one host (hostDevice, the sending socket's device) with that host's kill epoch. Kill epochs are
+    // host-local (LiteKill: the host's clock or its last epoch + 1), so each is compared only with that host's last applied one:
+    // an equal or older epoch from the same host, retried or delayed, is a no-op and cannot undo an unkill, while a new kill from
+    // any host applies whatever other hosts' clocks say. Applying vacates every held seat and refuses claims and renewals until a
+    // person unkills.
+    public Task<Result> KillAsync(string account, string hostDevice, long killEpoch, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
     {
-        if (Bad(account) || killEpoch <= 0) { return Refused("bad-request"); }
+        if (Bad(account) || string.IsNullOrEmpty(hostDevice) || killEpoch <= 0) { return Refused("bad-request"); }
         return RunAsync(account, (s, rows, writes, setFence) =>
         {
-            if (killEpoch <= s.Fence.KillEpoch) { return new(null); }
+            if (killEpoch <= s.Fence.KillEpochs.GetValueOrDefault(hostDevice)) { return new(null); }
             foreach (var row in rows.Values.Where(r => r.Seat.Holder is not null))
             { writes.Add(Update(Vacated(row.Seat), null, row.ETag)); }
-            setFence(s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpoch = killEpoch });
+            setFence(s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpochs = s.Fence.KillEpochs.SetItem(hostDevice, killEpoch) });
             return new(null);
         }, ct, authorized);
     }
 
-    // A person clears the kill; the watermark stays, so an old kill cannot apply again.
+    // A person clears the kill; every host's watermark stays, so an old kill cannot apply again.
     public Task<Result> UnkillAsync(string account, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account)) { return Refused("bad-request"); }
