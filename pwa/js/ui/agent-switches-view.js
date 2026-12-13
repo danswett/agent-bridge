@@ -2,7 +2,7 @@
 // button that sets them on every online machine, then each machine's own answer. The form remembers
 // what was last set on this device, so the next tap sends the same unless the person changes it.
 import { h } from './dom.js';
-import { switchLine } from '../agent-switches.js';
+import { MAX_ROLES, switchLine } from '../agent-switches.js';
 
 const KEY = 'agent-switches';
 const SWITCHES = [
@@ -11,7 +11,7 @@ const SWITCHES = [
   ['allowAllLaunch', 'Allow-all launches', 'the allowAllLaunch opt-in'],
   ['endWhenIdle', 'End launched sessions when idle', 'agents.endWhenIdle.enabled'],
 ];
-const DEFAULTS = { enabled: true, launch: true, allowAllLaunch: true, endWhenIdle: false, chiefRole: 'chief' };
+const DEFAULTS = { enabled: true, launch: true, allowAllLaunch: true, endWhenIdle: false, chiefRole: 'chief', roles: '' };
 
 function remembered(storage) {
   try {
@@ -28,16 +28,19 @@ export function mountAgentSwitches(root, control, { storage = globalThis.localSt
     return { name, box, el: h('label', { class: 'agent-switch', for: `agent-switch-${name}`, title: key }, box, ' ', label) };
   });
   const role = h('input', { type: 'text', id: 'agent-switch-chief', class: 'agent-switch-role', value: values.chiefRole ?? '', maxlength: 64, autocomplete: 'off', spellcheck: 'false' });
+  // The whole fleet.roles catalog as JSON; empty leaves each host's as it is.
+  const roles = h('textarea', { id: 'agent-switch-roles', class: 'agent-switch-roles', rows: 6, maxlength: MAX_ROLES, autocomplete: 'off', spellcheck: 'false' }, values.roles ?? '');
   const error = h('p', { class: 'agent-switches-error', role: 'alert', hidden: true });
   const button = h('button', { type: 'submit', class: 'button primary small agent-switches-set' }, 'Set on every host');
   const results = h('ul', { class: 'agent-switches-results', 'aria-live': 'polite' });
   const form = h('form', { class: 'agent-switches-form' },
     h('div', { class: 'agent-switches-boxes' }, boxes.map((b) => b.el)),
     h('label', { class: 'agent-switch-role-label', for: 'agent-switch-chief' }, 'Chief role (empty: none)'), role,
+    h('label', { class: 'agent-switch-role-label', for: 'agent-switch-roles' }, 'Role catalog, JSON (empty: leave it as it is on each host)'), roles,
     button, error);
   form.addEventListener('submit', (e) => {
     e.preventDefault();
-    const next = { ...Object.fromEntries(boxes.map((b) => [b.name, b.box.checked])), chiefRole: role.value.trim() };
+    const next = { ...Object.fromEntries(boxes.map((b) => [b.name, b.box.checked])), chiefRole: role.value.trim(), roles: roles.value.trim() };
     error.hidden = true;
     void control.setEverywhere(next).then(() => {
       try { storage?.setItem(KEY, JSON.stringify(next)); } catch { /* not kept: the form still says it */ }
