@@ -1760,9 +1760,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     }
 
     // #4468 (owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between turns
-    // and the host's heal, goes only inside the update window, 02:00-05:00 Pacific Time by default. Outside it a
+    // and the host's heal, goes only inside the update window a person chose (02:00-05:00 Pacific Time as offered). Outside it a
     // ready release waits, and says why. A person's press is never held: Restart to update here, a device's Install.
-    void DefaultWindow() => prefs = prefs with { InstallWindowStart = null, InstallWindowEnd = null, InstallWindowZone = null };
+    // A person who chose the update window in Settings, at its offered hours (no longer the default, which is any time).
+    void DefaultWindow() => prefs = prefs with { InstallWindowStart = "02:00", InstallWindowEnd = "05:00", InstallWindowZone = null };
 
     // Make.T0, 2026-10-28 04:00 UTC, is 21:00 PDT the evening before; the window opens at 09:00 UTC (02:00 PDT) and closes
     // at 12:00 UTC (05:00 PDT).
@@ -2078,6 +2079,21 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
         Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
         Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    // Owner, Dec 13 10:27 PT: Install between turns installs at any time; a machine nobody set has no window. Make.T0 is
+    // 21:00 Pacific, outside the old 02:00-05:00 default.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Set_to_install_between_turns_with_no_window_chosen_a_release_installs_at_any_hour()
+    {
+        InstallBetweenTurns();
+        prefs = prefs with { InstallWindowStart = null, InstallWindowEnd = null, InstallWindowZone = null };
+        await StartAsync();
+        await QuietTicksAsync(2);
+
+        await Wait.UntilAsync(() => updater.Applied, "the install at 21:00 Pacific", TimeSpan.FromSeconds(5));
+        Assert.Single(host.Sent(HostOps.Stop));
     }
 
     [Fact]

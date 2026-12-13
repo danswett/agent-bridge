@@ -18,7 +18,7 @@ namespace AgentBridge.App.Core;
 //   two minutes idle, which a machine of busy agents never reaches). A running turn does
 //   not hold the update (#6500), nor does a pending question (#6530): with a complete snapshot,
 //   it selects the install immediately. Once selected, new activity does not revoke the install (#6485).
-//   It says "Needs you" instead. All of it only inside the update window, 02:00-05:00 Pacific Time by default (#4468),
+//   It says "Needs you" instead. All of it at any time by default, or only inside the update window a person chose (#4468),
 //   as the host's heal (HealHostAsync); a person's press is never held by the window.
 // "Download updates automatically", on by default, per profile beside "Include pre-releases",
 // checks on start and every half hour; a release it finds is downloaded at once. A download that fails is tried again in the background, more rarely each time
@@ -184,7 +184,7 @@ public sealed class AutoUpdater
     string? StatusRetryWaiting => statusReadRetryAt is not null
         ? $"{statusReadFailure}; {(Window.Held ? "updates are held on this machine"
             : !InUpdateWindow(time.GetUtcNow()) ? $"it waits for the update window {Window.Label}"
-            : "retrying inside the update window")}" : null;
+            : Window.AllDay ? "retrying" : "retrying inside the update window")}" : null;
     // When the refusal in force was last logged, and the owner last told of an update it holds.
     DateTimeOffset? saidAt;
     DateTimeOffset? neededYouAt;
@@ -515,8 +515,8 @@ public sealed class AutoUpdater
     // Set to Install between turns (Settings' "When an update is ready").
     bool BetweenTurns => prefs().WhenReady == UpdateWhenReady.InstallBetweenTurns;
 
-    // The update window (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between
-    // turns and the host's heal, goes only inside it; outside it a ready release waits and the
+    // The update window (#4468): what installs unasked, Install between turns and the host's heal, goes at any time by
+    // default (owner, Dec 13 10:27 PT), or only inside the window a person chose; outside it a ready release waits and the
     // state says so. A person's press (Restart to update, a device's Install, Update now) never waits for it.
     InstallWindow Window => InstallWindow.Of(prefs());
     bool InUpdateWindow(DateTimeOffset now) => Window.IsOpen(now);
@@ -1413,12 +1413,12 @@ public sealed class AutoUpdater
         {
             statusReadRetryAt = null;
             statusReadExhaustedAt = time.GetUtcNow();
-            log($"auto-update: {statusReadFailure}; all {StatusReadAttempts} attempts exhausted for this window");
+            log($"auto-update: {statusReadFailure}; all {StatusReadAttempts} attempts exhausted{(Window.AllDay ? "" : " for this window")}");
             return (statusReadFailure, ManageReason.Unavailable);
         }
         var backoff = TimeSpan.FromMinutes(1 << (statusReadFailures - 1));
         statusReadRetryAt = time.GetUtcNow() + backoff;
-        log($"auto-update: {statusReadFailure}; retrying in {backoff.TotalMinutes:0} minute(s) inside the update window");
+        log($"auto-update: {statusReadFailure}; retrying in {backoff.TotalMinutes:0} minute(s){(Window.AllDay ? "" : " inside the update window")}");
         throw new StatusReadDeferredException();
     }
 

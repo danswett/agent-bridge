@@ -834,13 +834,14 @@ controls consume that same contract; this extraction does not disable or remove 
   non-PE or a missing/duplicate app entry, and exit 2 means arguments or input failed.
   It neither loads nor executes code nor validates signatures or release admission.
   Existing PowerShell packaging callers remain unchanged.
-* **When updates install by themselves** (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"):
-  what installs unasked, Install between turns and the host's version heal, goes only inside
-  the **update window**, 02:00-05:00 Pacific Time by default (`InstallWindow`, read at the instant
-  from the updater's clock, so daylight saving moves it). Settings' **When updates install by
-  themselves**, per machine and profile, chooses **Only in the update window** (with its start and
-  end, kept in `installWindowStart` and `installWindowEnd`), **Any time** (the old behaviour), or
-  **Hold** (`installHold`: nothing unasked at any hour until it is turned off; the hours are kept).
+* **When updates install by themselves** (#4468): what installs unasked, Install between turns and
+  the host's version heal, goes at **any time** by default (owner, Dec 13 10:27 PT: no 02:00-05:00
+  window; `installWindowStart` and `installWindowEnd` unset). Settings' **When updates install by
+  themselves**, per machine and profile, chooses **Any time** (the default), **Only in the update
+  window** (offered as 02:00-05:00 Pacific Time, with its start and end kept in `installWindowStart`
+  and `installWindowEnd`; `InstallWindow`, read at the instant from the updater's clock, so daylight
+  saving moves it), or **Hold** (`installHold`: nothing unasked at any hour until it is turned off;
+  the hours are kept).
   A person's own press (Restart to update, a device's Install) is never limited by any of them. A
   release ready and kept waiting says so in Settings, and when it installs.
   The hour pickers are hidden and disabled for Any time and Hold. Loading or refreshing their hours is not an edit:
@@ -889,11 +890,12 @@ controls consume that same contract; this extraction does not disable or remove 
     An Install pressed on another
     device goes at once in either mode, over turns and questions (#6504, #6496). Changing the setting takes
     effect at once (the app looks again). Setting it from the phone is #801's.
-    **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): automatic updates
-    install only between 02:00 and 05:00 Pacific Time by default (`AppPreferences.InstallWindowStart`/`End`/`Zone`, read
-    at the moment from the updater's clock, so daylight saving moves it). Outside it a ready release waits, phase `waiting`, and
-    `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A time unset or unreadable is the whole
-    default pair, never a window open all day; with no time zone known the window is closed and says why. A person's press,
+    **At any time, unless a window was chosen** (#4468; owner, Dec 13 10:27 PT: no 02:00-05:00 default): automatic
+    updates install at any hour when `AppPreferences.InstallWindowStart`/`End` are both unset. A person who chose the
+    update window (02:00-05:00 Pacific Time as offered, read at the moment from the updater's clock, so daylight saving moves
+    it) gets installs only inside it; outside it a ready release waits, phase `waiting`, and `waiting` reads "it waits for
+    the update window 02:00-05:00 Pacific Time". One time set and the other unset or unreadable is the whole offered pair,
+    never a window open all day; with no time zone known a chosen window is closed and says why (any time needs none). A person's press,
     Restart to update, a device's Install or Update now, is never held by the window. The per-machine setting is a later slice.
   * **The host restarted onto its installed files** (#2869; owner decision, 2026-11-23, "Yes, at a quiet
     moment": it changes G2's "banner only" for this one case): an update can leave the app on a new
