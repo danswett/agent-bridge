@@ -32,7 +32,8 @@ internal sealed partial class DeliveryLaneScheduler
     }
 
     // The probe's safe point, under a typed handoff's fences: admitted, no pending ring and an idle prompt of the same live Copilot
-    // target (the composer pastes only into an empty box). A fresh probe needs the head's unrevoked authority; recovery of a probe left
+    // target (the composer pastes only into an empty box). A fresh probe needs the head to be deliverable as typed now (current,
+    // unrevoked authority, no lapsed grant: an untrusted relay sender gets no probe either); recovery of a probe left
     // in the box without its Enter needs none, as it runs whatever the head (an owner item must not strand it). Claims the dispatch slot.
     (DoorbellTarget Target, bool Fresh)? ProbeReady(string session, bool admitted)
     {
@@ -45,7 +46,7 @@ internal sealed partial class DeliveryLaneScheduler
                     journal.Rings(session).Any(r => r.Pending) || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot) { return null; }
                 (DoorbellTarget Target, bool Fresh)? probe = Probing(session) is { Owed: true, Target: var owed } ? (owed, true)
                     : Mailbox?.Current?.Invoke(session) is { } live && leftover.Contains(live) ? (live, false) : null;
-                if (probe is not { } p || p.Fresh && (!fences.TryGetValue((session, Head(session)!.Header.Id), out var authority) || authority.Revoked()) ||
+                if (probe is not { } p || p.Fresh && !ItemCurrent(session, Head(session)!) ||
                     screen(session) is not { Idle: true }) { return null; }
                 dispatching.Add(session);
                 return p;
