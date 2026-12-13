@@ -25,10 +25,10 @@ public sealed class FeedbackSenderFactory(Func<AppPreferences> preferences, Func
     // The only words the dialog shows when Availability is not Available.
     public const string UnavailableText = "Sending feedback isn't available right now";
 
-    // The production recipient. Empty until Trust and the Feedback Inbox owner hand over the key
-    // id and public key (base64url, 32 bytes); empty keeps feedback unavailable. Fill both together.
-    public const string ProductionKeyId = "";
-    public const string ProductionPublicKey = "";
+    // The production recipient (docs/feedback-custody.md, the owner's packet of Dec 13): its key id and its X25519 public key
+    // (unpadded base64url, 32 bytes). Change both together, never remapping the id to other key material.
+    public const string ProductionKeyId = "fb-prod-2026-12";
+    public const string ProductionPublicKey = "gxsI2BCS9jpFbI86RY-SUR8J5k1ZJXd0vqjmGajrWVc";
 
     public FeedbackAvailability Availability => Evaluate().Availability;
 

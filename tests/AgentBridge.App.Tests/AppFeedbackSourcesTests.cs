@@ -272,12 +272,13 @@ public sealed class FeedbackSenderFactoryTests
     static FeedbackSenderFactory Factory(AppPreferences prefs, RelayClient? relay) => new(() => prefs, () => relay, new HttpClient());
 
     [Fact]
-    public void Without_a_key_feedback_is_unavailable_and_nothing_is_built()
+    public void Without_an_override_the_compiled_production_key_is_used_and_only_the_relay_is_missing()
     {
         var f = Factory(new AppPreferences(), null);
 
-        Assert.Equal(FeedbackAvailability.NoRecipientKey, f.Availability);
+        Assert.Equal(FeedbackAvailability.NoRelay, f.Availability);
         Assert.Null(f.TryCreate());
+        Assert.Equal(32, Convert.FromBase64String(FeedbackSenderFactory.ProductionPublicKey.Replace('-', '+').Replace('_', '/') + "=").Length);
     }
 
     [Fact]
@@ -295,7 +296,8 @@ public sealed class FeedbackSenderFactoryTests
     [Fact]
     public void The_staging_override_needs_both_the_id_and_the_key()
     {
-        Assert.Equal(FeedbackAvailability.NoRecipientKey, Factory(Ready() with { FeedbackKeyId = null }, null).Availability);
+        // Half an override is no override: the compiled production key stands, and only the relay is missing here.
+        Assert.Equal(FeedbackAvailability.NoRelay, Factory(Ready() with { FeedbackKeyId = null }, null).Availability);
     }
 
     [Fact]
