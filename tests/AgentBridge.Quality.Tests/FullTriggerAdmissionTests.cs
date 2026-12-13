@@ -5,18 +5,13 @@ namespace AgentBridge.Quality.Tests;
 public class FullTriggerAdmissionTests
 {
     [Theory]
-    [InlineData("workflow_run", "success", "push", "main", true)]
-    [InlineData("workflow_dispatch", null, null, null, true)]
-    [InlineData("workflow_run", "failure", "push", "main", true)]
-    [InlineData("workflow_run", "cancelled", "push", "main", false)]
-    [InlineData("workflow_run", "skipped", "push", "main", false)]
-    [InlineData("workflow_run", "timed_out", "push", "main", false)]
-    [InlineData("workflow_run", "neutral", "push", "main", false)]
-    [InlineData("workflow_run", "success", "pull_request", "main", false)]
-    [InlineData("workflow_run", "success", "push", "feature", false)]
-    [InlineData("schedule", null, null, null, false)]
-    public void Commit_validation_runs_only_when_FULL_has_an_eligible_FAST_trigger_or_manual_dispatch(
-        string eventName, string? conclusion, string? runEvent, string? branch, bool eligible)
+    [InlineData("push", "refs/heads/main", true)]
+    [InlineData("workflow_dispatch", "refs/heads/main", true)]
+    [InlineData("push", "refs/heads/feature", false)]
+    [InlineData("workflow_run", "refs/heads/main", false)]
+    [InlineData("pull_request", "refs/heads/main", false)]
+    [InlineData("schedule", "refs/heads/main", false)]
+    public void Commit_validation_always_runs_and_FULL_admits_only_a_push_to_main_or_a_manual_dispatch(string eventName, string gitRef, bool eligible)
     {
         var path = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "full.yml");
         var stream = new YamlStream();
@@ -28,24 +23,15 @@ public class FullTriggerAdmissionTests
         var context = new Dictionary<string, string?>
         {
             ["github.event_name"] = eventName,
-            ["github.event.workflow_run.conclusion"] = conclusion,
-            ["github.event.workflow_run.event"] = runEvent,
-            ["github.event.workflow_run.head_branch"] = branch,
-            // A red run's commit step decides whether its red is the Arm64 waiver's alone (FullWorkflowTests); here it named a commit.
+            ["github.ref"] = gitRef,
+            // The commit step named a commit; it refuses every other event itself (FullWorkflowTests).
             ["steps.commit.outputs.tested"] = "x",
-            ["steps.newer.outputs.newest"] = "true",
         };
-        bool Value(string expression)
-        {
-            expression = expression.Trim();
-            if (expression.StartsWith("${{", StringComparison.Ordinal))
-                expression = expression[3..^2].Trim();
-            var value = MergeRuleTests.IfExpression.Value(expression, context);
-            return value is true || value is string s && s == "true";
-        }
+        var expression = ((YamlMappingNode)trigger["outputs"])["ok"].ToString().Trim();
+        if (expression.StartsWith("${{", StringComparison.Ordinal)) expression = expression[3..^2].Trim();
+        var value = MergeRuleTests.IfExpression.Value(expression, context);
 
-        var condition = commit.Children.TryGetValue("if", out var guard) ? guard.ToString() : "true";
-        Assert.Equal(eligible, Value(condition));
-        Assert.Equal(eligible, Value(((YamlMappingNode)trigger["outputs"])["ok"].ToString()));
+        Assert.False(commit.Children.ContainsKey("if"));
+        Assert.Equal(eligible, value is true || value is string s && s == "true");
     }
 }

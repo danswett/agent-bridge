@@ -50,31 +50,27 @@ public class FullWorkflowTests
     }
 
     [Fact]
-    public void Full_yml_runs_after_a_finished_ci_run_on_main_or_by_hand_and_never_for_a_pull_request_or_a_push()
+    public void Full_yml_runs_for_each_push_to_main_or_by_hand_and_never_for_a_pull_request()
     {
         var on = (YamlMappingNode)Load(".github/workflows/full.yml")["on"];
-        var run = (YamlMappingNode)on["workflow_run"];
+        var push = (YamlMappingNode)on["push"];
         var dispatch = on["workflow_dispatch"];
 
-        Assert.Equal(["workflow_dispatch", "workflow_run"], on.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
-        Assert.Equal(["CI"], ((YamlSequenceNode)run["workflows"]).Children.Select(c => c.ToString()));
-        Assert.Equal(["completed"], ((YamlSequenceNode)run["types"]).Children.Select(c => c.ToString()));
-        Assert.Equal(["main"], ((YamlSequenceNode)run["branches"]).Children.Select(c => c.ToString()));
+        Assert.Equal(["push", "workflow_dispatch"], on.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
+        Assert.Equal(["branches"], push.Children.Keys.Select(k => k.ToString()));
+        Assert.Equal(["main"], ((YamlSequenceNode)push["branches"]).Children.Select(c => c.ToString()));
         // a run by hand names no commit: its one input is the apt-fallback boolean (see A_run_by_hand_takes_no_commit_input_and_the_one_boolean_never_reaches_a_checkout)
         Assert.Equal(["force-apt-fallback"], ((YamlMappingNode)((YamlMappingNode)dispatch)["inputs"]).Children.Keys.Select(k => k.ToString()));
     }
 
     [Theory]
-    [InlineData("workflow_run", "success", "push", "main", "x", true)]
-    [InlineData("workflow_run", "failure", "push", "main", "x", true)]
-    [InlineData("workflow_run", "success", "push", "main", "", false)]
-    [InlineData("workflow_run", "failure", "push", "main", "", false)]
-    [InlineData("workflow_run", "cancelled", "push", "main", "x", false)]
-    [InlineData("workflow_run", "timed_out", "push", "main", "x", false)]
-    [InlineData("workflow_run", "success", "pull_request", "main", "x", false)]
-    [InlineData("workflow_run", "success", "push", "feature", "x", false)]
-    [InlineData("workflow_dispatch", null, null, null, "x", true)]
-    public void The_trigger_job_says_ok_only_for_a_push_run_of_ci_on_main_whose_commit_step_named_a_commit_or_a_run_by_hand(string eventName, string? conclusion, string? runEvent, string? branch, string tested, bool ok)
+    [InlineData("push", "refs/heads/main", "x", true)]
+    [InlineData("push", "refs/heads/main", "", false)]
+    [InlineData("push", "refs/heads/feature", "x", false)]
+    [InlineData("workflow_dispatch", "refs/heads/main", "x", true)]
+    [InlineData("schedule", "refs/heads/main", "x", false)]
+    [InlineData("pull_request", "refs/heads/main", "x", false)]
+    public void The_trigger_job_says_ok_only_for_a_push_to_main_whose_commit_step_named_a_commit_or_a_run_by_hand(string eventName, string gitRef, string tested, bool ok)
     {
         var job = (YamlMappingNode)Jobs("full.yml")["trigger"];
         var output = Scalar(job["outputs"], "ok");
@@ -82,11 +78,8 @@ public class FullWorkflowTests
         var value = MergeRuleTests.IfExpression.Value(Expression(output), new Dictionary<string, string?>
         {
             ["github.event_name"] = eventName,
-            ["github.event.workflow_run.conclusion"] = conclusion,
-            ["github.event.workflow_run.event"] = runEvent,
-            ["github.event.workflow_run.head_branch"] = branch,
+            ["github.ref"] = gitRef,
             ["steps.commit.outputs.tested"] = tested,
-            ["steps.newer.outputs.newest"] = "true",
         });
 
         Assert.Equal(ok, value is true || value is string s && s == "true");
@@ -113,41 +106,29 @@ public class FullWorkflowTests
     }
 
     [Fact]
-    public void Each_main_push_run_has_its_own_group_so_no_FULL_run_cancels_another_commits_and_a_run_by_hand_has_a_group_per_commit()
+    public void Each_pushed_commit_has_its_own_group_so_no_FULL_run_cancels_another_commits_and_a_run_by_hand_has_a_group_per_commit()
     {
         var concurrency = (YamlMappingNode)Load(".github/workflows/full.yml")["concurrency"];
         object? Value(string key, Dictionary<string, string?> context) => MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, key)), context);
-        Dictionary<string, string?> Push(string source, string runId) => new() { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "push", ["github.event.workflow_run.id"] = source, ["github.run_id"] = runId };
-
-        var daily = new Dictionary<string, string?> { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "schedule", ["github.run_id"] = "77" };
+        Dictionary<string, string?> Push(string sha) => new() { ["github.event_name"] = "push", ["github.sha"] = sha };
         var hand = new Dictionary<string, string?> { ["github.event_name"] = "workflow_dispatch", ["github.sha"] = "abc123" };
 
-        // Main's CI runs finish out of order: an older run's late FULL run and the newer run's never share a group, and nothing cancels.
-        Assert.Equal("full-main-105", Value("group", Push("105", "900")));
-        Assert.Equal("full-main-103", Value("group", Push("103", "901")));
-        Assert.Equal(false, Value("cancel-in-progress", Push("103", "901")));
-        Assert.Equal("full-run-77", Value("group", daily));
+        Assert.Equal("full-push-a1", Value("group", Push("a1")));
+        Assert.Equal("full-push-b2", Value("group", Push("b2")));
+        Assert.Equal(false, Value("cancel-in-progress", Push("b2")));
+        // A run by hand of the commit a push already tests never cancels that push's run.
         Assert.Equal("full-abc123", Value("group", hand));
         Assert.Equal(true, Value("cancel-in-progress", hand));
     }
 
-    // #2567: a CI completion that wasn't a push skips every job, so the run ends skipped and never shadows the commit's real FULL run.
-    [Theory]
-    [InlineData("workflow_run", "push", true)]
-    [InlineData("workflow_run", "schedule", false)]
-    [InlineData("workflow_run", "workflow_dispatch", false)]
-    [InlineData("workflow_dispatch", "", true)]
-    public void A_CI_completion_that_was_not_a_push_skips_the_trigger_and_the_gate(string eventName, string upstream, bool runs)
+    // The trigger always runs, so full-gate always has an answer to read: nothing to test, or every job's result.
+    [Fact]
+    public void The_trigger_and_the_gate_always_run()
     {
         var jobs = Jobs("full.yml");
-        var context = new Dictionary<string, string?> { ["github.event_name"] = eventName, ["github.event.workflow_run.event"] = upstream };
 
-        var trigger = MergeRuleTests.IfExpression.Evaluate(Expression(Scalar(jobs["trigger"], "if")), context);
-        context["needs.trigger.result"] = trigger ? "success" : "skipped";
-        var gate = MergeRuleTests.IfExpression.Evaluate(Expression(Scalar(jobs["full-gate"], "if")), context);
-
-        Assert.Equal(runs, trigger);
-        Assert.Equal(runs, gate);
+        Assert.False(((YamlMappingNode)jobs["trigger"]).Children.ContainsKey("if"));
+        Assert.Equal("always()", Expression(Scalar(jobs["full-gate"], "if")));
     }
 
     [Fact]
@@ -162,9 +143,9 @@ public class FullWorkflowTests
     }
 
     /// <summary>
-    /// CodeQL's cache-poisoning alerts on #4254: FULL runs in the default branch's context and checks out a commit to test. Only the trigger job reads the
-    /// event's commit: it reads the CI run itself through the API (by number), refuses anything but 40 lowercase hex, and every other job checks out that
-    /// output, so no checkout or cache step takes a commit straight from the event.
+    /// CodeQL's cache-poisoning alerts on #4254: FULL checks out a commit to test. Only the trigger job reads the commit: the pushed or dispatched
+    /// github.sha, refused unless it is 40 lowercase hex with a FAST push run on main for exactly it (read through the API), and every other job
+    /// checks out that output, so no checkout or cache step takes a commit straight from the event.
     /// </summary>
     [Fact]
     public void Only_the_trigger_reads_the_events_commit_and_hands_on_a_verified_one_that_every_checkout_uses()
@@ -178,10 +159,12 @@ public class FullWorkflowTests
         Assert.Equal("${{ steps.commit.outputs.ci-run-id }}", Scalar(trigger["outputs"], "ci-run-id"));
         Assert.Equal("${{ steps.commit.outputs.ci-run-number }}", Scalar(trigger["outputs"], "ci-run-number"));
         Assert.Equal("read", Scalar(trigger["permissions"], "actions"));
-        foreach (var part in new[] { "gh api \"repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT\"", "head_branch", "^[1-9][0-9]*$", "^[0-9a-f]{40}$", "echo \"tested=$sha\"" })
+        foreach (var part in new[] { "actions/workflows/ci.yml/runs?head_sha=$REF_SHA&branch=main&event=push", "^[0-9a-f]{40}$", "[ \"$sha\" = \"$REF_SHA\" ]", "echo \"tested=$sha\"" })
             Assert.Contains(part, script, StringComparison.Ordinal);
-        // The event's commit only names the run (run-name, which release-full-run reads as the tested commit), never a checkout.
-        Assert.DoesNotContain("github.event.workflow_run.head_sha", text.Replace("run-name: Full ${{ github.event.workflow_run.head_sha || github.sha }}", "", StringComparison.Ordinal), StringComparison.Ordinal);
+        // The commit reaches a checkout only through the trigger's verified output.
+        Assert.DoesNotContain("github.event.workflow_run", text, StringComparison.Ordinal);
+        Assert.Equal(["REF_SHA: ${{ github.sha }}", "SHA: ${{ github.sha }}", "run-name: Full ${{ github.sha }}"],
+            text.Split('\n').Select(l => l.Trim()).Where(l => l.Contains("github.sha", StringComparison.Ordinal) && !l.StartsWith('#') && !l.StartsWith("group:", StringComparison.Ordinal)).Order(StringComparer.Ordinal));
     }
 
     [Fact]
@@ -204,20 +187,21 @@ public class FullWorkflowTests
             .Split('\n').Where(l => !l.TrimStart().StartsWith('#')).Aggregate("", (a, l) => a + l));
     }
 
-    // The trigger's commit step, run for real under bash with a stub gh, as CriticalReleaseTests does for ci.yml's guard.
-    static (int Code, string Output, string Log) RunCommitStep(string eventName, string refSha, string? runLine = null, bool ghFails = false, string id = "commit", string runId = "4242", string? jobs = null, bool jobsFail = false, string attempt = "1")
+    // The trigger's commit step, run for real under bash with a stub gh, as CriticalReleaseTests does for ci.yml's guard. The stub answers nothing
+    // (no FAST run listed yet) for the first `empty` reads, then GH_RUN; sleep only logs, so the retries cost no time.
+    static (int Code, string Output, string Log) RunCommitStep(string eventName, string refSha, string? runLine = null, bool ghFails = false, string id = "commit", string gitRef = "refs/heads/main", int empty = 0)
     {
         var bash = OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "/bin/bash";
         var step = ((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["trigger"])["steps"]).Children.OfType<YamlMappingNode>()
             .Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == id);
         var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"trigger-{Guid.NewGuid():N}")).FullName;
-        // The jobs read gets its own reply (one name<TAB>conclusion line per job, as its --jq prints them); every other read gets GH_RUN.
-        var script = "gh() { echo \"gh $*\" >> \"$GH_LOG\"; [ -z \"$GH_FAILS\" ] || return 1; case \"$*\" in *'/jobs?'*) [ -z \"$GH_JOBS_FAIL\" ] || return 1; printf '%s\\n' \"$GH_JOBS\";; *) printf '%s\\n' \"$GH_RUN\";; esac; }\n"
+        var script = "gh() { echo \"gh $*\" >> \"$GH_LOG\"; [ -z \"$GH_FAILS\" ] || return 1; n=$(cat \"$GH_N\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$GH_N\"; "
+            + "if [ \"$n\" -lt \"$GH_EMPTY\" ]; then return 0; fi; printf '%s\\n' \"$GH_RUN\"; }\nsleep() { echo \"sleep $*\" >> \"$GH_LOG\"; }\n"
             + "set -eo pipefail\n" + Scalar(step, "run");
         var start = new System.Diagnostics.ProcessStartInfo(bash, ["-c", script]) { RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var (key, value) in new[] { ("EVENT", eventName), ("RUN_ID", eventName == "workflow_run" ? runId : ""), ("ATTEMPT", eventName == "workflow_run" ? attempt : ""), ("REF_SHA", refSha), ("REPO", "danswett/agent-bridge"), ("GH_TOKEN", "x"),
-                     ("GH_LOG", Path.Combine(dir, "gh.log")), ("GH_RUN", runLine ?? ""), ("GH_FAILS", ghFails ? "1" : ""), ("GH_JOBS", jobs ?? ""), ("GH_JOBS_FAIL", jobsFail ? "1" : ""),
-                     ("WAIVED", step.Children.TryGetValue("env", out var env) && ((YamlMappingNode)env).Children.ContainsKey("WAIVED") ? Scalar(env, "WAIVED") : ""),
+        foreach (var (key, value) in new[] { ("EVENT", eventName), ("REF", gitRef), ("REF_SHA", refSha), ("SHA", refSha), ("REPO", "danswett/agent-bridge"), ("GH_TOKEN", "x"),
+                     ("GH_LOG", Path.Combine(dir, "gh.log")), ("GH_N", Path.Combine(dir, "n")), ("GH_EMPTY", empty.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                     ("GH_RUN", runLine ?? ""), ("GH_FAILS", ghFails ? "1" : ""),
                      ("GITHUB_OUTPUT", Path.Combine(dir, "out")), ("GITHUB_STEP_SUMMARY", Path.Combine(dir, "summary")) })
             start.Environment[key] = value;
         using var p = System.Diagnostics.Process.Start(start)!;
@@ -229,159 +213,72 @@ public class FullWorkflowTests
 
     static readonly string Tip = new('c', 40), RunSha = new('a', 40);
 
-    // Main's CI runs overlap and finish out of order. A sustained-merge timeline (a merge every 10 minutes, FAST 18): each completion is
-    // tested when it is the newest green push run so far, so FULL never starves, and an older run finishing late is never tested.
-    [Fact, Trait("Category", "Process")]
-    public void Only_the_newest_green_push_run_is_tested_so_a_sustained_merge_timeline_never_starves_and_a_late_older_run_never_runs()
-    {
-        var trigger = (YamlMappingNode)Jobs("full.yml")["trigger"];
-        var completions = new[] { 101, 102, 103, 105, 104, 106, 107, 109, 108, 110 };
-        var tested = new List<int>();
-        var newest = 0;
-        foreach (var run in completions)
-        {
-            newest = Math.Max(newest, run);
-            var (code, output, log) = RunCommitStep("workflow_run", "", newest.ToString(), id: "newer", runId: run.ToString());
-            Assert.Equal(0, code);
-            Assert.Contains("ci.yml/runs?branch=main&event=push&status=success&per_page=1", log, StringComparison.Ordinal);
-            var context = new Dictionary<string, string?> { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.conclusion"] = "success",
-                ["github.event.workflow_run.event"] = "push", ["github.event.workflow_run.head_branch"] = "main", ["steps.commit.outputs.tested"] = RunSha,
-                ["steps.newer.outputs.newest"] = output.Contains("newest=true", StringComparison.Ordinal) ? "true" : "false" };
-            if (MergeRuleTests.IfExpression.Evaluate(Expression(Scalar(trigger["outputs"], "ok")), context)) tested.Add(run);
-        }
-        Assert.Equal([101, 102, 103, 105, 106, 107, 109, 110], tested);
-        // An unreadable or malformed answer tests anyway.
-        Assert.Contains("newest=true", RunCommitStep("workflow_run", "", ghFails: true, id: "newer", runId: "104").Output, StringComparison.Ordinal);
-        Assert.Contains("newest=true", RunCommitStep("workflow_run", "", "null", id: "newer", runId: "104").Output, StringComparison.Ordinal);
-    }
-
     [Fact]
-    public void The_run_name_carries_the_commit_under_test_for_a_FAST_completion_and_for_a_run_by_hand()
+    public void The_run_name_carries_the_commit_under_test()
     {
         var name = Load(".github/workflows/full.yml")["run-name"].ToString();
-        string Name(Dictionary<string, string?> context) => "Full " + MergeRuleTests.IfExpression.Value(Expression(name["Full ".Length..]), context);
-        Assert.Equal("Full " + RunSha, Name(new() { ["github.event.workflow_run.head_sha"] = RunSha, ["github.sha"] = Tip }));
-        Assert.Equal("Full " + Tip, Name(new() { ["github.sha"] = Tip }));
+        Assert.Equal("Full " + Tip, "Full " + MergeRuleTests.IfExpression.Value(Expression(name["Full ".Length..]), new Dictionary<string, string?> { ["github.sha"] = Tip }));
     }
 
-    static string FastRun(string sha, string branch = "main", string evt = "push", string conclusion = "success") =>
-        string.Join('\t', sha, branch, evt, "4242", "9876", conclusion, "completed", ".github/workflows/ci.yml", "danswett/agent-bridge");
+    static string FastRun(string sha, string branch = "main", string evt = "push", string conclusion = "success", string status = "completed") =>
+        string.Join('\t', sha, branch, evt, "4242", "9876", conclusion, status, ".github/workflows/ci.yml", "danswett/agent-bridge");
 
-    static string JobLines(params (string Name, string Conclusion)[] jobs) => string.Join('\n', jobs.Select(j => $"{j.Name}\t{j.Conclusion}"));
-
-    static readonly (string, string)[] GreenGates = [("plan", "success"), ("quality-gate", "success"), ("app (win-x64)", "success"), ("app-gate", "success"), ("publish", "skipped")];
-
-    // A red FAST push run is tested only when its red is the Arm64 waiver's alone and both its gates passed, read at its latest attempt.
+    // A push's FAST run started on the same push: R1 runs beside it, so it must exist for this exact commit, not have passed.
     [Theory, Trait("Category", "Process")]
-    [InlineData("app-installer (win-arm64)", "failure", true)]
-    [InlineData("app (win-arm64)", "failure", true)]
-    [InlineData("product (windows-11-arm)", "failure", true)]
-    [InlineData("app-installer (win-arm64)", "timed_out", false)]
-    [InlineData("app-installer (win-arm64)", "cancelled", false)]
-    [InlineData("app-installer (win-x64)", "failure", false)]
-    [InlineData("product (windows-latest, 7/9)", "failure", false)]
-    [InlineData("app-pack (win-arm64)", "failure", false)]
-    [InlineData("App-installer (win-arm64)", "failure", false)]
-    [InlineData("app-installer (win-arm64)", "in_progress", false)]
-    public void A_red_FAST_push_run_is_tested_only_when_its_red_is_the_Arm64_waivers_alone(string job, string conclusion, bool tested)
+    [InlineData("none", "queued")]
+    [InlineData("none", "in_progress")]
+    [InlineData("failure", "completed")]
+    [InlineData("success", "completed")]
+    public void A_push_to_main_is_tested_beside_its_FAST_run_whatever_that_run_has_reached(string conclusion, string status)
     {
-        var jobs = JobLines([.. GreenGates, (job, conclusion)]);
-        var result = RunCommitStep("workflow_run", Tip, FastRun(RunSha, conclusion: "failure"), jobs: jobs);
+        var result = RunCommitStep("push", Tip, FastRun(Tip, conclusion: conclusion, status: status));
 
         Assert.Equal(0, result.Code);
-        Assert.Contains("repos/danswett/agent-bridge/actions/runs/4242/attempts/1", result.Log, StringComparison.Ordinal);
-        Assert.Contains("repos/danswett/agent-bridge/actions/runs/4242/attempts/1/jobs?per_page=100", result.Log, StringComparison.Ordinal);
-        Assert.Equal(tested, result.Output.Contains($"tested={RunSha}", StringComparison.Ordinal));
-        Assert.Equal(tested, result.Output.Contains("ci-run-number=9876", StringComparison.Ordinal));
-        if (!tested) Assert.Contains("Not tested:", result.Output, StringComparison.Ordinal);
+        Assert.Contains($"tested={Tip}", result.Output, StringComparison.Ordinal);
+        Assert.Contains("ci-run-id=4242", result.Output, StringComparison.Ordinal);
+        Assert.Contains("ci-run-number=9876", result.Output, StringComparison.Ordinal);
+        Assert.Contains($"actions/workflows/ci.yml/runs?head_sha={Tip}&branch=main&event=push&per_page=1", result.Log, StringComparison.Ordinal);
+        Assert.DoesNotContain("status=success", result.Log, StringComparison.Ordinal);
+    }
+
+    [Fact, Trait("Category", "Process")]
+    public void A_push_waits_a_little_for_its_FAST_run_to_be_listed_and_fails_without_one()
+    {
+        var late = RunCommitStep("push", Tip, FastRun(Tip, conclusion: "none", status: "queued"), empty: 2);
+        var never = RunCommitStep("push", Tip, FastRun(Tip), empty: 6);
+
+        Assert.Contains($"tested={Tip}", late.Output, StringComparison.Ordinal);
+        Assert.Equal(2, late.Log.Split('\n').Count(l => l.StartsWith("sleep 10", StringComparison.Ordinal)));
+        Assert.NotEqual(0, never.Code);
+        Assert.Contains($"no FAST push run on main for {Tip}", never.Output, StringComparison.Ordinal);
+        Assert.Equal(6, never.Log.Split('\n').Count(l => l.StartsWith("gh api", StringComparison.Ordinal)));
+        Assert.DoesNotContain("tested=", never.Output, StringComparison.Ordinal);
     }
 
     [Theory, Trait("Category", "Process")]
-    [InlineData("quality-gate", "failure")]
-    [InlineData("app-gate", "failure")]
-    [InlineData("quality-gate", "skipped")]
-    [InlineData("app-gate", "absent")]
-    [InlineData("unreadable", "")]
-    public void A_red_FAST_push_run_whose_gates_did_not_both_pass_or_whose_jobs_cannot_be_read_is_not_tested(string gate, string conclusion)
+    [InlineData("refs/heads/feature", "main", "push")]
+    [InlineData("refs/heads/main", "feature", "push")]
+    [InlineData("refs/heads/main", "main", "pull_request")]
+    [InlineData("refs/heads/main", "other-commit", "push")]
+    [InlineData("refs/heads/main", "not-hex", "push")]
+    public void A_push_is_refused_off_main_or_when_its_FAST_run_is_another_commits_or_not_a_push_to_main(string gitRef, string branch, string evt)
     {
-        var jobs = GreenGates.Where(j => j.Item1 != gate || conclusion != "absent").Select(j => j.Item1 == gate ? (j.Item1, conclusion) : j)
-            .Append(("app-installer (win-arm64)", "failure")).ToArray();
-        var result = RunCommitStep("workflow_run", Tip, FastRun(RunSha, conclusion: "failure"), jobs: JobLines(jobs), jobsFail: gate == "unreadable");
+        var sha = branch == "not-hex" ? "main" : Tip;
+        var runSha = branch == "other-commit" ? RunSha : Tip;
+        var result = RunCommitStep("push", sha, FastRun(runSha, branch: branch is "other-commit" or "not-hex" ? "main" : branch, evt: evt), gitRef: gitRef);
 
-        Assert.Equal(0, result.Code);
+        Assert.NotEqual(0, result.Code);
         Assert.DoesNotContain("tested=", result.Output, StringComparison.Ordinal);
-        Assert.Contains("Not tested:", result.Output, StringComparison.Ordinal);
     }
 
     [Fact, Trait("Category", "Process")]
-    public void A_green_FAST_push_run_reads_no_jobs_and_a_dispatch_still_needs_a_green_one()
+    public void Any_other_event_is_refused()
     {
-        var green = RunCommitStep("workflow_run", Tip, FastRun(RunSha), jobs: JobLines(("quality-gate", "failure")));
-        var redByHand = RunCommitStep("workflow_dispatch", Tip, FastRun(Tip, conclusion: "failure"), jobs: JobLines(GreenGates));
+        var result = RunCommitStep("workflow_run", Tip, FastRun(Tip));
 
-        Assert.Contains($"tested={RunSha}", green.Output, StringComparison.Ordinal);
-        Assert.DoesNotContain("/jobs?", green.Log, StringComparison.Ordinal);
-        Assert.NotEqual(0, redByHand.Code);
-        Assert.DoesNotContain("tested=", redByHand.Output, StringComparison.Ordinal);
-    }
-
-    [Fact, Trait("Category", "Process")]
-    public void Both_reads_bind_to_the_attempt_that_completed_so_a_flake_re_run_already_running_cannot_change_them()
-    {
-        var second = RunCommitStep("workflow_run", Tip, FastRun(RunSha, conclusion: "failure"), jobs: JobLines([.. GreenGates, ("app-installer (win-arm64)", "failure")]), attempt: "2");
-        var none = RunCommitStep("workflow_run", Tip, FastRun(RunSha), attempt: "");
-
-        Assert.Contains($"tested={RunSha}", second.Output, StringComparison.Ordinal);
-        Assert.Contains("actions/runs/4242/attempts/2 ", second.Log, StringComparison.Ordinal);
-        Assert.Contains("actions/runs/4242/attempts/2/jobs?per_page=100", second.Log, StringComparison.Ordinal);
-        Assert.DoesNotContain("filter=latest", second.Log, StringComparison.Ordinal);
-        Assert.NotEqual(0, none.Code);
-        Assert.DoesNotContain("tested=", none.Output, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void The_trigger_waives_exactly_the_merge_rules_Arm64_jobs()
-    {
-        var step = ((YamlSequenceNode)((YamlMappingNode)Jobs("full.yml")["trigger"])["steps"]).Children.OfType<YamlMappingNode>()
-            .Single(s => s.Children.ContainsKey("id") && Scalar(s, "id") == "commit");
-        var waiver = ((YamlSequenceNode)((YamlMappingNode)Load("quality/merge-rule.yml")["arm64_waiver"])["jobs"]).Children.Select(j => j.ToString());
-
-        Assert.Equal(waiver.Order(StringComparer.Ordinal), Scalar(step["env"], "WAIVED").Split(';').Order(StringComparer.Ordinal));
-    }
-
-    [Theory, Trait("Category", "Process")]
-    [InlineData("cancelled")]
-    [InlineData("skipped")]
-    [InlineData("timed_out")]
-    public void An_unsuccessful_upstream_FAST_run_reaches_the_FULL_gate_as_no_work_without_reading_evidence(string conclusion)
-    {
-        var jobs = Jobs("full.yml");
-        var trigger = (YamlMappingNode)jobs["trigger"];
-        var context = new Dictionary<string, string?>
-        {
-            ["github.event_name"] = "workflow_run",
-            ["github.event.workflow_run.conclusion"] = conclusion,
-            ["github.event.workflow_run.event"] = "push",
-            ["github.event.workflow_run.head_branch"] = "main",
-        };
-        bool Value(string expression) => MergeRuleTests.IfExpression.Evaluate(Expression(expression), context);
-        var commit = ((YamlSequenceNode)trigger["steps"]).Children.OfType<YamlMappingNode>()
-            .Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "commit");
-        var validation = !commit.Children.TryGetValue("if", out var guard) || Value(guard.ToString())
-            ? RunCommitStep("workflow_run", Tip, ghFails: true) : (Code: 0, Output: "", Log: "");
-        var ok = Value(Scalar(trigger["outputs"], "ok"));
-        context["needs.trigger.outputs.ok"] = ok ? "true" : "false";
-        var work = jobs.Children.Where(j => j.Key.ToString() is not ("trigger" or "full-gate")).ToList();
-        Assert.All(work, j => Assert.False(Value(Scalar(j.Value, "if"))));
-        var gate = RunFullGate(validation.Code == 0 ? "success" : "failure", ok,
-            string.Join('\n', work.Select(j => $"{j.Key}: skipped")));
-
-        Assert.Equal(0, validation.Code);
-        Assert.Empty(validation.Log);
-        Assert.DoesNotContain("tested=", validation.Output, StringComparison.Ordinal);
-        Assert.Equal(0, gate.Code);
-        Assert.Contains("nothing to test", gate.Summary, StringComparison.Ordinal);
-        Assert.DoesNotContain("::error::", gate.Output, StringComparison.Ordinal);
+        Assert.NotEqual(0, result.Code);
+        Assert.Contains("unsupported FULL trigger", result.Output, StringComparison.Ordinal);
+        Assert.Empty(result.Log);
     }
 
     [Theory, Trait("Category", "Process")]
@@ -445,10 +342,10 @@ public class FullWorkflowTests
     [InlineData(9)]
     public void The_trigger_refuses_empty_FAST_columns_instead_of_collapsing_them_into_valid_evidence(int field)
     {
-        var fields = FastRun(RunSha).Split('\t').ToList();
+        var fields = FastRun(Tip).Split('\t').ToList();
         fields.Insert(field, "");
 
-        var result = RunCommitStep("workflow_run", Tip, string.Join('\t', fields));
+        var result = RunCommitStep("push", Tip, string.Join('\t', fields));
 
         Assert.NotEqual(0, result.Code);
         Assert.DoesNotContain("tested=", result.Output, StringComparison.Ordinal);
@@ -458,7 +355,7 @@ public class FullWorkflowTests
     /// <summary>
     /// CodeQL followed the by-hand sha INPUT through the trigger job into every checkout and, seeing cache restores and npm ci in the same privileged job, raised cache-poisoning
     /// alerts on #4254. A static analyser cannot see an on-main check, so no input names a commit at all: a run by hand tests the tip of the ref it was dispatched on, and a
-    /// workflow_run's commit comes only from the API read of the CI run, for a push to main. Every checkout uses the trigger's output and nothing else.
+    /// push tests main's pushed commit, each only with a FAST push run on main for it. Every checkout uses the trigger's output and nothing else.
     /// </summary>
     [Fact]
     public void A_run_by_hand_takes_no_input_and_no_checkout_derives_from_one()
@@ -607,18 +504,18 @@ public class FullWorkflowTests
     }
 
     [Fact]
-    public void The_trigger_takes_a_workflow_runs_commit_only_from_the_API_read_of_a_push_to_main_and_a_run_by_hand_the_tip_it_runs_on()
+    public void The_trigger_takes_the_pushed_or_dispatched_commit_only_with_a_FAST_push_run_on_main_for_it()
     {
-        var push = RunCommitStep("workflow_run", Tip, FastRun(RunSha));
-        var elsewhere = RunCommitStep("workflow_run", Tip, FastRun(RunSha, branch: "topic"));
-        var pull = RunCommitStep("workflow_run", Tip, FastRun(RunSha, evt: "pull_request"));
-        var garbage = RunCommitStep("workflow_run", Tip, FastRun("not-a-sha"));
-        var unreadable = RunCommitStep("workflow_run", Tip, ghFails: true);
+        var push = RunCommitStep("push", Tip, FastRun(Tip, conclusion: "none", status: "in_progress"));
+        var elsewhere = RunCommitStep("push", Tip, FastRun(Tip, branch: "topic"));
+        var pull = RunCommitStep("push", Tip, FastRun(Tip, evt: "pull_request"));
+        var garbage = RunCommitStep("push", Tip, FastRun("not-a-sha"));
+        var unreadable = RunCommitStep("push", Tip, ghFails: true);
         var byHand = RunCommitStep("workflow_dispatch", Tip, FastRun(Tip));
         var badTip = RunCommitStep("workflow_dispatch", "main");
 
         Assert.Equal(0, push.Code);
-        Assert.Contains($"tested={RunSha}", push.Output, StringComparison.Ordinal);
+        Assert.Contains($"tested={Tip}", push.Output, StringComparison.Ordinal);
         Assert.All(new[] { elsewhere, pull, garbage, unreadable }, r => { Assert.NotEqual(0, r.Code); Assert.DoesNotContain("tested=", r.Output, StringComparison.Ordinal); });
         Assert.Equal(0, byHand.Code);
         Assert.Contains($"tested={Tip}", byHand.Output, StringComparison.Ordinal);
@@ -631,12 +528,13 @@ public class FullWorkflowTests
         Assert.NotEqual(0, badTip.Code);
     }
 
+    // A run by hand needs a completed, successful FAST push run of this repository's CI on main.
     [Theory]
     [InlineData(3, "0")]
     [InlineData(3, "other")]
-    [InlineData(3, "4243")]
     [InlineData(4, "0")]
     [InlineData(4, "not-a-number")]
+    [InlineData(5, "failure")]
     [InlineData(5, "cancelled")]
     [InlineData(5, "skipped")]
     [InlineData(6, "in_progress")]
@@ -644,9 +542,9 @@ public class FullWorkflowTests
     [InlineData(8, "fork/agent-bridge")]
     public void The_trigger_refuses_FAST_metadata_that_cannot_bind_a_completed_successful_main_build(int field, string value)
     {
-        var fields = FastRun(RunSha).Split('\t');
+        var fields = FastRun(Tip).Split('\t');
         fields[field] = value;
-        var result = RunCommitStep("workflow_run", Tip, string.Join('\t', fields));
+        var result = RunCommitStep("workflow_dispatch", Tip, string.Join('\t', fields));
 
         Assert.NotEqual(0, result.Code);
         Assert.DoesNotContain("tested=", result.Output, StringComparison.Ordinal);
@@ -668,7 +566,7 @@ public class FullWorkflowTests
         }
     }
     /// <summary>
-    /// full.yml runs from a workflow_run, in the default branch's context, and checks out a commit to test. A cache written there could be poisoned by that code
+    /// full.yml runs in the default branch's context and checks out a commit to test. A cache written there could be poisoned by that code
     /// (CodeQL's cache-poisoning alerts on #4254), and CodeQL cannot see through an input that gates a save. So FULL has no save at all: it uses only the system-packages
     /// action, which restores and never writes a cache, and never the separate save action, which only ci.yml calls (one per restore call, after it).
     /// </summary>

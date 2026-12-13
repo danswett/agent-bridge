@@ -37,7 +37,7 @@ the ring-0 fast ring (`quality/README.md:227-243`).
 | Ring | Job | Runs | Target | Its green makes a commit |
 |---|---|---|---|---|
 | R0 merge gate | Fast feedback | Every PR push; every main push (`ci.yml`) | ≤5 min p50 (#6331) | Mergeable; on main, `main_green` |
-| R1 post-merge | Build the release bytes and test them | After green R0 main pushes, coalesced (`full.yml`) | ≤25 min now; 10-15 with §6 (c)'s levers | A dev release candidate |
+| R1 post-merge | Build the release bytes and test them | Every main push, beside its R0 run (`full.yml`; owner ruling A, Dec 13) | ≤25 min now; 10-15 with §6 (c)'s levers | A dev release candidate, with R0 green |
 | R2 daily | R2-cert: certify a dev release. R2-drift: whole ring on main | Daily, 4:17 AM PST | not set | Eligible for beta (R2-cert only) |
 | R3, R4 | Lab, PPE, ring 4 sign-off | README §6-8 | unchanged | Eligible for stable |
 
@@ -59,8 +59,15 @@ the ring-0 fast ring (`quality/README.md:227-243`).
 
 ### R1, post-merge continuous (FULL)
 
-**Admission.** Today `full.yml` follows each green R0 main push (`full.yml:9-13`) and cancels by arrival
-(`full.yml:29-33`). Coalescing alone is not enough: GitHub replaces the pending run by arrival, not ancestry, and a
+**Admission (owner ruling A, Dec 13, for §6 (c)).** `full.yml` runs for every push to `main`, at once, beside that push's R0
+run, in a group per commit, and nothing cancels. A commit is validated when both are green; every consumer reads R0's
+result as well as R1's. Measured Dec 13 (`Chief\builder-status\CI-SPEED-20261213.txt`): with R1 following the whole CI run,
+merge to validated was p50 34.5 min even with R1 at 8; R0's run alone was p50 27. The trigger names the pushed commit only when
+an R0 push run exists for exactly it, and takes its number for the version. The plan below, written for R1 after R0, is
+superseded for admission; the tested-SHA binding is moot, since a push's run tests its own `head_sha`.
+
+*Superseded admission plan (R1 after R0):* `full.yml` followed each green R0 main push and cancelled by arrival.
+Coalescing alone is not enough: GitHub replaces the pending run by arrival, not ancestry, and a
 FAST re-run keeps its own group (`ci.yml:44`), so a late completion for an older SHA could replace a newer pending R1
 run. Three parts fix this:
 1. **Never cancel a running R1.** `cancel-in-progress: false`, one pending.

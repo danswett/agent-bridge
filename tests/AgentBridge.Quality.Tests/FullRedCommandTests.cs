@@ -16,7 +16,7 @@ public sealed class FullRedCommandTests
         internal readonly Dictionary<string, object?> Run = new()
         {
             ["status"] = "completed", ["conclusion"] = "failure", ["head_sha"] = Sha, ["head_branch"] = "main",
-            ["event"] = "workflow_run", ["run_attempt"] = 2, ["head_repository"] = new { full_name = "o/r" }, ["html_url"] = RunUrl
+            ["event"] = "push", ["run_attempt"] = 2, ["head_repository"] = new { full_name = "o/r" }, ["html_url"] = RunUrl
         };
         internal object[] Jobs = [Job("spikes", "failure"), Job("full-gate", "failure")];
         internal object[] Issues = [];
@@ -218,7 +218,7 @@ public sealed class FullRedCommandTests
 
     [Theory]
     [InlineData("status", "in_progress")] [InlineData("conclusion", "cancelled")] [InlineData("conclusion", "skipped")]
-    [InlineData("event", "pull_request")] [InlineData("event", "push")] [InlineData("head_branch", "feature")]
+    [InlineData("event", "pull_request")] [InlineData("event", "schedule")] [InlineData("head_branch", "feature")]
     [InlineData("head_repository", null)] [InlineData("head_repository", "evil/r")]
     public void Ineligible_runs_have_exact_passed_over_output_and_read_nothing_else(string field, string? value)
     {
