@@ -38,7 +38,7 @@ public sealed class IdleAllowAllRelayTests
             LaneScreens.Create(h.Source, h, h.Clock, h.Log.Add), h.Folder, h.Log.Add, h.Clock,
             open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
             openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
-            recovery: LiteComposition.RecoveryFence(h.Source, _ => () => false, () => "acct", () => true));
+            recovery: LiteComposition.RecoveryFence(h.Source, _ => () => false, () => "acct", _ => true));
         await using var pump = new DeliveryDispatchPump(lane, h.Source, h.Log.Add);
         var handoff = new LaneCompositionRelayHandoff(lane);
         var request = Guid.NewGuid();

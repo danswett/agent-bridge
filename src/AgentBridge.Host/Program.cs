@@ -1213,6 +1213,16 @@ async Task<int> ServeAsync(HostHandover handover)
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper,
                 oneShot: session => FleetStopCommands.EndsWhenIdle(grantRequests, session));
+            var endWhenIdle = new EndWhenIdleService(source, session =>
+                {
+                    try { return source.Held is null && FleetStopCommands.EndWhenIdleRequest(grantRequests, session) is { } record && AgentPipeLaunch.LaunchIdOfRecord(record) is { } request && service.LaunchedBy(request, session); }
+                    catch (InvalidOperationException) { return false; }
+                },
+                observed => FleetStopCommands.IdleEndVeto(identity.Folder, observed),
+                () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: { Enabled: true, EndWhenIdleEnabled: true } },
+                (request, dispatch) => fleetStopper.StopAuditedAsync(request, dispatch, principal: EndWhenIdleService.Principal, personConfirmation: false),
+                agentAudit, TimeProvider.System, Log);
+            _ = endWhenIdle.RunAsync(stop.Token);
         }
         // Resume in place for a coordinator (#4318): the launch record decides who is a coordinator and what the session was.
         fleetResume = new FleetResumeCommands(identity.Folder, grantCredentials, launcher.LaunchRole, launcher.WasFleetLaunched,

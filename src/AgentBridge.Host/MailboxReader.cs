@@ -259,10 +259,10 @@ internal sealed class MailboxReader
         var reason = caller.Processes.Count == 0 || !caller.Complete || sessions.Any(s => caller.Processes.Any(p => p.Id == s.Process.Id &&
                 (p.StartedAt is null || s.Process.StartedAt is null))) ? "ancestry-unreadable"
             : matches.Length > 1 ? "ancestry-ambiguous"
-            : matches.Length == 0 || matches[0].Id != session ? "session-mismatch" : null;
+            : matches.Length == 0 || !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
         if (reason is null) { refused = new(); return matches[0]; }
         // A named id is logged only when it is a live session's, never as the caller typed it.
-        var named = sessions.Any(s => s.Id == session) ? session : "unknown";
+        var named = sessions.FirstOrDefault(s => FleetSessionId.Names(session, s.Id))?.Id ?? "unknown";
         refused = Refuse(reason, $"session={named} ancestry={string.Join(',', matches.Select(m => m.Id))}");
         return null;
     }

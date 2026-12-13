@@ -77,6 +77,8 @@ public sealed partial class ReplyService
     // Tests only: runs between opening the transcript and validating it in the unrecorded-handoff fence.
     internal Action? TranscriptOpened;
 
+    static readonly TimeSpan RefusalRelog = TimeSpan.FromMinutes(10);
+
     // The recovery Enter's ownership (owner decision 2026-12-06): the box must show exactly the typed words. One drawn row
     // only, so no hard newline can hide in a wrap, and only the renderer's glyph and one padding space may go, so typed
     // leading spaces count. A trailing space draws as nothing, so words ending in one are never owned.
@@ -92,21 +94,27 @@ public sealed partial class ReplyService
     // #6199 review: the whole words a full paste left, soft-wrapped over rows, each row read back exactly in order. A break
     // drops one space only where the next word could not fit, or cuts a word only on a full row with no space. A person's
     // hard newline exactly at a wrap point draws the same; Ctrl+U then leaves the rows above it, and the next look parks them.
-    internal static bool SoftWrapped(CopilotInputBoxState box, string words, bool initialSubmit = false)
+    // `owned` (owner A, Dec 12): the host's own never-submitted text in a plain box, read back exactly, may be taken back out.
+    internal static bool SoftWrapped(CopilotInputBoxState box, string words, bool initialSubmit = false, bool owned = false)
     {
         var (rows, columns) = (box.Content.Split('\n'), box.Rows[^1].Text.TrimEnd().Length - 4);
         var framed = box.Rows[0].Text.TrimStart(' ').StartsWith('\u257B');
         if (rows.Length < 2 || rows.Length != box.Lines || columns <= 0
-            || !framed && !initialSubmit
+            || !framed && !initialSubmit && !owned
             || words.Length == 0 || char.IsWhiteSpace(words[0]) || char.IsWhiteSpace(words[^1]) || words.IndexOfAny(['\n', '\r']) >= 0 || Composer.Cells(words) < 0)
         { return false; }
         static int Cells(ReadOnlySpan<char> text) => Composer.Cells(text.ToString());
         var rest = words.AsSpan();
+        // Owner A's plain box: continuation rows must start at exactly the first row's text column, so a person's added
+        // indentation (which Trim would forgive) is never read as ours.
+        var plainOwned = !framed && !initialSubmit && owned;
+        var start = plainOwned ? box.Rows[1].Text.IndexOf('\u276F') + 2 : 0;
         for (var i = 0; i < rows.Length; i++)
         {
             // Framed rows retain leading edits; a plain box's continuation rows have renderer indentation.
             var prefix = framed ? "\u2503 " : i == 0 ? "\u276F " : "";
             if (rows[i].Length == 0 || box.Rows[1 + i].Text.Trim(' ') != prefix + rows[i] || !rest.StartsWith(rows[i], StringComparison.Ordinal)) { return false; }
+            if (plainOwned && i > 0 && (start < 2 || box.Rows[1 + i].Text.TrimEnd(' ') != new string(' ', start) + rows[i])) { return false; }
             rest = rest[rows[i].Length..];
             if (i == rows.Length - 1 || rest.IsEmpty) { return rest.IsEmpty && i == rows.Length - 1; }
             if (rest[0] != ' ') { if (!initialSubmit && rows[i].Contains(' ') || Cells(rows[i]) < columns) { return false; } continue; }
@@ -141,12 +149,21 @@ public sealed partial class ReplyService
             && source.GetForDelivery(session.Id) is { Question: null } live
             && (live.Status == SessionStatus.Idle || allowWorking && live.Status == SessionStatus.Working));
         // #6110: a refused look logs why, once per reason; one that keeps ownership leaves the Enter to the next safe point.
+        // The same reason is logged again every ten minutes, so a lane held for hours shows in the log, not only its first look.
         string? refused = null;
+        long refusedLogged = 0;
         int? drawing = null;
-        string Refuse(string why, bool keep = false)
-        { if (!keep) { owned = null; } if (why != refused) { log($"lane resume {request.Request} refused={why}"); } refused = why; return reason; }
+        string Refuse(string why, bool keep = false, string? shape = null)
+        {
+            if (!keep) { owned = null; }
+            if (why != refused || options.Time.GetElapsedTime(refusedLogged) >= RefusalRelog)
+            { log($"lane resume {request.Request} refused={why}{(why == refused ? " still" : "")}{(shape is null ? "" : " " + shape)}"); refusedLogged = options.Time.GetTimestamp(); }
+            refused = why; return reason;
+        }
         // #6110: the transcript is read first, keyless, so a record behind a person's draft delivers; once released, only it is read.
         var released = false;
+        // Owner (A): ours was taken back out with no Enter ever sent; an empty box with nothing recorded since may be offered again.
+        var takenBack = false;
         string? Observed(bool? seen) => seen switch { true => ReplyResult.ResumeDelivered, null => ReplyResult.ResumeWatching, false => null };
         return async () => recorded() is var seen && (seen == true || released) ? Observed(seen) : await Look(seen);
         async Task<string?> Look(bool? seen)
@@ -165,7 +182,14 @@ public sealed partial class ReplyService
                     if (gate.HasUncertainWorker) { return Refuse("uncertain", keep: true); }
                     var screen = await InputBoxAsync(session.ProcessId!.Value);
                     // An empty box: the words went, and the transcript says whether the agent took them.
-                    if (screen.Box is not null) { owned = null; released = true; return Observed(recorded()); }
+                    if (screen.Box is not null)
+                    {
+                        var since = recorded();
+                        owned = null; released = true;
+                        return takenBack && since is null ? ReplyResult.ResumeCleared : Observed(since);
+                    }
+                    // Anything drawn after ours went (a restored draft, an unreadable box) spends the proof that the box was emptied by us.
+                    takenBack = false;
                     if (screen.State is not { Main: true, Complete: true, Shell: false,
                         Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box)
                     {
@@ -205,10 +229,14 @@ public sealed partial class ReplyService
                         // never ESC. Ctrl+End then Ctrl+U deletes the whole unbroken line, however it wraps (ClearAsync), so a
                         // box at its line cap, whose rows above may hide a person's words, is never cleared, one row or many.
                         // Under 80 columns a turn's or background wait's footer drops the shell and vim labels, so no mode is proven.
-                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly && !preempt
-                            || !UnderCap(box) || !Exact(box, text) && !SoftWrapped(box, text)
-                            || (box.Working || box.BackgroundWait || box.BackgroundOnly) && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)))
-                        { return Refuse("busy", keep: true); }
+                        // Each hold names its own cause; the box's shape is counts only, never its words.
+                        var shape = $"lines={box.Lines} height={box.Rows[^1].Row + 2} owned={text.Length}";
+                        if (unrecorded is not null) { return Refuse("unrecorded", keep: true); }
+                        if (box.Working && !box.BackgroundWait && !box.BackgroundOnly && !preempt) { return Refuse("busy", keep: true); }
+                        if (!UnderCap(box)) { return Refuse("capped", keep: true, shape); }
+                        if (!Exact(box, text) && !SoftWrapped(box, text, owned: true)) { return Refuse("wrap-unmatched", keep: true, shape); }
+                        if ((box.Working || box.BackgroundWait || box.BackgroundOnly) && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)))
+                        { return Refuse("narrow", keep: true); }
                         string? Fenced() => Current(false) && !gate.HasUncertainWorker && source.GetForDelivery(session.Id) is { Question: null }
                             && (!preempt || request.OwnerWaiting?.Invoke() == true)
                             ? null : "recovery authority changed";
@@ -227,6 +255,7 @@ public sealed partial class ReplyService
                         if (cleared.Status == InjectionStatus.NothingTyped) { owned = held; return Refuse("fence", keep: true); }
                         if (cleared.Status != InjectionStatus.Typed) { return Refuse("fence"); }
                         log($"lane resume {request.Request} removed {text.Length} owned characters");
+                        takenBack = true;
                         return reason;
                     }
                     // Asked before the worker starts and again by the attached worker just before the Enter (#5993).

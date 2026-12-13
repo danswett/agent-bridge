@@ -192,8 +192,8 @@ function WorkflowGate(
     $fastJobs = $jobs; $fullReplies = @{}
     if ($FullLane -or $NoFullRun) {
         $fastJobs = @($jobs | Where-Object { $_.name -in $fastNames })
-        $fullRuns = if ($NoFullRun) { @() } else { @(@{ id = 77; conclusion = 'success'; head_sha = $sha; event = $FullEvent; head_branch = $FullBranch }) }
-        $fullReplies = @{ "actions/workflows/full.yml/runs?head_sha=$sha&per_page=20" = @{ workflow_runs = $fullRuns }
+        $fullRuns = if ($NoFullRun) { @() } else { @(@{ id = 77; conclusion = 'success'; head_sha = $head; event = $FullEvent; head_branch = $FullBranch; display_title = "Full $sha" }) }
+        $fullReplies = @{ 'actions/workflows/full.yml/runs?branch=main&per_page=100' = @{ workflow_runs = $fullRuns }
             'actions/runs/77/jobs?filter=latest&per_page=100' = @{ jobs = @($jobs | Where-Object { $_.name -notin $fastNames }) } }
     }
     $configUri = if ($AppAtRoot -eq 'true') { 'https://pages.invalid/config.js?gate=1' } else { 'https://pages.invalid/app/config.js?gate=1' }
