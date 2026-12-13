@@ -13,11 +13,12 @@ public sealed partial class SlotPreparationTests
         MigrationLegacy();
         var first = MigrationPackage("first");
         var running = Migration().Activate(first.File, Version, first.Digest);
-        // Held as a running app and host hold their images: shared for reading only.
-        var held = Directory.EnumerateFiles(Path.Combine(Root, running.Slot.RelativePath), "*", SearchOption.AllDirectories)
-            .Select(path => new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)).ToList();
+        var held = new List<FileStream>();
         try
         {
+            // Held as a running app and host hold their files: writes and deletes refused, reads shared.
+            foreach (var path in Directory.EnumerateFiles(Path.Combine(Root, running.Slot.RelativePath), "*", SearchOption.AllDirectories))
+            { held.Add(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)); }
             var second = MigrationPackage("second");
 
             var activated = Migration().Activate(second.File, Version, second.Digest);
