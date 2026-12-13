@@ -305,7 +305,7 @@ export class BridgeConnection {
       return;
     }
     // Given up for silence: the network is likely there by another route, so no waiting.
-    const delay = now ? 0 : this.#backoff.next(e.code, e.reason);
+    const delay = now ? 0 : this.#backoff.next();
     this.retryAt = Date.now() + delay;
     this.#setState('reconnecting', `${e.code ?? ''} ${e.reason ?? ''}`.trim());
     this.#retryTimer = setTimeout(() => this.#connect(), delay);

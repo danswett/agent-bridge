@@ -34,7 +34,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -63,7 +63,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                 && id.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))).ToArray();
             SkippedInvalidIds = snapshot.Count - usable.Length;
             JsonElement? launch = share && relaySupportsLaunchOffers && launchOffers is not null
-                ? JsonSerializer.SerializeToElement(launchOffers(), ProtocolJson.Options) : null;
+                ? JsonSerializer.SerializeToElement(relaySupportsLaunchSeatRoles ? launchOffers() with { SeatRoles = true } : launchOffers(), ProtocolJson.Options) : null;
             if (launch is { } offered && !FleetLaunchOffers.Valid(offered))
             {
                 if (!invalidOffersReported) { log?.Invoke("fleet launch offers: invalid-or-too-large"); }

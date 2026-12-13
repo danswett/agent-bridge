@@ -278,24 +278,28 @@ public sealed class RosterSnapshotJobTests : IDisposable
     [Fact]
     public async Task Concurrent_start_calls_create_only_one_minute_wake_source()
     {
-        using var release = new ManualResetEventSlim();
+        // Never disposed and never throws: the hook runs inside PeriodicTimer's constructor, and a throw there leaves a
+        // half-built timer whose finalizer crashes the whole test host (#7044 CI).
+        var release = new ManualResetEventSlim();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heldUntilReleased = true;
         time.OnMinuteTimer = () =>
         {
             if (time.MinuteTimers != 1) { return; }
             entered.TrySetResult();
-            Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
+            heldUntilReleased = release.Wait(TimeSpan.FromSeconds(30));
         };
         await using var job = Job();
         var first = Task.Run(job.Start);
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
             job.Start();
         }
         finally { release.Set(); }
-        await first.WaitAsync(TimeSpan.FromSeconds(5));
-        await published.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await first.WaitAsync(TimeSpan.FromSeconds(30));
+        await published.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(heldUntilReleased);
         Assert.Equal(1, time.MinuteTimers);
     }
 

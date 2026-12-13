@@ -12,8 +12,9 @@ namespace AgentBridge.Host.Lite;
 // relayMessages.enabled on it composes the sender's relay route (X2b), the receiving lane (S7, handed to the delivery
 // lane through F1's LaneCompositionRelayHandoff) and the typed message connection (X0) on each relay socket, which
 // subscribes once the lane is attached. Off, Create returns null and none of them, nor the outbox folder, exists.
-// Advertises no capability: the key client, O1 sender evidence and the outcome/lookup cuts remain open. Until O1 lands every
-// delivery is refused unopened (Parts.SenderVerified) and stays queued at the relay: nothing is offered to the lane or acknowledged.
+// Advertises no capability: the key client and the outcome/lookup cuts remain open. O1: a delivery is offered only when its sealed
+// lite envelope verifies against the sender host's pinned own-peer key (RelayMessageEvidence); otherwise it is refused unopened and
+// stays queued at the relay: nothing is offered to the lane or acknowledged.
 internal sealed class RelayMessageComposition : IAsyncDisposable
 {
     const int MaxPending = RelayMessageConnection.MaxWaiting;
@@ -26,9 +27,8 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
             _ => throw new InvalidOperationException("no relay message key client");
         // Null while lane delivery is off: a delivery is then refused and stays queued at the relay.
         public IRelayLaneHandoff? Handoff { get; init; }
-        // O1 is open: no host verifies a sender's signed claim yet, and the capsule proves only who it was sealed for, not who sent it.
-        // Until a verifier exists every delivery is refused unopened and stays queued at the relay.
-        public Func<RelayMessageDelivery, bool> SenderVerified { get; init; } = _ => false;
+        // O1: this account's pinned own-peer record, the only source of a sender host's signing key. Null trusts no sender.
+        public ILitePeers? Peers { get; init; }
         public TimeProvider Time { get; init; } = TimeProvider.System;
         public CancellationToken Stopping { get; init; }
     }
@@ -107,7 +107,6 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         if (parts.Account() is not { } account) { return null; }
         if (!d.Principal.StartsWith($"agent:{d.SenderHost}/", StringComparison.Ordinal))
         { parts.Log($"relay message {id}: principal is not of its sender host; left queued at the relay"); return null; }
-        if (!parts.SenderVerified(d)) { parts.Log($"relay message {id}: sender evidence not verified (O1); left queued at the relay"); return null; }
         byte[] plain;
         try
         {
@@ -115,10 +114,10 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
                 RelayMessageSender.AnyInstance, d.Request), parts.Key);
         }
         catch (CapsuleException e) { parts.Log($"relay message {id}: capsule not opened ({e.Code}); left queued at the relay"); return null; }
-        string body;
-        try { body = new UTF8Encoding(false, true).GetString(plain); }
-        catch (DecoderFallbackException) { parts.Log($"relay message {id}: body is not UTF-8; left queued at the relay"); return null; }
+        string? body, refusal;
+        try { (body, refusal) = RelayMessageEvidence.Verify(plain, d, account, self, parts.Peers); }
         finally { CryptographicOperations.ZeroMemory(plain); }
+        if (body is null) { parts.Log($"relay message {id}: sender evidence not verified (O1: {refusal}); left queued at the relay"); return null; }
         var sender = new DeliverySender(d.Principal);
         var durable = parts.ProcessOf(d.Session) is { } process
             ? new DeliveryQueueItem(d.Request, d.Session, d.Session, sender, body, account, process, parts.Time.GetUtcNow()) : null;

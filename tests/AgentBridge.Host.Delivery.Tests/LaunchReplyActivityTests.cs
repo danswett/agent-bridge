@@ -103,6 +103,9 @@ public sealed partial class LaunchReplyActivityTests
         }
         Assert.Empty(CopilotPrompts.Since(r.Events, from).Prompts);
 
+        // #7036: its window never seen ready, its own first activity starts LateReadySettle rather than releasing at once.
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), r.Launcher.HeldForReply(Rig.Id));
+        r.Advance(TimeSpan.FromSeconds(10));
         Assert.Null(r.Launcher.HeldForReply(Rig.Id));
         Assert.Null(r.Launcher.HeldForReply(Rig.Id));
         Assert.Equal(followed ? 0 : 1, ready);
