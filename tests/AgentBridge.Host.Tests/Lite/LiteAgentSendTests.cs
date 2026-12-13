@@ -48,6 +48,20 @@ public sealed class LiteAgentSendTests : IDisposable
         if (kind == LiteKind.Delivered) { Assert.Equal(Started, at.GetDateTimeOffset()); }
     }
 
+    // e-s (inbox-contract §7.2): only a send held pending host-updating carries its retryAfter onto the pipe.
+    [Theory]
+    [InlineData(LiteKind.Pending)]
+    [InlineData(LiteKind.Delivered)]
+    [InlineData(LiteKind.Refused)]
+    [InlineData(LiteKind.Unconfirmed)]
+    public async Task Only_a_pending_sender_outcome_carries_retry_after_in_the_pipe_reply(LiteKind kind)
+    {
+        sender.Next = sender.Next with { Kind = kind, Code = AgentLiteSender.HostUpdating, RetryAfter = 38 };
+        var json = JsonSerializer.SerializeToElement(await Send(hello, Body), ProtocolJson.Options);
+        Assert.Equal(kind == LiteKind.Pending, json.TryGetProperty("retryAfter", out var seconds));
+        if (kind == LiteKind.Pending) { Assert.Equal(38, seconds.GetInt32()); }
+    }
+
     [Theory]
     [InlineData("null")]
     [InlineData("42")]

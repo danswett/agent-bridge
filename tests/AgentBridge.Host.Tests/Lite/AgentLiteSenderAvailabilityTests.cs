@@ -5,10 +5,10 @@ using Xunit;
 // host-updating; any other answer, a failing or slow responder, or none keeps today's refusal and never fabricates updating.
 public partial class AgentLiteSenderTests
 {
-    sealed class Supervisor(Func<CancellationToken, Task<LiteAvailability>> answer) : ILiteAvailability
+    sealed class Supervisor(Func<CancellationToken, Task<LiteAvailabilityAnswer>> answer) : ILiteAvailability
     {
         public readonly List<(string Account, string Device)> Asked = [];
-        public Task<LiteAvailability> QueryAsync(string account, string targetDevice, CancellationToken ct) { Asked.Add((account, targetDevice)); return answer(ct); }
+        public Task<LiteAvailabilityAnswer> QueryAsync(string account, string targetDevice, CancellationToken ct) { Asked.Add((account, targetDevice)); return answer(ct); }
     }
 
     static AgentLiteSender Supervised(Rig rig, Custody custody, ILiteAvailability? supervisor) =>
@@ -20,7 +20,7 @@ public partial class AgentLiteSenderTests
     {
         using var rig = new Rig();
         var custody = new Custody();
-        var supervisor = new Supervisor(_ => Task.FromResult(LiteAvailability.Updating));
+        var supervisor = new Supervisor(_ => Task.FromResult(new LiteAvailabilityAnswer(LiteAvailability.Updating)));
         rig.Link.Present = false;
         var request = Guid.NewGuid();
 
@@ -29,6 +29,24 @@ public partial class AgentLiteSenderTests
         Assert.Equal((LiteKind.Pending, AgentLiteSender.HostUpdating, request.ToString("D")), (held.Kind, held.Code, held.Request));
         Assert.Equal((0, true), (rig.Link.Opened, custody.IsIdle(request))); // held for resend, nothing opened
         Assert.Equal((rig.Link.Account, Other), Assert.Single(supervisor.Asked));
+        Assert.Null(held.RetryAfter); // the supervisor named no deadline, so none is invented
+    }
+
+    // retryAfter is the supervisor's own deadline, in whole seconds rounded up and never past the 120 s restart window; zero or negative is none.
+    [Theory]
+    [InlineData(37.2, 38), InlineData(1, 1), InlineData(0.001, 1), InlineData(120, 120), InlineData(600, 120), InlineData(0, null), InlineData(-5, null)]
+    public async Task A_held_updating_send_carries_the_supervisors_retry_after_bounded_by_the_restart_window(double seconds, int? expected)
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        var supervisor = new Supervisor(_ => Task.FromResult(new LiteAvailabilityAnswer(LiteAvailability.Updating, TimeSpan.FromSeconds(seconds))));
+        rig.Link.Present = false;
+        var request = Guid.NewGuid();
+
+        var held = await Supervised(rig, custody, supervisor).SendAsync(Caller, Held(request), default);
+
+        Assert.Equal((LiteKind.Pending, AgentLiteSender.HostUpdating, expected), (held.Kind, held.Code, held.RetryAfter));
+        Assert.True(custody.IsIdle(request));
     }
 
     public static TheoryData<string> NotUpdating => ["unknown", "overdue", "refused", "throws", "undefined", "none"];
@@ -40,10 +58,10 @@ public partial class AgentLiteSenderTests
         var custody = new Custody();
         var supervisor = answer == "none" ? null : new Supervisor(_ => answer switch
         {
-            "unknown" => Task.FromResult(LiteAvailability.Unknown),
-            "overdue" => Task.FromResult(LiteAvailability.Overdue),
-            "refused" => Task.FromResult(LiteAvailability.Refused),
-            "undefined" => Task.FromResult((LiteAvailability)42),
+            "unknown" => Task.FromResult(new LiteAvailabilityAnswer(LiteAvailability.Unknown)),
+            "overdue" => Task.FromResult(new LiteAvailabilityAnswer(LiteAvailability.Overdue, TimeSpan.FromSeconds(30))),
+            "refused" => Task.FromResult(new LiteAvailabilityAnswer(LiteAvailability.Refused)),
+            "undefined" => Task.FromResult(new LiteAvailabilityAnswer((LiteAvailability)42, TimeSpan.FromSeconds(30))),
             _ => throw new IOException("responder gone"),
         });
         rig.Link.Present = false;
@@ -60,7 +78,7 @@ public partial class AgentLiteSenderTests
     {
         using var rig = new Rig();
         var custody = new Custody();
-        var supervisor = new Supervisor(_ => new TaskCompletionSource<LiteAvailability>().Task);
+        var supervisor = new Supervisor(_ => new TaskCompletionSource<LiteAvailabilityAnswer>().Task);
         rig.Link.Present = false;
 
         var started = DateTimeOffset.UtcNow;
