@@ -69,6 +69,8 @@ public class RelayMessageSocketTests
         Assert.Equal(Roster.Id("T"), delivery.GetProperty("host").GetString());
         Assert.Equal(Roster.Id("H"), delivery.GetProperty("senderHost").GetString());
         Assert.Equal("agent:sender", delivery.GetProperty("principal").GetString());
+        // O1: the relay's first acceptance time rides along, so the receiver judges the sender's envelope by it.
+        Assert.True(delivery.GetProperty("acceptedAt").GetInt64() > 0);
         Assert.Null((await target.Next()).GetProperty("error").GetString());
     }
 

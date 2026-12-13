@@ -438,7 +438,7 @@ public sealed partial class HostManager
     async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null, InstallOwnership? ownership = null)
     {
         // Whatever starts it now, a stop asked for earlier is over (#106).
-        string? restore = null;
+        string? restore = null, apps = null;
         if (ownership is { Stopped: false } reserved)
         {
             WithStopMarkerLock(() =>
@@ -451,10 +451,11 @@ public sealed partial class HostManager
         else if (recoveryMarker is { } marker) { CheckRecoveryStop(marker, clear: true); }
         else
         {
-            restore = ReadParticipants();
+            (restore, apps) = (ReadParticipants(), ReadApps());
             ClearStopped();
         }
         await RestoreParticipantsAsync(restore, ct);
+        RestoreApps(apps);
         if (await IsRunningAsync(ct)) { return; }
         if (!HostInstalled) { throw new InvalidOperationException($"the host is not beside the app ({layout.HostExe})"); }
         if (tasks.Exists(TaskName)) { await RunTaskAsync(ct); return; }
@@ -711,6 +712,9 @@ public sealed partial class HostManager
         public readonly Dictionary<string, (string Folder, int Pid, DateTimeOffset? Started)> Left = new(StringComparer.OrdinalIgnoreCase);
         public Task? Restoring;
         public string? Participants => Joined.Count == 0 ? null : string.Join(',', Joined.Keys);
+        // Their apps asked to quit (#7004), under Left's lock: started again as their hosts are.
+        public readonly SortedSet<string> AppsQuit = new(StringComparer.OrdinalIgnoreCase);
+        public string? Apps => AppsQuit.Count == 0 ? null : string.Join(',', AppsQuit);
     }
     UpdateRecovery? updateRecovery;
     bool installing;
@@ -1069,7 +1073,7 @@ public sealed partial class HostManager
             MarkStopped();
             try
             {
-                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement), timeout: TimeSpan.FromSeconds(25), ct: ct);
+                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement), timeout: replacement ? HostStopRequest.ReplacementCall : TimeSpan.FromSeconds(25), ct: ct);
                 (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
             catch (HostErrorException e) { throw new HostRefusedException(e.Message); }

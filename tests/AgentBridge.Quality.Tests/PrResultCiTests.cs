@@ -15,9 +15,9 @@ public sealed class PrResultCiTests
         ["git/ref/heads/feature"] = JsonNode.Parse("""{"object":{"sha":"HEAD"}}""".Replace("HEAD", Head))!,
         ["actions/runs/123/attempts/1/jobs?per_page=100"] = JsonSerializer.SerializeToNode(new
         {
-            total_count = 11,
+            total_count = 13,
             jobs = new[] { "plan", "product-complete", "quality-gate" }
-                .Concat(from os in new[] { "ubuntu-latest", "windows-latest" } from shard in Enumerable.Range(1, 4) select $"product ({os}, {shard}/4)")
+                .Concat(from os in new[] { "ubuntu-latest", "windows-latest" } let of = os == "windows-latest" ? 6 : 4 from shard in Enumerable.Range(1, of) select $"product ({os}, {shard}/{of})")
                 .Select(name => new
                 {
                     name,
@@ -54,7 +54,7 @@ public sealed class PrResultCiTests
         Assert.False(record.AttestationVerified);
         Assert.Equal(Head, record.TestedCommit);
         Assert.Equal(Tree, record.Tree);
-        Assert.Equal(11, record.Checks.Length);
+        Assert.Equal(13, record.Checks.Length);
     }
 
     [Theory]

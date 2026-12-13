@@ -49,12 +49,29 @@ public sealed class RunMarkerTests : IDisposable
         Start("1.2.3").Dispose();
         var started = clock.GetUtcNow();
         clock.Advance(TimeSpan.FromMinutes(2));
-        var next = Start("1.2.4");
+        var next = Start("1.2.3");
         Assert.True(next.Previous.Unclean);
+        Assert.Null(next.EndedForUpdate);
         Assert.Equal("1.2.3", next.Previous.Version);
         Assert.Equal(started, next.Previous.StartedAt);
-        Assert.Equal("1.2.4", ReadCurrent().Version);
+        Assert.Equal("1.2.3", ReadCurrent().Version);
         Assert.Equal(clock.GetUtcNow(), ReadCurrent().StartedAt);
+        next.Complete();
+        Assert.False(RunMarker.ReadPrevious(folder).Unclean);
+    }
+
+    // Owner P0 (Dec 12): Update.exe ends every process of the installation, so a run that simply stopped under an older version
+    // is an update, not a crash to offer or report. A run that recorded a crash or a hang keeps its evidence across the update.
+    [Theory, InlineData("none", false), InlineData("crash", true), InlineData("hang", true)]
+    public void A_run_an_update_ended_is_not_unclean_but_a_recorded_crash_or_hang_still_is(string evidence, bool unclean)
+    {
+        var old = Start("1.2.3");
+        if (evidence == "crash") { old.RecordCrash(new InvalidOperationException("x")); }
+        if (evidence == "hang") { old.RecordHang(1, TimeSpan.FromSeconds(30), ["line"]); }
+        old.Dispose();
+        var next = Start("1.2.4");
+        Assert.Equal((unclean, unclean ? null : "1.2.3"), (next.Previous.Unclean, next.EndedForUpdate));
+        Assert.Equal(unclean, next.Reports.HasReports);
         next.Complete();
         Assert.False(RunMarker.ReadPrevious(folder).Unclean);
     }

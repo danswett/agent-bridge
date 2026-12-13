@@ -6,7 +6,6 @@ import {
   canUpdateNow, updateNowReason, notUpdated, nowSheet, acceptOf, quiet, readBusy, nowAnnouncement, RESTARTING, BUSY_MOST,
 } from '../../js/update.js';
 import { signUpdateNow } from '../../js/transfer.js';
-import { clockTime } from '../../js/auth-state.js';
 import { P256KeyPair } from '../../js/noise-p256.js';
 import { deviceIdOf } from '../../js/identity.js';
 import { fromUtf8 } from '../../js/bytes.js';
@@ -236,8 +235,10 @@ test('no Update now is offered on a machine that cannot press it, and the row sa
   assert.equal(why('disabled'), 'Update now is off on this machine');
   assert.equal(why('old-app'), 'Update now needs a newer app there. Install still works.');
   assert.equal(why('busy'), 'Another update or restart is under way there');
-  assert.equal(why('restart-cap', { updateNowAt: '2026-11-02T20:30:00.000Z' }), `Update now is available again at ${clockTime('2026-11-02T20:30:00.000Z')}`);
-  assert.equal(why('restart-cap'), 'Update now is available again later');
+  // At restart-cap the button stays: the machine takes it as an ordinary Install (owner, Dec 11).
+  assert.ok(canUpdateNow({ ...ready, canUpdateNow: false, busy: null, updateNowWhy: 'restart-cap', updateNowAt: '2026-11-02T20:30:00.000Z' }));
+  assert.equal(why('restart-cap'), null);
+  assert.ok(!canUpdateNow({ ...ready, canUpdateNow: false, updateNowWhy: 'restart-cap', phase: 'downloading' }));
   // A code this device doesn't know, or nothing ready: nothing said, and no button.
   assert.equal(why('something-new'), null);
   assert.equal(updateNowReason({ ...ready, available: null, canUpdateNow: false, updateNowWhy: 'disabled' }), null);
@@ -567,6 +568,22 @@ test('Update all machines presses Update now on each machine that can take it, o
   fleet.states.set('c', { ...ready, phase: 'waiting', request: 'newer', requestNow: true });
   assert.equal(control.allSummary(), 'Update all machines: 1 updated, 2 not updated.');
   assert.deepEqual(['a', 'b', 'c'].map((id) => control.stateOf(id).outcome), ['Updated to 0.5.0.', 'Not updated: a message was being delivered there the whole time.', 'Not updated: a newer Update now replaced it.']);
+});
+
+test('Update all machines stays offered at the restart cap, and a capped machine is pressed without a confirmation', async () => {
+  signs.length = 0;
+  const fleet = nowFleet(ready, []);
+  const cap = { ...ready, canUpdateNow: false, busy: null, updateNowWhy: 'restart-cap', updateNowAt: '2026-11-02T20:30:00.000Z' };
+  fleet.states.set('a', cap);
+  fleet.states.set('b', { ...cap, phase: 'waiting', waiting: 'it waits for the update window 02:00-05:00 Pacific Time' });
+  fleet.states.set('d', { ...ready, available: null, canUpdateNow: false });
+  let n = 0;
+  const control = new UpdateControl({ fleet, newRequest: () => `r${++n}`, sign: fakeSign });
+  assert.ok(control.canUpdateAll(['a', 'b', 'd']));
+  await control.updateAll(['a', 'b', 'd'], { nameOf: (id) => id, confirm: async () => assert.fail('a capped machine installs as Install does') });
+  assert.deepEqual(fleet.calls.map((c) => c.id), ['a', 'b']);
+  assert.deepEqual(signs.map((s) => [s.id, s.request]), [['a', 'r1'], ['b', 'r2']]);
+  assert.equal(control.allSummary(), 'Update all machines: 2 under way.');
 });
 
 test('Update all machines follows its own press, not a row\'s Update now that is answered meanwhile', async () => {

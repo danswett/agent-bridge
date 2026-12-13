@@ -157,6 +157,11 @@ public sealed class SessionService
     // Whether the host's own launch record shows an agent started this session's current process through the fleet route (#2741).
     // Throws, so the caller refuses, when the record is unfinished or unreadable.
     internal bool IsFleetWorker(string session) => launcher?.IsFleetWorker(session, source.ProcessOf(session)) == true;
+    // That request's own fleet launch started the session's current process (not a resume of it).
+    internal bool LaunchedBy(Guid request, string session) => launcher?.LaunchedBy(request, session, source.ProcessOf(session)) == true;
+    // The exact process a stop bound, still provable after its root has left discovery (a held tree's recovery).
+    internal bool IsFleetWorker(Fleet.Grants.StopTarget target) => launcher?.IsFleetWorker(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
     internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
         && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
@@ -165,6 +170,8 @@ public sealed class SessionService
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal bool HoldRecoveryTree(Fleet.Grants.StopTarget target, bool pending) => launcher?.HoldRecoveryTree(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt), pending) == true;
+    internal bool RecoveryHeld(Fleet.Grants.StopTarget target) => launcher?.RecoveryHeld(target.Session,
+        new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal Fleet.Grants.StopTarget? GrantTarget(string session) => source.Get(session) is not null
         && source.ProcessOf(session) is { Id: > 0, StartedAt: { } started } process ? new(session, new(process.Id, started)) : null;
     internal async Task<LaunchResult> LaunchAgentAsync(LaunchRequest request, string principal, AgentAuditLog audit, Func<string?> authorized, string? grant = null, Action<string>? confirmed = null, string[]? chain = null)

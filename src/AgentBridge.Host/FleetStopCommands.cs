@@ -19,14 +19,30 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
 {
     public const string Op = "fleet.end";
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
-    internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session)
+    internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session) => EndWhenIdleRequest(requests, session) is not null;
+    // The id of the session's latest launched request record when that record says end-when-idle; null otherwise or unreadable.
+    internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session)
     {
         try
         {
             return requests?.All().Where(r => r.State == Core.Launch.LaunchRequestState.Launched && string.Equals(r.Session, session, StringComparison.OrdinalIgnoreCase))
-                .MaxBy(r => r.ChangedAt)?.EndWhenIdle == true;
+                .MaxBy(r => r.ChangedAt) is { EndWhenIdle: true } record ? record.Id : null;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return null; }
+    }
+    // The record path's own placement rules (Placed, ByRecord), for the host's idle end (EndWhenIdleService): the session runs in an
+    // approved launch workspace with a launch agent, neither excluded, and its folder holds no uncommitted or unpushed work (an
+    // unreadable folder counts as pending). Null when the end may go ahead; else the refusal code fleet end would give.
+    internal static string? IdleEndVeto(string folder, Session observed, Func<string, bool>? unpushed = null)
+    {
+        var (settings, problem) = HostSettings.Load(folder);
+        if (problem is not null || settings.SectionProblems.Any()) { return "policy"; }
+        var agent = observed.Agent.ToString().ToLowerInvariant();
+        var approved = observed.Cwd is { } cwd && Path.IsPathFullyQualified(cwd)
+            ? Folders.Launched(settings.Launch.Workspaces, cwd) ?? Worktrees.Managed(settings.Launch.Workspaces, cwd)?.Workspace : null;
+        if (approved is null || !LaunchProtocol.Agents.Contains(agent) || settings.Agents.ExcludedWorkspaces.Contains(approved.Label)
+            || settings.Agents.Excludes(observed.Id)) { return "scope"; }
+        return (unpushed ?? UnpushedWork.Pending)(observed.Cwd!) ? "policy" : null;
     }
     // What the stop audit records of the request instead of its content: a digest of its fields, no secret.
     static string Digest(FleetStopInput i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
@@ -206,20 +222,23 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 catch (InvalidOperationException) { return false; }
             }
             // No grant: the launch record must show an agent started this exact process; no record, or one that cannot be read, refuses.
-            string? ByRecord()
+            string? ByRecord(bool rootExited = false)
             {
-                if (sessions.GrantTarget(selected) is not { } found || target is not null && target != found || source.Held is not null
+                // A held tree's recovery whose root has exited (proven on its held handle) keeps the exact target it bound.
+                var found = sessions.GrantTarget(selected) ?? (rootExited && intent is not null ? target : null);
+                if (found is null || target is not null && target != found || source.Held is not null
                     || string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase) || input.Target is not null && input.Target != device) { return "scope"; }
                 target = found;
                 if (Machine() is { } machine) { return machine; }
-                if (Placed(found.Session).Denied is { } placed) { return placed; }
-                try { if (!sessions.IsFleetWorker(found.Session)) { return "scope"; } }
+                if (Placed(found.Session, rootExited).Denied is { } placed) { return placed; }
+                try { if (!sessions.IsFleetWorker(found)) { return "scope"; } }
                 catch (InvalidOperationException) { return "scope"; }
                 // Only a person ends a standing worker (#6860), from the app, or the Chief with its explicit override.
                 if (input.ChiefOverride == true && !Chief()) { chiefDenied = true; return "person-required"; }
                 if ((chiefOverride = oneShot?.Invoke(found.Session) != true) && input.ChiefOverride != true) { return "standing"; }
                 // Uncommitted or unpushed work in its folder is never ended over; an unreadable folder counts as pending.
-                return source.GetForStop(found.Session)?.Cwd is { } cwd && !(pending ??= (unpushed ?? UnpushedWork.Pending)(cwd)) ? null : "policy";
+                return (source.GetForStop(found.Session) ?? (rootExited ? recoverySession : null))?.Cwd is { } cwd
+                    && !(pending ??= (unpushed ?? UnpushedWork.Pending)(cwd)) ? null : "policy";
             }
             string? Check(GrantStore.State state, bool rootExited = false)
             {
@@ -262,13 +281,12 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             if (!prepared.Usable || denial is not null) { return Refused(denial ?? FleetGrantLaunch.StoreReason(prepared.Problem)); }
             recoverySession = source.GetForStop(target!.Session);
             recovery = recoverySession is { } observed && StopService.Recoverable(observed);
-            if (recovery && byRecord) { return Refused("grant-missing"); }
             var heldBefore = false;
             bool Dispatch(int pid, DateTimeOffset at, bool rootExited)
             {
                 (GrantStore.State? Next, GrantStoreResult Result) Bind(GrantStore.State? state)
                 {
-                    denial = byRecord ? ByRecord() : Check(state!, rootExited);
+                    denial = byRecord ? ByRecord(rootExited) : Check(state!, rootExited);
                     if (denial is not null || target!.ProcessInstance != new ProcessInstance(pid, at)) { denial ??= "scope"; return (null, new(GrantStoreProblem.None)); }
                     if (chiefOverride && !chiefAudited && !(chiefAudited = audit.Append(new(caller.Path, input.Request.ToString(), principal, caller.Chain,
                         "fleet.end.chief-override", target.Session, "attempted", "chief-override"))))
@@ -279,9 +297,12 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                         if (!audit.Append(intent)) { intent = null; denial = "audit-unavailable"; }
                         if (intent is not null && recovery)
                         {
-                            heldBefore = state!.Counters?.RecoveryTargets?.Contains(target!) == true;
+                            // Phase 1 (#6381): an errored or not-responding worker is ended on its launch record alone, its tree
+                            // held in that record (no grant counters) until the end is proven, as a grant's recovery holds it.
+                            heldBefore = byRecord ? sessions.RecoveryHeld(target!) : state!.Counters?.RecoveryTargets?.Contains(target!) == true;
                             try { if (!sessions.HoldRecoveryTree(target!, true)) { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); } }
                             catch (InvalidOperationException) { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); }
+                            if (byRecord) { return (null, new(GrantStoreProblem.None)); }
                             return (GrantStore.Next(GrantCounters.HoldTree(state!, target!, true, DateTimeOffset.UtcNow), input.Grant, "grant.update"), new(GrantStoreProblem.None));
                         }
                     }
@@ -293,9 +314,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             var replayed = false;
             bool? cancelled = null;
-            bool Release() => sessions.HoldRecoveryTree(target!, false)
-                && store.Transaction(state => (GrantStore.Next(GrantCounters.HoldTree(state, target!, false, DateTimeOffset.UtcNow), input.Grant, "grant.update"),
-                    new(GrantStoreProblem.None)), allowNew: false, priorEffects: true).Usable;
+            bool Release() => sessions.HoldRecoveryTree(target!, false) && (byRecord
+                || store.Transaction(state => (GrantStore.Next(GrantCounters.HoldTree(state, target!, false, DateTimeOffset.UtcNow), input.Grant, "grant.update"),
+                    new(GrantStoreProblem.None)), allowNew: false, priorEffects: true).Usable);
             // Proven to have sent no key: a hold this operation set is released (an earlier unconfirmed one's is kept), then its intent closes once.
             void Void()
             {

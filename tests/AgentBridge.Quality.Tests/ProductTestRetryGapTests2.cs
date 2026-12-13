@@ -34,7 +34,7 @@ public sealed class ProductTestRetryGapTests2 : IDisposable
                 new XAttribute("error", 0), new XAttribute("aborted", 0), new XAttribute("timeout", 0))))
             .Save(Path.Combine(directory, assembly + ".trx"));
     }
-    // A blame sequence log with each test unfinished unless named as done, as quality/fixtures/watchdog-logs.ps1 wrote it.
+    // A blame sequence log with each test unfinished unless named as done, as the retired watchdog-logs.ps1 fixture wrote it.
     static void Sequence(string directory, params (string Name, bool Done)[] tests)
     {
         Directory.CreateDirectory(directory);

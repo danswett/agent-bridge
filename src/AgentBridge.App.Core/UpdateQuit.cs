@@ -7,10 +7,14 @@ namespace AgentBridge.App.Core;
 // the other profile.
 public static class UpdateQuit
 {
-    public static string? Refusal(IEnumerable<SessionCardViewModel> cards, Deliveries deliveries, IEnumerable<string>? open = null)
+    public static string? Refusal(IEnumerable<SessionCardViewModel> cards, Deliveries deliveries, IEnumerable<string>? open = null) =>
+        Refusal(cards, [deliveries], open);
+
+    // Every machine's deliveries: an answer on its way to another machine is cut by a quit too.
+    public static string? Refusal(IEnumerable<SessionCardViewModel> cards, IEnumerable<Deliveries> deliveries, IEnumerable<string>? open = null)
     {
         if (cards.Any(c => c.HasDraft)) { return "a reply or an answer is being written in it"; }
-        if (deliveries.AnyOnItsWay) { return "an answer or reply in it is still on its way"; }
+        if (deliveries.Any(d => d.AnyOnItsWay)) { return "an answer or reply in it is still on its way"; }
         return open?.FirstOrDefault();
     }
 }
