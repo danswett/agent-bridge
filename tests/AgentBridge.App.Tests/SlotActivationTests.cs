@@ -53,9 +53,17 @@ public sealed class SlotActivationTests : IDisposable
     [InlineData("""{"On":true,"ChangedAt":"2026-12-13T16:00:00+01:00"}""")]
     [InlineData("""{"On":"yes","ChangedAt":"2026-12-13T16:00:00+00:00"}""")]
     [InlineData("on")]
+    [InlineData("""{"On":false,"On":true,"ChangedAt":"2026-12-13T16:00:00+00:00"}""")]
     public void Anything_damaged_reads_as_off(string content)
     {
         File.WriteAllText(FilePath, content);
+        Assert.False(SlotActivation.IsOn(root));
+    }
+
+    [Fact]
+    public void An_unreadable_setting_reads_as_off()
+    {
+        Directory.CreateDirectory(FilePath);
         Assert.False(SlotActivation.IsOn(root));
     }
 
