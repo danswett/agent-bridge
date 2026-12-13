@@ -118,11 +118,14 @@ public class CiRunnerPoolTests
     }
 
     [Theory]
+    // A push keeps one idle ab-ci-main runner back for the next main push's plan (#7081), so its product
+    // shards can never hold every runner that plan needs; a pull request's pool keeps nothing back.
     [InlineData("push", 0, "[]")]
-    [InlineData("push", 1, "[1]")]
-    [InlineData("push", 3, "[1,2,3]")]
-    [InlineData("push", 5, "[1,2,3,4,5]")]
-    [InlineData("push", 7, "[1,2,3,4,5,6,7]")]
+    [InlineData("push", 1, "[]")]
+    [InlineData("push", 2, "[1]")]
+    [InlineData("push", 4, "[1,2,3]")]
+    [InlineData("push", 6, "[1,2,3,4,5]")]
+    [InlineData("push", 8, "[1,2,3,4,5,6,7]")]
     [InlineData("push", 10, "[1,2,3,4,5,6,7,8,9]")]
     [InlineData("pull_request", 0, "[]")]
     [InlineData("pull_request", 1, "[8]")]
@@ -140,7 +143,7 @@ public class CiRunnerPoolTests
     // #5532: GitHub lists at most 100 runners per page, so idle capacity past the 100th runner is only on a later
     // page, and a read that stopped early must not pass as the whole inventory.
     [Theory]
-    [InlineData(2, false, "[1,2,3]")]
+    [InlineData(2, false, "[1,2]")]
     [InlineData(1, false, "[]")]
     [InlineData(1, true, "[]")]
     public void Eligible_runners_are_counted_across_every_page_and_a_missing_or_failed_page_stays_hosted(int pagesRead, bool fail, string expected)
@@ -183,7 +186,7 @@ public class CiRunnerPoolTests
     [InlineData("push", 0, "no eligible runners")]
     [InlineData("push", 4, "insufficient eligible runners")]
     [InlineData("push", 6, "insufficient eligible runners")]
-    [InlineData("push", 9, "none")]
+    [InlineData("push", 10, "none")]
     [InlineData("pull_request", 0, "no eligible runners")]
     [InlineData("pull_request", 1, "insufficient eligible runners")]
     [InlineData("pull_request", 2, "none")]

@@ -34,9 +34,9 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (wrapped) { console.AfterPaste = () => { current = false; console.AfterPaste = null; }; }
         var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
         await screens.RefreshAsync(id);
-        var gate = new DeliveryGate(); var logs = new List<string>();
+        var gate = new DeliveryGate(); var logs = new List<string>(); var clock = new ShiftedClock();
         var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
-            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero }, log: logs.Add);
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero, Time = clock }, log: logs.Add);
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time)
@@ -103,12 +103,30 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(removed, logs.Any(l => l.Contains($"removed {partial.Length} owned characters", StringComparison.Ordinal)));
         Assert.DoesNotContain(logs, l => l.Contains("lane recovered", StringComparison.Ordinal));
         Assert.Equal(mode is "sent" or "lapsed-foreign", logs.Any(l => l.EndsWith(" refused=not-owned", StringComparison.Ordinal)));
-        if (mode == "capped") { Assert.Contains(logs, l => l.EndsWith(" refused=busy", StringComparison.Ordinal)); }
+        if (mode == "capped")
+        {
+            // A hold that lasts is named once, then again every ten minutes with the box's shape, so a lane held for hours shows in the log.
+            Assert.Single(logs, l => l.Contains(" refused=capped lines=", StringComparison.Ordinal));
+            Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+            Assert.Single(logs, l => l.Contains(" refused=capped", StringComparison.Ordinal));
+            clock.Shift = TimeSpan.FromMinutes(10);
+            Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+            Assert.Contains(logs, l => l.Contains(" refused=capped still lines=", StringComparison.Ordinal));
+            Assert.Equal((partial, 0, (string?)null), (console.Text, console.Submits, console.Cleared));
+        }
         Assert.Equal(mode is "typed" or "lapsed-foreign" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
         if (!removed) { return; }
         // The next pass finds the box empty and frees the lane; the original stays unconfirmed and, by owner decision (A), its
         // send waits to be offered again under a fresh id rather than being typed in that pass.
         await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
         Assert.Equal((0, "", DeliveryOfferState.Unconfirmed, true), (console.Submits, console.Text, scheduler.Query(original, id, sender).State, scheduler.HasPending(id)));
+    }
+
+    // Real timers (the paste's own redraw waits run), with the clock read moved on: the recovery's ten-minute re-log is reached at once.
+    sealed class ShiftedClock : TimeProvider
+    {
+        public TimeSpan Shift;
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + Shift;
+        public override long GetTimestamp() => base.GetTimestamp() + (long)(Shift.TotalSeconds * TimestampFrequency);
     }
 }

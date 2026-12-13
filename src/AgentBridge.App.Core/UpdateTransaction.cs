@@ -1,0 +1,146 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+
+namespace AgentBridge.App.Core;
+
+// U2 of #6636 (no-restart-update-architecture.md §5 step 2, "Commit", and step 7, "Recovery"): the switch transaction
+// record update-txn.json. Written under the package lock before the pointer, first published by a no-overwrite rename
+// and afterwards only replaced from the record the writer last read. Its identity and inherited deadline never change;
+// phases only move forward (an abort is never overwritten, recovery never returns to pending health). No caller yet.
+public sealed class UpdateTransaction(string root, TimeProvider? time = null)
+{
+    public enum Phase { PendingHealth, Aborting, Recovering, FailedRecovery }
+
+    public sealed record Pair(int HostPid, long HostStarted, int LauncherPid, long LauncherStarted);
+
+    // Previous is null for a first switch from the legacy layout (absent pointer, root\current).
+    public sealed record Record(string Transaction, long Generation, Phase Phase, string Release,
+        SlotPointer.Target Next, SlotPointer.Target? Previous, Pair OldPair, DateTimeOffset UpdateDeadline,
+        long? RecoveryGeneration = null, string? Reason = null);
+
+    readonly string root = Path.GetFullPath(root);
+    readonly TimeProvider time = time ?? TimeProvider.System;
+    string TransactionFile => Path.Combine(root, "update-txn.json");
+    static readonly JsonSerializerOptions Json = new()
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, AllowDuplicateProperties = false,
+        RespectRequiredConstructorParameters = true,
+        Converters = { new PhaseNames() },
+    };
+
+    // First publication: only the writer the durable intent admitted, for that transaction and generation, before the
+    // update deadline it inherits, and only where no record exists (a newer or aborted one is never replaced).
+    public void Publish(WriterIntent.PackageLock held, WriterIntent.Record intent, Record record)
+    {
+        Held(held);
+        Check(record);
+        if (record.Phase != Phase.PendingHealth || record.RecoveryGeneration is not null)
+        { throw new InvalidDataException("A transaction is first published pending health."); }
+        if (record.Transaction != intent.Transaction || record.Generation != intent.Generation || record.UpdateDeadline != intent.UpdateDeadline)
+        { throw new InvalidOperationException("writer-intent-mismatch"); }
+        if (time.GetUtcNow() >= record.UpdateDeadline) { throw new InvalidOperationException("update-deadline-passed"); }
+        Write(record, replace: false);
+    }
+
+    // Moves the record on from exactly the one the writer last read; any other record (newer, changed, cleared) wins.
+    public void Advance(WriterIntent.PackageLock held, Record expected, Record next)
+    {
+        Held(held);
+        Check(next);
+        if (next with { Phase = expected.Phase, RecoveryGeneration = expected.RecoveryGeneration, Reason = expected.Reason } != expected)
+        { throw new InvalidDataException("A transaction's identity and deadline never change."); }
+        var allowed = (expected.Phase, next.Phase) switch
+        {
+            (Phase.PendingHealth, Phase.Aborting or Phase.Recovering) => true,
+            (Phase.Recovering, Phase.FailedRecovery) => next.RecoveryGeneration == expected.RecoveryGeneration,
+            _ => false,
+        };
+        if (!allowed) { throw new InvalidOperationException($"transaction-phase-refused {expected.Phase}->{next.Phase}"); }
+        if (Read() != expected) { throw new InvalidOperationException("transaction-changed"); }
+        Write(next, replace: true);
+    }
+
+    // After phase-matching health, an acknowledged unpublished abort or completed healthy recovery: removes only the
+    // record expected. Terminal failed recovery is kept. Otherwise why not, and nothing changes.
+    public string? Clear(WriterIntent.PackageLock held, Record expected)
+    {
+        Held(held);
+        if (expected.Phase == Phase.FailedRecovery) { return "transaction-failed-recovery"; }
+        Record? record;
+        try { record = Read(); }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+        { return "transaction-unreadable"; }
+        if (record is null) { return "no-transaction"; }
+        if (record != expected) { return "transaction-changed"; }
+        File.Delete(TransactionFile);
+        return null;
+    }
+
+    public Record? Read()
+    {
+        SlotPointer.NoLinks(TransactionFile);
+        byte[] bytes;
+        try
+        {
+            // Readers take no lock; sharing delete lets the writer still replace or clear the record.
+            using var file = new FileStream(TransactionFile, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (file.Length is <= 0 or > 8192) { throw new InvalidDataException("Invalid transaction record size."); }
+            bytes = new byte[file.Length];
+            file.ReadExactly(bytes);
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        var record = JsonSerializer.Deserialize<Record>(bytes, Json) ?? throw new InvalidDataException("Empty transaction record.");
+        Check(record);
+        return record;
+    }
+
+    void Write(Record record, bool replace)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(record, Json);
+        if (bytes.Length > 8192) { throw new InvalidDataException("Transaction record exceeds its limit."); }
+        var staging = Path.Combine(root, ".update-txn-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { file.Write(bytes); file.Flush(flushToDisk: true); }
+            SlotPointer.NoLinks(TransactionFile);
+            // ReplaceFileW never replaces an absent destination; the first rename never overwrites a winner.
+            if (replace) { File.Replace(staging, TransactionFile, null); }
+            else { File.Move(staging, TransactionFile, overwrite: false); }
+        }
+        finally { File.Delete(staging); }
+    }
+
+    // Exactly the four names: the stock enum converter would also take numbers and comma-joined names.
+    sealed class PhaseNames : JsonConverter<Phase>
+    {
+        static readonly string[] Names = ["pending-health", "aborting", "recovering", "failed-recovery"];
+        public override Phase Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) =>
+            reader.TokenType == JsonTokenType.String && Array.IndexOf(Names, reader.GetString()) is >= 0 and var index
+                ? (Phase)index : throw new JsonException("Invalid transaction phase.");
+        public override void Write(Utf8JsonWriter writer, Phase value, JsonSerializerOptions options) => writer.WriteStringValue(Names[(int)value]);
+    }
+
+    void Held(WriterIntent.PackageLock held)
+    {
+        if (held.Owner != Thread.CurrentThread || !string.Equals(held.Root, root, StringComparison.OrdinalIgnoreCase))
+        { throw new InvalidOperationException("package-lock-not-held"); }
+    }
+
+    static void Check(Record record)
+    {
+        if (record.Transaction is null || !Regex.IsMatch(record.Transaction, @"\A[0-9a-f]{32}\z") || record.Generation <= 0
+            || !Enum.IsDefined(record.Phase) || record.Next is null || record.Release != record.Next.Slot?.Version
+            || record.OldPair is not { HostPid: > 0, HostStarted: > 0, LauncherPid: > 0, LauncherStarted: > 0 }
+            || record.UpdateDeadline.Offset != TimeSpan.Zero
+            || (record.Phase is Phase.Recovering or Phase.FailedRecovery) != record.RecoveryGeneration is not null
+            || record.RecoveryGeneration <= record.Generation
+            || (record.Phase == Phase.FailedRecovery) != record.Reason is not null
+            || record.Reason is { Length: 0 or > 512 })
+        { throw new InvalidDataException("Invalid transaction record."); }
+        SlotPointer.CheckReference(record.Next);
+        if (record.Previous is not null) { SlotPointer.CheckReference(record.Previous); }
+    }
+}

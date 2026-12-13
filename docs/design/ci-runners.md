@@ -9,7 +9,10 @@ Main push planning and Merge rule's main-sourced backstop also use `ab-ci-main`
 ([control-plane priority](https://github.com/danswett/agent-bridge/issues/6146)), independently of
 `AB_CI_RUNNER_POOLS`, so hosted PR jobs cannot starve their admission. See
 [Quality's priority and trusted-main guard](../../quality/README.md#4-choosing-tests-from-what-changed).
-This does not preempt main product jobs or move Arm workloads.
+This does not preempt main product jobs or move Arm workloads. With `AB_CI_RUNNER_POOLS` on, a main push admits
+one shard fewer than `ab-ci-main` has idle runners, keeping one for the next push's planning (main pushes overlap, #7081);
+the shard that leaves runs hosted. This is a reservation by count, not a dedicated runner: two runs whose
+inventory snapshots land together can still fill the pool, and a by-hand `ab-ci-smoke.yml` run (generic `ab-ci` label) can take the kept runner.
 The privileged evaluator stays on fresh GitHub-hosted Ubuntu machines: pool labels are scheduling
 selectors, not access restrictions, so same-repository PR workflows can select the persistent runners.
 Main-only checkout and environment protection do not remove state left by an earlier job.

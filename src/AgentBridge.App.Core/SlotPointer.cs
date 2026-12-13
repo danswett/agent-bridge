@@ -95,7 +95,7 @@ public sealed class SlotPointer(string root)
         finally { File.Delete(staging); }
     }
 
-    static void CheckReference(Target target)
+    internal static void CheckReference(Target target)
     {
         if (target?.Slot is not { RelativePath: not null, Version: not null, Digest.Hex: not null, ManifestIdentity: not null } slot
             || !Regex.IsMatch(slot.Version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\z")

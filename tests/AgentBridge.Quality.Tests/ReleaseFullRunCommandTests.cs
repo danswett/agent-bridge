@@ -6,8 +6,9 @@ namespace AgentBridge.Quality.Tests;
 public sealed class ReleaseFullRunCommandTests
 {
     const string Sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    static string Row(string evt, string branch = "main", string sha = Sha, string repo = "") =>
-        $"9\tsuccess\t{sha}\t{evt}\t{branch}" + (repo.Length == 0 ? "" : $"\t{repo}");
+    const string Older = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    static string Row(string evt, string branch = "main", string sha = Sha, string repo = "", string? title = null, string id = "9", string conclusion = "success") =>
+        $"{id}\t{conclusion}\t{sha}\t{evt}\t{branch}" + (repo.Length == 0 && title is null ? "" : $"\t{repo}") + (title is null ? "" : $"\t{title}");
 
     static (int Code, string Text) Run(params string[] args)
     {
@@ -28,7 +29,7 @@ public sealed class ReleaseFullRunCommandTests
     [InlineData("workflow_dispatch")]
     public void Main_at_the_exact_commit_counts_for_each_accepted_event(string evt)
     {
-        using var result = JsonDocument.Parse(Select([Row(evt)]));
+        using var result = JsonDocument.Parse(Select([Row(evt, title: "Full " + Sha)]));
         Assert.Equal("9", result.RootElement.GetProperty("Id").GetString());
         Assert.Equal("success", result.RootElement.GetProperty("Conclusion").GetString());
     }
@@ -69,19 +70,38 @@ public sealed class ReleaseFullRunCommandTests
     [Fact]
     public void A_newer_skipped_run_tested_nothing_so_the_older_real_run_still_counts()
     {
-        var skipped = "11\tskipped\t" + Sha + "\tworkflow_run\tmain";
+        var skipped = Row("workflow_run", title: "Full " + Sha, id: "11", conclusion: "skipped");
 
-        Assert.Contains("\"Id\":\"9\"", Select([skipped, Row("workflow_run")]));
+        Assert.Contains("\"Id\":\"9\"", Select([skipped, Row("workflow_run", title: "Full " + Sha)]));
         Assert.Equal("null", Select([skipped]));
     }
 
     [Fact]
-    public void Lookup_is_bounded_and_scoped_by_head_sha_never_by_branch()
+    public void Lookup_is_one_bounded_page_of_mains_runs_never_scoped_by_head_sha()
     {
         var (code, text) = Run("--repository", "o/r", "--sha", Sha);
         Assert.Equal(0, code);
-        Assert.Equal($"repos/o/r/actions/workflows/full.yml/runs?head_sha={Sha}&per_page=20", text);
-        Assert.DoesNotContain("branch=", text);
+        Assert.Equal("repos/o/r/actions/workflows/full.yml/runs?branch=main&per_page=100", text);
+    }
+
+    // Main's CI runs finish out of order, so a workflow_run FULL run's head_sha is main's tip when it started, not the commit it tested:
+    // its title (full.yml's run-name) names that commit. Twenty late skipped or cancelled completions at one tip never hide the real run.
+    [Fact]
+    public void A_FAST_completion_counts_for_the_commit_its_title_names_past_skipped_and_cancelled_runs_never_for_its_head_sha()
+    {
+        var late = Enumerable.Range(20, 20).Select(i => Row("workflow_run", title: "Full " + Sha, id: $"{i}", conclusion: i % 2 == 0 ? "skipped" : "cancelled"));
+        var tip = Row("workflow_run", title: "Full " + Older, id: "15");
+        Assert.Contains("\"Id\":\"9\"", Select([.. late, tip, Row("workflow_run", sha: Older, title: "Full " + Sha)]));
+        Assert.Equal("null", Select([tip]));
+        Assert.Equal("null", Select([Row("workflow_run")]));
+        Assert.Equal("null", Select([Row("workflow_run", title: "Full")]));
+    }
+
+    [Fact]
+    public void Pages_hands_the_selection_each_runs_title_as_the_seventh_column()
+    {
+        var pages = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "pages.yml"));
+        Assert.Contains("\"$($_.id)`t$($_.conclusion)`t$($_.head_sha)`t$($_.event)`t$($_.head_branch)`t`t$($_.display_title)\"", pages, StringComparison.Ordinal);
     }
 
     [Theory]
