@@ -36,13 +36,13 @@ public sealed class BaselineHandoffTests : IDisposable
     static readonly SlotPointer.Target Next = new(new SlotPreparation.Prepared($"slots/0.2.0-{new string('a', 64)}", "0.2.0",
         new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
 
-    void PublishTransaction(WriterIntent.Record intent)
+    void PublishTransaction(WriterIntent.Record intent, UpdateTransaction.Pair? pair = null)
     {
         var next = Next;
         Locked(held =>
         {
             new UpdateTransaction(root, time).Publish(held, intent, new(intent.Transaction, intent.Generation,
-                UpdateTransaction.Phase.PendingHealth, "0.2.0", next, null, OldPair, intent.UpdateDeadline));
+                UpdateTransaction.Phase.PendingHealth, "0.2.0", next, null, pair ?? OldPair, intent.UpdateDeadline));
             return 0;
         });
     }
@@ -135,6 +135,30 @@ public sealed class BaselineHandoffTests : IDisposable
 
         Assert.Null(Locked(held => Handoffs.Clear(held, handoff)));
         Assert.Null(Handoffs.Read());
+    }
+
+    [Fact]
+    public void A_transaction_with_another_old_pair_does_not_take_over()
+    {
+        var intent = Intent();
+        var handoff = Locked(held => Handoffs.Persist(held, intent, 10, 20, OldPair));
+        PublishTransaction(intent, OldPair with { HostStarted = 999 });
+
+        Assert.Equal("no-takeover", Locked(held => Handoffs.Clear(held, handoff)));
+        Assert.Equal(handoff, Handoffs.Read());
+    }
+
+    [Fact]
+    public void An_acknowledged_abort_whose_pointer_moved_since_is_kept_for_recovery()
+    {
+        var intent = Intent();
+        var handoff = Locked(held => Handoffs.Persist(held, intent, 10, 20, OldPair));
+        var aborting = Locked(held => Handoffs.Abort(held, handoff));
+        File.WriteAllText(Path.Combine(root, "active-slot.json"),
+            $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":3}""");
+
+        Assert.Equal("pointer-changed", Locked(held => Handoffs.Clear(held, aborting, abortAcknowledged: true)));
+        Assert.Equal(aborting, Handoffs.Read());
     }
 
     [Theory]

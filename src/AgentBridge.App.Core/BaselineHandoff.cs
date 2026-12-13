@@ -70,6 +70,10 @@ public sealed class BaselineHandoff(string root, TimeProvider? time = null)
         if (record.Phase == Phase.Aborting)
         {
             if (!abortAcknowledged) { return "abort-not-acknowledged"; }
+            // A pointer that moved since is recovery's custody, not a finished abort.
+            try { if (new SlotPointer(root).Generation() != record.OldPointerGeneration) { return "pointer-changed"; } }
+            catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+            { return "pointer-unreadable"; }
         }
         else
         {
@@ -77,7 +81,8 @@ public sealed class BaselineHandoff(string root, TimeProvider? time = null)
             try { transaction = new UpdateTransaction(root, time).Read(); }
             catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
             { return "transaction-unreadable"; }
-            if (transaction is null || transaction.Transaction != record.Transaction || transaction.Generation != record.Generation)
+            if (transaction is null || transaction.Transaction != record.Transaction || transaction.Generation != record.Generation
+                || transaction.OldPair != record.OldPair || transaction.UpdateDeadline != record.UpdateDeadline)
             { return "no-takeover"; }
         }
         File.Delete(HandoffFile);
