@@ -506,8 +506,12 @@ The live lane combines successful CLI reads with `inbox.register` evidence. Mult
 pipes keep an incarnation proven until the last closes; closing MCP does not revoke a successful
 CLI read. Reads through a registered MCP pipe stay connection-scoped; they never become CLI
 read evidence that survives its close. A pipe that attempts `inbox.register` never contributes
-CLI read evidence, even if registration is refused. A changed or unknown session incarnation clears both
-kinds of evidence. A registration alone is enough: the session does not have to call `read_inbox` first.
+CLI read evidence, even if registration is refused. A changed session incarnation clears both
+kinds of evidence; an unknown one clears MCP evidence, while CLI read evidence waits (up to 7 days) to
+return to that exact incarnation. CLI read evidence is kept in `inbox-readers.txt` beside the journal
+(owner P0, Dec 12, 2026), so a host restart or update keeps a reader whose process lives on; it is
+restored only when the session's live process has the same PID and start time.
+A registration alone is enough: the session does not have to call `read_inbox` first.
 The MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews live
 registrations, and reconciles after a successful same-pipe read. Each acknowledgement requires the host
 to bind that open pipe to the current incarnation again; none of these retries creates CLI evidence.
@@ -554,6 +558,24 @@ Acceptance time is the journaled enqueue (milliseconds, kept across demotion); o
 mail already overdue in the mailbox expires first, and the move waits a millisecond. A moved UUID's query or unchanged retry answers from the mailbox.
 The mailbox retains the offer's sticky revocation fence through reads and replayable committed
 pages until their payload is trimmed; a failed trim retains the fence too.
+
+**Probe before typed delivery (mailbox-default PR2; owner GO Dec 12, 2026, via Chief S52: option A,
+T = 2 minutes, owner words never delayed).** When the setting covers a Copilot session, the mailbox
+is healthy and the session's live incarnation is not a proven reader, an agent or system item at
+the head of its typed lane does not type at once. The host first types one probe line,
+`[ab:inbox n=0 run: agent-bridge-host inbox read --session-id <id>]`, once per incarnation, at a
+typed handoff's safe point and under a doorbell's claim, typing slot and doubt fences, but with no
+ring record: it owes no sighting, parks nothing and never fences a later doorbell, and it never
+parses as a pointer. Its mail then waits up to 2 minutes from the probe's Enter (a busy composer
+retries later; a probe left whole in the box without its Enter stays owed and is submitted as the
+composer's own text first, as a ring's is, even ahead of owner words; a probe a fresh read shows
+cannot fit the console ends probing for that incarnation), and the lane pump wakes when that window closes. A read in the window proves the
+reader; its proof wakes the lane, migration files the held mail and the doorbell rings, so that
+mail is never typed. With no read it is typed exactly as before, and that incarnation is not probed
+again; a restarted process gets its own probe. Owner words never wait, and a granted urgent agent
+item, which stays typed even for a proven reader, does not wait either. Probe state is in memory,
+so a restarted host may probe a session once more. No `--profile` is named: only the `default`
+profile activates the mailbox.
 
 **Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
 `inbox.read`/`inbox.commit` pipe ops serve once the lane is up (`unavailable` before), a successful

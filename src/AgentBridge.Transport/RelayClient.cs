@@ -125,6 +125,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     // Match the publisher's record sizing; escaping valid '+' names can double the record.
     static readonly JsonSerializerOptions RegistryJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> rosterReads = new();
+    readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> seatRequests = new();
 
     // Frames held for a handler that is not attached yet.
     internal int QueuedFrames => inbound.Reader.Count;
@@ -278,6 +279,21 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             return !r.TryGetProperty("error", out var e) || e.ValueKind == JsonValueKind.Null;
         }
         finally { rosterReads.TryRemove(id, out _); }
+    }
+
+    // One roleSeatsV1 request (docs/design/roster-seats-phase1.md "Wire"): message builds the frame from its id; the reply is
+    // the relay's seat-result. Callers check the roleSeatsV1 capability first; an older relay never answers.
+    public async Task<JsonElement> SeatRequestAsync(Func<long, object> message, CancellationToken ct = default)
+    {
+        var id = Interlocked.Increment(ref nextPush);
+        var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        seatRequests[id] = tcs;
+        try
+        {
+            await SendTextAsync(message(id), ct);
+            return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+        }
+        finally { seatRequests.TryRemove(id, out _); }
     }
 
     // Ends, never faults, when the connection does; the caller then reconnects.
@@ -507,6 +523,10 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                         case "feedback-result":
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
                             break;
+                        case "seat-result":
+                            if (j.TryGetProperty("id", out var sid) && sid.TryGetInt64(out var skey) && seatRequests.TryRemove(skey, out var seat)) { seat.TrySetResult(j.Clone()); }
+                            else { Unhandled?.Invoke(j.Clone()); }
+                            break;
                         case "roster" or "roster-enforce-result":
                             if (rosterReads.TryRemove(j.GetProperty("id").GetInt64(), out var rr)) { rr.TrySetResult(j.Clone()); }
                             break;
@@ -569,6 +589,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         foreach (var r in registries.Values) { r.Done.TrySetException(new IOException("relay connection ended")); }
         foreach (var p in registryPuts.Values) { p.TrySetException(new IOException("relay connection ended before registry publication completed")); }
         foreach (var r in rosterReads.Values) { r.TrySetException(new IOException("relay connection ended")); }
+        foreach (var s in seatRequests.Values) { s.TrySetException(new IOException("relay connection ended")); }
         if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
         {
             try { await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, default); }

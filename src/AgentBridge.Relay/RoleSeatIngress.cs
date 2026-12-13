@@ -8,7 +8,8 @@ namespace AgentBridge.Relay;
 // strict and dark. Every message needs an admitted device of the account; a pending device is refused before any read.
 // Reads are open to any admitted device; claim, renew, release, end and kill to a host, for a session that host publishes
 // (renew, release and end only from the host the binding was claimed from);
-// open, close and unkill to a person device. Replies carry seat state only, never the holder's host device. Phase 1: no
+// open to a person device or a host (owner, Dec 12: hosts open catalog seats at launch); close and unkill to a person device.
+// Replies carry seat state only, never the holder's host device. Phase 1: no
 // permission checks beyond admission and device kind (#6381). Not registered or advertised until wired.
 public sealed class RoleSeatIngress
 {
@@ -80,7 +81,7 @@ public sealed class RoleSeatIngress
                 if (!host) { return Reply(id, "not-allowed"); }
                 return Long(message, "killEpoch") is { } kill ? Reply(id, await store.KillAsync(account, kill, Admitted, ct)) : Reply(id, "bad-request");
             case "seat-open":
-                if (!person) { return Reply(id, "not-allowed"); }
+                if (!person && !host) { return Reply(id, "not-allowed"); }
                 return roleId is null || roleClass is null ? Reply(id, "bad-request") : Reply(id, await store.OpenAsync(account, roleId, roleClass, Admitted, ct));
             case "seat-close":
                 if (!person) { return Reply(id, "not-allowed"); }

@@ -657,6 +657,26 @@ Production needs a person, as any infra change does; the steps after the merge:
 Until step 3, production runs the new image with the roster in memory, which is correct, only
 forgetful across restarts.
 
+### Role seats (roleSeatsV1, #6866)
+
+Off until an app sets `roleSeats: true` in `regions/westus2.bicepparam` (it needs
+`rosterStorageName`). Then `roster-store.bicep` adds, in the same account:
+
+* A table service with no CORS and one table, `roleseats`: a row per seat and a fence row per
+  account, partitioned by an HMAC of the account id under a key derived from the token key. The
+  relay never creates or deletes the table.
+* For the app's user-assigned identity: **Storage Table Data Contributor on that table only**.
+* Environment for the app: `Relay__RoleSeats__Enabled=true`, `Relay__RoleSeats__TableEndpoint`,
+  `Relay__RoleSeats__TableName`, `Relay__RoleSeats__ManagedIdentityClientId`. No key or secret.
+  With them the relay advertises `roleSeatsV1` and answers seat messages, so hosts can open, claim
+  and renew seats.
+
+Turn it on as for the roster: staging first (what-if shows only the table service, the table, the
+one role assignment and the four variables), then production with a person's approval. The
+role assignment can take a few minutes; until then seat messages answer `unavailable`.
+`roleSendV1` also needs `Relay__Messages__*`, which stays off until hosts take delivery of
+queued messages.
+
 ### Host-gone state (#970, proposed; not built)
 
 What #970 adds beside the roster ([protocol/host-gone.md](protocol/host-gone.md#privacy-and-retention)),

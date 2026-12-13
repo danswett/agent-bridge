@@ -11,7 +11,8 @@ namespace AgentBridge.App.Core;
 public sealed class SlotPointer(string root)
 {
     public sealed record Target(SlotPreparation.Prepared Slot, string Package);
-    sealed record State(Target Current, Target? Previous);
+    // Every pointer change carries a strictly newer generation, so a reader that saw one can tell it changed.
+    sealed record State(Target Current, Target? Previous, long Generation);
     sealed record StateLease(State State, FileStream File) : IDisposable { public void Dispose() => File.Dispose(); }
     readonly string root = Path.GetFullPath(root);
     string Pointer => Path.Combine(root, "active-slot.json");
@@ -22,6 +23,7 @@ public sealed class SlotPointer(string root)
         internal readonly List<IDisposable> Held = [];
         public Target Target { get; }
         public string Directory { get; }
+        public long? Generation { get; internal set; }
         internal Snapshot(Target target, string directory) { Target = target; Directory = directory; }
         public string EntryPoint(string name) =>
             name is "AgentBridge.exe" or "agent-bridge-host.exe" or "agent-bridge-hostw.exe"
@@ -41,6 +43,7 @@ public sealed class SlotPointer(string root)
         {
             var snapshot = Pin(held.State.Current);
             snapshot.Held.Add(held);
+            snapshot.Generation = held.State.Generation;
             return snapshot;
         }
         catch { held.Dispose(); throw; }
@@ -59,6 +62,7 @@ public sealed class SlotPointer(string root)
             using var document = JsonDocument.Parse(pointer, new() { AllowDuplicateProperties = false, MaxDepth = 8 });
             var state = document.RootElement.Deserialize<State>(Json);
             if (state?.Current is null) { throw new InvalidDataException("Missing current slot reference."); }
+            if (state.Generation <= 0) { throw new InvalidDataException("Invalid slot pointer generation."); }
             CheckReference(state.Current);
             if (state.Previous is not null) { CheckReference(state.Previous); }
             return new(state, pointer);
@@ -66,10 +70,18 @@ public sealed class SlotPointer(string root)
         catch { pointer.Dispose(); throw; }
     }
 
-    public void Publish(Target target, Action? beforeCommit = null) => Commit(target, false, beforeCommit);
-    public void Rollback(Action? beforeCommit = null) => Commit(null, true, beforeCommit);
+    // The pointer's generation, from its strict metadata only (no payload is pinned); null without a pointer.
+    public long? Generation()
+    {
+        using var held = LoadState();
+        return held?.State.Generation;
+    }
 
-    void Commit(Target? target, bool rollback, Action? beforeCommit)
+    // Generation null takes the next one; a given generation must be newer than the pointer's.
+    public void Publish(Target target, Action? beforeCommit = null, long? generation = null) => Commit(target, false, beforeCommit, generation);
+    public void Rollback(Action? beforeCommit = null, long? generation = null) => Commit(null, true, beforeCommit, generation);
+
+    void Commit(Target? target, bool rollback, Action? beforeCommit, long? generation)
     {
         NoLinks(root);
         var lockPath = Path.Combine(root, ".active-slot.lock");
@@ -79,7 +91,10 @@ public sealed class SlotPointer(string root)
         using var old = LoadState();
         target = rollback ? old?.State.Previous ?? throw new InvalidDataException("No previous slot to restore.") : target;
         using var next = Pin(target ?? throw new InvalidDataException("Missing target slot."));
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new State(next.Target, old?.State.Current), Json);
+        var current = old?.State.Generation ?? 0;
+        if (generation is { } given && given <= current) { throw new InvalidOperationException("pointer-generation-not-newer"); }
+        if (current == long.MaxValue) { throw new InvalidDataException("Slot pointer generation exhausted."); }
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new State(next.Target, old?.State.Current, generation ?? current + 1), Json);
         if (bytes.Length > 8192) { throw new InvalidDataException("Slot pointer exceeds its limit."); }
         var staging = Path.Combine(root, ".active-slot-" + Guid.NewGuid().ToString("N") + ".tmp");
         try
@@ -95,7 +110,7 @@ public sealed class SlotPointer(string root)
         finally { File.Delete(staging); }
     }
 
-    static void CheckReference(Target target)
+    internal static void CheckReference(Target target)
     {
         if (target?.Slot is not { RelativePath: not null, Version: not null, Digest.Hex: not null, ManifestIdentity: not null } slot
             || !Regex.IsMatch(slot.Version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\z")
