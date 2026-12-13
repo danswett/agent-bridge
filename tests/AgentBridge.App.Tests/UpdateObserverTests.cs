@@ -107,9 +107,23 @@ public sealed class UpdateObserverTests : IDisposable
     {
         public Identity Identity => identity;
         public TaskCompletionSource Exited { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Asked for its exit, which the watchdog does before it publishes readiness and waits.
+        public TaskCompletionSource Watched { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool Disposed { get; private set; }
-        public Task WaitForExitAsync(CancellationToken cancel) => Exited.Task.WaitAsync(cancel);
+        public Task WaitForExitAsync(CancellationToken cancel) { Watched.TrySetResult(); return Exited.Task.WaitAsync(cancel); }
         public void Dispose() => Disposed = true;
+    }
+
+    async Task<UpdateObserver.Readiness> ReadinessNaming(Identity observer)
+    {
+        var observers = new UpdateObserver(root);
+        for (var i = 0; i < 200; i++)
+        {
+            try { if (observers.Read() is { } ready && ready.Observer == observer) { return ready; } }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            await Task.Delay(10);
+        }
+        throw new TimeoutException("readiness never named " + observer);
     }
 
     [Fact]
@@ -117,26 +131,95 @@ public sealed class UpdateObserverTests : IDisposable
     {
         var observers = new UpdateObserver(root);
         var started = new List<FakeObserver>();
-        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cancel = new CancellationTokenSource();
         var watching = UpdateWatchdog.WatchAsync(observers, Watchdog, () =>
         {
             var process = new FakeObserver(new(100 + started.Count, 1000 + started.Count));
             started.Add(process);
-            if (started.Count == 2) { second.SetResult(); }
             return process;
         }, cancel.Token);
-        Assert.Equal(new UpdateObserver.Readiness(Watchdog, new(100, 1000)), observers.Read());
+        await ReadinessNaming(new(100, 1000)).WaitAsync(TimeSpan.FromSeconds(5));
 
         started[0].Exited.SetResult();
-        await second.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(new UpdateObserver.Readiness(Watchdog, new(101, 1001)),
+            await ReadinessNaming(new(101, 1001)).WaitAsync(TimeSpan.FromSeconds(2)));
 
         Assert.True(started[0].Disposed);
-        Assert.Equal(new UpdateObserver.Readiness(Watchdog, new(101, 1001)), observers.Read());
         cancel.Cancel();
         await watching.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Null(observers.Read());
         Assert.True(started[1].Disposed);
         Assert.Equal(2, started.Count);
+    }
+
+    [Fact]
+    public void Readiness_needs_this_exact_process_not_merely_one_not_proven_gone()
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        var started = self.StartTime.ToUniversalTime().Ticks;
+        Assert.True(UpdateObserver.Running(self.Id, started));
+        Assert.False(UpdateObserver.Running(self.Id, started - 1));
+        Assert.False(UpdateObserver.Running(self.Id, started + 1));
+        Assert.False(UpdateObserver.Running(int.MaxValue, started));
+    }
+
+    [Fact]
+    public async Task A_failed_observer_start_is_retried_not_the_end_of_supervision()
+    {
+        var observers = new UpdateObserver(root);
+        var attempts = 0;
+        using var cancel = new CancellationTokenSource();
+        var watching = UpdateWatchdog.WatchAsync(observers, Watchdog, () =>
+            ++attempts == 1 ? throw new System.ComponentModel.Win32Exception(5) : new FakeObserver(new(100, 1000)),
+            cancel.Token, TimeSpan.FromMilliseconds(10));
+
+        await ReadinessNaming(new(100, 1000)).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(2, attempts);
+        cancel.Cancel();
+        await watching.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task A_failed_readiness_publication_is_retried_for_the_same_observer()
+    {
+        var observers = new UpdateObserver(root);
+        Directory.CreateDirectory(ReadyFile);
+        var started = new List<FakeObserver>();
+        using var cancel = new CancellationTokenSource();
+        var watching = UpdateWatchdog.WatchAsync(observers, Watchdog, () =>
+        {
+            var process = new FakeObserver(new(100 + started.Count, 1000 + started.Count));
+            started.Add(process);
+            return process;
+        }, cancel.Token, TimeSpan.FromMilliseconds(10));
+        // Started synchronously; publication keeps failing while the folder is in the way.
+        await started[0].Watched.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(100);
+        Assert.NotNull(observers.Refusal((_, _) => true));
+
+        Directory.Delete(ReadyFile);
+        await ReadinessNaming(new(100, 1000)).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Single(started);
+        cancel.Cancel();
+        await watching.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task Withdrawal_waits_its_turn_behind_a_publication()
+    {
+        var observers = new UpdateObserver(root);
+        observers.Ready(Watchdog, Observer);
+        Task withdrawing;
+        using (new FileStream(Path.Combine(root, ".watchdog-ready.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            withdrawing = Task.Run(() => observers.Withdraw(Watchdog));
+            await Task.Delay(200);
+            Assert.False(withdrawing.IsCompleted);
+            Assert.NotNull(observers.Read());
+        }
+        await withdrawing.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(observers.Read());
     }
 }

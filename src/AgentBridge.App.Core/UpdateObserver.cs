@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -59,6 +61,7 @@ public sealed class UpdateObserver(string root)
     {
         var readiness = new Readiness(watchdog, observer);
         Check(readiness);
+        using var gate = Gate();
         var bytes = JsonSerializer.SerializeToUtf8Bytes(readiness, Json);
         var staging = Path.Combine(root, ".watchdog-ready-" + Guid.NewGuid().ToString("N") + ".tmp");
         try
@@ -74,16 +77,40 @@ public sealed class UpdateObserver(string root)
     // A watchdog that stops watching withdraws only its own readiness.
     public void Withdraw(Identity watchdog)
     {
+        using var gate = Gate();
         try { if (Read()?.Watchdog != watchdog) { return; } }
         catch (Exception e) when (e is InvalidDataException or JsonException) { return; }
         File.Delete(ReadyFile);
     }
 
+    // Publication and withdrawal take turns, so a watchdog never withdraws a record another one just published.
+    FileStream Gate()
+    {
+        var path = Path.Combine(root, ".watchdog-ready.lock");
+        SlotPointer.NoLinks(path);
+        for (var attempt = 0; ; attempt++)
+        {
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (attempt < 40) { Thread.Sleep(50); }
+        }
+    }
+
+    // Positive proof that this very process runs: same pid and exact start time. Unreadable is not running.
+    public static bool Running(int pid, long started)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return !process.HasExited && process.StartTime.ToUniversalTime().Ticks == started;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException) { return false; }
+    }
+
     // Null admits a helper; anything else is why not: readiness must be readable and name a watchdog and an observer
-    // both still running (proven by pid and start time).
+    // both proven running.
     public string? Refusal(Func<int, long, bool>? alive = null)
     {
-        alive ??= WriterIntent.Alive;
+        alive ??= Running;
         Readiness? readiness;
         try { readiness = Read(); }
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
@@ -125,22 +152,51 @@ public interface IObservedProcess : IDisposable
 }
 
 // The native watchdog's loop: start the observer, say it is ready while holding its handle, and on its exit start
-// the next one at once (well inside the 2 s budget). It starts no host. Stopping withdraws its readiness.
+// the next one at once (well inside the 2 s budget). A failed start or publication is retried shortly; until it
+// succeeds, readiness names no running observer, so helpers stay refused. It starts no host. Stopping withdraws its
+// readiness.
 public static class UpdateWatchdog
 {
     public static async Task WatchAsync(UpdateObserver observer, UpdateObserver.Identity self,
-        Func<IObservedProcess> start, CancellationToken cancel)
+        Func<IObservedProcess> start, CancellationToken cancel, TimeSpan? retry = null)
     {
+        var pause = retry ?? TimeSpan.FromMilliseconds(250);
         try
         {
             while (!cancel.IsCancellationRequested)
             {
-                using var process = start();
-                observer.Ready(self, process.Identity);
-                try { await process.WaitForExitAsync(cancel).ConfigureAwait(false); }
-                catch (OperationCanceledException) when (cancel.IsCancellationRequested) { return; }
+                IObservedProcess process;
+                try { process = start(); }
+                catch (Exception e) when (Recoverable(e))
+                {
+                    if (!await Pause(pause, cancel).ConfigureAwait(false)) { return; }
+                    continue;
+                }
+                using (process)
+                {
+                    var exited = process.WaitForExitAsync(cancel);
+                    while (!exited.IsCompleted)
+                    {
+                        try { observer.Ready(self, process.Identity); break; }
+                        catch (Exception e) when (Recoverable(e))
+                        { await Task.WhenAny(exited, Task.Delay(pause, cancel)).ConfigureAwait(false); }
+                    }
+                    // An exit that cannot be observed counts as one: the singleton keeps a second observer waiting.
+                    try { await exited.ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (cancel.IsCancellationRequested) { return; }
+                    catch (Exception e) when (Recoverable(e)) { }
+                }
             }
         }
         finally { observer.Withdraw(self); }
+    }
+
+    static bool Recoverable(Exception e) =>
+        e is IOException or UnauthorizedAccessException or InvalidOperationException or InvalidDataException or Win32Exception;
+
+    static async Task<bool> Pause(TimeSpan pause, CancellationToken cancel)
+    {
+        try { await Task.Delay(pause, cancel).ConfigureAwait(false); return true; }
+        catch (OperationCanceledException) { return false; }
     }
 }
