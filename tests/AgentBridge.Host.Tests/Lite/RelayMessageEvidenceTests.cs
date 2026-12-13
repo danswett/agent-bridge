@@ -104,6 +104,20 @@ public sealed class RelayMessageEvidenceTests : IDisposable
         Assert.Null(Verify(plain, delivery).Item1);
     }
 
+    [Fact]
+    public void A_held_item_stays_typeable_only_while_its_sender_host_is_pinned_with_the_verified_key()
+    {
+        var principal = $"agent:{SenderHost}/{SenderSession}";
+        var pinned = new Peers(new LitePeer(SenderHost, Point(key), "a"));
+        Assert.True(RelayMessageEvidence.SenderPinned(pinned, principal));
+        Assert.True(RelayMessageEvidence.SenderPinned(pinned, principal, Point(key)));
+        Assert.False(RelayMessageEvidence.SenderPinned(pinned, principal, Point(other)));
+        Assert.False(RelayMessageEvidence.SenderPinned(new Peers(), principal));
+        Assert.False(RelayMessageEvidence.SenderPinned(null, principal));
+        Assert.False(RelayMessageEvidence.SenderPinned(pinned, $"script:{SenderHost}/s"));
+        Assert.False(RelayMessageEvidence.SenderPinned(pinned, "agent:/x"));
+    }
+
     [Theory]
     [InlineData(new byte[0])]
     [InlineData(new byte[] { 2, 0, 1, 0, 0x41 })]
