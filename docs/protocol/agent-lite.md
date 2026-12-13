@@ -93,7 +93,8 @@ ambiguous, incomplete, unverified or malformed matches never send.
 reads the holder's full session ID from the relay's role seat store and finds it as by that ID, and the fresh re-check
 asks the seat again, so a seat that moves to another session, or is vacated, before delivery refuses `targetChanged`
 and sends nothing. A role with no holder, or a seat the host cannot read, refuses `noRoleHolder` before any send. A
-role never combines with `--session-id` or `--session`. The put itself is not yet fenced by the seat at the relay
+role never combines with `--session-id` or `--session`. MCP `send_to_agent_session` takes `role` in place of `session_id`
+the same way, and `sessions find --role <catalog role>` shows the holder. The put itself is not yet fenced by the seat at the relay
 (`roleId`/`epoch`, `roleSendV1`); that is the next slice, so a seat change after the fresh read is not detected here.
 Every invocation writes exactly one JSON line, including failures, using the
 four CLI outcomes above with `code` and `request` fields. Failures before send
