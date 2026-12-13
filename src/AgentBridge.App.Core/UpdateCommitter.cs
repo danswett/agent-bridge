@@ -30,28 +30,34 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
         running ??= UpdateObserver.Running;
         var intents = new WriterIntent(root, time);
         if (intents.AdmitLock(request.Pid, request.Started, request.Transaction, request.Generation) is { } refused) { return refused; }
-        var intent = intents.Read() ?? throw new InvalidOperationException("no-writer-intent");
+        WriterIntent.Record? intent;
+        try { intent = intents.Read(); }
+        catch (Exception e) when (Unreadable(e)) { return "writer-intent-unreadable"; }
+        if (intent is null) { return "no-writer-intent"; }
         var wait = intent.WriterDeadline - time.GetUtcNow();
         if (wait <= TimeSpan.Zero) { return "writer-deadline-passed"; }
         using var held = intents.Lock(wait);
         if (held is null) { return "package-lock-timeout"; }
-        if (intents.Read() != intent) { return "writer-intent-changed"; }
+        try { if (intents.Read() != intent) { return "writer-intent-changed"; } }
+        catch (Exception e) when (Unreadable(e)) { return "writer-intent-unreadable"; }
         if (time.GetUtcNow() >= intent.UpdateDeadline) { return "update-deadline-passed"; }
 
         var pointer = new SlotPointer(root);
         SlotPointer.Target? previous;
-        using (var current = pointer.Read())
+        try
         {
+            // The old slot is the rollback target: it must still verify.
+            using var current = pointer.Read();
             if (current?.Generation != request.OldGeneration) { return "pointer-changed"; }
             previous = current?.Target;
         }
+        catch (Exception e) when (Unreadable(e)) { return "old-slot-unreadable"; }
         if (request.Generation <= (request.OldGeneration ?? 0)) { return "generation-not-newer"; }
 
         // Only the matching live owner advances its unexpired handoff, never an aborting one.
         BaselineHandoff.Record? handoff;
         try { handoff = new BaselineHandoff(root, time).Read(); }
-        catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
-        { return "handoff-unreadable"; }
+        catch (Exception e) when (Unreadable(e)) { return "handoff-unreadable"; }
         if (handoff is null) { return "no-handoff"; }
         if (handoff.Phase != BaselineHandoff.Phase.Handoff) { return "handoff-aborting"; }
         if (handoff.Transaction != request.Transaction || handoff.Generation != request.Generation
@@ -88,7 +94,10 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
             var now = time.GetUtcNow();
             if (now >= intent.UpdateDeadline) { throw new Refused("update-deadline-passed"); }
             if (now >= intent.WriterDeadline) { throw new Refused("writer-deadline-passed"); }
-            if (!running(observer.Pid, observer.Started)) { throw new Refused("observer-gone"); }
+            bool alive;
+            try { alive = running(observer.Pid, observer.Started); }
+            catch (Exception e) when (e is not Refused) { throw new Refused("observer-unverifiable"); }
+            if (!alive) { throw new Refused("observer-gone"); }
         }
         try { pointer.Publish(request.Next, AtCommitPoint, request.Generation); }
         catch (Refused why) { return Abort(why.Message); }
@@ -97,10 +106,12 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
             // The pointer moved only if it carries this generation; otherwise the old pointer still stands.
             long? published;
             try { published = pointer.Generation(); }
-            catch (Exception unread) when (unread is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
-            { return "commit-indeterminate"; }
+            catch (Exception unread) when (Unreadable(unread)) { return "commit-indeterminate"; }
             return published == request.Generation ? null : Abort("pointer-publication-failed");
         }
         return null;
     }
+
+    static bool Unreadable(Exception e) =>
+        e is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException;
 }

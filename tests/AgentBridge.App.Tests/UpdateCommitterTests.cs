@@ -191,4 +191,95 @@ public sealed partial class SlotPreparationTests
         Assert.False(acknowledged);
         Assert.Null(Transaction);
     }
+
+    [Theory]
+    [InlineData("Transaction")]
+    [InlineData("Generation")]
+    [InlineData("HelperPid")]
+    [InlineData("UpdateDeadline")]
+    [InlineData("WriterDeadline")]
+    public void A_handoff_differing_in_any_identity_or_deadline_is_refused(string field)
+    {
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        var next = PointerTarget("new");
+        var request = Admitted(next, 7, 1);
+        var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(HandoffFile))!.AsObject();
+        node[field] = field switch
+        {
+            "Transaction" => "0123456789abcdef0123456789abcdef",
+            "Generation" => 8,
+            "HelperPid" => 11,
+            "UpdateDeadline" => node["UpdateDeadline"]!.GetValue<DateTimeOffset>().AddSeconds(1),
+            _ => node["WriterDeadline"]!.GetValue<DateTimeOffset>().AddSeconds(-1),
+        };
+        File.WriteAllText(HandoffFile, node.ToJsonString());
+        Assert.NotNull(new BaselineHandoff(Root, commitTime).Read());
+
+        Assert.Equal("handoff-mismatch", new UpdateCommitter(Root, commitTime).Commit(request, _ => Acknowledger, Running));
+
+        Assert.Null(Transaction);
+    }
+
+    [Fact]
+    public void A_pointer_moved_since_the_handoff_is_refused_even_when_the_request_names_it()
+    {
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        var next = PointerTarget("new");
+        var request = Admitted(next, 7, 1);
+        new SlotPointer(Root).Publish(PointerTarget("third"));
+
+        Assert.Equal("pointer-changed", new UpdateCommitter(Root, commitTime).Commit(request with { OldGeneration = 2 }, _ => Acknowledger, Running));
+
+        Assert.Null(Transaction);
+        Assert.Equal(2, new SlotPointer(Root).Generation());
+    }
+
+    [Theory]
+    [InlineData("transaction", "transaction-pending")]
+    [InlineData("handoff", "handoff-unreadable")]
+    [InlineData("old-slot", "old-slot-unreadable")]
+    public void Pending_or_unreadable_custody_is_refused_not_thrown(string damage, string refusal)
+    {
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+        var next = PointerTarget("new");
+        var request = Admitted(next, 7, 1);
+        var other = Transaction;
+        switch (damage)
+        {
+            case "transaction":
+                var intent = new WriterIntent(Root, commitTime).Read()!;
+                using (var held = new WriterIntent(Root, commitTime).Lock(TimeSpan.FromSeconds(5))!)
+                {
+                    new UpdateTransaction(Root, commitTime).Publish(held, intent, new(CommitTxn, 7, UpdateTransaction.Phase.PendingHealth,
+                        next.Slot.Version, next, old, HandoffPair, intent.UpdateDeadline));
+                }
+                other = Transaction;
+                break;
+            case "handoff": File.WriteAllText(HandoffFile, "{}"); break;
+            case "old-slot": File.WriteAllText(Path.Combine(Root, old.Slot.RelativePath, "AgentBridge.exe"), "tampered"); break;
+        }
+        var acknowledged = false;
+        var committer = new UpdateCommitter(Root, commitTime);
+
+        var why = committer.Commit(request, _ => { acknowledged = true; return Acknowledger; }, Running);
+
+        Assert.Equal(refusal, why);
+        Assert.False(acknowledged);
+        if (damage != "transaction") { Assert.Null(Transaction); } else { Assert.Equal(other, Transaction); }
+        Assert.Equal(1, new SlotPointer(Root).Generation());
+    }
+
+    [Fact]
+    public void An_observer_check_that_throws_at_the_commit_point_aborts()
+    {
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        var request = Admitted(PointerTarget("new"), 7, 1);
+
+        Assert.Equal("observer-unverifiable", new UpdateCommitter(Root, commitTime).Commit(request, _ => Acknowledger,
+            (_, _) => throw new System.ComponentModel.Win32Exception(5)));
+
+        Assert.Equal(UpdateTransaction.Phase.Aborting, Transaction!.Phase);
+        Assert.Equal(1, new SlotPointer(Root).Generation());
+    }
 }
