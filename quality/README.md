@@ -792,7 +792,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    its app change waits for main's next run: delayed, not lost (#938's trade). Releases are
    spaced 15 minutes apart (owner decision; docs/app-windows.md, "Spacing"): a run inside that
    publishes nothing and says `deferred=true`; `publish-pending.yml` re-runs that publish job
-   once the window opens, even with main idle, unless a later run publishes first. Quality, on
+   once the window opens (woken when each push run of CI on main finishes, and on a schedule), even with main idle, unless a later run publishes first. Quality, on
    an owner or Chief call, may dispatch `critical-release` with a reason. One reaching
    `publish` after a newer release publishes nothing. `publish` runs exactly when
    `publish-gate` succeeded (`!cancelled()`, pinned by the catalog check), since the implicit

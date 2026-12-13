@@ -5,9 +5,17 @@ name: Publish pending release
 # The native publish-pending command re-runs that run's publish job, which publishes in ci.yml's
 # publish-prerelease group and checks everything again under that lock; this job only reads and
 # re-runs. Main's trusted source only; it runs no pull request's code.
+# GitHub delays a 5-minute schedule by hours on a busy repository (Dec 13: none from 07:41 to past 09:46, so v0.1.13413
+# waited), so each push run of CI on main finishing wakes it too, and that run waits up to 16 minutes for the window
+# to open. The schedule stays for main idle after a deferral.
 on:
   schedule:
     - cron: '*/5 * * * *'
+  # Only for a push run on main (the job's if:); it checks out main and reads runs through the API, never the triggering run's code.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -19,9 +27,9 @@ concurrency:
 
 jobs:
   pending:
-    if: github.repository == 'danswett/agent-bridge'
+    if: github.repository == 'danswett/agent-bridge' && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: write # re-running one publish job
@@ -39,4 +47,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository "$REPOSITORY"
+          # Woken by CI: wait for the window. On the schedule or by hand: one check.
+          WAIT_MINUTES: ${{ github.event_name == 'workflow_run' && '16' || '0' }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository "$REPOSITORY" --wait-minutes "$WAIT_MINUTES"
