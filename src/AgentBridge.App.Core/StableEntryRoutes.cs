@@ -23,7 +23,8 @@ public static class StableEntryRoutes
             return (false, false);
         }
         // HostManager and Paths.Exe already prefer the root aliases, so writing again is what routes through them.
-        var task = host is not null && manager.StartsAtSignIn;
+        // Registering writes the task enabled, so one a person disabled in Task Scheduler is left as it is.
+        var task = host is not null && manager.TaskEnabled;
         if (task) { manager.SetStartAtSignIn(true); }
         var run = appExe is not null && app.Enabled;
         if (run) { app.Set(true); }

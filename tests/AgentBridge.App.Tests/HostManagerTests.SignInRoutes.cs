@@ -68,6 +68,24 @@ public sealed partial class HostManagerTests
     }
 
     [Fact]
+    public void A_logon_task_a_person_disabled_is_not_registered_again()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var m = RootInstall(root, rootLauncher: true, activated: false, []);
+        File.WriteAllText(Path.Combine(root, "AgentBridge.exe"), "");
+        m.SetStartAtSignIn(true);
+        tasks.Registered[m.TaskName] = "disabled in Task Scheduler";
+        tasks.Disabled.Add(m.TaskName);
+        var run = new RunEntry(enabled: true);
+
+        Assert.Equal((false, true), StableEntryRoutes.Route(m, run));
+
+        Assert.Equal("disabled in Task Scheduler", tasks.Registered[m.TaskName]);
+        Assert.Equal(1, run.Writes);
+    }
+
+    [Fact]
     public void An_alias_the_stable_entry_cannot_resolve_changes_nothing_and_says_why()
     {
         if (!OperatingSystem.IsWindows()) { return; }
