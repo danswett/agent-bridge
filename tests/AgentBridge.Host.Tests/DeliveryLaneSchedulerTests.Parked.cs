@@ -57,6 +57,9 @@ public sealed partial class DeliveryLaneSchedulerTests
             await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
             Assert.Equal((1, DeliveryOfferState.Unconfirmed, DeliveryOfferState.Delivered),
                 (console.Submits, scheduler.Query(original, id, sender).State, scheduler.Query(fresh, id, sender).State));
+            // Owner A (Dec 12): its own text taken back out with nothing recorded, the parked send is offered again under a fresh id.
+            console.Text = ""; await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
+            Assert.Equal((2, DeliveryOfferState.Unconfirmed, false), (console.Submits, scheduler.Query(original, id, sender).State, scheduler.HasPending(id)));
             return;
         }
         if (delivered)
@@ -68,7 +71,8 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal((foreign ? "foreign-draft" : "composer-unverified", 1), (scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.PendingCount));
         Assert.Equal(scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.Reason); current |= foreign;
         if (recovered) Fixture.Append(events, Copilot.TurnEnd(6)); console.Text = ""; await screens.RefreshAsync(id);
-        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id)); Assert.Equal(1, scheduler.ReadDeferral(id)!.PendingCount);
+        // Owner A: worker-fence's own text was taken back out at the look above, so its send is pending again beside the fresh one.
+        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id)); Assert.Equal(mode == "worker-fence" ? 2 : 1, scheduler.ReadDeferral(id)!.PendingCount);
         if (foreign) { console.Text = "later draft"; await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
             Assert.Equal("foreign-draft", scheduler.ReadDeferral(id)!.LaneError); console.Text = ""; await screens.RefreshAsync(id); }
         fixture.Time.Advance(TimeSpan.FromSeconds(11)); await source.RefreshAsync(); Assert.Equal((SessionStatus.Idle, NotificationClass.Done), (source.Get(id)!.Status, source.Get(id)!.Class));

@@ -28,6 +28,86 @@ public sealed class PackageProcessesTests
             [agent, Process(701, "agent-bridge-host", "serve --profile work")]));
     }
 
+    [Fact]
+    public void Another_profiles_stable_root_launcher_beside_update_exe_still_refuses()
+    {
+        var install = Path.Combine(Path.GetTempPath(), "abp-" + Guid.NewGuid().ToString("N")[..8]);
+        var current = Path.Combine(install, "current");
+        Directory.CreateDirectory(current);
+        File.WriteAllText(Path.Combine(install, "Update.exe"), "");
+        try
+        {
+            var image = Path.Combine(install, "agent-bridge-hostw.exe");
+            PackageProcesses.Observed launcher = new(702, "agent-bridge-hostw", image, $"\"{image}\" serve --profile work") { StartedAt = DateTimeOffset.UnixEpoch };
+
+            Assert.Contains("'work' launcher (pid 702)", PackageProcesses.Others(current, "default", 10, null, [launcher]), StringComparison.Ordinal);
+            Assert.Null(PackageProcesses.Others(current, "work", 10, null, [launcher]));
+            var elsewhere = Path.Combine(install, "tools", "agent-bridge-hostw.exe");
+            Assert.Null(PackageProcesses.Others(current, "default", 10, null, [launcher with { Image = elsewhere }]));
+        }
+        finally { Directory.Delete(install, recursive: true); }
+    }
+
+    [Fact]
+    public void A_host_that_cannot_be_looked_at_joins_the_update_only_once_its_own_pipe_proves_it()
+    {
+        var hidden = new PackageProcesses.Observed(35080, "agent-bridge-host", null, null) { StartedAt = DateTimeOffset.UnixEpoch };
+        var proven = new Dictionary<int, PackageProcesses.Participant> { [35080] = new(DateTimeOffset.UnixEpoch, "work") };
+
+        Assert.Contains("cannot be looked at", PackageProcesses.Others(Root, "default", 10, null, [hidden]));
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [hidden, Process(35079, "agent-bridge-hostw", "serve --profile work")], proven));
+        // Another generation under the pid, an unreadable start, the participant's app or an unproved profile still refuse.
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [hidden with { StartedAt = DateTimeOffset.UnixEpoch.AddSeconds(1) }], proven));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [hidden with { StartedAt = null }], proven));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [Process(35081, "AgentBridge", "--profile work")], proven));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [Process(35082, "agent-bridge-hostw", "serve --profile else")], proven));
+    }
+
+    [Fact]
+    public void An_app_started_from_the_stable_root_entry_is_one_of_the_installations_apps()
+    {
+        var install = Path.Combine(Path.GetTempPath(), "abp-" + Guid.NewGuid().ToString("N")[..8]);
+        var current = Path.Combine(install, "current");
+        Directory.CreateDirectory(current);
+        File.WriteAllText(Path.Combine(install, "Update.exe"), "");
+        try
+        {
+            var image = Path.Combine(install, "AgentBridge.exe");
+            PackageProcesses.Observed app = new(703, "AgentBridge", image, $"\"{image}\" --profile work") { StartedAt = DateTimeOffset.UnixEpoch };
+
+            Assert.Equal(["work"], PackageProcesses.Apps(current, 10, [app]));
+        }
+        finally { Directory.Delete(install, recursive: true); }
+    }
+    [Fact]
+    public void The_installations_other_apps_are_read_by_profile_and_one_that_cannot_be_asked_is_null()
+    {
+        var outside = Path.Combine(Path.GetTempPath(), "elsewhere", "AgentBridge.exe");
+        PackageProcesses.Observed[] running =
+        [
+            Process(10, "AgentBridge", "--profile mine"),
+            Process(11, "AgentBridge", "--profile Work"),
+            Process(12, "AgentBridge", "--profile work --demo"),
+            Process(13, "AgentBridge", "--profile hidden") with { Image = null },
+            Process(14, "AgentBridge", "--profile far") with { Image = outside },
+            Process(15, "agent-bridge-host", "serve --profile work"),
+        ];
+
+        Assert.Equal(["Work", null, null], PackageProcesses.Apps(Root, 10, running));
+    }
+    [Fact]
+    public void A_joined_profiles_app_joins_only_when_the_update_asks_apps_to_quit()
+    {
+        var proven = new Dictionary<int, PackageProcesses.Participant> { [35080] = new(DateTimeOffset.UnixEpoch, "work") };
+        var app = Process(35081, "AgentBridge", "--profile work");
+
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [app], proven));
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [app], proven, appsJoin: true));
+        // Not a joined profile's, nor a demo app, nor one that cannot be looked at.
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [Process(35082, "AgentBridge", "--profile else")], proven, appsJoin: true));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [Process(35083, "AgentBridge", "--profile work --demo")], proven, appsJoin: true));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [app with { Image = null }], proven, appsJoin: true));
+    }
     [Theory]
     [InlineData(true, "serve --profile work")]
     [InlineData(false, "serve --profile default")]

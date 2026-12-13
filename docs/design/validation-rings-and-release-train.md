@@ -17,7 +17,8 @@ validation rings... with app releases separated out. We release updates too fast
 - **Main push to `main_green` takes about 41 min p50.** A push waits a median 12.9 min for `plan`, then the required
   set takes 28.5 min (n=6). `ci-main` (`ci.yml:43-45`) makes each push wait for the whole previous run, including
   installers, sign, publish and attest, which gate nothing. Windows x64 shard 4/4 binds at 25.0 min p50; its remainder
-  holds 65% of test methods because `quality/test-shards.json` dates from Nov 24.
+  holds 65% of test methods because `quality/test-shards.json` dates from Nov 24. (Since Dec 12 Windows x64 runs nine shards of
+  `quality/test-shards-windows.json`; Linux keeps four.)
 - **Releases run at about 17 to 21 a day** (20 in 28.4 h; about 23% of merges head one), each a full-package download
   that "Install between turns" machines install (`docs/app-windows.md:860-880`).
 - **Some releases carry nothing shipped.** v0.1.12891 changed only CI and quality files, but any `ci.yml` diff forces

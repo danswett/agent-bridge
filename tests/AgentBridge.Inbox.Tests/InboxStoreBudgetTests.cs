@@ -133,7 +133,7 @@ public sealed partial class InboxStoreTests
     [Fact]
     public void Db_admission_charges_wal_resident_pages_and_outstanding_reservations()
     {
-        var limits = StoreLimits.Default with { Db = 1_703_936 };
+        var limits = StoreLimits.Default with { Db = InboxStore.BootstrapDb + (992L << 10) }; // the same headroom above the bootstrap charge as before
         using var s = Open(limits: limits);
         var n = 0;
         while (n < 40 && R(s, E(n + 1, Big(64))) == "ok") { n++; }
@@ -159,7 +159,7 @@ public sealed partial class InboxStoreTests
     [Fact]
     public void Receipt_history_growth_stays_reserved_so_it_cannot_take_promised_answer_capacity()
     {
-        var limits = StoreLimits.Default with { Db = 1_703_936 };
+        var limits = StoreLimits.Default with { Db = InboxStore.BootstrapDb + (992L << 10) }; // the same headroom above the bootstrap charge as before
         using var s = Open(limits: limits);
         var (name, reason) = (new string('n', InboxStore.MaxNameBytes), new string('r', InboxStore.MaxReasonBytes));
         var agent = new Origin(OriginKind.Agent, name, name);
@@ -180,7 +180,7 @@ public sealed partial class InboxStoreTests
     [Fact]
     public void Acking_a_cancel_leaves_the_charged_db_unchanged_so_answers_stay_admissible()
     {
-        var limits = StoreLimits.Default with { Db = 1_703_936 };
+        var limits = StoreLimits.Default with { Db = InboxStore.BootstrapDb + (992L << 10) }; // the same headroom above the bootstrap charge as before
         using var s = Open(limits: limits);
         var cancels = new[] { E(1, "", Verb.CancelTurn), E(2, "", Verb.CancelTurn) };
         Assert.All(cancels, c => Assert.Equal("ok", R(s, c)));
@@ -278,6 +278,35 @@ public sealed partial class InboxStoreTests
             }
             Assert.InRange(Grow(() => Assert.True(s.AckOutcome(id, e.Fingerprint, InboxStore.MaxRevisions))), 1, InboxStore.ProgressWal);
         }
+    }
+
+    // F1 (98fd571f): one full migration batch of worst-case rows (largest envelope) stays inside the maintenance WAL reservation.
+    [Fact]
+    public void A_worst_case_migration_batch_stays_within_the_maintenance_wal_reservation()
+    {
+        var loose = StoreLimits.Default with { Wal = 1L << 30, WalBackpressure = 1L << 30, CheckpointAbove = 1L << 30, SessionBytes = 64L << 20 };
+        using (var s = Open(limits: loose))
+        {
+            var k = InboxStore.MaxEnvelopeBytes;
+            for (var i = 0; i < InboxStore.MigrationBatch; i++)
+            {
+                var e = E(i + 1, session: $"s{i % 4}");
+                while (R(s, Envelope.Create(e.Fields with { CorrelationId = new string('c', k) }, e.Origin)) is not "ok" and var why)
+                { Assert.Equal("field-too-long", why); k -= 8; }
+            }
+        }
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        using (var c = new SqliteConnection($"Data Source={file};Pooling=False"))
+        {
+            c.Open();
+            using var cmd = c.CreateCommand();
+            cmd.CommandText = "DROP TABLE keeper_submissions; UPDATE operations SET meta_bytes = 1; PRAGMA user_version=1;";
+            cmd.ExecuteNonQuery();
+        } // the last connection closing checkpoints and removes the WAL
+        Assert.False(File.Exists(file + "-wal") && new FileInfo(file + "-wal").Length > 0);
+        using var migrated = Open(limits: loose);
+        Assert.Equal(((object)5L, InboxStore.MigrationBatch * InboxStore.MetaPerOp), (migrated.Pragma("user_version"), migrated.Usage().Metadata));
+        Assert.InRange(new FileInfo(file + "-wal").Length, 1, InboxStore.MaintenanceWal);
     }
 
     [Fact]

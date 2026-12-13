@@ -34,7 +34,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -54,7 +54,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var usable = snapshot.Select(s =>
             {
                 var form = s.Status != SessionStatus.Ending && s.Question is { Kind: QuestionKind.Form } ? s.Question : null;
-                var state = form is not null ? (relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
+                // A form is waiting with a form wait under rosterWaitV1 (Decision 4); else the legacy alias, else plain waiting.
+                var state = form is not null ? (!relaySupportsWait && relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
                     : JsonNamingPolicy.CamelCase.ConvertName((s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status).ToString());
                 return (Session: s, Node: HaContract.NodeId(s.Id), Form: form, State: state, Since: form?.AskedAt ?? s.StatusSince);
             }).Where(entry =>
@@ -62,7 +63,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                 && id.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))).ToArray();
             SkippedInvalidIds = snapshot.Count - usable.Length;
             JsonElement? launch = share && relaySupportsLaunchOffers && launchOffers is not null
-                ? JsonSerializer.SerializeToElement(launchOffers(), ProtocolJson.Options) : null;
+                ? JsonSerializer.SerializeToElement(relaySupportsLaunchSeatRoles ? launchOffers() with { SeatRoles = true } : launchOffers(), ProtocolJson.Options) : null;
             if (launch is { } offered && !FleetLaunchOffers.Valid(offered))
             {
                 if (!invalidOffersReported) { log?.Invoke("fleet launch offers: invalid-or-too-large"); }
@@ -87,7 +88,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
                 {
-                    var (s, node, _, state, since) = entry;
+                    var (s, node, form, state, since) = entry;
                     var id = node["agent_bridge_".Length..];
                     var fields = captured[s.Id];
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
@@ -107,6 +108,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         fieldObservedAt = relaySupportsFieldObservedAt && !relaySupportsFieldObservedAtV2 ? fields.ObservedAt : null,
                         state,
                         since,
+                        wait = relaySupportsWait && form is not null ? new { kind = RosterWait.Form, since } : null,
                         activationId = durableRow?.Activation,
                         errorSupport = durableRow?.Support,
                         error = durable is not null ? durableRow?.Error
@@ -142,8 +144,14 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var observed = at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
             var rows = ordered.Select(e => (object)Project(e, observed, new HashSet<string>(), at.UtcDateTime.ToString(RosterFieldObservedAt.Format, CultureInfo.InvariantCulture))).ToArray();
             // Cut 5 (#6129): the lossless shard carrier where the relay offers it; otherwise the legacy record or page set.
-            var records = (relaySupportsShards ? ShardPages([.. ordered.Select((e, i) => (e.Session.Id, rows[i]))], launch, observedHealth?.Fresh(at), seq, at, truncated) : null)
-                ?? PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, recordBudget, relaySupportsPages);
+            var shards = relaySupportsShards ? ShardPages([.. ordered.Select((e, i) => (e.Session.Id, rows[i]))], launch, observedHealth?.Fresh(at), seq, at, truncated) : null;
+            // A relay holding this connection's shard revision refuses legacy records as stale until the host reconnects
+            // (roster-views.md), so losing the carrier after a shard page was put ends the connection rather than fall back.
+            if (shards is null && shardsPut) { throw new ShardFallbackReconnectException(); }
+            // registryShardsV1: the set's signed legacy companion goes first, for readers that cannot take shards.
+            IReadOnlyList<JsonElement> records = shards is null ? PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, recordBudget, relaySupportsPages)
+                : [.. PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, RegistryStreamProtocol.LegacyMaxRecordBytes, relaySupportsPages: false, companion: true), .. shards];
+            shardsPut |= shards is not null;
             var started = clock.GetTimestamp();
             foreach (var record in records)
             {

@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 using AgentBridge.Protocol;
 
@@ -308,7 +308,8 @@ public sealed partial class SessionDriver
             }
             else if (openingPrompt is { } opening && !(openingResumed && openingSeen is not null && Prompt(full, prompt) == openingSeen))
             {
-                var message = full.Activity.UserMessage is { } m ? Collapse(m) : "";
+                // The launch's own opening line (InboxLaunchPrompt, #5942) comes before its words; taken off, they are what was launched.
+                var message = full.Activity.UserMessage is { } m ? Collapse(InboxLaunchPrompt.Strip(m)) : "";
                 var head = opening[..Math.Min(80, opening.Length)];
                 if (message.StartsWith(head, StringComparison.Ordinal) || (!openingResumed && full.Activity.TurnCount >= 1))
                 {
@@ -316,7 +317,7 @@ public sealed partial class SessionDriver
                     // its words exactly: the person may have sent another before the launch was
                     // reported, and one that only begins like it ("Fix the build, but do not deploy")
                     // is still theirs.
-                    if (driver == SessionDrivers.Agent && Matches(opening, full.Activity.UserMessage))
+                    if (driver == SessionDrivers.Agent && Matches(opening, InboxLaunchPrompt.Strip(full.Activity.UserMessage ?? ""), Cut(full.Activity.UserMessage)))
                     {
                         (agentPrompt, agentPromptLabel, awaitingAgentPrompt) = (Prompt(full, prompt), armedLabel, false);
                     }
@@ -369,7 +370,10 @@ public sealed partial class SessionDriver
     // Whether a prompt shown is these words: exactly, or after the attachments delivery puts before
     // them ("@<path>" mentions, Codex's "[Image #n]" placeholders, which it runs together). Or,
     // where the shown prompt was cut to its limit, their start.
-    static bool Matches(string words, string? shown)
+    // Whether a shown prompt was cut to its limit: judged on the prompt as shown, before any opening line is taken off it.
+    static bool Cut(string? shown) => shown is not null && System.Text.Encoding.UTF8.GetByteCount(shown) >= Limits.UserMessage - 4;
+
+    static bool Matches(string words, string? shown, bool? cut = null)
     {
         if (shown is null) { return false; }
         // The words as they are first: a reply may itself begin with "@README.md" or "[Image #1]".
@@ -378,7 +382,7 @@ public sealed partial class SessionDriver
         // Then only what delivery put before them, whole: nothing of the reply's own is taken off.
         if (said.EndsWith(" " + words, StringComparison.Ordinal) && Attachments().IsMatch(said[..^(words.Length + 1)])) { return true; }
         // Cut to its limit, the shown prompt is the start of what was sent.
-        return System.Text.Encoding.UTF8.GetByteCount(shown) >= Limits.UserMessage - 4
+        return (cut ?? Cut(shown))
             && (words.StartsWith(said, StringComparison.Ordinal)
                 || Enumerable.Range(1, said.Length - 1).Any(i => said[i - 1] == ' ' && Attachments().IsMatch(said[..(i - 1)]) && words.StartsWith(said[i..], StringComparison.Ordinal)));
     }

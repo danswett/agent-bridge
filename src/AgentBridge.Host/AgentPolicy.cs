@@ -4,8 +4,8 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 // config.json's agents section (docs/host-config.md; design/agent-principals.md 5.1): what this
-// machine lets agents do, in both directions. It is changed only at the machine, so nothing here
-// is ever read from a wire request. Not every key is read yet: docs/host-config.md says which.
+// machine lets agents do, in both directions. It is changed at the machine, or by a person's signed manage.agents.set press while
+// restrictions are off (ManageAgents); nothing here is ever read from a wire request. Not every key is read yet: docs/host-config.md says which.
 //
 // Fail closed: an absent section is Off (agents are off, every grant off, the design's default
 // limits). A section, or a nested object, that is not what it should be is Off too, and said.
@@ -24,6 +24,8 @@ public sealed record AgentPolicy
     public bool LaunchEnabled { get; init; }
     // The fleet launch route (launch:fleet script credentials). Off until the owner sets agents.fleetLaunch.enabled in config.json; never read from a wire request (#2770).
     public bool FleetLaunchEnabled { get; init; }
+    // agents.endWhenIdle.enabled (#5650): the host ends a session launched with --end-when-idle once it is idle (EndWhenIdleService). Off by default.
+    public bool EndWhenIdleEnabled { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -82,6 +84,14 @@ public sealed record AgentPolicy
                     {
                         if (f.Name == "enabled") { policy = policy with { FleetLaunchEnabled = Bool(f.Value, "agents.fleetLaunch.enabled", problems) }; }
                         else { Unknown($"agents.fleetLaunch.{f.Name}", problems); }
+                    }
+                    break;
+                case "endWhenIdle":
+                    if (!Object(p.Value, "agents.endWhenIdle", problems, out var endWhenIdle)) { return Denied(problems); }
+                    foreach (var e in endWhenIdle.EnumerateObject())
+                    {
+                        if (e.Name == "enabled") { policy = policy with { EndWhenIdleEnabled = Bool(e.Value, "agents.endWhenIdle.enabled", problems) }; }
+                        else { Unknown($"agents.endWhenIdle.{e.Name}", problems); }
                     }
                     break;
                 case "launch":
@@ -170,7 +180,8 @@ public sealed record AgentPolicy
                 default: Unknown($"agents.{p.Name}", problems); break;
             }
         }
-        var parsedLimits = AgentLaunchLimits.Read(launchLimits, policy.LaunchEnabled, problems);
+        // Phase 1 (#6382): with restrictions off a missing limit is its built-in default; a stated bad value is still a problem.
+        var parsedLimits = AgentLaunchLimits.Read(launchLimits, policy.LaunchEnabled && policy.Restrictions, problems);
         return (policy with { InboundLocal = inboundLocal, InboundRemote = inboundRemote, Limits = policy.Limits with { Launch = parsedLimits } }, problems);
     }
 

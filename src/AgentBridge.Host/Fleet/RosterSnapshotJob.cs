@@ -120,8 +120,9 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             var name = Regex.Replace(session.Name ?? "", @"\A(Copilot|Claude|Agency): ", "").Trim();
             if (!Matches(name, @"\ASG ((Worker|Builder|Lead|Product|Migration|Chief|of|Staff|Engineering|Platform|Quality|Audit|Docs|Split|Reviewer|Architect|Merge|Coordinator|Creative|SRE|CI|Diet|Head|Client|Experience|Team|Security|Relay)( |\z)){1,5}([0-9]{1,3})?\z"))
             { name = "session " + shortId; }
-            var state = machine.Online && (session.State == RegistrySessionStates.AwaitingAnswer
-                || Matches(session.State, @"\A[a-z_]{1,20}\z")) ? session.State : "unknown";
+            // The board keeps printing awaitingAnswer for a form wait (Decision 4).
+            var state = !machine.Online ? "unknown" : session is { State: "waiting", Wait.Kind: RosterWait.Form } ? RegistrySessionStates.AwaitingAnswer
+                : session.State == RegistrySessionStates.AwaitingAnswer || Matches(session.State, @"\A[a-z_]{1,20}\z") ? session.State : "unknown";
             var minutes = (long)Math.Max(0, Math.Floor((now - session.Since).TotalMinutes));
             rows.Add(new
             {

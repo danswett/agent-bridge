@@ -30,6 +30,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     readonly HashSet<Guid> gone = []; // recovered mail whose own sender's authority is revoked
     readonly HashSet<Guid> unknown = []; // recovered mail whose payload cannot be loaded, so its authority is unknown
     readonly HashSet<Guid> stale = []; // recovered mail whose own authority is not current (its sender's address or account)
+    Func<string, DoorbellTarget?>? bound; // the session's live incarnation; unset, no probe runs (mailbox-default PR2)
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -52,6 +53,9 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         public int Prefixed, Entered;
         public bool Proof; // the own-prefix proof holds; OnProof runs during its fresh read, before the final `enter` check
         public Action? OnProof;
+        public bool? Fit; // the width rule: false, nothing pastes (CanType), and Fits says so
+        public bool CanType(string session, string text) => Fit != false;
+        public bool? Fits(string session, string text) => Fit;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
         {
             OnType?.Invoke();
@@ -98,7 +102,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
             _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current && !stale.Contains(e.Id), () => revoked || gone.Contains(e.Id)) : null,
-            _ => new HashSet<Guid>()) : null;
+            _ => new HashSet<Guid>()) { Current = bound } : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -202,6 +206,131 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Single(typed);
         Assert.Empty(composer.Typed);
+    }
+
+    // Mailbox-default PR2: an unproven covered incarnation's agent mail waits two minutes from one probe, which leaves no ring record.
+    [Fact]
+    public async Task An_unproven_Copilot_incarnation_gets_one_probe_and_its_agent_mail_is_typed_only_two_minutes_after_it()
+    {
+        var live = target; doors.Close(target); bound = _ => live;
+        var rig = Open();
+        Assert.Equal(DeliveryOfferState.Pending, Offer(rig).State);
+        box = (true, false); // a draft: no probe yet, and nothing typed
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(composer.Typed);
+        box = (true, true); time.Advance(TimeSpan.FromMinutes(5)); // the window starts at the probe, not the offer
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal($"[ab:inbox n=0 run: agent-bridge-host inbox read --session-id {S}]", Assert.Single(composer.Typed));
+        Assert.Null(Doorbell.Parse(composer.Typed[0]));
+        Assert.Empty(rig.Journal.Rings(S));
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal(time.GetUtcNow() + TimeSpan.FromMinutes(2), rig.Lane.WakeAt(S));
+        time.Advance(TimeSpan.FromSeconds(119));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(typed);
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("private words", Assert.Single(typed));
+        Offer(rig, "later words");
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, typed.Count); Assert.Single(composer.Typed); Assert.Empty(rig.Journal.Rings(S));
+        live = target with { Pid = 43 }; // a restarted process is probed once more
+        Offer(rig, "words for the new process", pid: 43);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, composer.Typed.Count); Assert.Equal(2, typed.Count);
+    }
+
+    [Fact]
+    public async Task Owner_words_are_typed_at_once_while_a_probe_holds_agent_mail()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Offer(rig, "owner words", owner: true);
+        Assert.True(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("owner words", Assert.Single(typed));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(typed); Assert.Single(composer.Typed);
+    }
+
+    [Fact]
+    public async Task A_probe_left_in_the_box_without_its_enter_stays_owed_and_is_submitted_as_its_own_prefix_before_the_window_starts()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(composer.Typed); Assert.True(composer.Holding); Assert.True(rig.Lane.HasPending(S));
+        (composer.RefuseEnter, composer.Proof) = (false, true); time.Advance(TimeSpan.FromMinutes(3));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(1, composer.Entered); Assert.Single(composer.Typed); Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal(time.GetUtcNow() + TimeSpan.FromMinutes(2), rig.Lane.WakeAt(S));
+        Assert.Empty(typed);
+    }
+
+    [Fact]
+    public async Task Owner_words_after_a_probe_left_in_the_box_first_submit_that_probe_then_type_with_no_second_probe()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Offer(rig, "owner words", owner: true);
+        composer.RefuseEnter = false; // Proof false: a sure refusal of the leftover's Enter, which keeps it to recover
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(typed); Assert.Equal(0, composer.Entered);
+        composer.Proof = true;
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(1, composer.Entered); Assert.Empty(typed);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("owner words", Assert.Single(typed)); Assert.Single(composer.Typed);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(typed); Assert.Single(composer.Typed);
+    }
+
+    [Fact]
+    public async Task A_cleared_leftover_probe_is_never_pasted_again_ahead_of_owner_words()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (composer.RefuseEnter, composer.Holding) = (false, false); // the person cleared the box
+        Offer(rig, "owner words", owner: true);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("owner words", Assert.Single(typed)); Assert.Single(composer.Typed);
+    }
+
+    [Fact]
+    public async Task A_probe_that_cannot_fit_the_console_ends_probing_and_the_mail_is_typed_at_once()
+    {
+        doors.Close(target); bound = _ => target; composer.Fit = false;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("private words", Assert.Single(typed)); Assert.Empty(composer.Typed);
+        Offer(rig, "later words");
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, typed.Count); Assert.Empty(composer.Typed);
+    }
+
+    [Theory, InlineData("off"), InlineData("fleet-only"), InlineData("claude"), InlineData("proven"), InlineData("no-mailbox")]
+    public async Task Only_a_covered_unproven_Copilot_incarnation_with_a_mailbox_is_probed(string why)
+    {
+        bound = _ => target;
+        if (why != "proven") { doors.Close(target); }
+        (mode, agent) = (why == "off" ? MessageDeliverySettings.Off : why == "fleet-only" ? MessageDeliverySettings.Fleet : mode, why == "claude" ? AgentKind.Claude : agent);
+        var rig = Open(withMailbox: why != "no-mailbox");
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.DoesNotContain(Doorbell.Probe(S), composer.Typed);
+        Assert.Equal(why == "proven" ? 0 : 1, typed.Count);
     }
 
     [Fact]

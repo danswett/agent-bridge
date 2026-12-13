@@ -5,8 +5,32 @@ using AgentBridge.Protocol;
 using Xunit;
 
 // outcome_guard (#4791) for #6191: typing behind a doorbell holds on unknown evidence (no key, no 120 s timeout); a replacement retires the ring keyless.
+// And for mailbox-default PR2: an unproven reader's agent mail is held behind its probe, then typed once two minutes pass with no read; owner words never wait.
 public sealed partial class MailboxActivationTests
 {
+    [Fact]
+    public async Task An_unproven_readers_agent_mail_is_typed_two_minutes_after_its_probe_and_owner_words_are_typed_at_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: false); using var owned = lane; await using var pumping = pump;
+        typed.Complete = true;
+        DeliveryQueueItem Item(DeliverySender from, string words) => new(Guid.NewGuid(), S, S, from, words, "account", source.Process!, time.GetUtcNow());
+        var agent = Item(new("peer"), "agent words");
+        lane.Offer(agent.Request, S, agent.Sender, agent.Body, () => true, durable: agent); await pump.WhenIdleAsync();
+        Assert.Equal<(string?, bool)>([(Doorbell.Probe(S), false), ("", true)], console.Sent.Select(s => ((string?)s.Text, s.Enter)));
+        Assert.Empty(typed.Sent);
+        var owner = Item(new("me", Owner: true), "owner words");
+        lane.Offer(owner.Request, S, owner.Sender, owner.Body, () => true, durable: owner); await pump.WhenIdleAsync();
+        DeliveryOfferState? State(DeliveryQueueItem item) => lane.Status(item.Request, S, item.Sender)?.State;
+        Assert.Equal((DeliveryOfferState.Delivered, true), (State(owner), State(agent) != DeliveryOfferState.Delivered)); // owner words go at once
+        time.Advance(TimeSpan.FromSeconds(119)); source.Change(); await pump.WhenIdleAsync();
+        Assert.NotEqual(DeliveryOfferState.Delivered, State(agent)); Assert.Single(typed.Sent);
+        time.Advance(TimeSpan.FromSeconds(1)); source.Change(); await pump.WhenIdleAsync();
+        Assert.Equal((DeliveryOfferState.Delivered, DeliveryOfferState.Delivered), (State(owner), State(agent)));
+        Assert.Equal(2, typed.Sent.Count); Assert.Equal(2, console.Sent.Count); // typed as before; the probe was the only keys of its own
+        Assert.Empty(journal!.Mailbox(S));
+    }
+
     [Theory, InlineData(false, false), InlineData(false, true), InlineData(true, false), InlineData(true, true)]
     public async Task Journal_doubt_takes_precedence_over_a_missing_mailbox_or_an_older_doorbell_blocker(bool damaged, bool mailbox)
     {

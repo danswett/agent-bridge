@@ -146,8 +146,11 @@ public sealed class RelayRegistryCache
     static bool Put(Dictionary<string, JsonElement> next, Arriving arriving, string id, JsonElement frame)
     {
         var (page, pages) = Page(frame);
-        // `head` is this cache's own assembly member: a relay-sent one could pair an old signed page with a new order.
-        if (pages > 32 || frame.TryGetProperty("record", out var wire) && wire.ValueKind == JsonValueKind.Object && wire.TryGetProperty("head", out _)) { return false; }
+        // A shard-carrier set (roster cut 6) has no fixed page count; the pending frame and byte bounds below still hold.
+        var shard = frame.TryGetProperty("record", out var wire) && wire.ValueKind == JsonValueKind.Object && wire.TryGetProperty("view", out _);
+        // `head` and `shardPages` are this cache's own assembly members: a relay-sent one could pair an old signed page with a new order.
+        if (pages > (shard ? RegistryStreamProtocol.MaxReadFrames : 32)
+            || wire.ValueKind == JsonValueKind.Object && (wire.TryGetProperty("head", out _) || wire.TryGetProperty("shardPages", out _))) { return false; }
         arriving.TryGetValue(id, out var set);
         if (pages == 1) { if (set is not null) { return false; } }
         else
@@ -174,14 +177,30 @@ public sealed class RelayRegistryCache
         frame.TryGetProperty("record", out var r) && r.ValueKind == JsonValueKind.Object && Integer(r, "pages", out var pages) && pages > 0
             && Integer(r, "page", out var page) && page >= 0 && page < pages ? (page, pages) : (0, 1);
 
-    static bool Same(JsonElement a, JsonElement b) => new[] { "epoch", "seq", "at", "pages" }.All(k =>
-        a.TryGetProperty(k, out var x) && b.TryGetProperty(k, out var y) && x.GetRawText() == y.GetRawText());
+    // One revision: for a shard set also one view fence, so no assembled set ever mixes revisions (cut 6).
+    static bool Same(JsonElement a, JsonElement b) => new[] { "epoch", "seq", "at", "pages", "groups" }.All(k =>
+        a.TryGetProperty(k, out var x) == b.TryGetProperty(k, out var y) && (!a.TryGetProperty(k, out x) || x.GetRawText() == y.GetRawText()))
+        && a.TryGetProperty("view", out var av) == b.TryGetProperty("view", out var bv)
+        && (av.ValueKind != JsonValueKind.Object || new[] { "scope", "generation", "revision", "complete" }.All(k =>
+            av.TryGetProperty(k, out var x) && bv.TryGetProperty(k, out var y) && x.GetRawText() == y.GetRawText())
+            && av.TryGetProperty("page", out var ap) && bv.TryGetProperty("page", out var bp)
+            && ap.TryGetProperty("snapshot", out var asnap) && bp.TryGetProperty("snapshot", out var bsnap) && asnap.GetRawText() == bsnap.GetRawText());
 
     // One record with every page's rows in page order. Page 0 is kept whole under `head` so its signature still
     // verifies the machine-level members (health) that every page repeats.
     static JsonElement Assemble(List<JsonElement> set)
     {
         var head = set[0].GetProperty("record");
+        if (head.TryGetProperty("view", out _))
+        {
+            // A shard set keeps every signed page verbatim; the host reader assembles their groups (RelayFleetRoster.Shards).
+            var shard = head.EnumerateObject().Where(p => p.Name is not ("manifest" or "shards" or "sig" or "page" or "pages"))
+                .ToDictionary(p => p.Name, p => p.Value, StringComparer.Ordinal);
+            shard["shardPages"] = JsonSerializer.SerializeToElement(set.Select(f => f.GetProperty("record")));
+            var last = set[^1].EnumerateObject().ToDictionary(p => p.Name, p => p.Value, StringComparer.Ordinal);
+            last["record"] = JsonSerializer.SerializeToElement(shard);
+            return JsonSerializer.SerializeToElement(last);
+        }
         var record = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (var p in head.EnumerateObject().Where(p => p.Name is not ("sessions" or "page" or "pages" or "sig"))) { record[p.Name] = p.Value; }
         record["truncated"] = JsonSerializer.SerializeToElement(set.Any(f => f.GetProperty("record").TryGetProperty("truncated", out var t) && t.ValueKind == JsonValueKind.True));

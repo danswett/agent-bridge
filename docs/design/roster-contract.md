@@ -232,6 +232,9 @@ Apply these rules in order at one scope/view/activation and producer revision:
    general health; only then may a fresh working/waiting/idle/ending observation
    determine state. Omitted error remains unknown even with declared support;
    explicit null and its known host observation are required, never a side read.
+5. A legacy `awaitingAnswer` state is an alias for `waiting` with a form `wait`
+   axis ([Decision 4](roster-enrichment-decisions.md#decision-4-state-vocabulary));
+   readers normalize it, and it never adds a seventh state.
 
 The owning host persists `{kind,category,code,since}` and its committed revision
 in a durable record keyed by `activationId`, under the existing execution binding.
@@ -271,7 +274,7 @@ They use V fences and per-field observations; a missing holder is not a missing 
 
 | Field | Type | Producer / freshness / privacy | Today and source |
 |---|---|---|---|
-| `S.roleId`, `S.roleClass`, `S.state` | `uuid` v4; `id`; open/closing/closed | R from committed seat registry / V / C | G [seat-decision]; many seats per class, stable across successors, one class per seat. No seat creation/scaling authority is supplied here. |
+| `S.roleId`, `S.roleClass`, `S.state` | `uuid` v4; `id`; open/closing/closed | R from committed seat registry / V / C | G [seat-decision]; many seats per class, stable across successors, one class per seat. A person device opens a seat, and so may a host for a catalog role at launch (owner ruling, Dec 12; #6866): its `roleId` is `RoleSeatId.For(roleName)`, a v4-shaped UUID from SHA-256 of the trimmed, case-folded catalog role name, so every host opens the same seat. No other scaling authority is supplied here. |
 | `S.roleBinding` | same closed object as session `roleBinding`, with matching `roleId` | R canonical adoption/continuation projection / V / C | G [role][seat-decision]; one live holder per seat, not per class. Session and seat projections must agree at the binding revision. |
 | `S.load` | `{assignedSubjects:n32,queuedMessages:n32}` | R complete custody index plus H current-holder delivery summary / E / P plus D | G [seat-decision]; count distinct known assigned C subject keys and current-holder queued messages at the view revision; incomplete/gated/stale counts are unknown, never zero. Counts do not declassify contributing records. |
 | `C.roleClass`, `C.subject` | `id`; `{kind:pr/issue,provider:github/ado/other,repository:id,number:n32>0}` or `{kind:lane,namespace:id,key:id}` | R committed subject-custody registry / V / P | G [seat-decision]; exact class-qualified subject key, not title regex, bare PR number or session-local owner map. Lane namespaces are scope-qualified. |

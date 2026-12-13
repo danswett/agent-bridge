@@ -284,7 +284,7 @@ public sealed class RegistryShardEnvelopeTests
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Even_one_shard_page_refuses_existing_readers_and_subscribers()
+    public async Task A_shard_page_without_a_companion_refuses_subscribers_and_reads_offline_to_other_readers()
     {
         await using var relay = await TestRelay.StartAsync();
         var token = relay.TokenFor(1, "octo");
@@ -296,10 +296,122 @@ public sealed class RegistryShardEnvelopeTests
         await host.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(page));
         await watcher.Relay.Completion.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(RegistryStreamProtocol.UpdateNeeded, watcher.Relay.CloseReason);
+        // A read never fails whole (registryShardsV1): without a companion the machine reads offline, never a page.
         await using var reader = await relay.ConnectAsync(token, "reader", "app");
-        Assert.DoesNotContain(RegistryStreamProtocol.RelayCapability, reader.Relay.Capabilities);
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.Relay.RegistryGetAsync());
-        Assert.Equal("refused: " + RegistryStreamProtocol.UpdateNeeded, error.Message);
+        var row = Assert.Single(await reader.Relay.RegistryGetAsync(), f => f.TryGetProperty("machine", out var m) && m.GetString() == host.Id);
+        Assert.False(row.GetProperty("online").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, row.GetProperty("record").ValueKind);
+    }
+
+    // registryShardsV1: the host's signed legacy companion, put just before its shard set at the same revision.
+    static JsonObject CompanionOf(JsonObject page, string? machine = null)
+    {
+        var companion = new JsonObject
+        {
+            ["v"] = 1, ["machine"] = machine ?? "m", ["epoch"] = page["epoch"]!.DeepClone(), ["seq"] = page["seq"]!.DeepClone(), ["at"] = page["at"]!.DeepClone(),
+            ["truncated"] = true, ["sessions"] = new JsonArray(), ["sig"] = Codec.Base64Url(P256.Der(1, 1)),
+        };
+        return companion;
+    }
+
+    [Fact]
+    public void A_companion_pairs_with_its_shard_set_and_is_never_shown_alone_over_a_held_view()
+    {
+        // First revision: nothing held, so the companion commits as an ordinary record, then its set replaces and keeps it.
+        Assert.Null(Put(CompanionOf(Page(seq: 1))));
+        Assert.Null(Put(Page(seq: 1, page: 0, pages: 2, revision: 10)));
+        Assert.Null(Put(Page(seq: 1, page: 1, pages: 2, revision: 10)));
+        Assert.Equal(2, registry.Read("a").Count);
+        Assert.Equal(JsonSerializer.Serialize(CompanionOf(Page(seq: 1))), registry.Legacy("a", "m"));
+        // A held view: the next companion is staged, the held set stays visible and keeps its own companion until the next set.
+        Assert.Null(Put(CompanionOf(Page(seq: 2))));
+        Assert.Equal(2, registry.Read("a").Count);
+        Assert.Equal(JsonSerializer.Serialize(CompanionOf(Page(seq: 1))), registry.Legacy("a", "m"));
+        Assert.Null(Put(Page(seq: 2, revision: 11)));
+        Assert.Single(registry.Read("a"));
+        Assert.Equal(JsonSerializer.Serialize(CompanionOf(Page(seq: 2))), registry.Legacy("a", "m"));
+        // A companion alone never replaces a held view; a whole legacy record or a non-truncated one is still stale.
+        Assert.Null(Put(CompanionOf(Page(seq: 3))));
+        clock.Advance(TimeSpan.FromSeconds(30));
+        Assert.Null(Put(CompanionOf(Page(seq: 4))));
+        Assert.Contains("view", Assert.Single(registry.Read("a")).Json);
+        var whole = CompanionOf(Page(seq: 5)); whole["truncated"] = false;
+        Assert.Equal("stale", Put(whole));
+        // A staged companion is for its own revision only, and never for an older one.
+        Assert.Equal("stale", Put(CompanionOf(Page(seq: 3))));
+        Assert.Null(Put(Page(seq: 6, revision: 12)));
+        Assert.Null(registry.Legacy("a", "m"));
+    }
+
+    // Review (self, gpt): a staged companion keeps a displaced set's view watermark, and an expired record never pairs.
+    [Fact]
+    public void A_companion_keeps_the_pending_view_watermark_and_an_expired_record_never_pairs()
+    {
+        Assert.Null(Put(Page(seq: 1, revision: 10)));
+        Assert.Null(Put(Page(seq: 2, page: 0, pages: 2, revision: 20)));
+        Assert.Null(Put(CompanionOf(Page(seq: 3))));
+        Assert.Equal("stale", Put(Page(seq: 3, revision: 11)));
+        Assert.Contains("\"revision\":10", Assert.Single(registry.Read("a")).Json);
+
+        store = new(clock);
+        Assert.Null(Put(CompanionOf(Page(seq: 1))));
+        // No read or sweep in between: an expired record never pairs, even before it is erased.
+        clock.Advance(TimeSpan.FromSeconds(61));
+        Assert.Equal("stale", Put(Page(seq: 1, revision: 10)));
+        Assert.Null(Put(Page(seq: 2, revision: 10)));
+        Assert.Null(registry.Legacy("a", "m"));
+    }
+
+    // Review (self, gpt): an interrupted first shard set never blocks the host's next companion-first publication.
+    [Fact]
+    public void An_interrupted_first_shard_set_does_not_block_the_next_publication()
+    {
+        Assert.Null(Put(CompanionOf(Page(seq: 1))));
+        Assert.Null(Put(Page(seq: 1, page: 0, pages: 2, revision: 10)));
+        Assert.Null(Put(CompanionOf(Page(seq: 2))));
+        Assert.Equal("stale", Put(Page(seq: 2, revision: 9)));
+        Assert.Null(Put(CompanionOf(Page(seq: 3))));
+        Assert.Null(Put(Page(seq: 3, revision: 11)));
+        Assert.Equal(JsonSerializer.Serialize(CompanionOf(Page(seq: 3))), registry.Legacy("a", "m"));
+        clock.Advance(TimeSpan.FromSeconds(30));
+        Assert.Null(Put(Page(seq: 4, page: 0, pages: 2, revision: 12)));
+        clock.Advance(TimeSpan.FromSeconds(61));
+        Assert.Null(Put(CompanionOf(Page(seq: 5))));
+        Assert.Null(Put(Page(seq: 5, revision: 13)));
+        Assert.Equal(JsonSerializer.Serialize(CompanionOf(Page(seq: 5))), registry.Legacy("a", "m"));
+    }
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_old_reader_still_sees_every_machine_when_one_publishes_shards_with_a_companion()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var sharded = await relay.ConnectAsync(token, "sharded", "host");
+        await using var plain = await relay.ConnectAsync(token, "plain", "host");
+        await using var old = await relay.ConnectAsync(token, "old", "app");
+        old.Relay.StartRegistryStream();
+        await Wait.UntilAsync(() => old.Relay.RegistrySnapshot is not null, "baseline");
+        Assert.Contains(RegistryStreamProtocol.ShardsCapability, sharded.Relay.Capabilities);
+        var legacy = CompanionOf(Page(seq: 1), plain.Id); legacy["truncated"] = false;
+        await plain.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(legacy));
+        var page = Page(seq: 1); page["machine"] = sharded.Id;
+        await sharded.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(CompanionOf(page, sharded.Id)));
+        await sharded.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(page));
+        page = Page(seq: 2, revision: 9007199254740994); page["machine"] = sharded.Id;
+        await sharded.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(CompanionOf(page, sharded.Id)));
+        await sharded.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(page));
+        // The old subscriber keeps its stream (the companion on each shard revision), and an old read lists both machines.
+        await Wait.UntilAsync(() => old.Relay.RegistrySnapshot is { } s && s.Frames.Any(f => f.GetProperty("machine").GetString() == sharded.Id && f.GetProperty("record").ValueKind == JsonValueKind.Object
+            && f.GetProperty("record").GetProperty("seq").GetInt64() == 2), "the second companion streamed");
+        Assert.False(old.Relay.Completion.IsCompleted);
+        await using var reader = await relay.ConnectAsync(token, "reader", "app");
+        var read = (await reader.Relay.RegistryGetAsync()).Where(f => f.TryGetProperty("machine", out _)).ToList();
+        Assert.Equal(new[] { plain.Id, sharded.Id }.Order(StringComparer.Ordinal), read.Select(f => f.GetProperty("machine").GetString()!).Order(StringComparer.Ordinal));
+        Assert.All(read, f => Assert.True(f.GetProperty("online").GetBoolean()));
+        var companion = Assert.Single(read, f => f.GetProperty("machine").GetString() == sharded.Id).GetProperty("record");
+        Assert.True(companion.GetProperty("truncated").GetBoolean());
+        Assert.Equal(2, companion.GetProperty("seq").GetInt64());
+        Assert.False(companion.TryGetProperty("view", out _));
     }
     // Cut 4 (#6128): one group's parts, hashed and placed as the page's only shard.
     static JsonObject WithGroup(JsonObject page, string data, string group = "group-a", int? part = null, int? parts = null)

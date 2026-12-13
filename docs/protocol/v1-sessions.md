@@ -291,7 +291,7 @@ Request `data`: `{}`, or `{ "changes": true }` to be told when what hello says c
 }
 ```
 
-`machine.id` is the host's device id (S4). `os` is `windows`, `macos` or `linux`. `machine` also carries `dev` and `sessions`, for a status line ([v1-usage.md](v1-usage.md#machine-status)), and `readOnly` while the machine takes nothing from other devices: because its config makes it read-only (`delivery.readOnly`, [host-config.md](../host-config.md)), or because agent-ha-bridge runs there for the same user (design G5). It is the reason, in words, which a client shows on the machine's status line and on its read-only questions. Absent otherwise. The `readOnly` agent-ha-bridge gives and the capabilities it takes away (below) come from one look at it, at most 2 s old, shared by hellos in that time (#607). Nothing is acted on from that look: an answer, reply, stop, launch or update looks again immediately before it acts, and is refused with the reason if agent-ha-bridge started meanwhile. `machine.instance`, when present, names this run of the host: it is new each time the host starts and the same on every connection to that run, so a client can tell a reconnect from a restart before sending a request again that only the first run remembers (a reply or a launch, `session.launch`, whose outcome was lost). Answer outcomes are also remembered across restarts as described below.
+`machine.id` is the host's device id (S4). `os` is `windows`, `macos` or `linux`. `machine` also carries `dev` and `sessions`, for a status line ([v1-usage.md](v1-usage.md#machine-status)), and `readOnly` while the machine takes nothing from other devices: because its config makes it read-only (`delivery.readOnly`, [host-config.md](../host-config.md)), or because agent-ha-bridge runs there for the same user (design G5). It is the reason, in words, which a client shows on the machine's status line and on its read-only questions. Absent otherwise. The `readOnly` agent-ha-bridge gives and the capabilities it takes away (below) come from one look at it, at most 2 s old, shared by hellos in that time (#607). Nothing is acted on from that look: an answer, reply, stop, launch or update looks again immediately before it acts, and is refused with the reason if agent-ha-bridge started meanwhile. `machine.instance`, when present, names this run of the host: it is new each time the host starts and the same on every connection to that run, so a client can tell a reconnect from a restart before sending a request again that only the first run remembers (a reply or a launch, `session.launch`, whose outcome was lost). Answer outcomes are also remembered across restarts as described below. `machine.fleetFlags` (#6873, [fleet-flags.md](../design/fleet-flags.md)), from a host that keeps fleet flags, is that host's own read of its record as it enforces it now: `{ "state": "set"|"unset"|"unreadable", "version", "messaging": "on"|"off", "relay": "on"|"off", "origin"? }` (`unset`: no record ever, both on, version 0; `unreadable`: both off, version 0). A client shows a switch on only when `state` is `set` or `unset` and it says `on`; anything else is off. Absent from a host before it.
 
 **What went (`machine.restore`).** A host that offers `sessions.restore` keeps a record of the sessions it sees live (#780, [host-launch.md](../host-launch.md#restoring-after-a-reboot-or-a-crash)), and when it starts again says in `machine.restore` what a machine reboot, a crash of the host, or its clean restart took with it, for this run of the host and at most 24 hours:
 
@@ -319,7 +319,7 @@ Absent when nothing went, or once the run is 24 hours old. Nothing is started fr
 {"ev": "hello.changed", "seq": 12, "data": {}}
 ```
 
-once whenever `machine.readOnly`, `machine.restore` or `capabilities` would differ from what it last told that channel, and the client asks hello again (with `changes` again, which is what it was last told from then on). The event carries nothing more on purpose: what a channel's hello says depends on who is asking (a pinned peer's role, an agent on the pipe), and only hello itself says it. For the same reason what is compared is what that channel's hello would say, after its role or caller kind has shaped it, so a channel hears only of a change it could see: a `service` peer, whose hello offers only `sessions.read`, hears nothing when `update` comes or goes (#651). The host looks every 10 s, as often as clients asked before; other `machine` fields (`sessions`, say) changing alone send nothing. A client that asked still asks hello again now and then (the Windows app: every 5 min of another machine's host; its own host, which it also asks `host.status`, every 10 s over the pipe as before), in case it missed a change; one that did not ask, or a host that does not offer `hello.changed` (which ignores `changes`), is asked as before. Like every event it is numbered in the channel's `seq`. Nothing is acted on from it: every op is checked afresh when it arrives.
+once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `capabilities` would differ from what it last told that channel, and the client asks hello again (with `changes` again, which is what it was last told from then on). The event carries nothing more on purpose: what a channel's hello says depends on who is asking (a pinned peer's role, an agent on the pipe), and only hello itself says it. For the same reason what is compared is what that channel's hello would say, after its role or caller kind has shaped it, so a channel hears only of a change it could see: a `service` peer, whose hello offers only `sessions.read`, hears nothing when `update` comes or goes (#651). The host looks every 10 s, as often as clients asked before; other `machine` fields (`sessions`, say) changing alone send nothing. A client that asked still asks hello again now and then (the Windows app: every 5 min of another machine's host; its own host, which it also asks `host.status`, every 10 s over the pipe as before), in case it missed a change; one that did not ask, or a host that does not offer `hello.changed` (which ignores `changes`), is asked as before. Like every event it is numbered in the channel's `seq`. Nothing is acted on from it: every op is checked afresh when it arrives.
 
 `capabilities` lists what this host supports, and a client hides anything missing:
 
@@ -1725,6 +1725,7 @@ it for either. The design record, with the open and answered questions, is draft
 | `manage.subscribe` | `{}` | `ManageState`, then a `manage.state` event with the `ManageState` whenever it changes |
 | `manage.restart` | `ManageCommand` | `ManageResult` |
 | `manage.hooks.repair` | `ManageCommand`; its body's `args` is `{ "agent": "copilot" \| "claude" \| "codex" \| "agency" }` | `ManageResult` |
+| `manage.agents.set` | `ManageCommand`; its body's `args` names one or more of `enabled`, `launch`, `endWhenIdle`, `allowAllLaunch` (each `true` or `false`), `chiefRole` (a role name, or `null` to remove it) and `rolesSha256`; with `rolesSha256`, `data` also carries `roles`, the role catalog as JSON text | `ManageResult` |
 | `manage.stop`, `manage.config.get`, `manage.config.set` | `ManageCommand` | `ManageResult`, always refused `needs-roster` until #55 |
 | `manage.haToken.set` | `ManageHaTokenRequest`: `{ "command", "secret" }` | The same; the request is refused before it is read, so the secret is never parsed |
 
@@ -1749,6 +1750,26 @@ bounds below are what hold until then. A machine with `permissions.remoteManage`
 ([host-config.md](../host-config.md)), or read-only, offers none of it and refuses all of it,
 reads included; the switch and read-only are looked at again just before a repair runs and
 before a restart commits.
+
+**Agent switches (Phase 1, [#6382](https://github.com/danswett/agent-bridge/issues/6382)).** So the
+person sets every host in one tap instead of editing each `config.json`, a client sends
+`manage.agents.set` to each machine, which writes only the keys named into its own file:
+`enabled` to `agents.enabled`, `launch` to `agents.launch.enabled`, `endWhenIdle` to
+`agents.endWhenIdle.enabled`, `allowAllLaunch` to `agents.inbound.local.launch.allowAllLaunch` (an absent
+launch grant is made as `{ "workspaces": "approved", "permissions": "ask", "allowAllLaunch": true }`;
+`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it), and `rolesSha256` to `fleet.roles`: the whole role catalog
+travels beside the command as `data.roles`, JSON text of at most 48 KiB, and the signed `rolesSha256` (the SHA-256 of
+its UTF-8 bytes, 64 lowercase hex) binds it to the press. A catalog without the hash, the hash without a catalog, or a
+catalog that is not the one signed is `bad-args`; one that would not load as `fleet.roles` (`agent-bridge-host fleet roles`) is
+`invalid-value`, and nothing is written. A
+host offers `manage.agents` only while its agents section reads cleanly and `agents.restrictions` is
+off; under its config lock it checks both again and refuses `unavailable` or `needs-roster`, writing
+nothing. Unknown, repeated or missing arguments are `bad-args`, a wrong value `invalid-value`, and a
+change that would add a problem to the file is `invalid-value` with that problem. Nothing to change
+is `unchanged`. Done is told to the owner's other devices (Q-O3). It is a press like a repair:
+the same signer, kind, `remoteManage`, read-only and rate rules, and the same Until-#55 bound
+(Phase 1 already lets any device of the account launch, reply and stop). With restrictions on
+(Phase 2, #6381) these settings stay at the machine.
 
 **A restart** leaves only through #805's quiet lease ([host-lifecycle.md](../host-lifecycle.md)):
 `TryAcquireQuiet`, then `AnnouncePlanned`, then `CommitDeparture`; refused at once

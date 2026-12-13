@@ -378,8 +378,9 @@ public enum NotificationClass { NeedsYou, Done, Fyi }
 // after it started; absent when nothing did, or from a host that does not say.
 // DiagnosticsReason: why this channel is not offered diagnostics (#1921); absent when offered
 // or from a host without a diagnostics service. Never an authorization grant.
+// FleetFlags: the host's own fleet flags read (FleetFlagsRead); absent from a host before #6873 slice 2.
 public sealed record MachineInfo([property: Strict(Strictness.Identity)] string Id, string Name, string Os, string HostVersion, bool? Dev = null, int? Sessions = null, string? ReadOnly = null, string? Instance = null,
-    RestoreNotice? Restore = null, string? DiagnosticsReason = null, string? Role = null);
+    RestoreNotice? Restore = null, string? DiagnosticsReason = null, string? Role = null, FleetFlagsRead? FleetFlags = null);
 
 public sealed record HelloResult([property: Strict(Strictness.Identity)] int Protocol, MachineInfo Machine, IReadOnlyList<string> Capabilities);
 
@@ -1011,6 +1012,9 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     public Func<Task<string?>>? ResumeHandoff { get; init; }
     public const string ResumeDelivered = "delivered";
     public const string ResumeWatching = "watching";
+    // Owner (A), Dec 12: the host took its own never-submitted text back out of the box and nothing was recorded since, so the
+    // parked sends may be offered again under fresh request ids; the originals stay unconfirmed.
+    public const string ResumeCleared = "cleared";
     // The mode actually used; absent from an older host means Steer.
     public ReplyMode? Mode { get; init; }
     public ReplyStage? Stage { get; init; }

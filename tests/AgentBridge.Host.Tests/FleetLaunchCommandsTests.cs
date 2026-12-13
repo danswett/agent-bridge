@@ -416,6 +416,28 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
     }
 
+    // Chief S52, Dec 12: every call without --grant or --workspace said only "error=JsonException". Phase 1 is grantless, so no --grant is
+    // the all-zero grant; any other missing required flag is named, before a host call.
+    [Theory]
+    [InlineData("--grant", 0, null)]
+    [InlineData("--workspace", 2, "missing --workspace")]
+    [InlineData("--name", 2, "missing --name")]
+    [InlineData("--request", 2, "missing --request")]
+    [InlineData("--agent", 2, "missing --agent")]
+    public async Task A_missing_required_flag_is_named_and_a_missing_grant_is_the_grantless_launch(string left, int exit, string? said)
+    {
+        var args = new List<string>(Flags);
+        args.RemoveRange(args.IndexOf(left), 2);
+        JsonElement? sent = null;
+        var result = await Run([.. args], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty }) : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(exit, result.Exit);
+        if (said is null) { Assert.Equal(Guid.Empty, sent!.Value.GetProperty("grant").GetGuid()); }
+        else { Assert.Null(sent); Assert.Contains($"fleet launch: {said}", result.Error); }
+    }
     // #6862 N8c: --role takes the class's launch settings from fleet.roles; any refusal is before a host call.
     [Theory]
     [InlineData(new string[0], 0, "claude-opus-5.5/medium/long_context/builder")]
@@ -448,6 +470,39 @@ public sealed class FleetLaunchCommandsTests
                 Assert.False(sent!.Value.TryGetProperty("role", out _));
             }
             else { Assert.Equal((null, "bad-argument"), (sent, result.Json.GetProperty("reason").GetString())); Assert.Contains(expected, result.Error); }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // #6071 (N9): --role puts the class's brief ahead of the prompt the caller gives (inline or from a file); the two over the prompt
+    // limit together refuse before any host call.
+    [Theory]
+    [InlineData("--prompt", "Fix #42.", 0, "Work your lane.\n\nFix #42.")]
+    [InlineData("--prompt-file", "Fix #42.", 0, "Work your lane.\n\nFix #42.")]
+    [InlineData(null, null, 0, "Work your lane.")]
+    [InlineData("empty-brief", null, 0, null)]
+    [InlineData("--prompt-file", "long", 2, "role brief and prompt together are over 16384 bytes")]
+    public async Task Role_puts_the_class_brief_ahead_of_the_prompt(string? flag, string? prompt, int exit, string? expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "fleet-launch-brief-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "default"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName),
+                flag == "empty-brief" ? """{ "fleet": { "roles": { "builder": { "kind": "builder", "models": [ { "model": "m" } ], "brief": "" } } } }"""
+                : """{ "fleet": { "roles": { "builder": { "kind": "builder", "models": [ { "model": "m" } ], "brief": "Work your lane." } } } }""");
+            var text = prompt == "long" ? new string('a', LaunchProtocol.MaxPrompt - 4) : prompt;
+            JsonElement? sent = null;
+            string[] given = flag is null or "empty-brief" ? [] : flag == "--prompt" ? [flag, text!] : [flag, "fixture.txt"];
+            string[] args = [.. Flags, "--role", "builder", .. given];
+            var result = await Run(args, (op, data) =>
+            {
+                if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+            }, root: root, openPromptFile: _ => PromptStream(text!, false));
+            Assert.Equal(exit, result.Exit);
+            if (exit == 0) { Assert.Equal(expected, sent!.Value.TryGetProperty("prompt", out var p) ? p.GetString() : null); }
+            else { Assert.Null(sent); Assert.Contains(expected!, result.Error); }
         }
         finally { Directory.Delete(root, true); }
     }

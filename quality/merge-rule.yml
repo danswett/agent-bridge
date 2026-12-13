@@ -17,6 +17,8 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 7074, head: 31300b804cd8cd69ae4442228c7950edcc0573e7, reason: "Owner 13:06 PT Dec 12 size ceiling <=468 WHOLE (U2 coordinator adapter for the launcher image, not wired; C1), 468 WHOLE, exact head only, void on growth" }
+    - { pr: 7029, head: ac6defa1039f0347a1e8ca5478ec6bb85cf5aea2, reason: "Owner 14:56 PT Dec 12 size ceiling <=658 WHOLE (#7004 slice 2 fix round: per-ask answer slots, recovery custody), 658 WHOLE, exact head only, void on growth" }
     - { pr: 6848, head: 65445a0b648f8e142368a50a2bd65ef051b521d7, reason: "Owner ~10:45 PT Dec 11 size ceiling <=1250 WHOLE (#4956/#5808 slice 2: deletion-only removal of main-red.ps1, test and fixture), 1174 WHOLE, exact head only, void on growth" }
     - { pr: 6606, head: 3abed5a1d7e26e3632f915065bd13665979d34c0, reason: "Owner 09:4x PT Dec 11 size ceiling <=700 WHOLE (concurrent fleet end operations, merge-main), 694 WHOLE, exact head only, void on growth" }
     - { pr: 6725, head: ee35355e297a073280b1254b47c5769e851c2311, reason: "Owner 08:35 PT Dec 11 size ceiling <=600 WHOLE (atomic reservation + retirement), 534 WHOLE, exact head only, void on growth" }
@@ -102,8 +104,12 @@ codeql:
 # Every check run and status on the head must pass too (success, skipped or neutral), not only
 # quality-gate: CodeQL's jobs, Dependencies, Workflow lint, Relay deploy, Perf and the native
 # clients sit outside it. A workflow counts by its latest run on the head. These workflows are
-# left out: the merge rule's own, which are running while it judges.
+# left out: the merge rule's own, which are running while it judges. ignore_workflow_paths leaves out
+# Auto arm, which waits on merge-rule, by its file and only under the events that run main's copy
+# (pull_request_target, workflow_run, schedule): a workflow merely named so, a dispatch (which can run a
+# branch's copy), or a pull_request run of an edited auto-arm.yml, still counts.
 ignore_workflows: [Merge rule]
+ignore_workflow_paths: [.github/workflows/auto-arm.yml]
 
 # Owner decision Nov 22 (#2454), applying the Nov 18 tiered gating: Arm64 jobs run and report but never gate.
 # Exact failures of these three job names only (no pattern): any other failed job, or a cancelled, skipped or

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 
@@ -66,6 +67,31 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal ITimer? Sweep { get; set; } // #6191: the store's expiry sweep; the lane stops it before its journal closes
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, (string Ring, string Reason)> parkedBlockers = new(StringComparer.Ordinal);
+
+    // Mailbox-default PR2 (section 5): the live bound incarnation of a session the setting covers, on a healthy mailbox, with no proven reader.
+    internal DoorbellTarget? Unproven(string session)
+    {
+        if (Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy || readers.Proven(target)) { return null; }
+        var setting = mode(); var kind = agent(session);
+        return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
+    }
+
+    // Landed: the probe was submitted, or its Enter may have landed. Left: its text may sit in the box without its Enter, so it stays
+    // owed and is submitted as the composer's own text next. Unfit: a fresh read shows it cannot fit this console. `fresh` false only
+    // submits such a leftover probe. Each key also needs it still the session's.
+    internal enum ProbeKeys { None, Landed, Left, Unfit }
+
+    internal ProbeKeys Probe(DoorbellTarget target, Func<bool> paste, Func<bool> enter, bool fresh = true)
+    {
+        bool Live() => Current?.Invoke(target.Session) == target;
+        if (Doorbell.Probe(target.Session) is not { } text) { return ProbeKeys.Unfit; }
+        return ringer.Probe(target.Session, text, () => paste() && Live(), () => enter() && Live(), fresh) switch
+        {
+            DoorbellKeys.Submitted or DoorbellKeys.Uncertain => ProbeKeys.Landed,
+            DoorbellKeys.Interrupted => ProbeKeys.Left,
+            _ => fresh && ringer.ProbeFits(target.Session, text) == false ? ProbeKeys.Unfit : ProbeKeys.None,
+        };
+    }
 
     // Called under dispatch admission and the scheduler's settings fence, before typed expiry or reservation.
     // True defers this pass after a TTL batch; the move must wait for another journal millisecond. The store's own

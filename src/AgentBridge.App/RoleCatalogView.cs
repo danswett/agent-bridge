@@ -17,6 +17,8 @@ public sealed class RoleCatalogView : UserControl
         MinHeight = 160, MaxHeight = 400, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
     };
     readonly TextBox name = new() { PlaceholderText = "New role class, for example reviewer", MaxLength = 64 };
+    // A class name typed and not yet added (#7004): a quit would lose it.
+    internal bool HasDraft => name.Text.Length > 0;
     readonly Button add = new() { Content = "Add class" }, remove = new() { Content = "Remove class" }, save = new() { Content = "Save role catalog" }, reload = new() { Content = "Reload" };
     readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
     SettingsViewModel? viewModel;

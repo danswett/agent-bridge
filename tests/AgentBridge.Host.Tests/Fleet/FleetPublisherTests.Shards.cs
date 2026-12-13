@@ -35,11 +35,38 @@ public sealed partial class FleetPublisherTests
         return parts.ToDictionary(p => p.Key, p => JsonDocument.Parse(p.Value.Values.SelectMany(b => b).ToArray()).RootElement, StringComparer.Ordinal);
     }
 
+    // The shard pages of one publication; its signed legacy companion, put first, is checked and returned separately.
     async Task<IReadOnlyList<JsonElement>> PublishShards(FleetPublisher publisher, bool force = false)
     {
         var before = sent.Count;
         Assert.True(await publisher.PublishAsync(Put, force: force, relaySupportsSessionId: true, relaySupportsPages: true, relaySupportsShards: true));
-        return sent.Skip(before).ToList();
+        var companion = sent[before];
+        Assert.False(companion.TryGetProperty("view", out _));
+        Assert.True(companion.GetProperty("truncated").GetBoolean());
+        Assert.InRange(companion.GetProperty("sessions").GetArrayLength(), 0, 64);
+        Assert.InRange(Encoding.UTF8.GetByteCount(companion.GetRawText()), 1, RegistryStreamProtocol.LegacyMaxRecordBytes);
+        Assert.All(sent.Skip(before + 1), p => Assert.Equal(companion.GetProperty("seq").GetInt64(), p.GetProperty("seq").GetInt64()));
+        return sent.Skip(before + 1).ToList();
+    }
+
+    // registryShardsV1: the relay pairs each revision's companion with its set, on the first publication (where it committed
+    // as an ordinary record) and once a shard view is held (where it is staged, never shown alone).
+    [Fact]
+    public async Task Each_shard_revision_pairs_with_its_signed_legacy_companion_at_the_relay()
+    {
+        source.Sessions = [.. Enumerable.Range(1, 120).Select(NewSession)];
+        var publisher = new FleetPublisher(source, "machine", time: time, sign: ShardSign);
+        var registry = new SessionRegistry(time);
+        for (var revision = 0; revision < 2; revision++)
+        {
+            var before = sent.Count;
+            var pages = await PublishShards(publisher, force: true);
+            Assert.True(pages.Count > 1);
+            Assert.All(sent.Skip(before), r => Assert.Null(registry.Put("account", "machine", r)));
+            Assert.Equal(sent[before].GetRawText(), registry.Legacy("account", "machine"));
+            Assert.Equal(pages.Select(p => p.GetRawText()), registry.Read("account").Select(r => r.Json));
+            Assert.Equal(64, JsonDocument.Parse(registry.Legacy("account", "machine")!).RootElement.GetProperty("sessions").GetArrayLength());
+        }
     }
 
     [Fact]
@@ -92,7 +119,7 @@ public sealed partial class FleetPublisherTests
         var pages = await PublishShards(new FleetPublisher(source, "machine", time: time, sign: ShardSign));
         Assert.Equal(2, ShardGroups(pages).Count);
         var registry = new SessionRegistry(time);
-        Assert.All(pages, p => Assert.Null(registry.Put("account", "machine", p)));
+        Assert.All(sent, p => Assert.Null(registry.Put("account", "machine", p)));
     }
 
     [Fact]
@@ -103,5 +130,58 @@ public sealed partial class FleetPublisherTests
         Assert.True(await new FleetPublisher(source, "machine", time: time, sign: r => r).PublishAsync(Put, relaySupportsPages: true, relaySupportsShards: true));
         Assert.True(await new FleetPublisher(source, "machine", time: time, sign: ShardSign).PublishAsync(Put, relaySupportsPages: true));
         Assert.All(sent, r => Assert.Equal(3, r.GetProperty("sessions").GetArrayLength()));
+    }
+    // The serving connection declares shard pages, so a relay streams this host other hosts' shard sets rather than refusing
+    // its reads with update-needed; whether this host publishes shards stays the separate relaySupportsShards flag.
+    [Fact]
+    public void Production_host_connection_reads_shard_pages()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        Assert.Contains("\"host\", current.Token, streamRegistry: true, registryShards: true);", program);
+    }
+
+    // A relay that holds a connection's shard revision refuses its legacy records as stale until it reconnects, so a host that
+    // loses signing custody after putting shards ends the connection (the exception escapes the poll) and puts nothing; the
+    // next connection starts clear and publishes the legacy record.
+    [Fact]
+    public async Task Losing_the_carrier_after_shards_were_put_reconnects_instead_of_falling_back()
+    {
+        var custody = true;
+        var publication = new FleetPublication(source, "machine", share: true, time: time, sign: r => custody ? ShardSign(r) : r);
+        async Task Connection()
+        {
+            var ended = new TaskCompletionSource();
+            await publication.RunAsync(async (r, ct) => { await Put(r, ct); ended.TrySetResult(); }, ended.Task, relaySupportsPages: true, relaySupportsShards: true);
+        }
+        await Connection();
+        Assert.True(sent[^1].TryGetProperty("shards", out _));
+        custody = false;
+        var before = sent.Count;
+        await Assert.ThrowsAsync<ShardFallbackReconnectException>(() => publication.PollAsync(Put, force: true, relaySupportsPages: true, relaySupportsShards: true));
+        Assert.Equal(before, sent.Count);
+        await Connection();
+        Assert.Equal(3, sent[^1].GetProperty("sessions").GetArrayLength());
+    }
+    // Cut 5 to cut 6: what the host publishes, the relay admits, and another host reads back row for row.
+    [Fact]
+    public async Task A_published_shard_set_reads_back_whole_on_another_host()
+    {
+        source.Sessions = [.. Enumerable.Range(1, 120).Select(NewSession)];
+        var pages = await PublishShards(new FleetPublisher(source, "machine", time: time, sign: ShardSign));
+        var registry = new SessionRegistry(time);
+        foreach (var page in sent) { Assert.Null(registry.Put("account", "machine", page)); }
+        var record = new JsonObject
+        {
+            ["machine"] = "machine", ["epoch"] = JsonNode.Parse(pages[0].GetProperty("epoch").GetRawText()), ["seq"] = JsonNode.Parse(pages[0].GetProperty("seq").GetRawText()),
+            ["at"] = JsonNode.Parse(pages[0].GetProperty("at").GetRawText()), ["view"] = JsonNode.Parse(pages[0].GetProperty("view").GetRawText()),
+            ["shardPages"] = new JsonArray([.. registry.Read("account").Select(r => JsonNode.Parse(r.Json))]),
+        };
+        var frame = JsonSerializer.SerializeToElement(new JsonObject { ["machine"] = "machine", ["online"] = true, ["record"] = record });
+        var machine = Assert.Single(RelayFleetRoster.Parse([frame]));
+        Assert.Equal(120, machine.Sessions.Count);
+        Assert.False(machine.Truncated);
+        Assert.All(machine.PageComplete!, Assert.True);
     }
 }

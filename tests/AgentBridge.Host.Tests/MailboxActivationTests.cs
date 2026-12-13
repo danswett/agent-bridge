@@ -263,6 +263,66 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.False(gate.Proven(new(S, 43, Started.AddMinutes(1).UtcTicks)));
     }
 
+    [Fact]
+    public void A_read_proof_outlives_a_host_restart_and_a_moment_unseen_for_the_same_process_only()
+    {
+        var dir = Directory.CreateTempSubdirectory("ab-readers-").FullName;
+        try
+        {
+            var first = new DoorbellTarget(S, 42, Started.UtcTicks);
+            new InboxReaderAdverts(source, dir).Read(first);
+            var restarted = new InboxReaderAdverts(source, dir); // a host restart or update; the agent's process lives on
+            Assert.True(new ProvenReaderGate(restarted).Proven(first));
+            source.Process = null; source.Change();
+            var gate = new ProvenReaderGate(restarted); Assert.False(gate.Proven(first));
+            source.Process = new(42, Started); source.Change(); Assert.True(gate.Proven(first)); // the same process seen again
+            source.Process = new(43, Started.AddMinutes(1)); source.Change(); Assert.False(gate.Proven(first));
+            var again = new ProvenReaderGate(new InboxReaderAdverts(source, dir));
+            Assert.False(again.Proven(first)); Assert.False(again.Proven(new(S, 43, Started.AddMinutes(1).UtcTicks)));
+            source.Process = new(42, Started); source.Change(); // a replaced process's proof was dropped for good
+            Assert.False(new ProvenReaderGate(new InboxReaderAdverts(source, dir)).Proven(first));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_reader_proven_long_ago_keeps_its_proof_through_a_moment_unseen_and_loses_it_only_after_seven_days_unseen()
+    {
+        var dir = Directory.CreateTempSubdirectory("ab-readers-").FullName;
+        try
+        {
+            var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+            var adverts = new InboxReaderAdverts(source, dir, clock); var gate = new ProvenReaderGate(adverts);
+            var first = new DoorbellTarget(S, 42, Started.UtcTicks);
+            adverts.Read(first); clock.Advance(TimeSpan.FromDays(8));
+            source.Process = null; source.Change(); source.Process = new(42, Started); source.Change();
+            Assert.True(gate.Proven(first));
+            clock.Advance(TimeSpan.FromDays(8)); source.Process = null; // a host restart deep into that process's life, before the source sees it
+            var restarted = new ProvenReaderGate(new InboxReaderAdverts(source, dir, clock));
+            source.Process = new(42, Started); source.Change(); Assert.True(restarted.Proven(first));
+            source.Process = null; source.Change(); clock.Advance(TimeSpan.FromDays(7) + TimeSpan.FromTicks(1)); source.Change();
+            source.Process = new(42, Started); source.Change();
+            Assert.False(gate.Proven(first));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void A_kept_proof_whose_process_was_replaced_while_the_host_was_down_is_dropped_for_good()
+    {
+        var dir = Directory.CreateTempSubdirectory("ab-readers-").FullName;
+        try
+        {
+            var first = new DoorbellTarget(S, 42, Started.UtcTicks);
+            new InboxReaderAdverts(source, dir).Read(first); // that host then stops: it sees no later change
+            source.Process = new(43, Started.AddMinutes(1));
+            var restarted = new InboxReaderAdverts(source, dir); var gate = new ProvenReaderGate(restarted);
+            source.Process = new(42, Started); source.Change();
+            Assert.False(gate.Proven(first));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
     sealed class Typed : ISessionReplier { public readonly List<string> Sent = []; public bool Available => true; public bool Complete;
         public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
         {
@@ -343,7 +403,8 @@ public sealed partial class MailboxActivationTests : IDisposable
         if (then == "notice-only") { source.Activity = new() { Turn = "before", UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)) }; }
         mode = setting; var (lane, pump) = Open(reader == "proven", then == "read-only"); using var owned = lane; await using var pumping = pump;
         Task Send(string words) => this.Send(lane, pump, words); await Send("private words");
-        if (reader != "proven" || setting == MessageDeliverySettings.Off || then == "read-only") { Assert.Equal([S], typed.Sent); Assert.Empty(console.Sent); return; }
+        if (reader != "proven") { Assert.Empty(typed.Sent); Assert.Equal(Doorbell.Probe(S), console.Sent[0].Text); return; } // mailbox-default PR2: probed first
+        if (setting == MessageDeliverySettings.Off || then == "read-only") { Assert.Equal([S], typed.Sent); Assert.Empty(console.Sent); return; }
         if (then == "narrow") { Assert.Empty(console.Sent); Assert.DoesNotContain(journal!.Rings(S), r => r.Pending);
             Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
             Assert.Contains("private words", opened!.Read(S, new([new PeerProcess(42, Started, "node.exe")], true)).Text);

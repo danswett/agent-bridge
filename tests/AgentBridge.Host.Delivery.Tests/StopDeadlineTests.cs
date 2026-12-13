@@ -88,6 +88,25 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         }
     }
 
+    // Owner Dec 12 (B): a session an agent launched is ended untyped when its box is occupied or unverified, never refused.
+    [Theory, InlineData("draft", true), InlineData("unreadable", true), InlineData("draft", false)]
+    public async Task An_agent_launched_session_with_an_occupied_or_unverified_box_is_terminated_without_keys(string composer, bool person)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new StalledInjector { Keys = true, Screen = composer == "draft" ? StalledInjector.Draft : null };
+        var (control, voids) = (new Control(f), 0);
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), injector, control,
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound }) { AgentLaunched = id => id == Id };
+        var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true,
+            personConfirmation: person, voidDispatch: () => voids++);
+        Assert.Equal((StopOutcome.Ended, true, 0, 1, 0), (result.Outcome, result.Forced, injector.Writes, control.Terminations, voids));
+    }
+
     async Task CheckDeadlineAsync(bool agentError, bool? faultedProof = null, bool typingBusy = false, string? otherWorker = null,
         bool unknownException = false, bool departureBlocked = false, bool committed = false, bool queued = false)
     {

@@ -172,6 +172,29 @@ public sealed class InboxReadCommandTests : IDisposable
         Assert.Single(events, "inbox.read");
     }
 
+    [Fact]
+    public void A_read_by_the_short_id_shares_the_full_ids_lock_and_ledger()
+    {
+        using (new InboxIngestLog(folder, Session)) { Assert.Throws<IOException>(() => new InboxIngestLog(folder, "0f8e2c1a3b4d4e5f")); }
+        new InboxIngestLog(folder, "0f8e2c1a3b4d4e5f").Dispose();
+        Assert.Single(Directory.GetFiles(folder, "*.lock", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task A_ledger_keyed_by_the_full_id_before_the_short_id_key_still_dedupes_what_it_printed()
+    {
+        Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, Lost(Host(Served(Page))), TextWriter.Null));
+        var log = Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Single();
+        var legacy = Path.Combine(Path.GetDirectoryName(log)!, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Session)))[..32] + ".log");
+        File.Move(log, legacy);
+        var synced = new List<string>(); InboxIngestLog.SyncDirectory.Value = synced.Add;
+        new InboxIngestLog(folder, Session).Dispose();
+        Assert.Contains(Path.GetDirectoryName(log)!, synced);
+        var again = new StringWriter();
+        await Ingest(folder, Host(Served(Page)), again);
+        Assert.DoesNotContain("SECRET-BODY", again.ToString()); Assert.False(File.Exists(legacy));
+    }
+
     // A session never read again never reopens its log, so a read of another session drops it, and any rewrite temp a crash left, once idle past retention.
     [Fact]
     public async Task A_read_deletes_another_sessions_log_and_abandoned_temp_once_idle_past_seven_days()

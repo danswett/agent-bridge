@@ -28,7 +28,7 @@ says how to regenerate them.
 | Through the relay only (a Noise channel); never on the machine's own pipe | The pipe is where agents, the MCP server and the Home Assistant connector are. The app beside the host updates its machine from Settings |
 | Only a device the relay lists as `pwa` or `app` (a person's phone, browser or Windows app) | Another machine's host is where agents act. As for folder-trust answers, the kind is what a device says it is: something holding the account's token could claim `pwa`, and all it could then do is install the machine's own release, at once, and only one newer than the one installed (owner, Dec 9, #6362: updates never wait for sessions or questions, which are re-attached after). Update now (#1159, design below) adds a signed press and #801's restart cap, as it was built when Install still waited |
 | Nothing on a read-only machine (`delivery.readOnly`, or agent-ha-bridge running for this user, G5) | hello offers no `update`, and every `update.*` is refused, reads included, as #112 withdrew Home Assistant's Install there. A machine that becomes read-only after a press was accepted lets go of presses still waiting, and its app, which reads the host's `readOnly` again just before stopping it, refuses an install it took before |
-| Not while another profile's app or host runs from the same installation | Velopack stops every process in the package, busy or not, and restarts only the profile that installed. The app refuses at once, before anything is downloaded, and again just before it stops the host |
+| Not while another profile's app or host runs from the same installation, unless that profile's host is proved over its own pipe to be signed in to the same account | Velopack stops every process in the package, busy or not, and restarts only the profile that installed. The app refuses at once, before anything is downloaded, and again just before it stops the host. A proved same-account profile's host (and launcher) joins the one update instead: held like this profile's, stopped through its own delivery-fenced planned stop before the hand-over, and started again by the next start (#6497). Its app is asked to quit first and started again after; one that would cut something typed keeps the update back (#7004) |
 | Not when the app is not running, or cannot update (a build folder rather than an installed copy) | Nothing would carry it out |
 
 Set to "Restart to update" (the default), the app never installs a release by itself (#516): it
@@ -431,7 +431,7 @@ Update now interrupts what Install would wait for.
 | `permissions.remoteManage` off ([host-config.md](../host-config.md)) | `disabled` | The one switch that takes remote management back. `canUpdateNow` is false and Install still works |
 | Not through the relay, not a person's device (`pwa` or `app` in presence until #55), not connected now, or this machine's own app | `not-person`, `not-peer`, `not-connected`, `local-device` | As `update.*` and `manage.*`: the pipe is where agents, the MCP server and the Home Assistant connector are, and an agent here could use the app's key as the same user |
 | A signature that doesn't verify, is older than 2 minutes or from the future, or names another machine or action | `bad-signature`, `expired`, `future` | #801's bound on a disruptive press: whoever pressed did so in the last two minutes, on that device |
-| Another profile's app or host running from the same installation | `other-profile` (the app's, in `last`) | Velopack stops every process in the package, busy or not, and restarts only the profile that installed. The app refuses at once, before anything is downloaded, and again just before the host stops |
+| Another profile's app or host running from the same installation, other than a same-account profile's host proved over its pipe (or that profile's app, once it agrees to quit, #7004) | `other-profile` (the app's, in `last`) | Velopack stops every process in the package, busy or not, and restarts only the profile that installed. The app refuses at once, before anything is downloaded, and again just before the host stops |
 | The app not running, a build folder rather than an installed copy, or an app too old for Update now | `unavailable`, `old-app` | Nothing would carry it out. An old app is told apart, since Install still works there |
 | An unverified installation owner's Codex usage check still running after 11 minutes (#238) | `usage-check` (the app's `last`) | #6482 skips this hold only for verified installation ownership. Unverified owners still require the live hold, including for manual Restart to update; older hosts' shutdown-drain limitation is documented in [app-windows.md](../app-windows.md) |
 | An agent sign-in (#800) running now, not merely the entrypoint switched on (#1454) | `sign-in` | A restart cancels a running sign-in, as for `manage.restart` (Connection, Q-C8) |
@@ -542,9 +542,10 @@ host's own text (#826). "Bridge", never "host".
   `updateNowWhy`: `disabled` "Update now is off on this machine"; `read-only` "View only" (the
   row's own word); `old-app` "Update now needs a newer app there. Install still works.";
   `unavailable` "The app there can't install updates now"; `sign-in` "An agent sign-in is under
-  way there"; `busy` "Another update or restart is under way there"; `restart-cap` "Update now
-  is available again at *time*" (`updateNowAt`, in the viewer's
-  local time). A read-only machine already says "View only", and offers neither. Install keeps
+  way there"; `busy` "Another update or restart is under way there". At `restart-cap` the
+  button stays (owner, Dec 11: the cap is never a hidden button): the machine takes the press as
+  an ordinary Install, at once and without a busy confirmation, and counts toward Update all
+  machines. A read-only machine already says "View only", and offers neither. Install keeps
   its words and its wait.
 * **Update all machines** (#6365). Where two or more listed machines could take Update now, the
   machine list has one primary **Update all machines** instead of each row's Update now: it
@@ -776,7 +777,7 @@ own restart. The Windows button, dialog and send loop remain a separate slice.
   today; slice 0 binds it to its sender), and one whose
   prompt was claimed with no outcome recorded is told `unconfirmed`, never typed again; the
   host's own stop is fenced too (new deliveries refused, up to 15 s for admitted typing and
-  its confirmation, the host staying up on a timeout). What still crosses the restart less well
+  its confirmation, 90 s when the stop is an update's, the host staying up on a timeout). What still crosses the restart less well
   is the rest of the **outcome**: the record that gives the same answer under a new request
   from the same sender its first outcome (#1093, #1100), with its owner (sender, session,
   question), and the re-read of an `unconfirmed` answer, are the host's memory only (#1108

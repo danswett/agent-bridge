@@ -158,7 +158,8 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(first, """{"stopReason":"end_turn"}""");
         await Prompted("second");
         Assert.Equal((Outcome.Evidence, S.Processed), await adapter.QueryOutcomeAsync(id, default) is var q ? (q.Outcome, q.State) : default);
-        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+        // A frame still unwinding (the first turn's pump starts the second on the reader thread) may hold a stale reference for a moment.
+        for (var i = 0; i < 50 && payload.IsAlive; i++) { await Task.Delay(20); GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); }
         Assert.False(payload.IsAlive);
         Assert.False(adapter.SendAsync(Env("third"), default).IsCompleted);
         Assert.Equal(Outcome.Unknown, (await adapter.QueryOutcomeAsync(id, default)).Outcome);

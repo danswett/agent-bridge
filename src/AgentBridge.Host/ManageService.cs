@@ -163,6 +163,7 @@ public sealed class ManageService
         if (Who(secure.PeerId) is not { } who || !SignedPress.IsPerson(who.Kind) || IsLocalApp(secure.PeerId)) { yield break; }
         yield return ManageProtocol.Capability;
         if (Hooks?.Available == true) { yield return ManageProtocol.HooksCapability; }
+        if (HostSettings.CurrentAgents(folder) is { Problem: null, Policy.Restrictions: false }) { yield return ManageProtocol.AgentsCapability; }
     }
 
     public async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data)
@@ -187,6 +188,8 @@ public sealed class ManageService
                 return await RestartAsync(secure, data);
             case ManageProtocol.HooksRepair:
                 return await RepairAsync(secure, data);
+            case ManageProtocol.AgentsSet:
+                return AgentsSet(secure, data);
             default:
                 return null;
         }
@@ -362,6 +365,38 @@ public sealed class ManageService
     }
 
     internal sealed record Checked(SignedPress? Verified, ManageResult? Refusal);
+
+    // manage.agents.set (Phase 1, #6382): the person's agent switches written into this host's config.json (ManageAgents), only
+    // while agents.restrictions is off. The switch and read-only are looked at again just before the write, as a repair does.
+    object AgentsSet(SecureChannel channel, JsonElement data)
+    {
+        var check = Check(channel, data, ManageProtocol.AgentsSet, "agents");
+        if (check.Verified is not { } v) { return check.Refusal!; }
+        try
+        {
+            var (change, code, words) = v.Body.ContentSha256 is null ? ManageAgents.Parse(v.Body.Args) : (null, ManageReason.BadArgs, ManageAgents.Usage);
+            if (change is { } parsed) { (change, code, words) = ManageAgents.Bind(parsed, data); }
+            if (change is null) { return Refused(v, "agents", code!, words!); }
+            if (!Enabled()) { return Refused(v, "agents", ManageReason.Disabled, "managing this machine from other devices was turned off here (permissions.remoteManage); nothing was changed"); }
+            if (ReadOnly() is { } nowReadOnly) { return Refused(v, "agents", ManageReason.ReadOnly, $"this machine became read-only for other devices: {nowReadOnly}; nothing was changed"); }
+            var (outcome, reason, detail) = ManageAgents.Apply(folder, change);
+            Entry entry;
+            lock (gate)
+            {
+                entry = Remember(new Entry(v.Request, "agents", outcome, reason, Limits.KeepStart(detail, ManageProtocol.Detail), v.By, time.GetUtcNow(), null, null));
+                Save();
+            }
+            Audit("agents", v.By, v.Name, v.Request, outcome, reason, detail);
+            if (outcome == ManageOutcome.Done) { _ = Notify(v, $"had its agent settings changed ({detail})"); }
+            return Result(entry);
+        }
+        finally
+        {
+            lock (gate) { inFlight.Remove(v.Request); }
+            // Every verified outcome, a refusal included, is the new Last for manage.subscribe.
+            PushState();
+        }
+    }
 
     static readonly SignedPress.Words ManageWords = new("manage a machine", "a management command");
 

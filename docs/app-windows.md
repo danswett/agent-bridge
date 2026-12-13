@@ -1149,7 +1149,8 @@ controls consume that same contract; this extraction does not disable or remove 
     New hosts can skip their shutdown probe drain for a verified install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
-    because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
+    because a delivery or typing outlasted its fence (90 s for an update's stop, which holds new
+    deliveries from its start; 15 s for any other planned stop) is still running and nothing it typed
     is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
     This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
     never its private location or a process-local change counter, separately from failed-update backoff; an accepted
@@ -1202,7 +1203,26 @@ controls consume that same contract; this extraction does not disable or remove 
     host launchers are identified by a held process handle, creation time, executable folder and
     command-line profile, never a cached host PID alone: this
     profile's host/launcher pair is not another profile, even without a connected host PID.
-    Leftover profile markers alone never block; unreadable process identity still refuses.
+    Leftover profile markers alone never block; unreadable process identity still refuses,
+    unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
+    another profile's signed in to the same account (or both signed out), whose launcher then goes
+    with it. Such a profile joins the one transaction: its host is held, any other account's host
+    refuses before anything is held or stopped, and just before the hand-over its host is asked
+    to stop as a planned replacement, as this profile's is, so its delivery/typing stop lease is
+    taken and nothing it is typing is cut (one that refuses because a delivery outlasted its fence
+    keeps the update back, and one that does not go refuses it; either way a participant already
+    stopped is started again at once). The transaction records it so the next start
+    after the update starts its host again (its logon task, else its launcher) unless that profile
+    was stopped since or its pipe answers. Its app, if open, is asked to quit first (#7004): a
+    request in that profile's folder and a named event, answered on its UI thread. It quits only
+    when nothing typed or on its way would be cut (a reply or answer being written, a file being
+    read, a failed one kept to send again, anything still on its way, or Launch, Settings or a
+    dialog open), and is recorded first so it is started again after the update (`--background`),
+    or at once if the update does not go ahead. One that says no keeps the update back, naming the
+    profile and why; one opened again during the update refuses it. A host no pipe proves still
+    refuses, as does any other profile's app.
+    A durable probe owner is spared the hold, never the account check; one whose pipe is dead
+    goes on as before but is not restored.
     A demo app is a separate blocking instance, even when it names the updating profile.
     An Install pressed on
     another device also waits while the host is not running or its sessions are not yet read in
@@ -1408,7 +1428,7 @@ a merge. The release train never rebuilds; #3769 (merged) is only its commit sel
 package artifacts (the Arm64 jobs may be red). **Proposed, a separate change:** the train installs and self-tests those exact
 bytes before it publishes, and a failure publishes nothing and raises an alert, so a bad installer blocks the release, not a
 merge. `publish` is then the train's, and release order is the train's. Until that is built, what follows is what runs. The speed plan and the main concurrency
-change (one running push plus the latest pending push) are in quality/README.md, "CI: speed, runners and what gates main".
+change (every push to main runs at once, in a group of its own) are in quality/README.md, "CI: speed, runners and what gates main".
 
 CI's `publish` job (`.github/workflows/ci.yml`) makes every push to `main` whose CI built the
 app a GitHub pre-release, `v0.1.<n>`, of the whole package. A change the app's jobs don't
@@ -1434,8 +1454,8 @@ connector's Install button on a machine the dashboard drives.
   uploads the relay image's scan to code scanning), and runs one at a time (concurrency group
   `publish-prerelease`), and publishes each version once, never one older than any already
   out and never from a commit that doesn't hold the latest release's commit, so release order
-  doesn't rest on the order main's CI runs go in (first attempts share `ci-main`,
-  while reruns keep separate groups): a run publishes even after `main` has moved on, app changes
+  doesn't rest on the order main's CI runs go in (every push and re-run has its own group and
+  they run at once): a run publishes even after `main` has moved on, app changes
   or not, as long as its commit is on main's line as `publish` reads it under the lock; main's later run then publishes its own
   higher version over it (#4104: standing aside whenever main had since changed the app left every 40-60 minute run stale while
   merges kept coming). The trade (#938): when GitHub numbered a descendant's run lower, that version is refused once this one is
@@ -1633,8 +1653,8 @@ Merging is never to wait for it, and it is never to block a merge. Everything be
 **Why.** Each push to `main` used to cancel the run waiting before it (the shared group `ci-main`), and a
 superseded run that went green published nothing when `main`'s head had since changed the
 app. While merges arrive faster than the app's CI finishes, nothing was released: none was from
-15:36 PT on Nov 22. The train is to publish what was verified, whatever has merged since. Main now keeps
-one running push and only the latest pending push; a coalesced commit's app changes reach a later run's
+15:36 PT on Nov 22. The train is to publish what was verified, whatever has merged since. Every push to main now runs
+at once, in a group of its own; app changes a failed or unpublished run left reach a later run's
 cumulative plan. Since #4104 `ci.yml`'s `publish` no longer stands aside for a later app change,
 so a green run publishes its own commit without waiting for the train.
 

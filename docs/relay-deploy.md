@@ -5,8 +5,9 @@ probe) is in [ops/](../ops/README.md).
 
 The relay runs on Azure Container Apps (Linux, consumption) as one regional **stamp**
 (design §5.8, size `lean`). `infra/` describes the stamp in Bicep; `.github/workflows/relay.yml`
-builds an image per commit, rolls it onto **staging**, smoke-tests it there, and automatically
-deploys it to **production**. Failed production smoke automatically restores the digest it replaced
+builds an image per commit, rolls it onto **staging**, smoke-tests it there, and deploys it to
+**production** on the 4-hour train or a dispatch, only when a relay path changed since the commit
+production runs (owner, Dec 12: each rollout drops every connected host). Failed production smoke automatically restores the digest it replaced
 and leaves the run failed.
 
 | | Production | Staging |
@@ -130,8 +131,10 @@ replicas no stable addresses to forward to, so that step is the `standard` size 
    fetched, checked and deleted the same way. The two-device step also checks the machine
    roster ([protocol/roster.md](protocol/roster.md)): the host that left is listed as offline in
    the app's presence, and the app (kind `app`, a person's device) forgets it.
-6. **production** (`main` only, environment `production`): automatically follows successful
-   staging. Before changing production, it reads `latestReadyRevisionName`, captures that revision's
+6. **production** (`main` only, environment `production`): follows successful staging on the train
+   (`schedule`, every 4 hours) or a `workflow_dispatch`, never a push. The `gate` job, which holds no
+   secret, reads the commit production reports on its public `/healthz` and deploys only when a path
+   the push trigger lists changed since then (or that commit is unknown); otherwise the run builds nothing. Before changing production, it reads `latestReadyRevisionName`, captures that revision's
    image digest and validates it with `infra/rollback-target.sh`, retaining its image and version
    for recovery. A missing ready revision, tag or unavailable/ambiguous production revision fails
    before rollout. The ready revision matters: after a failed rollout, the app template can name
@@ -452,7 +455,7 @@ Staging has its own keys in `kv-abrelay-stg-wus2`; rotating them affects only th
 ## Who approves a production deploy
 
 The `production` required reviewer was removed per the owner's Dec 1, 2026 10:51 PT decision.
-Image deploys automatically follow staging smoke on `main`, superseding Nov 23's SRE approval, not Quality's merge gates.
+Image deploys follow staging smoke on `main` on the train or a dispatch (owner, Dec 12), superseding Nov 23's SRE approval, not Quality's merge gates.
 Production smoke/recovery share one serialized job; manual `workflow_dispatch` rollback needs no approval.
 
 No enforce-flag, kill-switch, repository-setting, variable or credential changes are authorized; `infra/deploy.ps1` remains person-only, never CI.
@@ -649,10 +652,30 @@ Production needs a person, as any infra change does; the steps after the merge:
 3. **Production infra** (approved): `./infra/deploy.ps1 -WhatIf -Production -ProductionImage <running digest> -ProductionVersion <sha>`,
    then the same without `-WhatIf`. It re-states the image already running, so this step only
    adds the account, the role and the variables (a new revision of the same image).
-4. **Production image** (automatic after staging smoke): the `relay.yml` production job, as for any build.
+4. **Production image** (after staging smoke, on the next train or a dispatch): the `relay.yml` production job, as for any build.
 
 Until step 3, production runs the new image with the roster in memory, which is correct, only
 forgetful across restarts.
+
+### Role seats (roleSeatsV1, #6866)
+
+Off until an app sets `roleSeats: true` in `regions/westus2.bicepparam` (it needs
+`rosterStorageName`). Then `roster-store.bicep` adds, in the same account:
+
+* A table service with no CORS and one table, `roleseats`: a row per seat and a fence row per
+  account, partitioned by an HMAC of the account id under a key derived from the token key. The
+  relay never creates or deletes the table.
+* For the app's user-assigned identity: **Storage Table Data Contributor on that table only**.
+* Environment for the app: `Relay__RoleSeats__Enabled=true`, `Relay__RoleSeats__TableEndpoint`,
+  `Relay__RoleSeats__TableName`, `Relay__RoleSeats__ManagedIdentityClientId`. No key or secret.
+  With them the relay advertises `roleSeatsV1` and answers seat messages, so hosts can open, claim
+  and renew seats.
+
+Turn it on as for the roster: staging first (what-if shows only the table service, the table, the
+one role assignment and the four variables), then production with a person's approval. The
+role assignment can take a few minutes; until then seat messages answer `unavailable`.
+`roleSendV1` also needs `Relay__Messages__*`, which stays off until hosts take delivery of
+queued messages.
 
 ### Host-gone state (#970, proposed; not built)
 
@@ -693,9 +716,8 @@ in #805's lifecycle store, never in this roster blob's v1 schema:
   sends every device 1012, and stops within 20 s, inside the 30 s termination grace period.
 - **Reconnects:** every client (host, Windows app, PWA) waits a uniformly random time
   between 0 and min(30 s, 1 s · 2^n) before retry n, so devices closed together don't retry
-  together (#578). After a 1012 the first retry is spread over 0-5 s; a close reason of
-  `restarting;spread=N` widens that to N seconds (clamped to 1-60) without a client release.
-  The relay sends plain `restarting` today. `ReconnectBackoff.cs` and `pwa/js/backoff.js`.
+  together (#578). A 1012 gets the same schedule, so the first retry comes at once, within a
+  second (owner, Dec 12: one replica, no drain). `ReconnectBackoff.cs` and `pwa/js/backoff.js`.
 - **Limits:** 64 KiB frames (`Wire.MaxFrame`), 4 KiB control messages, 200 frames/s per
   socket, 32 devices per account, 30 pushes/min per account, 60 sign-in calls/min and 120
   new sockets/min per client address, 16 KiB request bodies, 10,000 sockets per replica.

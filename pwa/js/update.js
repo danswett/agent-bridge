@@ -163,8 +163,11 @@ export const canCheck = (s) => settled(s);
 export const canInstall = (s) => settled(s) && !!s.available;
 // Update now beside Install: only where the machine says it can be pressed, with a release ready,
 // and nothing under way there but an update waiting (one waiting for a quiet moment is pressed
-// again to confirm what is busy now).
-export const canUpdateNow = (s) => !!s && s.installer && !!s.available && s.canUpdateNow && ['idle', 'waiting'].includes(s.phase);
+// again to confirm what is busy now). A machine at restart-cap still offers it: the cap is never
+// a hidden button, and the machine takes the press as an ordinary Install, at once, spending no
+// slot (v1-update.md, restart-cap; owner, Dec 11).
+export const capped = (s) => !s?.canUpdateNow && s?.updateNowWhy === 'restart-cap';
+export const canUpdateNow = (s) => !!s && s.installer && !!s.available && (s.canUpdateNow || capped(s)) && ['idle', 'waiting'].includes(s.phase);
 
 const sentence = (s) => (!s ? '' : /[.!?]$/.test(s) ? s : `${s}.`);
 // A line of its own, which a host's reason (written to follow a colon) starts.
@@ -181,10 +184,6 @@ export function updateNowReason(s) {
     case 'unavailable': return "The app there can't install updates now";
     case 'sign-in': return 'An agent sign-in is under way there';
     case 'busy': return 'Another update or restart is under way there';
-    case 'restart-cap': {
-      const at = clockTime(s.updateNowAt);
-      return at ? `Update now is available again at ${at}` : 'Update now is available again later';
-    }
     default: return null;
   }
 }
@@ -470,7 +469,8 @@ export class UpdateControl {
     const current = this.#still(id);
     this.#notes.delete(id);
     let busy = s.busy ?? CANT_TELL;
-    let ask = !quiet(busy);
+    // A capped machine installs as Install does, over whatever is busy, so there is nothing to confirm.
+    let ask = !capped(s) && !quiet(busy);
     // A refusal for stale or unreadable bad-release protection brings the confirmation back, once,
     // with POLICY_LINE; only Update now on that signs unchecked (#3307). A halt still refuses.
     let unchecked = false;

@@ -103,7 +103,7 @@ public static class FleetLaunchCommands
             or HostErrorException or TimeoutException or System.Security.Cryptography.CryptographicException)
         {
             error.WriteLine($"fleet launch: stage={stage} error={e.GetType().Name}");
-            if (e is RoleRefused) { error.WriteLine("fleet launch: " + e.Message); }
+            if (e is ArgumentRefused) { error.WriteLine("fleet launch: " + e.Message); }
             if (stage != "complete")
             {
                 var invalid = stage == "arguments" && e is JsonException or ArgumentException or FleetLaunchDenied;
@@ -118,7 +118,7 @@ public static class FleetLaunchCommands
         return exit;
     }
 
-    sealed class RoleRefused(string why) : ArgumentException(why);
+    sealed class ArgumentRefused(string why) : ArgumentException(why);
 
     static async Task<(FleetLaunchInput Input, string Profile, TimeSpan? Wait)> ParseAsync(IReadOnlyList<string> args, TextReader input,
         Func<string, Stream>? openPromptFile, Func<Stream>? standardInput, string root)
@@ -164,15 +164,22 @@ public static class FleetLaunchCommands
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
             else { Invalid(); }
         }
-        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null)
+        if (file is null)
+        {
+            // Phase 1 is grantless (#6381): no --grant is the all-zero grant. A missing required flag is named, not a bare JsonException.
+            values.TryAdd("grant", Guid.Empty);
+            if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}"); }
+        }        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null)
             || promptFile is not null && values.ContainsKey("prompt")) { Invalid(); }
+        FleetRoleLaunch? roleLaunch = null;
         if (role is not null)
         {
             string? Given(string key) => values.GetValueOrDefault(key) as string;
             var (settings, problem) = FleetRoleCatalog.ForLaunch(Path.Combine(root, profile), role, Given("agent"), Given("model"),
                 Given("effort"), Given("context"), Given("displayRole"));
-            if (settings is null) { throw new RoleRefused(problem!); }
+            if (settings is null) { throw new ArgumentRefused(problem!); }
             (values["model"], values["effort"], values["context"], values["displayRole"]) = (settings.Model, settings.Effort, settings.Context, settings.Kind);
+            roleLaunch = settings;
         }
         if (promptFile is not null)
         {
@@ -189,6 +196,12 @@ public static class FleetLaunchCommands
             var prompt = new string(buffer, start, count - start);
             if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { Invalid(); }
             values.Add("prompt", prompt);
+        }
+        if (roleLaunch?.Brief is { Length: > 0 })
+        {
+            var (composed, tooLong) = FleetRoleCatalog.WithBrief(roleLaunch, values.GetValueOrDefault("prompt") as string);
+            if (tooLong is not null) { throw new ArgumentRefused(tooLong); }
+            values["prompt"] = composed!;
         }
         JsonElement data;
         if (file is null) { data = JsonSerializer.SerializeToElement(values, ProtocolJson.Options); }

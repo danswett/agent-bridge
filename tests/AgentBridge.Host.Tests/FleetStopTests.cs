@@ -1244,6 +1244,19 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal((1, change is "ended" or "child" ? 1 : 0), (injector.Calls, control.Trees));
         Assert.Contains(GateAuditProjection.Load(Folder).Rows, r => r.Request == request.ToString() && r.Gate?.Phase == "terminal" && r.Outcome == receipt.Outcome);
     }
+    // A grantless recovery keeps its held child's cleanup once the root has exited and left discovery, as a grant's does.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_grantless_recovery_cleans_up_a_held_child_after_its_root_leaves_discovery(bool childExits)
+    {
+        Own(); Hung();
+        control.ProvesRootExit = true;
+        control.BeforeWait = () => { source.Sessions.Clear(); source.Binding = _ => null; f.Processes.Exit(AgentKind.Copilot, 700); };
+        control.TreeExited = false;
+        control.BeforeTree = () => control.TreeExited = childExits;
+        var receipt = await EndByRecord(Recorded());
+        Assert.Equal(childExits ? ("ended", null) : ("unconfirmed", "still-running"), (receipt.Outcome, receipt.Reason));
+        Assert.Equal((1, 1), (injector.Calls, control.Trees));
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1418,7 +1431,6 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Contains(GateAuditProjection.Load(Folder).Rows, row => row.Gate?.Phase == "terminal" && row.Outcome == "ended");
     }
     [Theory]
-    [InlineData("no-grant", "grant-missing")]
     [InlineData("person", "scope")]
     [InlineData("unreadable", "scope")]
     [InlineData("healthy", "person-required")]
@@ -1431,8 +1443,21 @@ public sealed partial class FleetStopTests : IDisposable
         if (state == "healthy") { source.Sessions[0] = source.Sessions[0] with { Attention = null }; }
         if (state == "question") { Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"), Copilot.ToolStart("q9", "ask_user", new { message = "Which?" }, 5)); }
         if (state == "trust") { stops.LaunchHeld = _ => "folder trust"; }
-        var receipt = state == "no-grant" ? await EndByRecord(handler) : await End(handler);
+        var receipt = await End(handler);
         Assert.Equal(("refused", reason, 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
+    }
+
+    // Phase 1 (#6381, Chief S52 Dec 12): a not-responding or errored fleet worker is recovered on its launch record alone, no grant.
+    [Theory]
+    [InlineData(AttentionKind.NotResponding, "ended")]
+    [InlineData(AttentionKind.Error, "ended")]
+    [InlineData(AttentionKind.NotResponding, "person")]
+    public async Task A_hung_or_errored_worker_is_recovered_on_its_launch_record_without_a_grant(AttentionKind kind, string expect)
+    {
+        Own(); Hung(kind);
+        control.ExitOnTyping = false;
+        var receipt = await EndByRecord(Provenance((_, process) => expect != "person" && process is { Id: 700 }));
+        Assert.Equal(expect == "person" ? ("refused", "scope", 0) : ("ended", null, 1), (receipt.Outcome, receipt.Reason, control.Trees));
     }
     [Theory]
     [InlineData("recovered")]
