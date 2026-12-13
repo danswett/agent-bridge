@@ -1590,12 +1590,12 @@ public sealed class LaunchPieceTests : IDisposable
     public void Named_tokens_and_agent_accounts_are_read_as_names_only_and_their_credential_targets_come_from_the_name()
     {
         var (config, problems) = Config("""
-            { "tokens": [ { "name": "work", "agent": "copilot", "expectedLogin": "dswett" }, { "name": "spare.1", "agent": "copilot" } ],
+            { "tokens": [ { "name": "work", "agent": "copilot", "expectedLogin": "dswett" }, { "name": "spare.1", "agent": "agency", "note": "work profile" } ],
               "agents": { "copilot": { "account": { "source": "token", "name": "work" } }, "claude": { "account": { "source": "login" } } } }
             """);
         Assert.Empty(problems);
         Assert.True(config.Enabled);
-        Assert.Equal([new AgentToken("work", "copilot", "dswett"), new AgentToken("spare.1", "copilot", null)], config.Tokens);
+        Assert.Equal([new AgentToken("work", "copilot", "dswett"), new AgentToken("spare.1", "agency", null) { Note = "work profile" }], config.Tokens);
         Assert.Equal("AgentBridge/agent-token/work", config.Tokens[0].Target);
         Assert.Equal(new AgentAccount(false, "work"), config.Agent("copilot").Account);
         Assert.Equal(AgentAccount.StoredLogin, config.Agent("claude").Account);

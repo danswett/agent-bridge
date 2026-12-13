@@ -245,15 +245,16 @@ public sealed record LaunchConfig
         foreach (var e in t.EnumerateArray())
         {
             var at = $"launch.tokens[{tokens.Count}]";
-            if (e.ValueKind != JsonValueKind.Object || e.EnumerateObject().Any(p => p.Name is not ("name" or "agent" or "expectedLogin")))
-            { throw new FormatException($"{at} is not an object of name, agent and expectedLogin"); }
+            if (e.ValueKind != JsonValueKind.Object || e.EnumerateObject().Any(p => p.Name is not ("name" or "agent" or "expectedLogin" or "note")))
+            { throw new FormatException($"{at} is not an object of name, agent, expectedLogin and note"); }
             var name = Get(e, "name") is { } n ? Text(n, $"{at}.name") : null;
             if (!AgentToken.IsName(name)) { throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)"); }
             // Windows credential targets ignore case, so `work` and `Work` would be one secret.
             if (tokens.Any(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase))) { throw new FormatException($"launch.tokens names '{name}' twice"); }
             var agent = Get(e, "agent") is { } g ? Text(g, $"{at}.agent") : null;
             if (agent is null || !LaunchProtocol.Agents.Contains(agent)) { throw new FormatException($"{at}.agent is not one of {string.Join(", ", LaunchProtocol.Agents)}"); }
-            tokens.Add(new(name!, agent, Get(e, "expectedLogin") is { } login ? Text(login, $"{at}.expectedLogin") : null));
+            tokens.Add(new(name!, agent, Get(e, "expectedLogin") is { } login ? Text(login, $"{at}.expectedLogin") : null)
+            { Note = Get(e, "note") is { } note ? Text(note, $"{at}.note") : null });
         }
         return tokens;
     }
@@ -350,6 +351,9 @@ public sealed record AgentAccount(bool Login, string? Token)
 // One named token (launch.tokens): which agent it is for and, optionally, the login it must belong to. No value.
 public sealed record AgentToken(string Name, string Agent, string? ExpectedLogin)
 {
+    // A person's own label for it; never a value.
+    public string? Note { get; init; }
+
     // The credential-store target for a name, as an opaque key (Eng ruling Q1): built only from a validated name, never parsed.
     public string Target => "AgentBridge/agent-token/" + Name;
 

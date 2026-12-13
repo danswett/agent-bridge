@@ -407,9 +407,57 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var result = await Launcher(WithAccount("claude", new(false, "claude-key"), new AgentToken("claude-key", "claude", null)), account: new FakeAccount(LaunchAccount.Allowed("unused")), tokenStore: store).LaunchAsync(LaunchOf("claude"), "phone");
 
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
-        Assert.Contains("only Copilot takes a token", result.Reason);
+        Assert.Contains("only Copilot and Agency take a token", result.Reason);
         Assert.Empty(store.Reads);
         Assert.Empty(starter.Specs);
+    }
+
+    // Owner, Dec 13 13:42: Agency wraps the Copilot CLI, so it takes the same account sources as copilot.
+    [Theory]
+    [InlineData("agency")]
+    [InlineData("copilot")]
+    public async Task An_Agency_named_token_listed_for_either_Copilot_launcher_is_checked_like_copilots_and_handed_to_the_child(string listedFor)
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        var account = new FakeAccount(LaunchAccount.Allowed("unused"));
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/work"] = "fake-work-pat" });
+
+        var result = await Launcher(WithAccount("agency", new(false, "work"), new AgentToken("work", listedFor, null)), account: account, tokenStore: store).LaunchAsync(LaunchOf("agency"), "phone");
+
+        Assert.NotEqual(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal("fake-work-pat", Assert.Single(starter.Specs).Environment!["COPILOT_GITHUB_TOKEN"]);
+        // With no expectedLogin, launch.copilotAccount ("octo-pat") applies to Agency as to copilot: a profile is not an account.
+        Assert.Equal([("work", "fake-work-pat", (string?)"octo-pat")], account.Named);
+        Assert.Empty(account.Asked);
+    }
+
+    [Fact]
+    public async Task An_Agency_named_token_with_the_wrong_login_refuses_and_starts_nothing()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        var account = new FakeAccount(LaunchAccount.Refuse("token 'work' belongs to danswett, not dswett"));
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/work"] = "fake-work-pat" });
+
+        var result = await Launcher(WithAccount("agency", new(false, "work"), new AgentToken("work", "agency", "dswett")), account: account, tokenStore: store).LaunchAsync(LaunchOf("agency"), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal([("work", "fake-work-pat", (string?)"dswett")], account.Named);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task An_Agency_login_source_clears_every_token_override_in_the_child()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+
+        await Launcher(WithAccount("agency", AgentAccount.StoredLogin), account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf("agency"), "phone");
+
+        var environment = Assert.Single(starter.Specs).Environment!;
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" })
+        {
+            Assert.True(environment.ContainsKey(name), name);
+            Assert.Null(environment[name]);
+        }
     }
 
     [Fact]
