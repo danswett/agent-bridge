@@ -86,7 +86,8 @@ static class FullRedCommand
                 if (Text(issue, "body").Contains($"<!-- full-red-last:{sha} -->", StringComparison.Ordinal))
                 { summary.Add($"{cause.Key}: already recorded for {shortSha}."); continue; }
                 var number = issue.GetProperty("number");
-                Write("PATCH", $"{prefix}/issues/{number}", "body=" + Body(cause));
+                // FULL runs for different commits finish in any order: the body keeps the newest run's identity, so an older failure only comments.
+                if (Recorded(Text(issue, "body")) < runId) Write("PATCH", $"{prefix}/issues/{number}", "body=" + Body(cause));
                 Write("POST", $"{prefix}/issues/{number}/comments",
                     $"body=Red again on [{shortSha}](https://github.com/{repository}/commit/{sha}): [{cause.Result}]({cause.Url}), run [{runId}]({runUrl}).");
                 summary.Add($"{cause.Key}: commented on #{number}.");
@@ -107,7 +108,7 @@ static class FullRedCommand
             var body = Text(issue, "body"); var key = Marker.Match(body).Groups[1].Value;
             if (!green.Contains(key) || causes.Any(cause => cause.Key == key) || !body.Contains("<!-- full-red-state:red -->", StringComparison.Ordinal)) continue;
             // FULL runs for different commits overlap: an older run finishing green after a newer one went red says nothing of now.
-            if (Regex.Match(body, @"\), run \[(\d+)\]\(") is { Success: true } red && long.Parse(red.Groups[1].Value, CultureInfo.InvariantCulture) > runId) continue;
+            if (Recorded(body) > runId) continue;
             var number = issue.GetProperty("number");
             Write("PATCH", $"{prefix}/issues/{number}", "body=" + body.Replace("<!-- full-red-state:red -->", "<!-- full-red-state:green -->", StringComparison.Ordinal));
             Write("POST", $"{prefix}/issues/{number}/comments",
@@ -120,6 +121,7 @@ static class FullRedCommand
         return 0;
     }
 
+    static long Recorded(string body) => Regex.Match(body, @"\), run \[(\d+)\]\(") is { Success: true } m ? long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
     static bool In(string value, params string[] choices) => choices.Contains(value, IgnoreCase);
     static string Text(JsonElement element, string property) =>
         element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : "";

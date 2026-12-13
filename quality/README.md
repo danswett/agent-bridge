@@ -2271,6 +2271,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   pre-window spell while its listed duration remains 90 minutes.
   The production `quality/red-minutes.ps1` remains for online acquisition/text reports
   and `quality/revert-culprit.ps1`; those callers are not retired by this test cutover.
+  Main's CI runs finish in any order, so the native command drops a run that finished after a newer one (by `id`), as `revert-culprit` does; `quality/red-minutes.ps1` does not yet, and an older run finishing green can end its spell early.
 - **CI speed on main** (#4104): `agent-bridge-quality ci-speed --repo OWNER/REPO [--runs 100] [--format summary] [--csv runs.csv]
   [--days-csv days.csv]` (or `--runs-file FILE --jobs-file FILE` offline; see [ci-speed.md](ci-speed.md)) measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and

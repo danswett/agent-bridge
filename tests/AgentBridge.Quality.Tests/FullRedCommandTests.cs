@@ -24,14 +24,15 @@ public sealed class FullRedCommandTests
         internal string? FailPath;
         internal string Failure = "HTTP 500";
         internal string Output = "";
+        internal long RunId = 101;
         internal string Gh(IReadOnlyList<string> args)
         {
             Calls.Add([.. args]);
             if (FailPath is not null && args.Contains(FailPath)) throw new InvalidOperationException(Failure);
             return args[1] switch
             {
-                "repos/o/r/actions/runs/101" => JsonSerializer.Serialize(Run),
-                "repos/o/r/actions/runs/101/attempts/2/jobs?per_page=100" => JsonSerializer.Serialize(new[] { new { jobs = Jobs.Take(1) }, new { jobs = Jobs.Skip(1) } }),
+                var path when path == $"repos/o/r/actions/runs/{RunId}" => JsonSerializer.Serialize(Run),
+                var path when path == $"repos/o/r/actions/runs/{RunId}/attempts/2/jobs?per_page=100" => JsonSerializer.Serialize(new[] { new { jobs = Jobs.Take(1) }, new { jobs = Jobs.Skip(1) } }),
                 "repos/o/r/issues?state=open&per_page=100" => JsonSerializer.Serialize(new[] { Array.Empty<object>(), Issues }),
                 "-X" => "{}",
                 _ => throw new InvalidOperationException("Unexpected API call")
@@ -40,7 +41,7 @@ public sealed class FullRedCommandTests
         internal void Execute(string summary = "")
         {
             using var output = new StringWriter();
-            Assert.Equal(0, FullRedCommand.Run(["--run-id", "101", "--repository", "o/r", "--summary", summary], output, Gh));
+            Assert.Equal(0, FullRedCommand.Run(["--run-id", $"{RunId}", "--repository", "o/r", "--summary", summary], output, Gh));
             Output = output.ToString();
         }
         internal string[][] Writes => Calls.Where(call => call[1] == "-X").ToArray();
@@ -122,6 +123,20 @@ public sealed class FullRedCommandTests
         var late = new Fixture { Jobs = [Job("spikes", "success")], Issues = [newerRed] };
         late.Run["conclusion"] = "success"; late.Execute();
         Assert.Empty(late.Writes);
+    }
+
+    // Run 103 records red; run 101 fails later and only comments, keeping 103 as the recorded run; so run 102's green never clears it.
+    [Fact]
+    public void A_late_older_failure_keeps_the_newer_runs_identity_so_a_middle_green_never_clears_its_red()
+    {
+        var recorded = new { number = 7, user = new { login = "github-actions[bot]", type = "Bot" },
+            body = $"<!-- full-red-job:spikes -->\n<!-- full-red-last:{Other} -->\n<!-- full-red-state:red -->\nred: [failure](u) on commit [1111111](c), run [103](u)." };
+        var older = new Fixture { Jobs = [Job("spikes", "failure")], Issues = [recorded] };
+        older.Execute();
+        Assert.DoesNotContain(older.Writes, write => write[2] == "PATCH");
+        var middle = new Fixture { RunId = 102, Jobs = [Job("spikes", "success")], Issues = [recorded] };
+        middle.Run["conclusion"] = "success"; middle.Execute();
+        Assert.Empty(middle.Writes);
     }
 
     [Theory]
