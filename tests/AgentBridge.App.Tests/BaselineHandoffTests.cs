@@ -270,9 +270,11 @@ public sealed class BaselineHandoffTests : IDisposable
         {
             "wrong-case-phase" => text.Replace("\"handoff\"", "\"Handoff\""),
             "empty" => "",
-            _ => text.Insert(text.Length - 1, ",\"Pad\":\"" + new string('x', 4096) + "\""),
+            // Still a valid record, only too long.
+            _ => text + new string(' ', 4096),
         }, new UTF8Encoding(false));
 
-        Assert.True(Xunit.Record.Exception(() => Handoffs.Read()) is JsonException or InvalidDataException);
+        var refused = Xunit.Record.Exception(() => Handoffs.Read());
+        Assert.True(damage == "oversized" ? refused is InvalidDataException : refused is JsonException or InvalidDataException);
     }
 }
