@@ -100,8 +100,16 @@ public sealed class AgentLiteSender(
         bool Open() => relayed && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
         if (!Open()) { return Out(LiteKind.Off, "off"); }
         // X2b: a composed relay route takes another machine's plain agent message whether or not the target is present now.
+        // O1: it carries the same signed lite envelope a direct send would, so the receiver checks it against this host's pinned key.
         if (Relay is { } relay && !script && input is { Priority: "normal", Reason: null, Topic: null, SentAt: null, ReplyTo: null } && input.Machine != link.Self && !string.IsNullOrEmpty(account))
-        { return await relay.SendAsync(account, machine, caller.Session, input, request, Open, () => credentialLive(caller), ct).ConfigureAwait(false); }
+        {
+            // Signed only when the outbox prepares a new capsule: a retry of one it holds re-puts that capsule without the key.
+            var relayFrom = From(account, caller, script);
+            return await relay.SendAsync(account, machine, caller.Session, input, request,
+                (text, issuedAt) => LiteProfile.Seal(relayFrom, new LiteTarget(input.Machine, input.Session, Zero12), request, text, issuedAt,
+                    (signer() ?? throw new RelayMessageSender.NoSignerException()).Sign),
+                Open, () => credentialLive(caller), ct).ConfigureAwait(false);
+        }
         Observe();
         var ids = input.Machine == link.Self ? [link.Self]
             : link.Presence.Where(p => p.Kind == "host" && p.Id == input.Machine).Select(p => p.Id).Distinct().ToList();
@@ -126,11 +134,14 @@ public sealed class AgentLiteSender(
         if (signed is not { } key) { return Out(LiteKind.Refused, NoSigner); }
         if (!credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
 
-        var from = new LiteSender(account, link.Self, Codec.Base64Url(SHA256.HashData(staticPublic)), caller.Session, script ? "" : instance,
-            Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(caller.Id))[..16]), script ? "" : "agent", script ? "" : "agent-bridge",
-            script ? "script" : "agent", script ? caller.Principal : null);
+        var from = From(account, caller, script);
         return await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText).ConfigureAwait(false);
     }
+
+    LiteSender From(string account, AgentCredential caller, bool script) =>
+        new(account, link.Self, Codec.Base64Url(SHA256.HashData(staticPublic)), caller.Session, script ? "" : instance,
+            Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(caller.Id))[..16]), script ? "" : "agent", script ? "" : "agent-bridge",
+            script ? "script" : "agent", script ? caller.Principal : null);
 
     // LiteSenderResend: a held item proven never to have left is sent again under its request id, re-sealed for the principal it was
     // first sealed with (this host, its session and credential tag). A script's item, one held before items carried that, a host or
