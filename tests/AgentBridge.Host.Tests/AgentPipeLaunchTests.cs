@@ -74,6 +74,15 @@ public sealed class AgentPipeLaunchTests : IDisposable
     string[] AuditRows() => Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl")
         .SelectMany(File.ReadAllLines).Where(l => l.Contains("\"refused\"")).ToArray();
 
+    // #5650: the host's idle end finds the launch's provenance from the stored record id alone, as the launcher derived it.
+    [Fact]
+    public void A_stored_pipe_record_id_maps_to_the_launcher_id_and_no_other_record_does()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        Assert.Equal(AgentPipeLaunch.LaunchId("agent:host/session", request), AgentPipeLaunch.LaunchIdOfRecord(AgentPipeLaunch.Key("agent:host/session", request)));
+        Assert.Null(AgentPipeLaunch.LaunchIdOfRecord(request));
+    }
+
     [Fact]
     public async Task A_non_grant_launch_without_a_production_pipe_keeps_the_legacy_person_only_refusal()
     {
@@ -1828,7 +1837,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
             CancellationToken.None)).ToArray();
         await Retrying(clock, sending);
         Assert.All(sending, x => Assert.Equal(LaunchOutcome.Unconfirmed, x.Result.Result.Outcome)); // the fixture's started launch, never a refusal
-        Assert.Equal((4, 16), (launcher.Launches, s.Link.Calls));
+        Assert.Equal(4, launcher.Launches);
+        // At most the sender's own schedule (a send at 0, 60, 120 and 180 s) per launch; one whose wait registered after the shared clock moved
+        // can land a retry after the warm-up and need fewer. Only the upper bound keeps the peer under its refusal cap (#7071 ubuntu 1/4 flake).
+        Assert.InRange(s.Link.Calls, 4, 4 * (1 + (int)(FleetRemoteLaunchSender.WarmUpRetryBudget / FleetRemoteLaunchSender.WarmUpRetryEvery)));
     }
     [Fact]
     public async Task A_peer_still_warming_up_when_the_retry_budget_runs_out_reaches_the_caller_as_warming_up_not_policy()

@@ -72,9 +72,10 @@ public static class LiteComposition
         InboxReadOps? inbox = null;
         if (gate is not null)
         {
-            Func<bool> trusted = () => modeOn() && fenceSettings().RemoteEnabled;
+            // O1 (amendment a): a relay item also needs its sender host still pinned in this account's own-peer record.
+            var trusted = RelayTrust(modeOn, () => fenceSettings().RemoteEnabled, new OwnLitePeers(new OwnPeers(folder, modeOn, account)));
             var recovery = RecoveryFence(source, targetFence, account, trusted);
-            var adverts = new InboxReaderAdverts(source);
+            var adverts = new InboxReaderAdverts(source, folder); // a CLI read's proof outlives a host restart or update
             MailboxReader? reader = null;
             inbox = new InboxReadOps(() => reader, adverts);
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
@@ -186,8 +187,14 @@ public static class LiteComposition
         public long? Pasted; public JsonlMark? Mark;
     }
 
+    // The relay trust a held relay item needs at drain and after a restart (RecoveryFence's relayTrusted): messaging on, remote
+    // messaging enabled, and its sender host still pinned in this account's own-peer record (O1 amendment a). The saved item names
+    // only the sender principal, so after a restart the host must still be pinned; the exact verified key is checked at drain.
+    internal static Func<DeliveryQueueItem, bool> RelayTrust(Func<bool> modeOn, Func<bool> remoteEnabled, ILitePeers? pinned) =>
+        item => modeOn() && remoteEnabled() && RelayMessageEvidence.SenderPinned(pinned, item.Sender.Id);
+
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
-        ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<bool>? relayTrusted = null, bool admission = false) => saved =>
+        ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<DeliveryQueueItem, bool>? relayTrusted = null, bool admission = false) => saved =>
     {
         bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
             source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
@@ -195,7 +202,7 @@ public static class LiteComposition
         // Claude/Codex adapter owners land; without relayTrusted it never types. Its admission takes a question (and the Waiting
         // status a question sets), which defers typing.
         var asking = admission && saved.Relay == true;
-        bool Trusted() => saved.Relay == true ? relayTrusted?.Invoke() == true : targetFence(saved.Target)();
+        bool Trusted() => saved.Relay == true ? relayTrusted?.Invoke(saved) == true : targetFence(saved.Target)();
         bool Current() => account() == saved.Account && Trusted() &&
             source.ProcessOf(saved.Target) == saved.Process &&
             source.GetForDelivery(saved.Target) is { } live && (asking || live.Question is null) &&

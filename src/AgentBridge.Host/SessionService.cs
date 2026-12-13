@@ -157,6 +157,8 @@ public sealed class SessionService
     // Whether the host's own launch record shows an agent started this session's current process through the fleet route (#2741).
     // Throws, so the caller refuses, when the record is unfinished or unreadable.
     internal bool IsFleetWorker(string session) => launcher?.IsFleetWorker(session, source.ProcessOf(session)) == true;
+    // That request's own fleet launch started the session's current process (not a resume of it).
+    internal bool LaunchedBy(Guid request, string session) => launcher?.LaunchedBy(request, session, source.ProcessOf(session)) == true;
     // The exact process a stop bound, still provable after its root has left discovery (a held tree's recovery).
     internal bool IsFleetWorker(Fleet.Grants.StopTarget target) => launcher?.IsFleetWorker(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;

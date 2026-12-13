@@ -36,10 +36,14 @@ internal sealed partial class DeliveryLaneScheduler
             using var snapshot = BeginFence?.Invoke();
             var reason = TargetFailure?.Invoke(session) is not null ? null : await entry.Resume();
             var delivered = reason == ReplyResult.ResumeDelivered;
+            // Owner (A), Dec 12: the host took its own never-submitted text back out, so each parked send is offered again under a
+            // fresh request id with the authority it was admitted under; the original stays unconfirmed, never delivered.
+            var again = reason == ReplyResult.ResumeCleared;
+            List<(Authority Authority, DeliveryHeader Header, string Body, bool Durable)> redeliver = [];
             lock (sync)
             {
                 // The fleet wire admits only LaneErrors' closed reasons; any other keeps the park's own.
-                if (reason is not null && !delivered && reason != ReplyResult.ResumeWatching)
+                if (reason is not null && !delivered && !again && reason != ReplyResult.ResumeWatching)
                 {
                     var wire = reason is "composer-unverified" or "foreign-draft" ? reason : entry.Deferral.LaneError;
                     parked[session] = entry with { Deferral = entry.Deferral with { Reason = reason, LaneError = wire } };
@@ -50,9 +54,33 @@ internal sealed partial class DeliveryLaneScheduler
                 Deliver(session, delivered ? entry.Sent : []);
                 if (reason == ReplyResult.ResumeWatching) { watched.Add((session, entry, time.GetUtcNow() + WatchFor)); }
                 if (Head(session) is not null) { deferrals[session] = new() { Snapshot = Pending(session, entry.Deferral), Parked = true }; }
-                foreach (var (header, _) in entry.Sent) { fences.Remove((session, header.Id)); }
-                parked.Remove(session); return LaneResult.HandedOff;
+                foreach (var (header, body) in entry.Sent)
+                {
+                    if (again && fences.TryGetValue((session, header.Id), out var authority))
+                    { redeliver.Add((authority, header, body, recoverable.Contains(Guid.Parse(header.Id)))); }
+                    fences.Remove((session, header.Id));
+                }
+                parked.Remove(session);
             }
+            // Outside the lock: Offer takes it, and refuses (and records) a send whose authority has lapsed meanwhile. Its durable
+            // payload is rebound to the fresh id, so the replacement survives a restart and takes the normal mailbox route. An FYI
+            // stays FYI; a topic is not carried, so a late replacement never supersedes (drops) a newer update, and a granted urgent
+            // goes normal (a fresh id would spend another grant).
+            foreach (var (authority, header, body, durable) in redeliver)
+            {
+                var fresh = Guid.NewGuid();
+                try
+                {
+                    var saved = durable ? QueueStore?.TryLoad(Guid.Parse(header.Id)) : null;
+                    // A durable send whose payload cannot be read now is never downgraded to a memory-only offer: it stays unconfirmed.
+                    if (durable && saved is null) { continue; }
+                    var priority = header.Priority == "fyi" ? new DeliveryPriorityRequest("fyi") : null;
+                    Offer(fresh, session, authority.Sender, body, authority.Current, authority.Revoked, priority,
+                        durable: saved is null ? null : saved with { Request = fresh }, dispatch: authority.Dispatch, verifiedPrincipal: authority.Principal);
+                }
+                catch (InvalidOperationException) { break; } // an uncertain journal saves no offer; the originals stay unconfirmed
+            }
+            return LaneResult.HandedOff;
         }
         finally { lock (sync) { dispatching.Remove(session); } }
     }

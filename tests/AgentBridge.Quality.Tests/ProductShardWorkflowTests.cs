@@ -11,20 +11,45 @@ public sealed class ProductShardWorkflowTests
         var yaml = new YamlStream();
         yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
         var steps = (YamlSequenceNode)yaml.Documents[0].RootNode["jobs"]["product"]["steps"];
-        foreach (var name in new[] { "dotnet test, with coverage and per-test times", "Windows product tests retry only failed cases once" })
+        foreach (var (name, of) in new[] { ("dotnet test, with coverage and per-test times", "--of 4"), ("Windows product tests retry only failed cases once", "--of 6 --plan quality/test-shards-windows.json") })
         {
             var step = Assert.Single(steps.Children.Cast<YamlMappingNode>(), s => s.Children.TryGetValue("name", out var n) && n.ToString() == name);
             var command = step["run"].ToString().Replace("\r\n", "\n", StringComparison.Ordinal);
-            Assert.Contains("agent-bridge-quality.dll product-test-shards --target \"$env:DOTNET_TARGET\" --shard \"$env:PRODUCT_SHARD\" --of 4 --filter \"$env:TEST_FILTER\"", command, StringComparison.Ordinal);
+            Assert.Contains($"agent-bridge-quality.dll product-test-shards --target \"$env:DOTNET_TARGET\" --shard \"$env:PRODUCT_SHARD\" {of} --filter \"$env:TEST_FILTER\"", command, StringComparison.Ordinal);
             Assert.DoesNotContain("product-test-shards.ps1", command, StringComparison.Ordinal);
             Assert.EndsWith("exit $LASTEXITCODE\n", command, StringComparison.Ordinal);
         }
     }
 
+    // Each OS's matrix legs, its --of and its plan's shard count agree: Windows back on four shards, or a plan of another size, fails here and not as a CI run.
     [Theory]
-    [InlineData("pull_request", 4)]
-    [InlineData("push", 9)]
-    [InlineData("workflow_dispatch", 9)]
+    [InlineData("ubuntu-latest", "dotnet test, with coverage and per-test times", 4)]
+    [InlineData("windows-latest", "Windows product tests retry only failed cases once", 6)]
+    public void Each_OS_runs_every_shard_of_its_own_plan(string os, string stepName, int expected)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var product = (YamlMappingNode)yaml.Documents[0].RootNode["jobs"]["product"];
+        var matrix = (YamlMappingNode)product["strategy"]["matrix"];
+        var excluded = ((YamlSequenceNode)matrix["exclude"]).Children.Cast<YamlMappingNode>()
+            .Where(e => e["os"].ToString() == os).Select(e => int.Parse(e["shard"].ToString(), System.Globalization.CultureInfo.InvariantCulture));
+        var legs = ((YamlSequenceNode)matrix["shard"]).Children.Select(n => int.Parse(n.ToString(), System.Globalization.CultureInfo.InvariantCulture)).Except(excluded);
+        var step = Assert.Single(((YamlSequenceNode)product["steps"]).Children.Cast<YamlMappingNode>(), s => s.Children.TryGetValue("name", out var n) && n.ToString() == stepName);
+        var command = step["run"].ToString();
+        var of = int.Parse(System.Text.RegularExpressions.Regex.Match(command, @"--of (\d+)").Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+        var planFile = System.Text.RegularExpressions.Regex.Match(command, @"--plan (\S+)") is { Success: true } m ? m.Groups[1].Value : "quality/test-shards.json";
+        var plan = ShardPlanFile.Parse(File.ReadAllText(Path.Combine(root, planFile)));
+        Assert.Equal(expected, of);
+        Assert.Equal(of, plan.Shards);
+        Assert.Equal(of, CiPlan.ProductShards(os));
+        Assert.Equal(Enumerable.Range(1, of), legs);
+    }
+
+    [Theory]
+    [InlineData("pull_request", 5)]
+    [InlineData("push", 10)]
+    [InlineData("workflow_dispatch", 10)]
     public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, int expected)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
@@ -40,7 +65,8 @@ public sealed class ProductShardWorkflowTests
     [Theory]
     [InlineData("ubuntu-latest", "1", "product (ubuntu-latest, 1/4)")]
     [InlineData("ubuntu-latest", "4", "product (ubuntu-latest, 4/4)")]
-    [InlineData("windows-latest", "3", "product (windows-latest, 3/4)")]
+    [InlineData("windows-latest", "3", "product (windows-latest, 3/6)")]
+    [InlineData("windows-latest", "6", "product (windows-latest, 6/6)")]
     [InlineData("windows-11-arm", "1", "product (windows-11-arm)")]
     public void Product_names_preserve_the_skipped_family_prefix_and_exact_expanded_waiver(string os, string shard, string expected)
     {
@@ -58,7 +84,8 @@ public sealed class ProductShardWorkflowTests
     }
 
     [Theory]
-    [InlineData("shard: [1, 2, 3, 4]", "shard: [1, 2, 3]")]
+    [InlineData("shard: [1, 2, 3, 4, 5, 6]", "shard: [1, 2, 3, 4]")]
+    [InlineData("- { os: ubuntu-latest, shard: 6 }", "- { os: ubuntu-latest, shard: 4 }")]
     [InlineData("- { os: windows-11-arm, shard: 4 }", "- { os: windows-11-arm, shard: 1 }")]
     [InlineData("needs: [plan, product]", "needs: [product]")]
     [InlineData("product-complete:\n    needs: [plan, product]\n    if: always()", "product-complete:\n    needs: [plan, product]\n    if: success()")]

@@ -16,6 +16,8 @@ public sealed partial class SettingsView : UserControl
     public SettingsView() => InitializeComponent();
 
     internal event Action? FeedbackRequested;
+    // Typed here and kept only by this view (#7004): a script credential's or role class's name not yet added.
+    internal bool HasDraft => ScriptsSection.HasDraft || RoleCatalogSection.HasDraft;
 
     void OnSendFeedback(object sender, RoutedEventArgs e) => FeedbackRequested?.Invoke();
 

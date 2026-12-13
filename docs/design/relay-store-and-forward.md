@@ -102,7 +102,8 @@ and lite operations retain their contracts.
    interval even when there are no local puts or outstanding deliveries.
    Shared storage alone does not wake another replica's process-local socket:
    accepting on A must not require the host on B to reconnect. Each reconciliation
-   forwards the oldest queued entry of each target session as `message-deliver`.
+   forwards the oldest queued entry of each target session as `message-deliver`,
+   carrying its first acceptance time as `acceptedAt` (unix seconds) for the O1 freshness check.
    After approval awaits, each offer rechecks expiry using the queue's clock and TTL.
    Subscription/reconnect restarts reconciliation; optional cross-replica
    notifications may accelerate it but never replace periodic storage reads.
