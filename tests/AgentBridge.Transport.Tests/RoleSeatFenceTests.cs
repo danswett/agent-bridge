@@ -26,12 +26,12 @@ public sealed class RoleSeatFenceTests
         var second = await fence.RunAsync("account-a", ["S~"], s =>
         {
             Assert.NotNull(s.Fence.ETag);
-            return new Decision<string>("two", [Put(s, "S~1", "b")], s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpoch = 7 });
+            return new Decision<string>("two", [Put(s, "S~1", "b")], s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpochs = s.Fence.KillEpochs.SetItem("host-a", 7) });
         });
         Assert.Equal(Status.Committed, second.Status);
         var read = await fence.RunAsync("account-a", ["S~"], s => new Decision<(Fence, string?)>((s.Fence, s.Rows["S~1"].GetString("value")), []));
         Assert.Equal(Status.ReadOnly, read.Status);
-        Assert.Equal((1L, true, 7L, "b"), (read.Result.Item1.Generation, read.Result.Item1.Killed, read.Result.Item1.KillEpoch, read.Result.Item2));
+        Assert.Equal((1L, true, 7L, "b"), (read.Result.Item1.Generation, read.Result.Item1.Killed, read.Result.Item1.KillEpochs["host-a"], read.Result.Item2));
     }
 
     [Fact]
