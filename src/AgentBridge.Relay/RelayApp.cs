@@ -65,6 +65,8 @@ public static class RelayApp
         builder.Services.AddSingleton(sp => new LaunchClaimService(devicesStore,
             (account, device, ct) => sp.GetRequiredService<DeviceRoster>().HostsApprovedAsync(account, device, device, ct),
             sp.GetRequiredService<ILogger<LaunchClaimService>>(), sp.GetRequiredService<TimeProvider>()));
+        // Role seats (roleSeatsV1): made here so a misconfigured seat store fails at start.
+        builder.Services.AddSingleton(new RoleSeatBackend(options));
         var messageStore = RelayMessageIngress.CreateStore(options.Messages);
         builder.Services.AddSingleton(sp => new RelayMessageIngress(messageStore, sp.GetRequiredService<DeviceRoster>(),
             sp.GetRequiredService<ILogger<RelayMessageIngress>>(), sp.GetRequiredService<ILogger<RelayMessageQueue>>()));

@@ -28,6 +28,47 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         }
     }
 
+    sealed class Recording : IConsoleInjector
+    {
+        public int Calls;
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
+        { Calls++; return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "")); }
+        // An idle Copilot with an empty input box, so the reply really reaches typing.
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(
+            ["\u257B" + new string('\u2584', 95), "\u2503 ", "\u2579" + new string('\u2580', 95), "Interactive \u00B7 / commands \u00B7 ? help", .. Enumerable.Repeat("", 26)], null));
+    }
+
+    // No outcome change: with no ownership seam (production today, null) or one that owns nothing, every reply takes the same path and
+    // ends the same way; only an inbox-owned session is refused (above). Each run gets a fresh fixture so one cannot shape the other.
+    [Theory]
+    [InlineData("running")]
+    [InlineData("unknown")]
+    [InlineData("ended")]
+    public async Task A_null_seam_or_one_owning_nothing_leaves_the_reply_outcome_unchanged(string scenario)
+    {
+        async Task<(AnswerOutcome, string?, int, int)> Reply(IInputOwnership? ownership)
+        {
+            using var fixture = new Fixture();
+            var session = "11111111-1111-4111-8111-111111111111";
+            if (scenario != "unknown") { Fixture.Append(fixture.CopilotSession(session, 100), Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3)); }
+            if (scenario == "running") { fixture.Processes.Run(AgentKind.Copilot, 100); }
+            await using var source = fixture.Source();
+            await source.RefreshAsync();
+            var injector = new Recording();
+            var replies = new ReplyService(new DeliveryGate(), source, fixture.Processes, new NoBridge(), new NoGuard(), injector,
+                new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, InputOwnership = ownership,
+                    ConfirmTimeout = TimeSpan.FromMilliseconds(200), PollInterval = TimeSpan.FromMilliseconds(10) });
+            var result = await replies.ReplyAsync(new ReplyRequest { Id = session, Request = "22222222-2222-4222-8222-222222222222", Text = "hello" });
+            return (result.Outcome, result.Reason, injector.Calls, (ownership as Owners)?.Asked.Count ?? 0);
+        }
+
+        var unchanged = await Reply(null);
+        var owningNothing = await Reply(new Owners());
+        Assert.Equal((unchanged.Item1, unchanged.Item2, unchanged.Item3), (owningNothing.Item1, owningNothing.Item2, owningNothing.Item3));
+        Assert.Equal(1, owningNothing.Item4);
+        Assert.Equal(scenario == "running" ? 1 : 0, unchanged.Item3); // the running case really reaches typing
+    }
+
     [Fact]
     public async Task An_inbox_owned_session_is_refused_console_retired_before_anything_is_typed_or_remembered()
     {

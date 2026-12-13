@@ -195,6 +195,15 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // Whether an earlier recovery of this exact process left its tree held (HoldRecoveryTree), so a later void must keep it.
+    public bool RecoveryHeld(string session, SessionProcess? process)
+    {
+        lock (gate)
+        {
+            return origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process == process && o.RecoveryPending);
+        }
+    }
+
     // Whether the record alone shows every launch of this session was a fleet launch, whether or not its process still runs
     // (a resume, #4318, is of a session that has ended). An unfinished launch with no durable binding throws, fail closed.
     public bool WasFleetLaunched(string session)

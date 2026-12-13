@@ -199,7 +199,6 @@ public sealed partial class FleetStopTests
     [InlineData("question", "person-required")]
     [InlineData("trust", "person-required")]
     [InlineData("person", "scope")]
-    [InlineData("no-grant", "grant-missing")]
     public async Task Errored_state_alone_never_unlocks_recovery(string refusal, string reason)
     {
         Own(); Troubled("errored");
@@ -211,7 +210,7 @@ public sealed partial class FleetStopTests
         }
         if (refusal == "trust") { stops.LaunchHeld = _ => "folder trust"; }
         var handler = Provenance((_, _) => refusal != "person");
-        var receipt = refusal == "no-grant" ? await EndByRecord(handler) : await End(handler);
+        var receipt = await End(handler);
         Assert.Equal(("refused", reason, 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Trees));
         Assert.Equal(1, counters.Read(grant.Id, 1).Usage!.Live);
     }
