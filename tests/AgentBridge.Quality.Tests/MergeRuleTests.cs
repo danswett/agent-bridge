@@ -4788,6 +4788,7 @@ public partial class MergeRuleTests
     [InlineData("missing", "error")]
     [InlineData("arm-renamed", "error")]
     [InlineData("windows-four", "success")]
+    [InlineData("windows-six", "success")]
     [InlineData("windows-seventh", "error")]
     [InlineData("ubuntu-six", "error")]
     public void Expanded_product_shards_keep_strict_family_names_and_the_exact_Arm64_waiver(string scenario, string state)
@@ -4797,14 +4798,14 @@ public partial class MergeRuleTests
         jobs.Remove("product (windows-latest)");
         foreach (var os in new[] { "ubuntu-latest", "windows-latest" })
         {
-            // Windows x64 legs were N/4 before Dec 12: a main run from before the change is still judged.
-            var of = os == "windows-latest" && scenario != "windows-four" ? 6 : 4;
+            // Windows x64 legs were N/4 before Dec 12 and N/6 from #7095: main runs from before each change are still judged.
+            var of = os != "windows-latest" ? 4 : scenario switch { "windows-four" => 4, "windows-six" => 6, _ => 9 };
             foreach (var shard in Enumerable.Range(1, of))
                 jobs[$"product ({os}, {shard}/{of})"] = "success";
         }
         jobs["product (windows-11-arm)"] = "failure";
-        if (scenario == "failed") jobs["product (windows-latest, 3/6)"] = "failure";
-        if (scenario == "windows-seventh") jobs["product (windows-latest, 7/6)"] = "success";
+        if (scenario == "failed") jobs["product (windows-latest, 3/9)"] = "failure";
+        if (scenario == "windows-seventh") jobs["product (windows-latest, 10/9)"] = "success";
         if (scenario == "ubuntu-six") jobs["product (ubuntu-latest, 5/6)"] = "success";
         if (scenario == "unknown") jobs["product (unknown, 1/4)"] = "success";
         if (scenario == "macos") jobs["product (macos-latest, 1/4)"] = "success";

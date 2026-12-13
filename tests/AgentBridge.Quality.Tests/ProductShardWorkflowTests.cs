@@ -11,7 +11,7 @@ public sealed class ProductShardWorkflowTests
         var yaml = new YamlStream();
         yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
         var steps = (YamlSequenceNode)yaml.Documents[0].RootNode["jobs"]["product"]["steps"];
-        foreach (var (name, of) in new[] { ("dotnet test, with coverage and per-test times", "--of 4"), ("Windows product tests retry only failed cases once", "--of 6 --plan quality/test-shards-windows.json") })
+        foreach (var (name, of) in new[] { ("dotnet test, with coverage and per-test times", "--of 4"), ("Windows product tests retry only failed cases once", "--of 9 --plan quality/test-shards-windows.json") })
         {
             var step = Assert.Single(steps.Children.Cast<YamlMappingNode>(), s => s.Children.TryGetValue("name", out var n) && n.ToString() == name);
             var command = step["run"].ToString().Replace("\r\n", "\n", StringComparison.Ordinal);
@@ -24,7 +24,7 @@ public sealed class ProductShardWorkflowTests
     // Each OS's matrix legs, its --of and its plan's shard count agree: Windows back on four shards, or a plan of another size, fails here and not as a CI run.
     [Theory]
     [InlineData("ubuntu-latest", "dotnet test, with coverage and per-test times", 4)]
-    [InlineData("windows-latest", "Windows product tests retry only failed cases once", 6)]
+    [InlineData("windows-latest", "Windows product tests retry only failed cases once", 9)]
     public void Each_OS_runs_every_shard_of_its_own_plan(string os, string stepName, int expected)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
@@ -47,9 +47,9 @@ public sealed class ProductShardWorkflowTests
     }
 
     [Theory]
-    [InlineData("pull_request", 5)]
-    [InlineData("push", 10)]
-    [InlineData("workflow_dispatch", 10)]
+    [InlineData("pull_request", 7)]
+    [InlineData("push", 13)]
+    [InlineData("workflow_dispatch", 13)]
     public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, int expected)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
@@ -65,8 +65,8 @@ public sealed class ProductShardWorkflowTests
     [Theory]
     [InlineData("ubuntu-latest", "1", "product (ubuntu-latest, 1/4)")]
     [InlineData("ubuntu-latest", "4", "product (ubuntu-latest, 4/4)")]
-    [InlineData("windows-latest", "3", "product (windows-latest, 3/6)")]
-    [InlineData("windows-latest", "6", "product (windows-latest, 6/6)")]
+    [InlineData("windows-latest", "3", "product (windows-latest, 3/9)")]
+    [InlineData("windows-latest", "9", "product (windows-latest, 9/9)")]
     [InlineData("windows-11-arm", "1", "product (windows-11-arm)")]
     public void Product_names_preserve_the_skipped_family_prefix_and_exact_expanded_waiver(string os, string shard, string expected)
     {
@@ -84,8 +84,8 @@ public sealed class ProductShardWorkflowTests
     }
 
     [Theory]
-    [InlineData("shard: [1, 2, 3, 4, 5, 6]", "shard: [1, 2, 3, 4]")]
-    [InlineData("- { os: ubuntu-latest, shard: 6 }", "- { os: ubuntu-latest, shard: 4 }")]
+    [InlineData("shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]", "shard: [1, 2, 3, 4, 5, 6]")]
+    [InlineData("- { os: ubuntu-latest, shard: 9 }", "- { os: ubuntu-latest, shard: 4 }")]
     [InlineData("- { os: windows-11-arm, shard: 4 }", "- { os: windows-11-arm, shard: 1 }")]
     [InlineData("needs: [plan, product]", "needs: [product]")]
     [InlineData("product-complete:\n    needs: [plan, product]\n    if: always()", "product-complete:\n    needs: [plan, product]\n    if: success()")]
