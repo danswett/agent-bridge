@@ -193,8 +193,11 @@ person-only.
 
 Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0
 and not adopted (the same subject check as a granted launch). Any such session may end any agent-launched
-session on this host (owner, Nov 16 on #2741): the record keeps no launcher principal, so a stop is not
-limited to the sessions that caller started. It cannot end its own session.
+session on this host (owner, Nov 16 on #2741), except a standing worker (#6860, one not launched with
+`--end-when-idle`). Phase 1 is grantless (owner, Dec 13): a standing worker is ended, with no flag, by the agent
+whose launch started that very process (its terminal `session.launch` audit row names the caller, the session and the
+process) or by the Chief; any other agent is refused `standing`. A lead is never a fleet worker, so only a person ends
+one. It cannot end its own session.
 
 Work is never ended over: the host reads git in the session's folder, once per request, and refuses with
 `policy` on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit
