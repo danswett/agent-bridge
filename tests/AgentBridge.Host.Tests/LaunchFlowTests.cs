@@ -438,6 +438,23 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.DoesNotContain("COPILOT_GITHUB_TOKEN", Assert.Single(starter.Specs).Environment!.Keys);
     }
 
+    // Owner P0, Dec 13: Agency runs under the selected profile's own sign-in, so the user-level token's account (and its quota)
+    // is never checked for it, and an inherited COPILOT_GITHUB_TOKEN is cleared rather than overriding the profile.
+    [Fact]
+    public async Task An_Agency_launch_is_not_checked_against_the_user_level_token_and_never_inherits_it()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        var account = new FakeAccount(LaunchAccount.Refuse("danswett has no premium interactions left this month"));
+
+        var result = await Launcher(Config(), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "agency", Workspace = "App" }, "phone");
+
+        Assert.NotEqual(LaunchOutcome.Refused, result.Outcome);
+        Assert.Empty(account.Asked);
+        var environment = Assert.Single(starter.Specs).Environment!;
+        Assert.True(environment.TryGetValue("COPILOT_GITHUB_TOKEN", out var token));
+        Assert.Null(token);
+    }
+
     [Fact]
     public async Task A_launch_keeps_matching_profile_homes_inherited_without_relocating_Claude_s_account_file()
     {
