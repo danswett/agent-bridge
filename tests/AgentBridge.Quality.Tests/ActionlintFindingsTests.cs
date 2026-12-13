@@ -80,6 +80,7 @@ public sealed class ActionlintFindingsTests : IDisposable
     [Theory]
     [InlineData("merge-rule.yml", "evaluate")]
     [InlineData("full-red.yml", "report")]
+    [InlineData("relay.yml", "staging")]
     public void Only_the_named_job_in_each_additional_workflow_is_allowed(string file, string job)
     {
         var lines = Ci.Select(l => l == "  publish:" ? $"  {job}:" : l).ToArray();

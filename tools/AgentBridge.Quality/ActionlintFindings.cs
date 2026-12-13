@@ -35,7 +35,8 @@ internal static class ActionlintFindings
     {
         [".github/workflows/ci.yml"] = "publish",
         [".github/workflows/merge-rule.yml"] = "evaluate",
-        [".github/workflows/full-red.yml"] = "report"
+        [".github/workflows/full-red.yml"] = "report",
+        [".github/workflows/relay.yml"] = "staging"
     };
 
     internal static int Run(Dictionary<string, string> options, TextWriter output)
