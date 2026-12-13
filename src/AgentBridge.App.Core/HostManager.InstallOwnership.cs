@@ -15,7 +15,7 @@ public sealed partial class HostManager
         [JsonIgnore] public (int Pid, DateTimeOffset? Started) Process => (Pid, Started);
     }
     sealed record InstallOwnership(string Id, string User, string Installation, string ProfileFolder, InstallHost? Host,
-        bool Stopped = false, string? PriorStopMarker = null, string? Participants = null);
+        bool Stopped = false, string? PriorStopMarker = null, string? Participants = null, string? Apps = null);
     InstallOwnership? stoppingInstall;
     string InstallOwnershipPath => Path.Combine(layout.ProfileFolder, "host.update.json");
     internal Func<int, string?> InstallHostImage { get; init; } =
@@ -178,12 +178,18 @@ public sealed partial class HostManager
     void RecordParticipants(UpdateRecovery recovery, InstallOwnership owner)
     {
         RequireInstallOwnership(owner, marker: true);
-        if (recovery.Participants == owner.Participants) { return; }
-        recovery.Ownership = owner with { Participants = recovery.Participants };
+        string? apps;
+        lock (recovery.Left) { apps = recovery.Apps; }
+        if (recovery.Participants == owner.Participants && apps == owner.Apps) { return; }
+        recovery.Ownership = owner with { Participants = recovery.Participants, Apps = apps };
         WriteInstallOwnership(recovery.Ownership);
     }
 
     string? ReadParticipants() => File.Exists(InstallOwnershipPath) ? ReadInstallOwnership().Participants : null;
+    string? ReadApps() => File.Exists(InstallOwnershipPath) ? ReadInstallOwnership().Apps : null;
+
+    // Other same-account profiles' apps (#7004): asked to quit before the hand-over, started again after.
+    public IProfileApps? ProfileApps { get; init; }
 
     // The bound of one participant's stop call, as this profile's (StopHostAsync).
     static readonly TimeSpan ParticipantStopCall = HostStopRequest.ReplacementCall;
@@ -197,11 +203,36 @@ public sealed partial class HostManager
     // asked are started again. Whether any was asked to stop or found gone.
     async Task<bool> StopParticipantsAsync(UpdateRecovery recovery, bool abandonUsageProbes, CancellationToken ct)
     {
+        var any = false;
+        // Apps next (#7004): Update.exe ends every app of the installation, so each one open now must
+        // be a same-account participant's, and is asked to quit, recorded before it is asked so it is
+        // started again whatever follows. Any other, one that will not close, or one opened again
+        // during the update keeps the update back.
+        if (ProfileApps is { } profileApps)
+        {
+            var proven = Participants.Values.Select(p => p.Profile).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var open in profileApps.Open())
+            {
+                if (open is not { } name || !recovery.Joined.ContainsKey(name) && !proven.Contains(name)
+                    || string.Equals(name, layout.Profile, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new HostBusyException($"{(open is null ? "an app" : $"profile {open}'s app")} that this update cannot ask to close is open from this installation, so nothing was installed");
+                }
+                if (recovery.AppsQuit.Contains(name)) { throw new HostBusyException($"profile {name}'s app opened again during the update, so nothing was installed"); }
+                lock (recovery.Left) { recovery.AppsQuit.Add(name); }
+                if (recovery.Ownership is { } recording) { WithStopMarkerLock(() => RecordParticipants(recovery, recording)); }
+                var folder = recovery.Joined.TryGetValue(name, out var joined) ? joined.Folder : Path.Combine(layout.DataRoot, name);
+                if (await profileApps.QuitForUpdateAsync(name, folder, ct) is { } why)
+                {
+                    throw new HostBusyException($"profile {name}'s app was not closed for the update because {why}, so nothing was installed");
+                }
+                any = true;
+            }
+        }
         // By generation: a participant's replacement held since gets its own fenced stop.
         var pending = recovery.Joined.Where(j => !(recovery.Left.TryGetValue(j.Key, out var asked) && asked == j.Value)).ToArray();
-        if (pending.Length == 0) { return false; }
+        if (pending.Length == 0) { return any; }
         if (recovery.Ownership is { } owner) { WithStopMarkerLock(() => RecordParticipants(recovery, owner)); }
-        var any = false;
         foreach (var (name, held) in pending)
         {
             var who = $"profile {name}'s host (pid {held.Pid})";
@@ -249,7 +280,9 @@ public sealed partial class HostManager
             return recovery.Restoring ??= Task.Run(async () =>
             {
                 KeyValuePair<string, (string Folder, int Pid, DateTimeOffset? Started)>[] left;
-                lock (recovery.Left) { left = [.. recovery.Left]; }
+                string? apps;
+                lock (recovery.Left) { (left, apps) = ([.. recovery.Left], recovery.Apps); }
+                RestoreApps(apps);
                 if (left.Length == 0) { return; }
                 // Its accepted stop may wait out its delivery fence, then its launcher's logon task ends
                 // too: a task Run while that instance runs is ignored (IgnoreNew), as RunTaskAsync knows.
@@ -261,6 +294,26 @@ public sealed partial class HostManager
                 foreach (var p in left.Where(Departing)) { Log($"update: profile {p.Key}'s host had not finished stopping, so it was not started again; its next sign-in or Start brings it back"); }
                 await RestoreParticipantsAsync(string.Join(',', left.Where(p => !Departing(p)).Select(p => p.Key)), CancellationToken.None);
             });
+        }
+    }
+
+    // Each other profile's app quit for the update (#7004), started again unless it runs already.
+    void RestoreApps(string? names)
+    {
+        if (ProfileApps is not { } profileApps) { return; }
+        foreach (var name in names?.Split(',') ?? [])
+        {
+            if (!ProfileFolders.IsValidProfile(name) || string.Equals(name, layout.Profile, StringComparison.OrdinalIgnoreCase)) { continue; }
+            try
+            {
+                if (profileApps.Open().Contains(name, StringComparer.OrdinalIgnoreCase)) { continue; }
+                profileApps.Start(name);
+                Log($"update: started profile {name}'s app again after the installation's update");
+            }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            {
+                Log($"update: profile {name}'s app was not started again: {e.Message}");
+            }
         }
     }
 

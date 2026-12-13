@@ -19,11 +19,12 @@ public static partial class PackageProcesses
     // generation: this profile's, or another profile's signed in to the same account (#6497).
     public readonly record struct Participant(DateTimeOffset Started, string Profile);
 
-    public static string? Others(string profile, int? ownHost, IReadOnlyDictionary<int, Participant>? proven = null) =>
-        Others(AppContext.BaseDirectory, profile, Environment.ProcessId, ownHost, Running(), proven);
+    // appsJoin: the caller asks a joined profile's app to quit before the hand-over (#7004), so it no longer refuses.
+    public static string? Others(string profile, int? ownHost, IReadOnlyDictionary<int, Participant>? proven = null, bool appsJoin = false) =>
+        Others(AppContext.BaseDirectory, profile, Environment.ProcessId, ownHost, Running(), proven, appsJoin);
 
     internal static string? Others(string appFolder, string profile, int ownApp, int? ownHost, IEnumerable<Observed> running,
-        IReadOnlyDictionary<int, Participant>? proven = null)
+        IReadOnlyDictionary<int, Participant>? proven = null, bool appsJoin = false)
     {
         proven ??= new Dictionary<int, Participant>();
         var joined = proven.Values.Select(p => p.Profile).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -47,8 +48,8 @@ public static partial class PackageProcesses
             // ownHost is a cached PID, not identity. Only fresh, readable process identity can
             // establish our profile; demo apps have independent instances even with its name.
             if (p.StartedAt is not null && p.Image is not null && !demo && string.Equals(other, profile, StringComparison.OrdinalIgnoreCase)) { continue; }
-            // A proved participant's launcher goes with its host; its app is not restored, so still refuses.
-            if (p.StartedAt is not null && p.Image is not null && kind == "launcher" && other is not null && joined.Contains(other)) { continue; }
+            // A proved participant's launcher goes with its host; its app, only when it will be asked to quit.
+            if (p.StartedAt is not null && p.Image is not null && (kind == "launcher" || appsJoin && kind == "app" && !demo) && other is not null && joined.Contains(other)) { continue; }
             if (demo) { kind = "demo app"; }
             var who = other is null ? "unknown" : $"'{other}'";
             return $"bridge profile {who} {kind} (pid {p.Pid}) "

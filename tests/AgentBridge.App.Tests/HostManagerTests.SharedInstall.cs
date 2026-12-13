@@ -6,12 +6,13 @@ using Xunit;
 // #6497: one shared installation's update is one transaction for its same-account profiles.
 public sealed partial class HostManagerTests
 {
-    HostManager SharedInstall(Func<string, CancellationToken, Task<LocalChannel>> connectTo) => new(manager.Layout, tasks, processes,
+    HostManager SharedInstall(Func<string, CancellationToken, Task<LocalChannel>> connectTo, IProfileApps? apps = null) => new(manager.Layout, tasks, processes,
         ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
     {
         PackageHosts = () => processes.Alive.ToArray(),
         OtherProfiles = () => [Path.Combine(manager.Layout.DataRoot, "other")],
         ConnectTo = connectTo,
+        ProfileApps = apps,
         Elevated = () => false,
         LaptopReason = () => null,
         StartTimeout = TimeSpan.FromSeconds(5),
@@ -184,5 +185,92 @@ public sealed partial class HostManagerTests
         Assert.Empty(other.Sent(HostOps.ProbeHold));
         Assert.Empty(other.Sent(HostOps.Stop));
         Assert.Empty(processes.Killed);
+    }
+
+    // #7004: another same-account profile's app, as the update sees it.
+    sealed class FakeApps : IProfileApps
+    {
+        public readonly HashSet<string?> Open = [];
+        public string? Refuse;
+        public readonly List<string> Asked = [], Started = [];
+        IReadOnlyList<string?> IProfileApps.Open() => [.. Open];
+        public Task<string?> QuitForUpdateAsync(string profile, string profileFolder, CancellationToken ct)
+        {
+            Asked.Add(profile);
+            if (Refuse is { } why) { return Task.FromResult<string?>(why); }
+            Open.Remove(profile);
+            return Task.FromResult<string?>(null);
+        }
+        public void Start(string profile) { Started.Add(profile); Open.Add(profile); }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Another_same_account_profiles_app_quits_for_the_update_and_the_next_start_restores_it()
+    {
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", "1"));
+        var apps = new FakeApps();
+        apps.Open.Add("other");
+        Task<LocalChannel> Other(string _, CancellationToken ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        var applied = false;
+
+        await SharedInstall(Other, apps).StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false);
+
+        Assert.True(applied);
+        Assert.Equal(["other"], apps.Asked);
+        Assert.Contains("\"Apps\":\"other\"", File.ReadAllText(Path.Combine(manager.Layout.ProfileFolder, "host.update.json")));
+        processes.OnStart = () => (processes.Started[^1].Args[^1] == "other" ? other : host).Start();
+        await SharedInstall(Other, apps).StartAsync();
+        Assert.Equal(["other"], apps.Started);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task An_app_that_will_not_close_keeps_the_update_back_and_one_quit_for_a_failed_update_comes_back_at_once(bool quits)
+    {
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", "1"));
+        processes.OnStart = () => host.Start();
+        var apps = new FakeApps { Refuse = quits ? null : "a reply or an answer is being written in it" };
+        apps.Open.Add("other");
+        var m = SharedInstall((_, ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct), apps);
+
+        if (quits)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => m.StopAndApplyAsync(() => { }, () => throw new InvalidOperationException("apply failed"), waitForFiles: false));
+            Assert.Equal(["other"], apps.Started);
+        }
+        else
+        {
+            var busy = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAndApplyAsync(() => { }, () => { }, waitForFiles: false));
+            Assert.Equal("profile other's app was not closed for the update because a reply or an answer is being written in it, so nothing was installed", busy.Message);
+            Assert.Empty(other.Sent(HostOps.Stop));
+            Assert.Empty(apps.Started);
+            Assert.Contains("other", apps.Open);
+        }
+        Assert.False(File.Exists(Path.Combine(manager.Layout.ProfileFolder, "host.update.json")));
+    }
+
+    [Theory]
+    [InlineData("else")]
+    [InlineData(null)]
+    [Trait("Category", "Network")]
+    public async Task An_app_the_update_cannot_ask_to_close_keeps_it_back(string? open)
+    {
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", "1"));
+        processes.OnStart = () => host.Start();
+        var apps = new FakeApps();
+        apps.Open.Add(open);
+        var m = SharedInstall((_, ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct), apps);
+
+        var busy = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAndApplyAsync(() => { }, () => { }, waitForFiles: false));
+
+        Assert.StartsWith(open is null ? "an app that this update cannot ask" : "profile else's app that this update cannot ask", busy.Message, StringComparison.Ordinal);
+        Assert.Empty(apps.Asked);
+        Assert.Empty(other.Sent(HostOps.Stop));
     }
 }
