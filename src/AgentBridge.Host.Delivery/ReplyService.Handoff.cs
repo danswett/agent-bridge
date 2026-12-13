@@ -202,6 +202,12 @@ public sealed partial class ReplyService
                     if (screen.Box is not null)
                     {
                         var since = recorded();
+                        // An empty box under a turn does not spend the proof: the box read empty mid-turn and then showed ours again
+                        // (live, Dec 13, 00:49), and once let go, nothing could take ours back out. Ours stays owned until the box
+                        // reads empty at idle, the transcript records it, or we took it out ourselves; if ours shows again, the
+                        // next look takes it back out as before.
+                        if (owned is not null && since != true && screen.State is { Working: true })
+                        { return Refuse("emptied-under-turn", keep: true); }
                         owned = null; released = true;
                         Released($"the box read empty{(takenBack ? " after ours was taken out" : "")}{(screen.State?.Working == true ? " under a turn" : "")}, recorded {(since switch { true => "yes", false => "no", null => "not yet" })}");
                         return takenBack && since is null ? ReplyResult.ResumeCleared : Observed(since);

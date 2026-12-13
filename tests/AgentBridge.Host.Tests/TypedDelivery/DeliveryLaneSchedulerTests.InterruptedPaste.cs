@@ -123,10 +123,11 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal((0, "", DeliveryOfferState.Unconfirmed, true), (console.Submits, console.Text, scheduler.Query(original, id, sender).State, scheduler.HasPending(id)));
     }
 
-    // A park that lets its proof go on a box read empty while a turn runs, not emptied by us, says so once: if a redraw then
-    // shows ours again, only composerNotEmpty is left, and this line is what tells that apart (live, Dec 13, 00:49).
+    // TypedDelivery contract (live, Dec 13, 00:49): an interrupted paste's box read empty while a turn ran, and then showed ours
+    // again. The empty read under a turn no longer spends the proof, so once the turn ends and ours is drawn again, it is taken
+    // back out and the lane is freed, rather than left as composerNotEmpty for good. Nothing is typed or submitted.
     [Fact]
-    public async Task A_park_released_by_a_box_read_empty_under_a_turn_logs_why_once()
+    public async Task A_box_read_empty_under_a_turn_keeps_ours_owned_so_ours_drawn_again_is_taken_back_out()
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999996";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
@@ -141,12 +142,24 @@ public sealed partial class DeliveryLaneSchedulerTests
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
         scheduler.Offer(Guid.NewGuid(), id, new DeliverySender("agent"), "body text", () => true);
-        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id)); Assert.NotEmpty(console.Text);
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+        var partial = console.Text; Assert.NotEmpty(partial);
+        // Mid-turn, the box reads empty: ours stays owned, the lane stays parked, and nothing is released.
         Fixture.Append(events, Copilot.TurnStart(5)); console.Footer = " Working \u00B7 esc interrupt"; console.Text = "";
         await source.RefreshAsync(); await screens.RefreshAsync(id);
-        await scheduler.DeliverNextAsync(id); await scheduler.DeliverNextAsync(id);
-        Assert.Single(logs, l => l.Contains(" released: the box read empty under a turn, recorded not yet; session working", StringComparison.Ordinal));
-        Assert.Equal((0, (string?)null), (console.Submits, console.Cleared));
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        Assert.Single(logs, l => l.EndsWith(" refused=emptied-under-turn", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs, l => l.Contains(" released: ", StringComparison.Ordinal));
+        Assert.True(scheduler.CanResume(id));
+        // The turn ends and ours is drawn again: still ours, so it is taken back out, then the empty box frees the lane.
+        Fixture.Append(events, Copilot.TurnEnd(6)); console.Footer = null; console.Text = partial;
+        await source.RefreshAsync(); await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        Assert.Equal(("", "\u001b[1;5F\u0015", 0), (console.Text, console.Cleared, console.Submits));
+        Assert.Contains(logs, l => l.Contains($"removed {partial.Length} owned characters", StringComparison.Ordinal));
+        await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
+        Assert.Single(logs, l => l.Contains(" released: the box read empty after ours was taken out", StringComparison.Ordinal));
+        Assert.False(scheduler.CanResume(id));
     }
 
     // Real timers (the paste's own redraw waits run), with the clock read moved on: the recovery's ten-minute re-log is reached at once.
