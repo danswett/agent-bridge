@@ -32,6 +32,10 @@ public sealed class ReplyOptions
     // does not name is legacy and unchanged; an inbox-owned session is refused before any console work.
     public IInputOwnership? InputOwnership { get; init; }
 
+    // r-c staging: where an inbox-owned session's replies go instead (InboxReplies.ReplyAsync once r-t wires it). Null keeps the r-0
+    // console-retired refusal; either way nothing is read or typed for such a session.
+    public Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? InboxReply { get; init; }
+
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
 
     // How long the transcript is watched for the reply once its keys have gone. Generous,
@@ -248,7 +252,8 @@ public sealed partial class ReplyService : ISessionReplier
         if (request.ClaimGeneration == Guid.Empty) { return Refused("claim generation must be a nonempty UUID"); }
         if (string.IsNullOrWhiteSpace(request.Id) || request.Id.Length > 1024) { return Refused("a canonical session id is required"); }
         // r-0: a session whose input the inbox owns never takes console input (§6 exclusive inputOwner); nothing is read or typed.
-        if (options.InputOwnership?.InboxOwns(request.Id) == true) { return Refused(IInputOwnership.ConsoleRetired); }
+        if (options.InputOwnership?.InboxOwns(request.Id) == true)
+        { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
         const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
         var authority = request.ClearAuthorization;
         if (authority is not null && !authority.Current()) return Refused(Revoked);

@@ -305,6 +305,18 @@ public sealed partial class InboxStore : IDisposable
 
     public long Watermark(Guid stream, long epoch) { lock (gate) { return Scalar<long?>("SELECT mark FROM windows WHERE stream = $0 AND epoch = $1", stream, epoch) ?? 0; } }
 
+    // What the sender set for a known operation (its payload by digest only), kept after a terminal settle drops the body: enough to
+    // recognize a retry of it without disclosing anything.
+    public (EnvelopeFields Fields, Origin Origin)? Sent(Guid operationId)
+    {
+        lock (gate)
+        {
+            if (Rows("SELECT envelope FROM operations WHERE id = $0", r => (byte[])r[0], operationId) is not [var meta]) { return null; }
+            var stored = JsonSerializer.Deserialize(Crypt(operationId, meta, false, 1), StoreJson.Default.StoredEnvelope)!;
+            return (stored.Fields with { Payload = default }, stored.Origin);
+        }
+    }
+
     public IReadOnlyList<(long Cursor, Guid Op, long Revision, ReceiptState State)> Outbox(long after) =>
         Rows("SELECT cursor, op, revision, state FROM outbox WHERE cursor > $0 ORDER BY cursor", r => (r.GetInt64(0), r.GetGuid(1), r.GetInt64(2), (ReceiptState)r.GetInt32(3)), after);
 
