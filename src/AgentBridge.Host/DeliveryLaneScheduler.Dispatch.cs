@@ -337,6 +337,8 @@ internal sealed partial class DeliveryLaneScheduler
             }
             finally { lock (sync) { dispatching.Remove(session); LatchJournalUncertainty(); } }
         }
+        if (Mailbox is not null && ProbeReady(session, admission is not null && !cancellation.IsCancellationRequested) is { } probe &&
+            ProbeNow(session, probe.Target, probe.Fresh, Fenced) is { } probed) { return probed; }
         var attempt = Guid.NewGuid();
         Item item; Item[] batch; SubmitKey submit; Authority authority; AgentKind agent; (string, string)[] admitted;
         List<LaneNotice> notices = [];
@@ -385,6 +387,8 @@ internal sealed partial class DeliveryLaneScheduler
                     Demote(session, sessions[session], head, "priority no longer current", "lapsed priority", notices);
                     return LaneResult.Waiting;
                 }
+                // Mailbox-default PR2: agent and system mail waits for its probe (ProbeReady types it) and through the probe's window.
+                if (Probing(session) is not null) { return LaneResult.Waiting; }
                 var box = screen(session);
                 agent = Adapter(session);
                 var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");

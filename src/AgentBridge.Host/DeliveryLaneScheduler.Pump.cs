@@ -63,13 +63,18 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            return Head(session) is not null || parked.ContainsKey(session) || Watching(session) ||
+            return Head(session) is not null && Probing(session) is not { Owed: false } || parked.ContainsKey(session) || Watching(session) ||
                 Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null ||
                 Mailbox?.Endable(session) == true && TargetFailure?.Invoke(session) is not null;
         }
     }
 
-    internal DateTimeOffset? WakeAt(string session) => Mailbox?.WakeAt(session);
+    internal DateTimeOffset? WakeAt(string session)
+    {
+        DateTimeOffset? probe;
+        lock (sync) { probe = ProbeWake(session); }
+        return new[] { Mailbox?.WakeAt(session), probe }.Min();
+    }
 
     // #5968 F3: a doorbell whose Enter was refused or unconfirmed, or recovered unknown after a restart, stays parked and observed
     // (never re-typed) until that ring settles or retires; a ring merely awaiting its sighting is not pending work. Under sync.
