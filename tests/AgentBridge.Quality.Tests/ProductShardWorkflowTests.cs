@@ -15,16 +15,19 @@ public sealed class ProductShardWorkflowTests
         {
             var step = Assert.Single(steps.Children.Cast<YamlMappingNode>(), s => s.Children.TryGetValue("name", out var n) && n.ToString() == name);
             var command = step["run"].ToString().Replace("\r\n", "\n", StringComparison.Ordinal);
-            Assert.Contains("agent-bridge-quality.dll product-test-shards --target \"$env:DOTNET_TARGET\" --shard \"$env:PRODUCT_SHARD\" --of 4 --filter \"$env:TEST_FILTER\"", command, StringComparison.Ordinal);
+            // Linux runs quality/test-shards.json's 4 shards, Windows quality/test-shards-windows.json's 9.
+            Assert.Contains(name.StartsWith("Windows", StringComparison.Ordinal)
+                ? "agent-bridge-quality.dll product-test-shards --target \"$env:DOTNET_TARGET\" --shard \"$env:PRODUCT_SHARD\" --of 9 --plan quality/test-shards-windows.json --filter \"$env:TEST_FILTER\""
+                : "agent-bridge-quality.dll product-test-shards --target \"$env:DOTNET_TARGET\" --shard \"$env:PRODUCT_SHARD\" --of 4 --filter \"$env:TEST_FILTER\"", command, StringComparison.Ordinal);
             Assert.DoesNotContain("product-test-shards.ps1", command, StringComparison.Ordinal);
             Assert.EndsWith("exit $LASTEXITCODE\n", command, StringComparison.Ordinal);
         }
     }
 
     [Theory]
-    [InlineData("pull_request", 4)]
-    [InlineData("push", 9)]
-    [InlineData("workflow_dispatch", 9)]
+    [InlineData("pull_request", 8)]
+    [InlineData("push", 14)]
+    [InlineData("workflow_dispatch", 14)]
     public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, int expected)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
@@ -40,7 +43,8 @@ public sealed class ProductShardWorkflowTests
     [Theory]
     [InlineData("ubuntu-latest", "1", "product (ubuntu-latest, 1/4)")]
     [InlineData("ubuntu-latest", "4", "product (ubuntu-latest, 4/4)")]
-    [InlineData("windows-latest", "3", "product (windows-latest, 3/4)")]
+    [InlineData("windows-latest", "3", "product (windows-latest, 3/9)")]
+    [InlineData("windows-latest", "9", "product (windows-latest, 9/9)")]
     [InlineData("windows-11-arm", "1", "product (windows-11-arm)")]
     public void Product_names_preserve_the_skipped_family_prefix_and_exact_expanded_waiver(string os, string shard, string expected)
     {
@@ -58,7 +62,7 @@ public sealed class ProductShardWorkflowTests
     }
 
     [Theory]
-    [InlineData("shard: [1, 2, 3, 4]", "shard: [1, 2, 3]")]
+    [InlineData("shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]", "shard: [1, 2, 3, 4, 5, 6, 7, 8]")]
     [InlineData("- { os: windows-11-arm, shard: 4 }", "- { os: windows-11-arm, shard: 1 }")]
     [InlineData("needs: [plan, product]", "needs: [product]")]
     [InlineData("product-complete:\n    needs: [plan, product]\n    if: always()", "product-complete:\n    needs: [plan, product]\n    if: success()")]

@@ -61,7 +61,8 @@ Disabling Windows inventory admission retains its pool labels without the idle s
 credential, token or inventory steps, without receiving a token or exporting new job outputs.
 
 Only online, idle runners with every required label count. Product takes no more self-hosted shards
-than that snapshot permits; the rest keep their hosted OS. A missing secret (Dependabot runs too),
+than that snapshot permits; the rest keep their hosted OS. A main push has 9 Windows shards, so all of them run
+self-hosted only with 9 idle `ab-ci-main` runners; main pushes run at once, so an overlapping run sees fewer idle ones. A missing secret (Dependabot runs too),
 token/API errors, timed-out checks, overlapping pools and zero eligible runners all select hosted,
 with warnings for unavailable inventory.
 
