@@ -55,7 +55,8 @@ same-account check.
 3. **End the old process, never by typing.** Admission can go stale: a person can start a turn, or `/resume` can switch the
    process to another session without changing its pid or command line (`Discovery.cs`). So:
    - A session Slipgates' legacy console started is ended by terminating its tree, but only after identity (the process still
-     holds **this** session id) and quiet are proven again at that moment, as `EndWhenIdleService` rechecks at dispatch. After a
+     holds **this** session id), quiet, and the absence of any person holder (raw lock and process evidence, Eng condition c) are
+     proven again at that moment, as `EndWhenIdleService` rechecks at dispatch. After a
      host restart, the recheck is made again; nothing is terminated on an old proof.
    - A person's own terminal is **not** terminated by the host: the person exits the runtime, and adoption admits the session
      only once its holder is gone ("resume into Slipgates"). Ending a person's terminal for them would interrupt input the host
@@ -152,9 +153,10 @@ Deleted after migration, not kept as a fallback. Inventory: console-input-retire
 - **A5** Fleet row and provenance as an adoption; a new credential.
 - **A5b** Continuous holder check from raw lock and process evidence; pause and reconcile on a second holder.
 - **A6** Migration driver (Chief/fleet tooling, native verb `fleet adopt`), after r-t.
-- **A7** Ingress route-off: the person-mailbox fork, `SessionService` reply ingress, HA replies and answers, clear-and-send, each
-  moved to inbox operations or retired.
-- **A8** Delete legacy routing (section 5), per runtime, once the gate reports no legacy owner of that runtime.
+- **A7** Ingress route-off: the person-mailbox fork, `SessionService` reply ingress and clear-and-send, each moved to inbox
+  operations or retired; the HA reply and answer surfaces are retired only, never migrated (Eng, condition d).
+- **A8** Delete legacy routing (section 5): a runtime's own parts once the gate reports no legacy owner of that runtime; the shared
+  typing core (injector, `SubmitGuard`, doorbell, reply typing) only once the **last** runtime has none (Eng, condition a).
 
 ## 8. Engineering's ruling (Dec 13 2026, 14:00 PT)
 
