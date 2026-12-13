@@ -84,7 +84,7 @@ public sealed class CopilotAcpAdapterTests
         var prompt = await Prompted("hello");
         Assert.Equal(admitted.NativeId, (await adapter.NegotiateAsync(default)).Snapshot.TurnId);
         agent.Reply(prompt, """{"stopReason":"end_turn"}""");
-        Assert.Equal<string>(["turn-start", "ingested", "turn-end:end_turn"], await Events(3));
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn"], await Events(4));
         Assert.Equal((Outcome.Evidence, S.Processed), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
         Assert.Equal(Outcome.AlreadyCompleted, (await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, admitted.NativeId!, 0, CancelScope.Session, default)).Outcome);
         Assert.True(await agent.Silent());
@@ -107,7 +107,7 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(next, """{"stopReason":"max_tokens"}""");
         await Prompted("third");
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(TimeSpan.FromSeconds(5)) is var r ? (r.Outcome, r.State) : default);
-        Assert.Equal<string>(["turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(5));
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(6));
     }
     [Fact]
     public async Task Malformed_prompt_response_blocks_dispatch_then_transport_close_stays_reconciling_and_unknown()
@@ -118,7 +118,7 @@ public sealed class CopilotAcpAdapterTests
         var prompt = await Prompted("working");
         var held = adapter.SendAsync(Env("held"), default);
         agent.Reply(prompt, "{}");
-        Assert.Equal<string>(["turn-start", "unknown"], await Events(2));
+        Assert.Equal<string>(["negotiated", "turn-start", "unknown"], await Events(3));
         Assert.True(await agent.Silent() && !held.IsCompleted);
         agent.Close();
         Assert.Equal((Outcome.Refused, true, "acp:transport-closed"), await held.WaitAsync(TimeSpan.FromSeconds(5)) is var h ? (h.Outcome, h.ProvenNoEffect, h.Reason) : default);
@@ -141,7 +141,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.CancelUnknown, S.CancelUnknown, "cancel-unknown-only:no-ownership-proof"), (c.Outcome, c.State, c.Reason));
         Assert.Same(c, await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default));
         Assert.True(await agent.Silent());
-        Assert.Equal<string>(["turn-start", "ingested", "turn-end:cancelled"], await Events(3));
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:cancelled"], await Events(4));
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
     (WeakReference, Guid, Task<AdapterResult>) Start(Envelope env) =>
