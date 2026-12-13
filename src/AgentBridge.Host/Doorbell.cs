@@ -159,8 +159,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             var since = new[] { lane.Since, ring.At, lastKey.GetValueOrDefault(ring.Id) }.Max();
             if (lane is { Ended: false, Idle: true, ComposerEmpty: true, Unconsumed: true } && time.GetUtcNow() - since >= ClearWindow)
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "lane-clear"; }
-            // Owner P0 (Dec 12): a ring parked at a typable prompt is bounded, so the mailbox wakes its session again. Past 10, 30, then
-            // 60 minutes from its record or last key (as re-rings back off since the last read) it retires, recorded as lane-clear so an
+            // Owner P0 (Dec 12): a ring parked at a typable prompt is bounded, so the mailbox wakes its session again. Past 3, 10, then
+            // 30 minutes from its record or last key (backing off since the last read) it retires, recorded as lane-clear so an
             // older host still replays it; the doorbell then rings afresh. A repeated pointer is harmless; a stranded mailbox is not.
             if (lane is { Ended: false, Idle: true, ComposerEmpty: true } && lastKey.GetValueOrDefault(ring.Id) is var last && last != DateTimeOffset.MaxValue &&
                 time.GetUtcNow() - (last > ring.At ? last : ring.At) >= ParkLimit(target.Session))
@@ -190,12 +190,14 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
 
     static string? Text(string session, DoorbellRing r) => Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session));
 
-    // The bound on a parked ring: 10, 30, then 60 minutes, by the unanswered rings retired since the last committed read.
+    // The bound on a parked ring: 3, 10, then 30 minutes (Chief S52, Dec 12), by the unanswered rings retired since the last committed read.
+    // Longer than lane-clear's 120 s window, so unknown evidence never retires a ring inside it (#5968, #6191); a ring still being worked keeps the session busy.
+    static readonly TimeSpan[] ParkBackoff = [TimeSpan.FromMinutes(3), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30)];
     TimeSpan ParkLimit(string session)
     {
         var read = journal.Mailbox(session).Where(e => e.State == "read").Select(e => e.Closed!.Value).DefaultIfEmpty().Max();
         var retired = journal.Rings(session).Count(r => r.At > read && r.State == "ring-retired" && r.Reason == "lane-clear");
-        return Backoff[Math.Min(retired, Backoff.Length - 1)];
+        return ParkBackoff[Math.Min(retired, ParkBackoff.Length - 1)];
     }
 
     static MailboxEntry[] Readable(MailboxEntry[] unread, Func<MailboxEntry, bool>? readable) =>

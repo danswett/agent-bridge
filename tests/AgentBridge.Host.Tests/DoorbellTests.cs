@@ -274,13 +274,13 @@ public sealed class DoorbellTests : IDisposable
     }
 
     [Fact]
-    public void A_ring_parked_at_a_typable_prompt_retires_after_ten_then_thirty_minutes_so_the_doorbell_rings_again()
+    public void A_ring_parked_at_a_typable_prompt_retires_after_three_then_ten_minutes_so_the_doorbell_rings_again()
     {
         using var journal = Journal(); var (store, ringer) = Open(journal);
         store.Accept(Item(), "agent", "normal");
         Assert.Equal("rung", ringer.Ring(target, ++position));
         DoorbellLane Unknown() => new(false, true, true, null, time.GetUtcNow()); // the transcript cannot say whether it was taken
-        time.Advance(TimeSpan.FromMinutes(10) - TimeSpan.FromTicks(1));
+        time.Advance(TimeSpan.FromMinutes(3) - TimeSpan.FromTicks(1));
         Assert.Equal("doorbell-parked", ringer.Check(target, Unknown()));
         time.Advance(TimeSpan.FromTicks(1));
         Assert.Equal("doorbell-parked", ringer.Check(target, Unknown() with { Idle = false }));
@@ -289,9 +289,9 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal(("ring-retired", "lane-clear"), (journal.Rings(S)[0].State, journal.Rings(S)[0].Reason));
         Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
         Assert.Equal("rung", ringer.Ring(target, ++position));
-        time.Advance(TimeSpan.FromMinutes(10));
+        time.Advance(TimeSpan.FromMinutes(3));
         Assert.Equal("doorbell-parked", ringer.Check(target, Unknown()));
-        time.Advance(TimeSpan.FromMinutes(20));
+        time.Advance(TimeSpan.FromMinutes(7));
         Assert.Equal("park-timeout", ringer.Check(target, Unknown()));
         Assert.Equal(2, composer.Typed.Count);
     }
