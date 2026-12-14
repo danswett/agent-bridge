@@ -206,7 +206,7 @@ public sealed partial class ReplyService
         string? refused = null;
         long refusedLogged = 0;
         int? drawing = null;
-        // P0 (Dec 13, VM5 20:11): a long paste whose read-back timed out draws over several frames, so a look that already shows the whole
+        // P0 (Dec 13, host log 20:11): a long paste whose read-back timed out draws over several frames, so a look that already shows the whole
         // words may come while the agent is still taking the paste in; an Enter then lands inside it. When the whole paste went and only its
         // Enter was withheld, the recovery Enter needs the same whole box on two looks at least SettleTime apart. And an Enter the transcript never records, with ours still in the box after it,
         // was absorbed: ours stays owned for one fenced clear at idle, never a second Enter.

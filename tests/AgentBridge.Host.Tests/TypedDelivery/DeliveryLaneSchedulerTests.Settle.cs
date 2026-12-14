@@ -5,7 +5,7 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using Xunit;
 
-// P0 (Dec 13, VM5 20:11, NATIVE's root cause): a long paste whose read-back timed out was submitted by the lane's recovery on its first
+// P0 (Dec 13, host log 20:11, NATIVE's root cause): a long paste whose read-back timed out was submitted by the lane's recovery on its first
 // look at the whole words, while Copilot was still taking the paste in; the Enter landed inside it and, ownership spent, nothing could
 // clear the box. The recovery Enter now needs the same whole box on two looks RecoverySettle apart, and an Enter that is absorbed
 // (not recorded, ours still in the box) keeps ours for one fenced clear at idle, never a second Enter.
