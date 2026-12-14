@@ -64,6 +64,19 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Equal(["end 1", "end 1"], acts);
     }
 
+    // Agents' sessions run the host's image from the failed slot as helpers (an MCP server under node): recovery ends the
+    // failed pair, never them.
+    [Fact]
+    public void Helpers_running_the_failed_slots_image_are_left_running()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[400] = [new(400, T.AddMinutes(3), Path.Combine(root, Next.Slot.RelativePath, Exe("agent-bridge-host"))), new(401, T, Path.Combine(root, Exe("node")))];
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.DoesNotContain("end 400", acts);
+        Assert.Contains(400, table.Keys);
+    }
+
     [Fact]
     public void A_failed_pair_not_proven_gone_is_not_done()
     {

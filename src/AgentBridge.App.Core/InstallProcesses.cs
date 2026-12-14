@@ -68,16 +68,24 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         return doubt ? null : found;
     }
 
-    // Every launcher and host running from this folder (root-relative), each by pid and exact start; null when any process
-    // of this session might be one of them but cannot be told (its image or start unknown).
+    // Every launcher and serving host (one a launcher started) running from this folder (root-relative), each by pid and
+    // exact start; helpers running the host's image (an agent's MCP server, a session console) are not among them. Null
+    // when any process of this session might be one of them but cannot be told (its image, parent or start unknown).
     public IReadOnlyList<PeerProcess>? In(string relativeFolder)
     {
         var folder = Path.GetFullPath(Path.Combine(root, relativeFolder));
         var found = new List<PeerProcess>();
         foreach (var pid in hosts())
         {
-            if (chain(pid) is not [var self, ..] || self.Id != pid || !Full(self.Image)) { return null; }
-            if (!Is(self.Image, folder, Host) && !Is(self.Image, folder, Launcher)) { continue; }
+            var ancestry = chain(pid);
+            if (ancestry is not [var self, ..] || self.Id != pid || !Full(self.Image)) { return null; }
+            var host = Is(self.Image, folder, Host);
+            if (!host && !Is(self.Image, folder, Launcher)) { continue; }
+            if (host)
+            {
+                if (ancestry is not [_, { } parent, ..] || !Full(parent.Image)) { return null; }
+                if (!Named(parent.Image!, Launcher)) { continue; }
+            }
             if (self.StartedAt is null) { return null; }
             found.Add(self);
         }
