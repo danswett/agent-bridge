@@ -757,7 +757,7 @@ public sealed class DeliveryDispatchPumpTests
         var pump = Line("await using var lanePump = liteDeliver.Pump;");
         Assert.True(created < hook && hook < composition && composition < pump);
         Assert.True(hook < abort && abort < composition);
-        Assert.True(Line("startGate.Serving();") < Line("lanePump?.Start();"));
+        Assert.True(Line("startGate.Serving();") < Line("lanePump?.Start(background: true);"));
         // The one assignment: a later one (null, or another hook) would replace it.
         At(@"\bStopHeld\s*(\?\?|\+|-)?=(?!=)");
         At(@"\bStopAborted\s*(\?\?|\+|-)?=(?!=)");

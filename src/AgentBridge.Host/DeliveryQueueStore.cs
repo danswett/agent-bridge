@@ -117,6 +117,26 @@ internal sealed class DeliveryQueueStore
         return [.. items];
     }
 
+    // A host start's cache warm, outside every lane lock: the first open of each payload costs ~10 s per 2,000 files on a busy
+    // machine, and the lane open that follows holds the lane's lock (which health and offers wait on) while it reads them all.
+    // Raw bytes only, never decrypted; any share mode, so a concurrent save, move or delete never fails on it.
+    internal static void Prefetch(string profile, Func<bool> stop)
+    {
+        var folder = Path.Combine(profile, "delivery-queue");
+        if (!Directory.Exists(folder)) { return; }
+        var buffer = new byte[16 * 1024];
+        foreach (var file in Directory.EnumerateFiles(folder, "*.bin"))
+        {
+            if (stop()) { return; }
+            try
+            {
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
+                while (stream.Read(buffer) > 0) { }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
     // Null when the payload is gone or unreadable: the reader holds that message rather than guessing.
     internal DeliveryQueueItem? TryLoad(Guid request) => TryRead(FileOf(request));
     DeliveryQueueItem? TryRead(string path, Guid? request = null) { try { return Read(path, request); } catch (Exception e) when (Unavailable(e)) { return null; } }

@@ -35,6 +35,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     PumpState state;
     bool stopping => state != PumpState.Running;
     bool started;
+    Task warming = Task.CompletedTask;
 
     public DeliveryDispatchPump(LaneComposition lane, ISessionSource source, Action<string> log, bool startHeld = false)
     {
@@ -51,15 +52,30 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         if (!startHeld) { Start(); }
     }
 
-    internal void Start()
+    // background: the host's start. The first wake opens the lane (journal replay, then every queued payload read and decrypted),
+    // which took 20 to 100 s on a busy machine, and the relay connection must not wait for it: a machine is unreachable until it
+    // connects. The payload files are read once first, outside the lane's lock, so the open's own hold of that lock (which offers
+    // and the published health wait on) is the warm read of a few seconds rather than the cold one.
+    internal void Start(bool background = false)
     {
         lock (run.Sync)
         {
             if (started || state == PumpState.Stopped) { return; }
             started = true;
             if (stopping) { return; }
+            if (background) { warming = Task.Run(Warm); return; }
         }
         WakePending();
+    }
+
+    void Warm()
+    {
+        try { lane.Prefetch(() => { lock (run.Sync) { return stopping; } }); WakePending(); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            Stop(true, lane.Uncertain || lane.JournalUncertain ? lane.UncertainReason : "pump-exception");
+            log($"lane pump failed at start ({e.GetType().Name}); stopped for this host run, no retry");
+        }
     }
 
     void WakePending()
@@ -242,6 +258,9 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
 
     internal async Task WhenIdleAsync()
     {
+        Task first;
+        lock (run.Sync) { first = warming; }
+        await first;
         while (true)
         {
             Task[] flights;

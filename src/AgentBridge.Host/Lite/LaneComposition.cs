@@ -334,6 +334,14 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     }
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
+    // Warms the queue's payload files before the first open takes the lock; a failure only loses the warm.
+    internal void Prefetch(Func<bool> stop)
+    {
+        if (Initialized || !Enabled()) { return; }
+        try { DeliveryQueueStore.Prefetch(folder, stop); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"lane start: queued payloads not prefetched ({e.GetType().Name})"); }
+    }
+
     public bool HasPending(string session) { RetryResidues(session); return Built?.HasPending(session) == true; }
     internal string[] PendingTargets() => Built?.PendingTargets() ?? [];
     internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);

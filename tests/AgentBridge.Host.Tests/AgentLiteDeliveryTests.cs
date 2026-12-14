@@ -624,6 +624,34 @@ public sealed partial class AgentLiteDeliveryTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    [Fact]
+    public async Task A_background_start_opens_the_lane_off_the_caller_and_still_delivers_the_recovered_backlog()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-warm-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using (var first = DurableComposition(f, folder))
+            { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
+            f.Status = SessionStatus.Idle;
+            using var release = new ManualResetEventSlim();
+            var waited = false;
+            using var reopened = DurableComposition(f, folder, open: () =>
+            {
+                waited = !release.Wait(TimeSpan.FromSeconds(5));
+                return new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add, f.Clock);
+            });
+            await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add, startHeld: true);
+            pump.Start(background: true);
+            release.Set();
+            await pump.WhenIdleAsync();
+            Assert.False(waited);
+            Assert.Single(f.Typed);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     [Theory]
     [InlineData("before")]
     [InlineData("during")]
