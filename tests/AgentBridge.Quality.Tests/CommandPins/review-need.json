@@ -1,0 +1,7 @@
+{"Order":12,"Args":[],"Code":null,"Text":"review-need needs --repo.","Usage":[
+  "  review-need --repo owner/name --pr N --head SHA --verdicts DIR [--families gpt,sonnet] [--claim-minutes M] [--json]",
+  "      Which required reader families a PR's exact head still needs, from the verdict records in DIR",
+  "      (DIR and DIR/processed: repo-pr-head8-family.txt; DIR/claims: .claim). Read-only: never launches,",
+  "      claims, posts or arms.",
+  ""
+]}

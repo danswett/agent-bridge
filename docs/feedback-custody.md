@@ -45,9 +45,11 @@ The Windows production recipient key is a reviewed, compiled-in public constant,
 not a value learned from the relay ready message. Its matching private key must
 be the Customer Feedback worker's production key in the dedicated vault. Do not
 generate a separate sender-only key, reuse the staging key or use the staging VM
-certificate as production custody. Until the evidence below is complete, the
-production defaults remain empty and sending remains unavailable; staging
-configuration must not supply a production fallback.
+certificate as production custody. Until the evidence below is complete, sending
+remains unavailable: the issued key ID and public key may be compiled in, but
+`FeedbackSenderFactory.ProductionCustodyVerified` stays `false`, so they open nothing.
+Only the reviewed sender head that Quality's proof is bound to sets it `true`.
+Staging configuration must not supply a production fallback.
 
 Feedback Inbox owns the handoff; SRE owns actual provisioning, effective access
 and deployment evidence, Trust reviews the key binding, and Quality verifies
@@ -78,9 +80,28 @@ key exist. Do not fill missing fields with sample or staging values.
 - **Reviewed sender head:** exact Windows commit containing both constants, with independent
   review and Quality's proof bound to that key ID, public key and worker secret version.
 
-No production packet has been verified here. SRE's resource and access evidence,
-the public key and key ID, Trust's binding review and Quality's matching-key
-proof remain pending. A filled packet is not Compliance clearance to process
+### Production packet (owner, Dec 13 2026)
+
+The owner generated the production key on his own machine (never in an agent) and
+gave this nonsecret packet. The sender constants (`FeedbackSenderFactory`) and the
+worker's key format (`FeedbackSecretKeyProvider`) follow it.
+
+- **Recipient key ID:** `fb-prod-2026-12`
+- **Public key:** `gxsI2BCS9jpFbI86RY-SUR8J5k1ZJXd0vqjmGajrWVc`
+- **Private-key custody:** vault `sg-feedback-prod` (resource group `rg-agent-bridge-feedback`,
+  westus2, purge protection, RBAC), secret `feedback-recipient-fb-prod-2026-12`, version
+  `dd7e74557e0345b5972a1b825d47f84a`. The value is the 32-byte X25519 private key as canonical
+  unpadded base64url text with no trailing newline, content type `x25519-raw-base64url`; the
+  worker refuses anything else, and a refused key stops the worker.
+- **Worker binding:** pending.
+- **Matching-key proof:** pending.
+- **Negative and output proof:** pending.
+- **Reviewed sender head:** pending. The PR that compiled these constants in keeps
+  `ProductionCustodyVerified` false, so sending stays unavailable; the head that sets it
+  true is the one Quality's proof binds.
+
+This packet is not yet verified: SRE's resource and access evidence, Trust's binding
+review and Quality's matching-key proof remain pending. A filled packet is not Compliance clearance to process
 real reports, nor proof that production collection is enabled.
 
 For rotation, record the old and new key IDs and vault versions, supported

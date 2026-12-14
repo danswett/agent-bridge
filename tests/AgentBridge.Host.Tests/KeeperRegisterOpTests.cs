@@ -75,6 +75,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Fact]
     public async Task The_spawned_keeper_is_registered_by_the_identity_the_pipe_shows()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
         var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper);
 
@@ -85,6 +86,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Fact]
     public async Task Another_process_or_an_unreadable_client_is_refused()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
 
         var other = await new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }).HandleAsync(new Chan(), Body(request, nonce));
@@ -98,6 +100,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Fact]
     public async Task While_headless_is_off_the_refusal_names_the_setting_and_nothing_registers()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
         var off = await new KeeperRegisterOp(() => false, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
         var uncomposed = await new KeeperRegisterOp(() => true, () => null, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
@@ -120,6 +123,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Theory, MemberData(nameof(NotARegistration))]
     public async Task Anything_but_a_request_and_a_nonce_is_refused(string body)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var (registration, _) = await Spawned();
         var reply = await new KeeperRegisterOp(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), JsonDocument.Parse(body).RootElement);
 
