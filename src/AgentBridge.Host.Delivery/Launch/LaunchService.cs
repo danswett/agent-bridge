@@ -1205,7 +1205,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             return provenance.Unfinished(key) ? await Registered(FollowHeadless(key, named, peer, launched, null), named) : new(LaunchOutcome.Started) { Session = named };
         }
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
-        var account = await CheckAccount(key, ct);
+        var account = await ResolveAccountAsync(key, plan.Launcher, plan.Account, ct);
         if (account.Refusal is { } why) { return Refused(why); }
         // A remote launch's slot proof (#7338 follow-up), as StartAsync runs it: once, after every awaited check above and before anything is
         // prepared or started; a refusal or a throw starts nothing, and an agent's is audited. Its freshness is asked again at the keeper's
@@ -1227,7 +1227,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
-        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
+        ApplyAccount(environment, plan.Launcher, plan.Account, account.Token);
         if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         Action<string>? auditRegistered = null;
@@ -1725,6 +1725,34 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // The account a session runs as (docs/design/agent-accounts.md), in one place so every way of starting one (the console
+    // launch here, a headless runtime start) decides it the same. A Copilot session spends the account of the token it is
+    // handed, so one that is missing, rejected or the wrong account is refused before a worktree or process exists, and never
+    // falls back to a stored login. Agency wraps the Copilot CLI, so it takes the same sources and the same default, the
+    // user-level token (owner, Dec 13 13:42; a profile is not an account, owner P0, Dec 13 19:33). Claude and Codex stay login-only until an owner call on API-key billing (Eng ruling Q3).
+    // Token: the value for the child only (null: none); never logged or kept.
+    internal async Task<LaunchAccount> ResolveAccountAsync(Guid key, Launcher launcher, AgentAccount? source, CancellationToken ct)
+    {
+        var copilotFamily = launcher.Kind == AgentKind.Copilot;
+        if (source is { Token: { } named })
+        {
+            return copilotFamily ? await CheckNamedToken(key, launcher.Id, named, Config.CopilotAccount, ct)
+                : LaunchAccount.Refuse($"launch.agents.{launcher.Id}.account names token '{named}', but only Copilot and Agency take a token in this release; {launcher.Label} uses its own sign-in");
+        }
+        return copilotFamily && source is null ? await CheckAccount(key, ct) : new LaunchAccount(null, null);
+    }
+
+    // What the child's environment (an overlay on the host's; null unsets) says about its account. Without a token (a `login`
+    // source), a Copilot or Agency child gets COPILOT_GITHUB_TOKEN cleared, so a token the host inherited never overrides its own sign-in. GH_TOKEN and
+    // GITHUB_TOKEN are left alone (the session's own gh work needs them) except under a `login` source (Eng condition c), where
+    // every override Copilot reads before its stored login is cleared, in the child only.
+    internal static void ApplyAccount(IDictionary<string, string?> environment, Launcher launcher, AgentAccount? source, string? token)
+    {
+        if (launcher.Kind != AgentKind.Copilot) { return; }
+        environment[CopilotLaunchAccount.Variable] = token;
+        if (source is { Login: true }) { environment["GH_TOKEN"] = null; environment["GITHUB_TOKEN"] = null; }
+    }
+
     // launch.agents.<agent>.account names a token (docs/design/agent-accounts.md): it must be listed in launch.tokens for copilot
     // or agency (both run the Copilot CLI), saved in this user's credential store, and pass the identity check against its
     // expectedLogin, else fallbackLogin (launch.copilotAccount, for copilot and Agency alike: a profile is not an account). The
@@ -1956,29 +1984,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 return Refused($"{plan.Launcher.Label}'s extraArgs in the host's config hold {refusal}, which a restore does not pass on (only options known to start no prompt and widen no permission); resume it from Launch");
             }
 
-            // Before a worktree or a process exists (#1518): a Copilot session spends the account of the
-            // token it is handed, so one that is missing, rejected or the wrong account is refused here and
-            // never falls back to a stored login. Agency wraps the Copilot CLI and gets the same account; a profile
-            // is not an account and never picks or implies one (owner P0, Dec 13 19:33).
-            string? copilotToken = null;
-            var accountSource = plan.Account;
-            // Agency wraps the Copilot CLI, so it takes the same account sources as copilot (owner, Dec 13 13:42). Claude and Codex
-            // stay login-only until an owner call on API-key billing (Eng ruling Q3).
-            var copilotFamily = plan.Launcher.Kind == AgentKind.Copilot;
-            if (accountSource is { Token: { } named } && !copilotFamily)
-            { return Refused($"launch.agents.{plan.Launcher.Id}.account names token '{named}', but only Copilot and Agency take a token in this release; {plan.Launcher.Label} uses its own sign-in"); }
-            if (copilotFamily && accountSource is { Token: { } name })
-            {
-                var account = await CheckNamedToken(key, plan.Launcher.Id, name, Config.CopilotAccount, ct);
-                if (account.Refusal is { } why) { return Refused(why); }
-                copilotToken = account.Token;
-            }
-            else if (copilotFamily && accountSource is null)
-            {
-                var account = await CheckAccount(key, ct);
-                if (account.Refusal is { } why) { return Refused(why); }
-                copilotToken = account.Token;
-            }
+            // Before a worktree or a process exists (#1518).
+            var resolvedAccount = await ResolveAccountAsync(key, plan.Launcher, plan.Account, ct);
+            if (resolvedAccount.Refusal is { } accountRefusal) { return Refused(accountRefusal); }
 
             // A worker launched for a role keeps only the MCP servers launch.workerMcp lists for it
             // (#1525). Only the direct copilot launcher: Agency is already narrowed by --profile-only,
@@ -2084,14 +2092,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             environment[Launchers.SessionVariable] = sessionId.Length > 0 ? sessionId : "launched";
             // Set to nothing when none is issued, so a token of the host's own is never inherited.
             environment[Launchers.TokenVariable] = null;
-            // GH_TOKEN and GITHUB_TOKEN are left alone: the CLI prefers this one, and the session's
-            // own gh work needs them.
-            if (copilotToken is not null) { environment[CopilotLaunchAccount.Variable] = copilotToken; }
-            // A `login` source: cleared, so a token the host inherited never overrides the agent's stored login.
-            else if (plan.Launcher.Kind == AgentKind.Copilot) { environment[CopilotLaunchAccount.Variable] = null; }
-            // A Copilot or Agency `login` source (Eng condition c): every override Copilot reads before its stored login is cleared
-            // in the child only, so the session's gh uses its own login too.
-            if (copilotFamily && accountSource is { Login: true }) { environment["GH_TOKEN"] = null; environment["GITHUB_TOKEN"] = null; }
+            ApplyAccount(environment, plan.Launcher, plan.Account, resolvedAccount.Token);
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {
