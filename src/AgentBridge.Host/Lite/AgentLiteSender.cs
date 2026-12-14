@@ -302,7 +302,7 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
             var until = op == FleetRemoteLaunch.Op && request.TryGetProperty("launch", out var launch)
                 && launch.TryGetProperty("watchUntil", out var watch) && watch.TryGetDateTimeOffset(out var deadline)
                 ? deadline + AgentBridge.Protocol.LaunchWatch.ReplyMargin : (DateTimeOffset?)null;
-            var responseTask = ch.RequestAsync(op, request, until is null ? TimeSpan.FromSeconds(30) : Timeout.InfiniteTimeSpan, ct);
+            var responseTask = ch.RequestAsync(op, request, RequestTimeout(op, until), ct);
             var response = until is { } at
                 ? await AgentBridge.Protocol.LaunchWatch.UntilAsync(responseTask, at, TimeProvider.System, ct) : await responseTask;
             // The channel wraps a served reply as { ok, result }; the sender reads the bare result. Anything else is a lost answer.
@@ -312,6 +312,11 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
         }
         finally { await l.Hub.CloseAsync(ch); }
     }
+
+    // A watch waits for its own deadline. A first remote launch waits for the target's start and ready wait (Chief P0, Dec 13: a 20 s ready wait
+    // overran 30 s and the answer was lost); every other host request keeps 30 s.
+    internal static TimeSpan RequestTimeout(string op, DateTimeOffset? until) =>
+        until is not null ? Timeout.InfiniteTimeSpan : op == FleetRemoteLaunch.Op ? FleetRemoteLaunchSender.RequestWait : TimeSpan.FromSeconds(30);
 
     public async Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
     {
