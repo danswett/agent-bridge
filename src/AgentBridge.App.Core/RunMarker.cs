@@ -9,6 +9,9 @@ public sealed record PreviousRun(bool Unclean, string? Version = null, DateTimeO
 {
     public int? CrashHResult { get; init; }
     public bool ShutdownCompleted { get; init; }
+    // Kept once seen: a later crash replaces Crash and CrashHResult, and the run that ends in a layout cycle usually
+    // ends with a different error (0x88000FA8 from a queued callback, then a CoreMessaging fail-fast), HOME P0 Dec 14.
+    public bool LayoutCycle { get; init; }
 }
 
 // Local evidence only. Callers supply diagnostics, never conversation/transcript text.
@@ -138,7 +141,11 @@ public sealed class RunMarker : IDisposable
             ObjectDisposedException.ThrowIf(disposed, this);
             completed = false;
             // Exception messages can contain transcript text; only type and frames belong here.
-            current = current with { Crash = DescribeCrash(error), CrashHResult = error?.HResult, ShutdownCompleted = false };
+            current = current with
+            {
+                Crash = DescribeCrash(error), CrashHResult = error?.HResult, ShutdownCompleted = false,
+                LayoutCycle = current.LayoutCycle || LayoutReset.IsLayoutCycle(error),
+            };
             Save();
         }
     }

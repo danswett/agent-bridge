@@ -49,7 +49,11 @@ public partial class App : Application
         {
             CrashLog.Write(e.Exception);
             // A layout cycle is raised by the XAML layout pass with no managed frames, so record where the UI was instead.
-            if (LayoutReset.IsLayoutCycle(e.Exception)) { LogLayoutCycleState(); }
+            if (LayoutReset.IsLayoutCycle(e.Exception))
+            {
+                LogLayoutCycleState();
+                if (options.SelfTest is null) { window?.LayoutCycled(); }
+            }
             if (options.SelfTest is not null) { ExitCode = 2; }
             else if (uiGuard.Allow())
             {

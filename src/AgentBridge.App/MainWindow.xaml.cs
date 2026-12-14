@@ -543,9 +543,33 @@ public sealed partial class MainWindow : Window
         if (p.PreferredMinimumHeight != h) { p.PreferredMinimumHeight = h; }
     }
 
-    void Place()
+    // A layout cycle in this run (HOME P0, Dec 14): a saved place and size drove one at every start, leaving the window
+    // blank. Once a run, the window goes to the first start's place and size on the display it opens on, which LayoutReset
+    // also gives the next start. Queued, never inside the failed layout pass.
+    bool placedAfterCycle;
+
+    internal void LayoutCycled()
     {
-        var saved = WindowPlacement.Load(placementFile);
+        if (placedAfterCycle || placementFile is null) { return; }
+        placedAfterCycle = true;
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
+        {
+            // Never shown or restored for this: a hidden or minimised window waits for a later cycle.
+            if (!AppWindow.IsVisible || AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })
+            {
+                placedAfterCycle = false;
+                return;
+            }
+            if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized } p) { p.Restore(activateWindow: false); }
+            Place(null);
+            AppLog.Write("layout cycle: the window was placed at its first start's size");
+        }));
+    }
+
+    void Place() => Place(WindowPlacement.Load(placementFile));
+
+    void Place(WindowPlacement? saved)
+    {
         var areas = DisplayArea.FindAll();
         var displays = new List<Display>();
         for (var i = 0; i < areas.Count; i++) { displays.Add(Of(areas[i])); }
