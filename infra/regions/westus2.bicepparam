@@ -44,6 +44,8 @@ param staging = {
   customDomain: 'relay-staging.slipgates.com'
   blobStorageName: 'abblobstgwus2'
   rosterStorageName: 'abrosterstgwus2'
+  // Role seats (roleSeatsV1, docs/relay-deploy.md): staging first; production after staging's what-if, deploy and smoke.
+  roleSeats: true
   feedbackReaderIdentityName: 'id-agent-bridge-feedback-reader-staging'
   minReplicas: 0
   maxReplicas: 1

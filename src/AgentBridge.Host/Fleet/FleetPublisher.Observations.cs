@@ -18,8 +18,8 @@ public sealed partial class FleetPublisher
         foreach (var (s, state, form, since) in sessions)
         {
             var process = source.ProcessOf(s.Id);
-            var displayName = name?.Invoke(s.Id)?.Trim();
-            displayName = displayName is not null && FleetNames.IsValidName(displayName) ? displayName : null;
+            // No fleet name: the title a person gave the session, so it is found by that name (owner P0, Dec 13 19:05).
+            var displayName = FleetNames.Published(name?.Invoke(s.Id), s.NamedTitle);
             var role = withSessionRole ? SessionRoles.Known(sessionRole?.Invoke(s.Id, process)) : null;
             var display = withDisplayRole ? DisplayRoles.Known(displayRole?.Invoke(s.Id, process)) : null;
             var old = observations.TryGetValue(s.Id, out var previous) && previous.Process == process ? previous : null;

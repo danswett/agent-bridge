@@ -272,12 +272,16 @@ public sealed class FeedbackSenderFactoryTests
     static FeedbackSenderFactory Factory(AppPreferences prefs, RelayClient? relay) => new(() => prefs, () => relay, new HttpClient());
 
     [Fact]
-    public void Without_a_key_feedback_is_unavailable_and_nothing_is_built()
+    public void Until_production_custody_is_verified_the_compiled_key_opens_nothing()
     {
+        // The custody and privacy gates (docs/feedback-custody.md): the issued key is compiled in, but sending stays unavailable until
+        // Quality's matching-key proof, the worker binding and the reviewed sender head are complete.
+        Assert.False(FeedbackSenderFactory.ProductionCustodyVerified);
         var f = Factory(new AppPreferences(), null);
 
         Assert.Equal(FeedbackAvailability.NoRecipientKey, f.Availability);
         Assert.Null(f.TryCreate());
+        Assert.NotNull(FeedbackRecipient.TryParse(FeedbackSenderFactory.ProductionKeyId, FeedbackSenderFactory.ProductionPublicKey));
     }
 
     [Fact]
@@ -295,6 +299,7 @@ public sealed class FeedbackSenderFactoryTests
     [Fact]
     public void The_staging_override_needs_both_the_id_and_the_key()
     {
+        // Half an override is no override, and the compiled production key opens nothing until its custody is verified.
         Assert.Equal(FeedbackAvailability.NoRecipientKey, Factory(Ready() with { FeedbackKeyId = null }, null).Availability);
     }
 
