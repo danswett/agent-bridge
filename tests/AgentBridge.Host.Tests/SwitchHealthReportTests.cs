@@ -120,6 +120,21 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Empty(Written.Sessions);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_session_without_an_id_or_a_start_is_unresolved_and_not_listed(bool noId)
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Baseline();
+        if (noId) { sessions.Live[""] = new(4343, Now); } else { sessions.Live["s1"] = new(4242, DateTimeOffset.MinValue); }
+
+        await Drive(Report());
+
+        Assert.Equal([noId ? "a session without an id" : "session s1: its process is unknown"], Written!.Unresolved);
+        Assert.Equal(noId ? ["s1"] : [], Written.Sessions.Select(l => l.SessionId));
+    }
+
     [Fact]
     public async Task A_session_whose_transcript_was_not_read_in_full_is_unresolved_but_listed()
     {
