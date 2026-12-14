@@ -30,7 +30,9 @@ internal sealed partial class TableRoleSeatStore
         bool? Registered = null, string? SourceRequestId = null);
 
     // Answer: found, none (complete for that key at Generation, never proof the request did not run), expired (unknown), ambiguous.
-    internal sealed record LaunchResult(string? Error, LaunchRow? Row = null, string? Answer = null, long Generation = 0, IReadOnlyList<string>? Associations = null);
+    // At: the store time the answer was decided at (a reader judges freshness by it, never by its own clock).
+    internal sealed record LaunchResult(string? Error, LaunchRow? Row = null, string? Answer = null, long Generation = 0, IReadOnlyList<string>? Associations = null,
+        DateTimeOffset? At = null);
 
     // Idempotent: the same open of a row still only opened answers it again; anything else that exists, expired included, is never
     // overwritten or downgraded. The opener device's unexpired rows are capped (and the account's), so no host floods the table.
@@ -109,14 +111,14 @@ internal sealed partial class TableRoleSeatStore
         {
             var found = aliases.Where(a => a.Key.StartsWith(prefix, StringComparison.Ordinal)).OrderBy(a => a.Key, StringComparer.Ordinal).ToList();
             var requests = found.Select(a => a.Key[prefix.Length..]).ToList();
-            if (found.Count > 1) { return new(null, Answer: "ambiguous", Generation: s.Fence.Generation, Associations: requests); }
+            if (found.Count > 1) { return new(null, Answer: "ambiguous", Generation: s.Fence.Generation, Associations: requests, At: s.Now); }
             var answer = Answer(s, found.Count == 1 && rows.TryGetValue(found[0].Value, out var r) ? r.Row : null);
             return answer with { Associations = requests, Answer = found.Count == 1 && answer.Answer == "none" ? "unknown" : answer.Answer };
         }, ct, authorized);
     }
 
-    static LaunchResult Answer(Snapshot s, LaunchRow? row) => row is null ? new(null, Answer: "none", Generation: s.Fence.Generation)
-        : new(null, row, s.Now < row.ExpiresAt ? "found" : "expired", s.Fence.Generation);
+    static LaunchResult Answer(Snapshot s, LaunchRow? row) => row is null ? new(null, Answer: "none", Generation: s.Fence.Generation, At: s.Now)
+        : new(null, row, s.Now < row.ExpiresAt ? "found" : "expired", s.Fence.Generation, At: s.Now);
 
     delegate LaunchResult LaunchDecision(Snapshot s, IReadOnlyDictionary<string, (LaunchRow Row, ETag ETag)> rows, IReadOnlyDictionary<string, string> aliases,
         List<TableTransactionAction> writes);

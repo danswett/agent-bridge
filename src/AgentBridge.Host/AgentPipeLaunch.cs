@@ -46,6 +46,9 @@ public sealed class AgentPipeLaunch
     }
 
     public const string StatusOp = "launch.status";
+    // L3 of the launch-request index: the caller's own remote launch, read from the relay's index (dark until launchIndexV1).
+    public const string IndexOp = "launch.index";
+    public Func<string, string?, string?, string, CancellationToken, Task<(JsonElement? Reply, TimeSpan Took)>>? IndexRead { get; set; }
     const string Prefix = "pipe-";
     internal LaunchRequestStore? Requests => store;
 
@@ -272,6 +275,24 @@ public sealed class AgentPipeLaunch
             : $"refused: no launch request {request} of this caller is kept; outcomes are kept {LaunchRequestStore.Retention.TotalMinutes:0} minutes");
         return new(request, record.State.ToString().ToLowerInvariant(), record.Session, record.Code, record.QueuedAt, record.ChangedAt,
             record.Finished ? record.ChangedAt + LaunchRequestStore.Retention : null);
+    }
+
+    // The caller's own scope only: the relay re-derives it from this host's device and the caller's session, as the open did.
+    public async Task<AgentBridge.Host.Fleet.LaunchIndexAnswer> IndexAsync(AgentCredential caller, JsonElement data, CancellationToken ct = default)
+    {
+        if (caller.Scope != AgentProtocol.ScopeReadReplyLaunch) { throw new InvalidOperationException("refused: reading a launch's outcome needs read+reply+launch scope"); }
+        if (IndexRead is not { } read) { throw new InvalidOperationException("refused: this host reads no launch index"); }
+        string? Text(string name) => data.ValueKind == JsonValueKind.Object && data.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        var target = Text("target");
+        string? Id(string name) => Text(name) is { } s && Guid.TryParseExact(s, "D", out var g) ? g.ToString("D") : null;
+        var (request, source) = (Id("request"), Id("sourceRequest"));
+        if (target is not { Length: 32 } || !target.All(char.IsAsciiHexDigit) || (request is null) == (source is null)
+            || (Text("request") is null) == (Text("sourceRequest") is null))
+        { throw new ArgumentException($"{IndexOp} needs the target device id and exactly one of request or sourceRequest, a UUID"); }
+        var (reply, took) = await read(target.ToLowerInvariant(), request, source, caller.Session, ct);
+        // The credential may have ended while the relay answered: nothing is returned to it then.
+        if (!credentials.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
+        return AgentBridge.Host.Fleet.LaunchIndexPublisher.Decide(reply, took);
     }
 
     public async Task<AgentLaunchStatus> WatchAsync(AgentCredential caller, JsonElement data, Task closed)

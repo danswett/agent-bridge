@@ -513,6 +513,17 @@ retention (currently 24 hours, not the original 15-minute window); changing its 
 Remaining #3421 follow-up: exclude pipe-originated records from the HA recent-launch sensor
 and card restore/sweep path; record the lifecycle prerequisite on #2769 before adding issuance.
 
+### `launch.index` (launch-request index L3, dark)
+
+After `agent.hello`, a live session credential with read+reply+launch scope sends `launch.index`
+`{ "target": device id, "request" | "sourceRequest": UUID }` to read its own remote fleet launch from the relay's
+launch-request index ([design](../design/roster-launch-request-index.md)). The relay derives the scope from this host's
+device and the caller's session, so only the caller's own request is ever found. The reply is
+`{ "decision", "reason"?, "outcome"?, "sessionId"?, "activationId"?, "expiresAt"? }`: `inProgress`, `started` (a fresh,
+registered, fully bound execution to re-fence before acting), `failed`, `refused`, or `hold` with the gap
+(`indexUnavailable`, `noRetainedRow`, `expired`, `ambiguous`, `staleObservation`, `unregistered`, `uncertain`, or a relay
+refusal). It never launches or retries; with no launch index on this host or its relay it is refused or `hold`.
+
 ### `launch.watch`
 
 After `agent.hello`, `{ "request": UUID, "deadline": timestamp }` waits on the same

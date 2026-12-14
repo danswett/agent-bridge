@@ -188,6 +188,11 @@ seconds to re-observe it. A `stale` put answers the relay's current revision, wh
 row nobody opened is retried for 60 seconds, then left alone. The journal has no activation ID yet, so `Q.registered` is
 published false or unknown, never true, until a later slice binds one.
 
+L3 (`launch.index` on the local pipe, [local-pipe.md](../protocol/local-pipe.md)): the caller reads its own row by its exact
+primary or alias key (the scope re-derived from its host's device and its session) and gets the recovery table's
+decision. Only a fresh `started` row with `registered: true` and both execution IDs is `started`; every other gap is
+`hold` with its reason. There is no relaunch or retry path; until the host binds activation IDs, `started` cannot occur.
+
 ## Acceptance cases for the later implementation
 
 Use bounded fakes, not live hosts or load tests:

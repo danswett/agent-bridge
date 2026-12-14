@@ -59,6 +59,7 @@ public sealed class LaunchIndexIngressTests
         Assert.Contains(found.GetProperty("request").GetProperty("observations").EnumerateArray(), o => o.GetProperty("path").GetString() == "Q.activationId"
             && o.GetProperty("quality").GetString() == "known");
         Assert.DoesNotContain(Caller, found.GetRawText());
+        Assert.Equal(table.Now, found.GetProperty("view").GetProperty("at").GetDateTimeOffset()); // the store's time, for the reader's freshness
 
         // Another principal or device reading answers exactly as a request nobody opened.
         var none = (await Send(Caller, "launch-index-get", new { machine = Target, requestId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", principal = Agent })).GetRawText();

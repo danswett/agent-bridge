@@ -2159,6 +2159,40 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(remote ? [(new string('b', 32), request, callerSession, 0)] : [], opens);
     }
 
+    // L3: launch.index reads the caller's own scope (this host's device and the caller's session at the relay) and decides by the
+    // recovery table; it never launches. Bad input or no index is refused, as is a credential without launch scope.
+    [Fact]
+    public async Task Launch_index_reads_the_callers_own_scope_and_never_launches()
+    {
+        var pipe = Open(session: "caller-session", grantOnly: true);
+        var asked = new List<(string, string?, string?, string)>();
+        pipe.Launch.IndexRead = (target, req, source, session, _) =>
+        {
+            asked.Add((target, req, source, session));
+            return Task.FromResult<(JsonElement?, TimeSpan)>((JsonSerializer.SerializeToElement(new { error = (string?)null, answer = "none", view = new { at = DateTimeOffset.UtcNow } }),
+                TimeSpan.Zero));
+        };
+        var target = new string('B', 32);
+
+        var answer = Assert.IsType<AgentBridge.Host.Fleet.LaunchIndexAnswer>(await pipe.Handle(pipe.Channel, AgentPipeLaunch.IndexOp,
+            JsonSerializer.SerializeToElement(new { target, request })));
+
+        Assert.Equal(("hold", "noRetainedRow"), (answer.Decision, answer.Reason));
+        Assert.Equal([(target.ToLowerInvariant(), request, (string?)null, "caller-session")], asked);
+        Assert.Equal(0, launcher.Launches);
+        foreach (var bad in new object[] { new { request }, new { target, request, sourceRequest = request }, new { target, request = "nope" } })
+        { await Assert.ThrowsAnyAsync<ArgumentException>(() => pipe.Handle(pipe.Channel, AgentPipeLaunch.IndexOp, JsonSerializer.SerializeToElement(bad))); }
+        // A credential that ends while the relay answers gets nothing back.
+        var read = pipe.Launch.IndexRead;
+        pipe.Launch.IndexRead = async (target, req, source, session, ct) => { pipe.Credentials.Revoke(session, "test"); return await read!(target, req, source, session, ct); };
+        Assert.Contains("no longer live", await Refusal(pipe, AgentPipeLaunch.IndexOp, JsonSerializer.SerializeToElement(new { target, request })));
+        pipe = Open(session: "caller-session-2", grantOnly: true);
+        pipe.Launch.IndexRead = null;
+        Assert.Contains("reads no launch index", await Refusal(pipe, AgentPipeLaunch.IndexOp, JsonSerializer.SerializeToElement(new { target, request })));
+        var reader = Open(session: "reader", scope: AgentProtocol.ScopeRead, grantOnly: true);
+        Assert.Contains("read+reply+launch", await Refusal(reader, AgentPipeLaunch.IndexOp, JsonSerializer.SerializeToElement(new { target, request })));
+    }
+
     // L2 review: the kill switch thrown while the index open waits refuses the launch before the envelope goes.
     [Fact]
     public async Task A_kill_during_the_index_open_sends_nothing()

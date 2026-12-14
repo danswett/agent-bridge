@@ -89,6 +89,51 @@ public sealed class LaunchIndexPublisherTests
         Assert.Equal([("one", 1L), ("two", 1L), ("two", 2L)], Puts.Select(p => (p.GetProperty("principal").GetString()!, p.GetProperty("revision").GetInt64())));
     }
 
+    // L3: the design's recovery table. Only a fresh, registered, fully bound started row reports an execution; every gap holds.
+    [Theory]
+    [InlineData(null, null, false, false, "hold", "indexUnavailable")]
+    [InlineData("none", null, false, false, "hold", "noRetainedRow")]
+    [InlineData("expired", null, false, false, "hold", "expired")]
+    [InlineData("ambiguous", null, false, false, "hold", "ambiguous")]
+    [InlineData("found", "starting", false, false, "inProgress", null)]
+    [InlineData("found", "started", true, false, "started", null)]
+    [InlineData("found", "started", false, false, "hold", "unregistered")]
+    [InlineData("found", "started", true, true, "hold", "staleObservation")]
+    [InlineData("found", "unconfirmed", false, false, "hold", "uncertain")]
+    [InlineData("found", "refused", false, false, "refused", null)]
+    [InlineData("found", "failed", false, false, "hold", "expired", true)]
+    public void A_read_decides_by_the_recovery_table_and_never_relaunches(string? answer, string? outcome, bool registered, bool stale, string decision, string? reason,
+        bool pastHorizon = false)
+    {
+        // Freshness is judged on the relay's store time plus the round trip, never on this host's clock.
+        var at = DateTimeOffset.UnixEpoch.AddHours(1);
+        var took = TimeSpan.FromSeconds(5);
+        object? reply = answer is null ? new { error = "unavailable" } : new
+        {
+            error = (string?)null, answer, view = new { at },
+            request = outcome is null ? null : new
+            {
+                outcome, sessionId = Session, activationId = registered ? Request : null, registered, expiresAt = at + (pastHorizon ? TimeSpan.FromSeconds(4) : TimeSpan.FromMinutes(10)),
+                observations = new[] { new { path = "Q.outcome", expiresAt = at + (stale ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(30)) } },
+            },
+        };
+        var decided = LaunchIndexPublisher.Decide(JsonSerializer.SerializeToElement(reply), took);
+        Assert.Equal((decision, reason), (decided.Decision, decided.Reason));
+        Assert.Equal(("hold", "unknown"), (LaunchIndexPublisher.Decide(JsonSerializer.SerializeToElement(new { error = (string?)null, answer = "none" }), took).Decision,
+            LaunchIndexPublisher.Decide(JsonSerializer.SerializeToElement(new { error = (string?)null, answer = "none" }), took).Reason));
+    }
+
+    // Both execution IDs without a verified registration are still not a bound execution.
+    [Fact]
+    public void Execution_ids_without_registration_hold()
+    {
+        var at = DateTimeOffset.UnixEpoch;
+        var reply = new { error = (string?)null, answer = "found", view = new { at }, request = new { outcome = "started", sessionId = Session, activationId = Request,
+            registered = false, expiresAt = at.AddMinutes(10), observations = new[] { new { path = "Q.outcome", expiresAt = at.AddSeconds(30) } } } };
+        var decided = LaunchIndexPublisher.Decide(JsonSerializer.SerializeToElement(reply), TimeSpan.Zero);
+        Assert.Equal(("hold", "unregistered"), (decided.Decision, decided.Reason));
+    }
+
     [Fact]
     public async Task The_callers_open_names_the_target_request_and_session()
     {

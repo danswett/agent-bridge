@@ -109,7 +109,7 @@ public sealed class LaunchIndexIngress
         return JsonSerializer.SerializeToElement(new
         {
             t = "launch-index-result", id, error = (string?)null, answer = r.Answer,
-            view = new { generation = r.Generation, revision = row?.Revision ?? 0, complete = r.Answer is "found" or "none" },
+            view = new { generation = r.Generation, revision = row?.Revision ?? 0, complete = r.Answer is "found" or "none", at = r.At },
             associations = r.Associations,
             request = row is null ? null : new
             {
