@@ -112,5 +112,67 @@ public sealed class ReviewNeedTests : IDisposable
         Assert.Equal(claimed ? ReviewNeed.State.Claimed : ReviewNeed.State.Needed, need.State);
     }
 
+    sealed class FakeRelay(ReviewNeed.RelayAnswer answer) : ReviewNeed.IRelay
+    {
+        public int Reads;
+        public ReviewNeed.RelayAnswer Read(string repo, int pr, string head) { Reads++; return answer; }
+    }
+
+    static FakeRelay Relay(params object[] records) =>
+        new(new(System.Text.Json.JsonSerializer.SerializeToElement(records), null));
+
+    (int Code, string Text) RunRelay(FakeRelay relay, params string[] extra)
+    {
+        using var output = new StringWriter();
+        var code = ReviewNeed.Run(["--repo", "danswett/agent-bridge", "--pr", "7205", "--head", Head, .. extra], output, _ => relay);
+        return (code, output.ToString());
+    }
+
+    // The relay names the Claude family claude; a sonnet requirement counts a claude record only when its model is a sonnet.
+    [Fact]
+    public void The_relay_source_reads_final_and_claimed_records_and_needs_no_verdict_folder()
+    {
+        var relay = Relay(new { family = "gpt", state = "final", verdict = "NOT CLEAN", model = "gpt-6.1-sol", readerSession = "r1" }, new { family = "claude", state = "claimed" });
+        var text = RunRelay(relay, "--source", "relay").Text;
+        Assert.Contains($"danswett/agent-bridge#7205@{Head}/gpt not-clean relay:r1", text, StringComparison.Ordinal);
+        Assert.Contains("/sonnet claimed relay:?", text, StringComparison.Ordinal);
+        Assert.Contains("launch: none", text, StringComparison.Ordinal);
+
+        var opus = RunRelay(Relay(new { family = "claude", state = "final", verdict = "CLEAN", model = "claude-opus-5.5" }), "--source", "relay", "--families", "sonnet,claude").Text;
+        Assert.Contains("/sonnet invalid relay:?: its model claude-opus-5.5 is not of the sonnet family", opus, StringComparison.Ordinal);
+        Assert.Contains("/claude clean", opus, StringComparison.Ordinal);
+        Assert.Contains("/gemini needed", RunRelay(Relay(new { family = "claude", state = "claimed" }), "--source", "relay", "--families", "gemini").Text, StringComparison.Ordinal);
+    }
+
+    // Until cutover: a family the relay has only as needed takes the verdict folder's answer; the relay's other answers stand.
+    [Fact]
+    public void Auto_takes_the_relays_answer_unless_it_is_only_needed()
+    {
+        Write("processed", Head[..8], "sonnet", $"VERDICT agent-bridge#7205 {Head} claude-sonnet-5.5 NOT CLEAN");
+        Write(".", Head[..8], "gpt", $"VERDICT agent-bridge#7205 {Head} gpt-6.1-sol NOT CLEAN");
+        var json = RunRelay(Relay(new { family = "gpt", state = "final", verdict = "CLEAN", model = "gpt-6.1-sol" }), "--source", "auto", "--verdicts", root, "--json").Text;
+        Assert.Contains("\"family\":\"gpt\",\"state\":\"clean\"", json, StringComparison.Ordinal);
+        Assert.Contains("\"source\":\"relay\"", json, StringComparison.Ordinal);
+        Assert.Contains("\"family\":\"sonnet\",\"state\":\"not-clean\"", json, StringComparison.Ordinal);
+        Assert.Contains("\"source\":\"files\"", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_relay_that_cannot_answer_falls_back_to_the_folder_in_auto_fails_in_relay_and_is_never_asked_for_files()
+    {
+        var down = new FakeRelay(new(null, "unavailable"));
+        var text = RunRelay(down, "--source", "auto", "--verdicts", root).Text;
+        Assert.Contains("relay: unavailable; the verdict folder alone was read", text, StringComparison.Ordinal);
+        Assert.Contains("launch: gpt,sonnet", text, StringComparison.Ordinal);
+        Assert.Contains("unavailable", Assert.Throws<InvalidOperationException>(() => RunRelay(down, "--source", "relay")).Message, StringComparison.Ordinal);
+        Assert.Contains("needs --verdicts", Assert.Throws<ArgumentException>(() => RunRelay(down, "--source", "auto")).Message, StringComparison.Ordinal);
+        Assert.Contains("reads no verdict folder", Assert.Throws<ArgumentException>(() => RunRelay(Relay(), "--source", "relay", "--verdicts", root)).Message, StringComparison.Ordinal);
+        var reads = down.Reads;
+        RunRelay(down, "--verdicts", root);
+        Assert.Equal(reads, down.Reads);
+        // The real host adapter: a host that cannot be started is a relay that cannot answer.
+        Assert.Contains("relay: the host could not be read", Run("--source", "auto", "--host", Path.Combine(root, "no-such-host.exe")).Text, StringComparison.Ordinal);
+    }
+
     public void Dispose() => Directory.Delete(root, recursive: true);
 }
