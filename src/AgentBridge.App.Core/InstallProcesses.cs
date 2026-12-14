@@ -16,13 +16,14 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         Host = OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host";
     readonly string root = Path.GetFullPath(root);
 
-    // This session's processes: every agent-bridge-host in it, and each one's ancestry (itself first) as the OS reports it.
+    // This session's processes: every agent-bridge-host and agent-bridge-hostw in it, and each one's ancestry (itself
+    // first) as the OS reports it.
     public static InstallProcesses ForThisMachine(string root) => new(root, Running, ProcessChain.Of);
 
     static IReadOnlyList<int> Running()
     {
         using var self = Process.GetCurrentProcess();
-        var found = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Host));
+        var found = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Host)).Concat(Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Launcher))).ToArray();
         try
         {
             var ours = new List<int>();
@@ -59,6 +60,25 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         }
         return doubt ? null : found;
     }
+
+    // Every launcher and host running from this folder (root-relative), each by pid and exact start; null when any process
+    // of this session might be one of them but cannot be told (its image or start unknown).
+    public IReadOnlyList<PeerProcess>? In(string relativeFolder)
+    {
+        var folder = Path.GetFullPath(Path.Combine(root, relativeFolder));
+        var found = new List<PeerProcess>();
+        foreach (var pid in hosts())
+        {
+            if (chain(pid) is not [var self, ..] || self.Id != pid || !Full(self.Image)) { return null; }
+            if (!Is(self.Image, folder, Host) && !Is(self.Image, folder, Launcher)) { continue; }
+            if (self.StartedAt is null) { return null; }
+            found.Add(self);
+        }
+        return found;
+    }
+
+    // Whether the root alias (root\agent-bridge-hostw) runs, or might: a process that cannot be told counts.
+    public bool RootAliasMayRun() => hosts().Any(pid => chain(pid) is not [var self, ..] || self.Id != pid || !Full(self.Image) || Is(self.Image, root, Launcher));
 
     // Whether the recorded launcher, that exact process, is a slot hostw started by the root alias.
     public bool LauncherPassesSwitch(UpdateTransaction.Pair pair) =>

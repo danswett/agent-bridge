@@ -1,0 +1,115 @@
+using System.Diagnostics;
+using System.Text.Json;
+using AgentBridge.App.Core;
+using AgentBridge.Local;
+using Xunit;
+
+// U4 N3c: recovery's actions are each true only once proven: the failed pair ended, the previous pair running.
+public sealed class ObserverRecoveryTests : IDisposable
+{
+    readonly string root = Directory.CreateTempSubdirectory("observer-recovery-").FullName;
+    readonly string profile = Directory.CreateTempSubdirectory("observer-recovery-profile-").FullName;
+    static readonly DateTimeOffset T = new(2026, 12, 13, 12, 0, 0, TimeSpan.Zero);
+    const string Txn = "0123456789abcdef0123456789abcdef";
+    static readonly SlotPointer.Target Next = new(new SlotPreparation.Prepared($"slots/0.2.0-{new string('a', 64)}", "0.2.0",
+        new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
+    static readonly UpdateTransaction.Record Record = new(Txn, 3, UpdateTransaction.Phase.Recovering, "0.2.0", Next, null,
+        new(100, 200, 101, 201), T.AddMinutes(1), RecoveryGeneration: 4);
+    static string Exe(string name) => name + (OperatingSystem.IsWindows() ? ".exe" : "");
+
+    readonly Dictionary<int, IReadOnlyList<PeerProcess>> table = [];
+    readonly List<string> acts = [];
+    readonly List<ProcessStartInfo> starts = [];
+    bool ends = true;
+
+    public void Dispose()
+    {
+        Directory.Delete(root, recursive: true);
+        Directory.Delete(profile, recursive: true);
+    }
+
+    void Pair(int host, int launcher, string folder)
+    {
+        var dir = Path.Combine(root, folder);
+        table[launcher] = [new(launcher, T.AddMinutes(1), Path.Combine(dir, Exe("agent-bridge-hostw"))), new(1, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        table[host] = [new(host, T.AddMinutes(2), Path.Combine(dir, Exe("agent-bridge-host"))), table[launcher][0]];
+    }
+
+    UpdateReconciler.RecoveryActions Actions => new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+        (pid, _) => { acts.Add($"end {pid}"); if (ends) { table.Remove(pid); } return ends; }, starts.Add) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+
+    [Fact]
+    public void The_failed_pair_is_ended_launcher_first_and_proven_gone()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        Pair(100, 101, "current");
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.Equal(["end 301", "end 300"], acts);
+        Assert.Equal([100, 101], table.Keys.Order());
+    }
+
+    [Fact]
+    public void A_failed_pair_not_proven_gone_is_not_done()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        ends = false;
+
+        Assert.False(Actions.StopFailedPair(Record));
+    }
+
+    [Fact]
+    public void A_process_that_cannot_be_told_keeps_the_stop_unproven_and_ends_nothing()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[999] = [new(999, T, null)];
+
+        Assert.False(Actions.StopFailedPair(Record));
+        Assert.Empty(acts);
+    }
+
+    [Fact]
+    public void The_previous_pair_is_started_once_through_the_root_alias_clearing_only_this_switchs_marker()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        var actions = Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        var started = Assert.Single(starts);
+        Assert.Equal((Path.Combine(root, Exe("agent-bridge-hostw")), "1"), (started.FileName, started.Environment[HostLauncherContract.StableEntryVariable]));
+        Assert.False(File.Exists(marker));
+
+        // The root alias now runs: no second start while the previous pair comes up; done once it runs.
+        table[1] = [new(1, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        Assert.False(actions.StartPreviousPair(Record));
+        Pair(100, 101, "current");
+        Assert.True(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+    }
+
+    [Fact]
+    public void A_persons_stop_is_left_standing()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, "stopped by a person");
+
+        Actions.StartPreviousPair(Record);
+
+        Assert.Equal("stopped by a person", File.ReadAllText(marker));
+    }
+
+    [Fact]
+    public void A_failure_is_accounted_once_per_generation_and_a_damaged_journal_is_kept_aside()
+    {
+        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailuresFile), "{damaged");
+        var actions = Actions;
+
+        actions.Account(Record);
+        actions.Account(Record);
+
+        var failures = JsonSerializer.Deserialize<List<ObserverRecovery.Failure>>(File.ReadAllBytes(Path.Combine(root, ObserverRecovery.FailuresFile)));
+        Assert.Equal([new ObserverRecovery.Failure("0.2.0", 3, T)], failures);
+        Assert.Single(Directory.GetFiles(root, "switch-failures.damaged-*.json"));
+    }
+}
