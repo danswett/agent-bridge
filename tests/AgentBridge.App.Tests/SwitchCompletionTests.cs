@@ -444,4 +444,25 @@ public sealed class SwitchCompletionTests : IDisposable
         Assert.Equal(2, looks);
         Assert.Equal(["stop", "start", "account"], recovered);
     }
+
+    // A lock held from before the switch until past its cutoff: no exit any more, but recovery keeps its reserve.
+    [Fact]
+    public async Task A_lock_held_through_the_cutoff_still_recovers_inside_the_deadline()
+    {
+        var record = Published();
+        Healthy();
+        var (asks, rootStarts) = (0, 0);
+        var hosts = Hosts() with { AskRestart = _ => { asks++; return Task.CompletedTask; }, StartRootAlias = () => rootStarts++ };
+        using var holder = new LockHolder(root, time);
+
+        var outcome = await Drive(Run(record, hosts), next =>
+        {
+            if (next >= record.UpdateDeadline - Reserve + TimeSpan.FromSeconds(1) && !holder.Released) { holder.Release(); }
+        });
+
+        Assert.Equal("recovered", outcome);
+        Assert.Equal((0, 0), (asks, rootStarts));
+        Assert.Equal(["stop", "start", "account"], recovered);
+        Assert.True(time.GetUtcNow() < record.UpdateDeadline);
+    }
 }

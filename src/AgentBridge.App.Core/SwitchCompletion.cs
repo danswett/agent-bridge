@@ -37,12 +37,13 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         // record, pending health. Once it is, nothing else can replace it while this observer holds the singleton: a new
         // commit is refused while it is pending, and only an observer clears it.
         string fence;
-        while ((fence = Locked(hosts, held => Ours(new UpdateTransaction(root, time), record)
-            ?? (new UpdateTransaction(root, time).Read() is { Phase: UpdateTransaction.Phase.PendingHealth } ? "ours" : "not-pending-health"))) == "lock-held"
+        while ((fence = Locked(hosts, held => Ours(new UpdateTransaction(root, time), record, pendingHealth: true) ?? "ours")) == "lock-held"
             && time.GetUtcNow() < cutoff)
         {
             await Task.Delay(Poll, time, ct);
         }
+        // Held past the cutoff: no exit any more, but recovery keeps its reserve (and takes the lock until the deadline).
+        if (fence == "lock-held") { return await RecoverAsync(record, rollbackReserve, Expired, hosts, recovery, ct); }
         if (fence != "ours") { return fence; }
         var exited = await new SwitchExit(profileFolder, time, log) { Poll = Poll }
             .RunAsync(record, launcherPassesSwitch, exitBy < cutoff ? exitBy : cutoff, hosts.AskRestart, hosts.Alive, hosts.StartRootAlias, ct);
@@ -136,15 +137,17 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         }
     }
 
-    // Null when the durable transaction is this switch's (same id, generation and deadline); otherwise why not.
-    string? Ours(UpdateTransaction transactions, UpdateTransaction.Record current)
+    // Null when the durable transaction is this switch's (same id, generation and deadline, and still pending health when
+    // asked); otherwise why not. One read.
+    static string? Ours(UpdateTransaction transactions, UpdateTransaction.Record current, bool pendingHealth = false)
     {
         UpdateTransaction.Record? now;
         try { now = transactions.Read(); }
         catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
         return now is null ? "idle"
-            : now.Transaction == current.Transaction && now.Generation == current.Generation && now.UpdateDeadline == current.UpdateDeadline ? null
-            : "superseded";
+            : now.Transaction != current.Transaction || now.Generation != current.Generation || now.UpdateDeadline != current.UpdateDeadline ? "superseded"
+            : pendingHealth && now.Phase != UpdateTransaction.Phase.PendingHealth ? "not-pending-health"
+            : null;
     }
 
     // Recovery's lock (section 5 step 7), for the commit too: an abandoned mutex is taken once its registered helper has
