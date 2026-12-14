@@ -275,6 +275,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    Rollback health (U5, first slice): recovery's previous pair counts as started only once its host answers on the
    profile's pipe (`ObserverRecovery.PipeAnswers`; a refusal is an answer); until then the step stays undone and
    recovery ends in terminal failed recovery at its deadline. Strict rollback health (sessions, registrations) follows.
+   A recovered rollback ends the switch's custody as a commit does: its handoff while its record stands, the record,
+   then the intent; a handoff that cannot go yet keeps the record, and the next look resumes the recovery and retries.
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
    The **root alias** serializes recovery and commit with the same OS package-writer mutex.
    **Hung-owner takeover:** the pre-armed writer intent applies even before baseline persistence/
