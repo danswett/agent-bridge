@@ -81,6 +81,7 @@ public sealed class SwitchBaselineTests : IDisposable
     [InlineData("no-generation")]
     [InlineData("no-pid")]
     [InlineData("no-root")]
+    [InlineData("no-machine")]
     public void Anything_unaccounted_for_writes_nothing(string gap)
     {
         sessions.Live["s1"] = new(4242, Now);
@@ -88,7 +89,7 @@ public sealed class SwitchBaselineTests : IDisposable
         if (gap == "held") { sessions.HeldNow = new("a discovery pass failed", [AgentKind.Copilot]); }
         sessions.InProgress = gap == "in-progress";
 
-        Assert.NotNull(SwitchBaseline.Write(gap == "no-root" ? null : root, gap == "bad-transaction" ? "not-a-txn" : Txn, gap == "no-generation" ? 0 : 7, Machine, sessions));
+        Assert.NotNull(SwitchBaseline.Write(gap == "no-root" ? null : root, gap == "bad-transaction" ? "not-a-txn" : Txn, gap == "no-generation" ? 0 : 7, gap == "no-machine" ? "" : Machine, sessions));
         Assert.Null(Written);
     }
 

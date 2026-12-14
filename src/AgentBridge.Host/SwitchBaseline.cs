@@ -15,6 +15,8 @@ static class SwitchBaseline
     public static string? Write(string? root, string transaction, long generation, string machine, ISessionSource sessions)
     {
         if (root is null) { return "no installation root"; }
+        // Every input of a session's instance id must be known, or nothing is written.
+        if (string.IsNullOrWhiteSpace(machine)) { return "no machine name"; }
         if (!Regex.IsMatch(transaction, @"\A[0-9a-f]{32}\z") || generation <= 0) { return "not a switch's transaction"; }
         if (sessions.CaptureStopSafety() is not { } pass) { return "discovery has no complete pass"; }
         if (pass.Held is { } held) { return $"discovery cannot account for every session ({held})"; }
