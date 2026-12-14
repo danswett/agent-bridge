@@ -22,39 +22,58 @@ public static class KeeperServe
     // Exit codes besides the runtime's own and KeeperMain.Refused.
     public const int NoSession = 4, Drained = 5;
 
+    // failed: a drain pass that threw (a wake's or the start's); the keeper keeps serving, as the timer's own failures do.
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,
         Func<string, CancellationToken, Task<string?>> nameSession, Func<string, KeeperDrainHandle?> openDrain, ChannelReader<string> hostEvents,
-        Func<Task> endRuntime, CancellationToken ct = default)
+        Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null)
     {
         await negotiate(ct);
         if (sessionId() is not { } session) { await endRuntime(); return NoSession; }
         if (await nameSession(session, ct) is not null) { await endRuntime(); return KeeperMain.Refused; }
         if (openDrain(session) is not { } drain) { await endRuntime(); return Drained; }
-        using (drain.Owner)
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var passes = new List<Task>();
+        try
         {
-            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            await drain.Start(stop.Token);
+            // The host's end is heard at once, even while a pass waits on the runtime: passes run beside the listener, never in it.
+            var started = Pass(() => drain.Start(stop.Token), failed);
+            passes.Add(started);
             var timer = drain.Timer(stop.Token);
-            var ended = Listen(hostEvents, drain, stop.Token);
+            passes.Add(timer);
+            var ended = Listen(hostEvents, () => { lock (passes) { passes.Add(Pass(async () => { await started; await drain.Drain(stop.Token); }, failed)); } },
+                stop.Token);
+            lock (passes) { passes.Add(ended); }
             if (await Task.WhenAny(exited, ended) == ended && await ended) { await endRuntime(); }
-            await exited;
-            stop.Cancel();
-            await Quietly(timer);
-            await Quietly(ended);
+            return await exited;
         }
-        return await exited;
+        finally
+        {
+            // Every worker is stopped and joined before the drain (and the store it owns) goes.
+            stop.Cancel();
+            Task[] workers;
+            lock (passes) { workers = [.. passes]; }
+            foreach (var task in workers) { await Quietly(task); }
+            drain.Owner.Dispose();
+        }
     }
 
-    // True when the host asked the keeper to end; false when the connection closed, which leaves the keeper running.
-    static async Task<bool> Listen(ChannelReader<string> events, KeeperDrainHandle drain, CancellationToken ct)
+    // True when the host asked the keeper to end; false never (a closed connection leaves the keeper running until cancelled).
+    static async Task<bool> Listen(ChannelReader<string> events, Action wake, CancellationToken ct)
     {
         await foreach (var name in events.ReadAllAsync(ct))
         {
             if (name == End) { return true; }
-            if (name == Wake) { await drain.Drain(ct); }
+            if (name == Wake) { wake(); }
         }
         await Task.Delay(Timeout.Infinite, ct);
         return false;
+    }
+
+    static async Task Pass(Func<Task> pass, Action<Exception>? failed)
+    {
+        try { await pass(); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception e) { failed?.Invoke(e); }
     }
 
     static async Task Quietly(Task task)

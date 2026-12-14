@@ -19,6 +19,7 @@ namespace AgentBridge.Host;
 public static class KeeperCommand
 {
     static readonly TimeSpan DrainEvery = TimeSpan.FromSeconds(30);
+    static KeeperRuntimeJob? Job;
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter error)
     {
@@ -35,14 +36,15 @@ public static class KeeperCommand
         catch (ArgumentException e) { error.WriteLine($"keeper: {e.Message}"); return 2; }
         if (!OperatingSystem.IsWindows()) { error.WriteLine("keeper: Windows only"); return 2; }
 
-        using var job = KeeperRuntimeJob.Create();
+        // Held for the life of the process, never disposed here: closing the keeper's own kill-on-close job ends the keeper itself.
+        Job = KeeperRuntimeJob.Create();
         await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
         await channel.HelloAsync();
         KeeperHostDetails? host = null;
         AcpRuntime? runtime = null;
         try
         {
-            return await KeeperMain.RunAsync(launch, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), job.EnterSelf,
+            return await KeeperMain.RunAsync(launch, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), Job.EnterSelf,
                 a => AcpRuntime.Copilot(host!.Copilot, a.WorkingDirectory, a.Model),
                 async (request, nonce, _, ct) =>
                 {
@@ -53,14 +55,15 @@ public static class KeeperCommand
                 async (info, ct) =>
                 {
                     runtime = AcpRuntime.Start(info);
+                    // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
-                    _ = acp.RunAsync();
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory);
                     var events = Channel.CreateUnbounded<string>();
                     _ = Pump(channel, events.Writer);
                     return await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         async (session, c) => Refusal(await channel.CallAsync(KeeperSessionOp.Op, new { request = launch.RequestId.ToString("D"), session }, ct: c)),
-                        session => Drain(host!, session, adapter, error), events.Reader, async () => await runtime.DisposeAsync(), ct);
+                        session => Drain(host!, session, adapter, error), events.Reader, async () => await runtime.DisposeAsync(), ct,
+                        e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
                 });
         }
         catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException)

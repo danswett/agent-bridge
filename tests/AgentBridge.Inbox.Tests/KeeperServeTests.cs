@@ -13,13 +13,22 @@ public sealed class KeeperServeTests
     readonly TaskCompletionSource<int> exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
     int drains;
 
-    sealed class Owner(List<string> steps) : IDisposable { public void Dispose() => steps.Add("dispose"); }
+    sealed class Owner(List<string> steps, Action? disposing = null) : IDisposable
+    {
+        public void Dispose() { disposing?.Invoke(); lock (steps) { steps.Add("dispose"); } }
+    }
+
+    Func<CancellationToken, Task> start = _ => Task.CompletedTask;
+    Func<Task> pass = () => Task.CompletedTask;
+    readonly List<Exception> failures = [];
+    bool timerCancelledBeforeDispose;
+    CancellationToken timerToken;
 
     KeeperDrainHandle Drain() => new(
-        _ => { steps.Add("start"); return Task.CompletedTask; },
-        _ => { Interlocked.Increment(ref drains); return Task.CompletedTask; },
-        ct => Task.Delay(Timeout.Infinite, ct),
-        new Owner(steps));
+        ct => { lock (steps) { steps.Add("start"); } return start(ct); },
+        _ => { Interlocked.Increment(ref drains); return pass(); },
+        ct => { timerToken = ct; return Task.Delay(Timeout.Infinite, ct); },
+        new Owner(steps, () => timerCancelledBeforeDispose = timerToken.IsCancellationRequested));
 
     Task<int> Serve(string? session = Session, string? refused = null, bool drainable = true) => KeeperServe.RunAsync(
         _ => { steps.Add("negotiate"); return Task.CompletedTask; },
@@ -28,7 +37,37 @@ public sealed class KeeperServeTests
         (s, _) => { steps.Add($"name {s}"); return Task.FromResult(refused); },
         s => { steps.Add($"drain {s}"); return drainable ? Drain() : null; },
         events.Reader,
-        () => { steps.Add("end"); exited.TrySetResult(0); return Task.CompletedTask; });
+        () => { lock (steps) { steps.Add("end"); } exited.TrySetResult(0); return Task.CompletedTask; },
+        failed: e => { lock (failures) { failures.Add(e); } });
+
+    // Self-review: the host's end is heard while a pass waits on the runtime (here the start's first drain never finishes).
+    [Fact]
+    public async Task The_hosts_end_is_heard_while_a_pass_is_blocked()
+    {
+        start = ct => Task.Delay(Timeout.Infinite, ct);
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.End);
+
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Contains("end", steps);
+        Assert.Equal("dispose", steps[^1]);
+    }
+
+    // Self-review: a wake's pass that throws is reported and the keeper keeps serving; at the end every worker stops before the drain goes.
+    [Fact]
+    public async Task A_failing_wake_pass_is_reported_and_workers_stop_before_the_drain_is_disposed()
+    {
+        pass = () => throw new IOException("store busy");
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.Wake);
+        await WaitFor(() => { lock (failures) { return failures.Count == 1; } });
+        Assert.False(serving.IsCompleted);
+
+        exited.SetResult(5);
+        Assert.Equal(5, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.IsType<IOException>(Assert.Single(failures));
+        Assert.True(timerCancelledBeforeDispose);
+    }
 
     [Fact]
     public async Task It_names_its_session_before_draining_and_drains_on_each_wake_until_the_runtime_exits()
