@@ -116,9 +116,9 @@ public sealed class LaunchServiceOptions
     // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
     // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
     public Func<bool>? AgentLaunchOn { get; init; }
-    // The headless path (L3); without it a headless request is refused, never started as a console.
+    // The headless path (L3); without it, or until it is Composed, a headless request is refused, never started as a console.
     public IHeadlessLauncher? Headless { get; init; }
-    // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is set.
+    // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
     public Func<bool>? HeadlessOn { get; init; }
     // L5 (inbox-contract §6): whether a session's input is its inbox. Such a session is never resumed into a console: that process would be
     // typed into (folder trust, sizing) and would run beside its keeper. Null: no session is inbox-owned.
@@ -521,7 +521,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
-            Headless = options.Headless is not null && options.HeadlessOn?.Invoke() == true ? true : null,
+            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true ? true : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumablePending = pending ? true : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
@@ -1073,7 +1073,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 return Refused("Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo");
             }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
-            if (request.Headless == true && options.Headless is null) { return Refused("headless launch is not available on this host"); }
+            if (request.Headless == true && options.Headless is not { Composed: true }) { return Refused("headless launch is not available on this host"); }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
             if (request.CoordinatorRole is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))
             { return Refused("a coordinator role is for a person's launch, not an agent's or a script's"); }
@@ -1175,7 +1175,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // Copilot account in it as for a console launch (#1518). The pilot is a new Copilot session in a plain approved workspace.
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct)
     {
-        if (options.Headless is not { } headless) { return Refused("headless launch is not available on this host"); }
+        if (options.Headless is not { Composed: true } headless) { return Refused("headless launch is not available on this host"); }
         if (plan.Launcher.Id != "copilot" || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
         { return Refused("a headless launch is a new Copilot session in a plain approved workspace"); }
         var account = await CheckAccount(key, ct);

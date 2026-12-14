@@ -7,6 +7,9 @@ namespace AgentBridge.Host.Delivery.Launch;
 // here, or refuses it when no path is composed.
 public interface IHeadlessLauncher
 {
+    // Every part the path needs is bound (the first prompt held and delivered through the inbox); until then it is neither offered nor taken.
+    bool Composed { get; }
+
     Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct);
 }
 
