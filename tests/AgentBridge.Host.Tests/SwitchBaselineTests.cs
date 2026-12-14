@@ -21,17 +21,21 @@ public sealed class SwitchBaselineTests : IDisposable
     {
         public readonly Dictionary<string, SessionProcess?> Live = [];
         public DiscoveryHeld? HeldNow;
+        public bool InProgress;
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        public IReadOnlyList<Session> Snapshot() => [.. Live.Keys.Select(S)];
+        // Only the coherent capture may be read: these change between calls while discovery runs.
+        public IReadOnlyList<Session> Snapshot() => throw new InvalidOperationException("not coherent");
+        public SessionStopSafetySnapshot? CaptureStopSafety() => InProgress ? null
+            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, true, true))]);
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-        public DiscoveryHeld? Held => HeldNow;
-        public SessionProcess? ProcessOf(string id) => Live.GetValueOrDefault(id);
+        public DiscoveryHeld? Held => throw new InvalidOperationException("not coherent");
+        public SessionProcess? ProcessOf(string id) => throw new InvalidOperationException("not coherent");
     }
 
     static Session S(string id) => new() { Id = id, Agent = AgentKind.Copilot, Status = SessionStatus.Idle, StatusSince = Now, UpdatedAt = Now, Activity = new Activity() };
@@ -64,6 +68,7 @@ public sealed class SwitchBaselineTests : IDisposable
     [InlineData("no-process")]
     [InlineData("no-start")]
     [InlineData("held")]
+    [InlineData("in-progress")]
     [InlineData("bad-transaction")]
     [InlineData("no-root")]
     public void Anything_unaccounted_for_writes_nothing(string gap)
@@ -71,6 +76,7 @@ public sealed class SwitchBaselineTests : IDisposable
         sessions.Live["s1"] = new(4242, Now);
         sessions.Live["s2"] = gap switch { "no-process" => null, "no-start" => new(4343, null), _ => new(4343, Now) };
         if (gap == "held") { sessions.HeldNow = new("a discovery pass failed", [AgentKind.Copilot]); }
+        sessions.InProgress = gap == "in-progress";
 
         Assert.NotNull(SwitchBaseline.Write(gap == "no-root" ? null : root, gap == "bad-transaction" ? "not-a-txn" : Txn, 7, Machine, sessions));
         Assert.Null(Written);
@@ -91,6 +97,7 @@ public sealed class SwitchBaselineTests : IDisposable
     [Trait("Category", "Network")]
     [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""", null, true)]
     [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""", "a session's process is unknown", false)]
+    [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""", "io", false)]
     [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210"}}""", null, false)]
     [InlineData("""{"switch":true}""", null, false)]
     public async Task A_switch_restart_leaves_only_once_its_baseline_is_written(string data, string? refusal, bool leaves)
@@ -104,14 +111,19 @@ public sealed class SwitchBaselineTests : IDisposable
             Running = new HostSettingsView(true),
             SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => throw new NotSupportedException(),
             Stop = () => throw new NotSupportedException(), Restart = () => restarted = true,
-            SwitchBaseline = (t, g) => { asked = (t, g); return refusal; },
+            SwitchBaseline = (t, g) => { asked = (t, g); return refusal == "io" ? throw new IOException("the disk is full") : refusal; },
         }, _ => { });
         await using var server = LocalServer.Start(LocalEndpoint.For(folder), LocalApi.Handler(null!, control, new AppCaller(), _ => { }));
         await using var ch = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
         using var body = JsonDocument.Parse(data);
 
         var call = ch.CallAsync(HostOps.Restart, body.RootElement);
-        if (leaves) { await call; } else { await Assert.ThrowsAnyAsync<Exception>(() => call); }
+        if (leaves) { await call; }
+        else
+        {
+            var refused = await Assert.ThrowsAsync<HostErrorException>(() => call);
+            Assert.Contains(data.Contains("generation") ? "switch-baseline-refused" : "needs its transaction and generation", refused.Message);
+        }
         await Task.Delay(200);
 
         Assert.Equal(leaves, restarted);
@@ -135,7 +147,8 @@ public sealed class SwitchBaselineTests : IDisposable
         await using var ch = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
         using var body = JsonDocument.Parse("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""");
 
-        await Assert.ThrowsAnyAsync<Exception>(() => ch.CallAsync(HostOps.Restart, body.RootElement));
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Restart, body.RootElement));
+        Assert.Contains("switch-baseline-refused", refused.Message);
         await Task.Delay(200);
         Assert.False(restarted);
     }
