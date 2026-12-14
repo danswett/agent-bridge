@@ -41,6 +41,8 @@ public sealed class LegacySwitch(string profileFolder, TimeProvider time, Action
             if (time.GetUtcNow() >= deadline) { log("legacy switch: the legacy launcher or host has not ended by the deadline; its stop stands"); return false; }
             await Task.Delay(Poll, time, ct);
         }
+        // A pair that ended only after the deadline (between two looks) is recovery's too: no root alias start.
+        if (time.GetUtcNow() > deadline) { log("legacy switch: the legacy launcher and host ended only after the deadline; its stop stands"); return false; }
         using (var held = HostLauncherContract.LockStopMarker(profileFolder, LockWait))
         {
             if (held is null) { log("legacy switch: the stop marker's lock was held; its stop stands"); return false; }

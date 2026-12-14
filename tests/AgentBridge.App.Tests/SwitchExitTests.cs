@@ -88,13 +88,29 @@ public sealed class SwitchExitTests : IDisposable
         Assert.True(DateTimeOffset.UtcNow - started < TimeSpan.FromSeconds(10));
     }
 
-    [Fact]
-    public async Task A_cutoff_already_past_asks_nothing_and_counts_no_exit()
+    // Either path: the stop marker's (a legacy layout, or a launcher that does not pass 75 up) as well as host.restart's.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task A_cutoff_already_past_asks_nothing_and_counts_no_exit(bool legacy, bool launcherPassesSwitch)
     {
-        var asked = false;
-        var ended = await Exit().RunAsync(Record(legacy: false, DateTimeOffset.UtcNow.AddSeconds(30)), true, DateTimeOffset.UtcNow.AddSeconds(-1),
-            _ => { asked = true; return Task.CompletedTask; }, (_, _) => false, () => { });
+        var (asked, rootStarted) = (false, false);
+        var ended = await Exit().RunAsync(Record(legacy, DateTimeOffset.UtcNow.AddSeconds(30)), launcherPassesSwitch, DateTimeOffset.UtcNow.AddSeconds(-1),
+            _ => { asked = true; return Task.CompletedTask; }, (_, _) => false, () => rootStarted = true);
 
-        Assert.Equal((false, false), (ended, asked));
+        Assert.Equal((false, false, false, false), (ended, asked, rootStarted, File.Exists(Path.Combine(folder, HostLauncherContract.StopMarker))));
+    }
+
+    [Fact]
+    public async Task A_legacy_pair_that_ends_only_after_the_cutoff_starts_no_root_alias()
+    {
+        var cutoff = DateTimeOffset.UtcNow.AddMilliseconds(150);
+        var rootStarted = false;
+        // Still running at the first look; gone by the next poll, which comes after the cutoff.
+        var ended = await new SwitchExit(folder, TimeProvider.System, _ => { }) { Poll = TimeSpan.FromMilliseconds(400) }.RunAsync(Record(legacy: true, DateTimeOffset.UtcNow.AddSeconds(30)), true, cutoff,
+            _ => Task.CompletedTask, (_, _) => DateTimeOffset.UtcNow < cutoff.AddMilliseconds(50), () => rootStarted = true).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal((false, false), (ended, rootStarted));
     }
 }
