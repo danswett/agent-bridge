@@ -813,9 +813,18 @@ async Task<int> ServeAsync(HostHandover handover)
     foreach (var problem in settings.ReviewProblems) { Log($"config.json: {problem}"); }
     var reviewClaimer = new AgentBridge.Host.Fleet.ReviewNeedClaimer(roleSeats.ReviewRequestAsync, () => roleSeats.HeldSession("chief"),
         settings.Review.Families, settings.Review.Models, Log);
+    // S4b-3: set below once the fleet launch path exists, only with review.workspace; null, a claim lapses unhanded as in S4a-2.
+    AgentBridge.Host.Fleet.ReviewReaders? reviewReaders = null;
     var reviewHeads = settings.Review.Consumer
         ? new AgentBridge.Host.Fleet.ReviewHeadConsumer(new AgentBridge.Host.Fleet.GitHubHeadReader(new SocketsHttpHandler(), () => reviewToken?.Read()).ReadAsync,
-            async (repository, pr, head, ct) => (await reviewClaimer.ClaimAsync(repository, pr, head, ct)).Settled, log: Log)
+            async (repository, pr, head, ct) =>
+            {
+                var claimed = await reviewClaimer.ClaimAsync(repository, pr, head, ct);
+                // The readers outlive the relay link the hint came on, so they stop only with the host.
+                if (claimed is { Claimed.Count: > 0, Coordinator: { } coordinator } && reviewReaders is { } readers)
+                { _ = readers.RunAsync(repository, pr, head, coordinator, claimed.Claimed, stop.Token); }
+                return claimed.Settled;
+            }, log: Log)
         : null;
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
@@ -1205,6 +1214,15 @@ async Task<int> ServeAsync(HostHandover handover)
         // #5551 S3 row 3 (owner, Dec 12): a remote launch starts only after its source host signs, at the start slot, that the
         // original caller is still live and permitted (fleet.launch.revalidate); otherwise it is refused and nothing starts.
         grantPipe.RemoteSlotProof = new AgentBridge.Host.Lite.LaunchSlotChallenger(liteLink, liteMode, hostSigner).ProveAsync;
+        // review-records.md S4b-3 (Eng ruling Dec 14, option A): one reader per claimed family, through this same ungranted fleet path.
+        if (reviewHeads is not null && settings.Review.Workspace is { } reviewWorkspace)
+        {
+            var reviewPipe = grantPipe;
+            var readerLaunch = new AgentBridge.Host.Fleet.ReviewReaderLaunch(reviewPipe.LaunchReviewerAsync, reviewPipe.ReviewerSessionAsync,
+                () => roleSeats.HeldSession("chief"), reviewWorkspace, settings.Review.Models, log: Log);
+            service.ReviewReaders = reviewReaders = new(roleSeats.ReviewRequestAsync, readerLaunch.LaunchAsync, id => source.Get(id) is not null,
+                settings.Review.Models, log: Log, profile: profileName);
+        }
         var placementFolder = Path.Combine(identity.Folder, "fleet-placement");
         try { Directory.CreateDirectory(placementFolder); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"fleet placement ledger unavailable: {e.GetType().Name}"); }

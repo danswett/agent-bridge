@@ -10,10 +10,11 @@ namespace AgentBridge.Host.Fleet;
 // within 15 minutes, because the relay takes no release from a session it no longer publishes. A claim never handed over is released.
 public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationToken, Task<JsonElement?>> send,
     Func<ReviewReaders.Launch, CancellationToken, Task<string?>> launch, Func<string, bool> running,
-    IReadOnlyDictionary<string, string> models, TimeProvider? time = null, Action<string>? log = null)
+    IReadOnlyDictionary<string, string> models, TimeProvider? time = null, Action<string>? log = null, string profile = "default")
 {
     // What one reader is started with. launch answers the reader's session once it registers here, or null if it did not start.
-    public sealed record Launch(string Repository, int Pr, string Head, string Family, string Model, string Prompt);
+    // Coordinator: the chief seat holder that claimed the family; S4b-3 starts a reader only while it still holds the seat.
+    public sealed record Launch(string Repository, int Pr, string Head, string Family, string Model, string Prompt, string Coordinator);
     // The read a handed-over reader session holds. S4b-2's verdict takes the family from here, never from the reader.
     public sealed record Reading(string Repository, int Pr, string Head, string Family);
     // Retry: until the new reader is published, a handover to it is not-allowed.
@@ -92,7 +93,7 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
             else if (!Reserve()) { log?.Invoke($"review readers: {what} not started ({MaxReaders} already run here)"); }
             else
             {
-                try { reader = await launch(new(repository, pr, head, family, model, Prompt(repository, pr, head, family)), ct); }
+                try { reader = await launch(new(repository, pr, head, family, model, Prompt(repository, pr, head, family, profile), coordinator), ct); }
                 catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException)) { log?.Invoke($"review readers: {what} not started ({e.GetType().Name})"); }
                 finally { Started(reader); }
             }
@@ -174,11 +175,12 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
         }
     }
 
-    // The reader's whole brief. Only validated values reach it: an owner/name, a number and a 40-hex head.
-    internal static string Prompt(string repository, int pr, string head, string family) =>
+    // The reader's whole brief. Only validated values reach it: an owner/name, a number, a 40-hex head and the serving profile, named
+    // when not the default so the verdict reaches this host.
+    internal static string Prompt(string repository, int pr, string head, string family, string profile = "default") =>
         $"You are the {family} reader for pull request {repository}#{pr} at head {head}. Read that pull request's full change at exactly "
         + "this head; if its head has moved on, stop without a verdict. Change nothing and post nothing on GitHub. When you are done, record "
-        + $"your verdict once with: agent-bridge-host review verdict --repository {repository} --pr {pr} --head {head} --verdict CLEAN "
+        + $"your verdict once with: agent-bridge-host review verdict --repository {repository} --pr {pr} --head {head}{(profile == "default" ? "" : " --profile " + profile)} --verdict CLEAN "
         + "(or --verdict \"NOT CLEAN\") --summary-file <file>, where the file holds at most 4 KB of findings with no source text and no "
         + "secrets. Then end your turn; this session ends once it is idle.";
 

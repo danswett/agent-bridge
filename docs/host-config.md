@@ -1009,11 +1009,15 @@ Then restart `serve`. It logs `launching sessions is on: 1 workspace(s) approved
   once on GitHub (current head, not a draft) and drops a stale or unreadable hint. For a current head it reads
   that head's review records (`review-read`) as the session this host holds the `chief` seat for, and claims
   every family with no verdict and no live claim as a coordinator claim (`handover: true`), which only the
-  reader this host launches for that family can turn into a verdict. It launches nothing. A host holding no
-  chief seat claims nothing.
+  reader this host launches for that family can turn into a verdict. A host holding no chief seat claims nothing.
 * `review.families`: the families a head needs, `["gpt","claude"]` by default, each at most once.
 * `review.models`: the model named in each family's claim, for example
   `{"gpt":"gpt-6.1-sol","claude":"claude-sonnet-5.5"}`; required for every family while the consumer is on.
+* `review.workspace` (S4b-3): an approved `launch.workspaces` label the host starts each claimed family's reader in,
+  as a Copilot `reviewer` with that family's model, `ask` permissions, ending when idle. The reader starts through the
+  ordinary fleet launch checks (kill switch, `agents.launch.enabled`, `agents.restrictions` off), only while the claiming
+  session still holds this host's chief seat, at most 8 at once and 16 an hour. Absent, the host launches nothing and
+  releases each claim.
 
 The GitHub read token is the agent-accounts vault's `review.readToken`, read at use. This build has no
 store for it yet, so every hint is dropped as unreadable and nothing is claimed. Any value the host cannot

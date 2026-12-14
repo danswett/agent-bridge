@@ -86,5 +86,14 @@ Quality or the Chief watcher arms or merges.
   control characters but line breaks and tabs, as the record stores it. A refusal is one of a closed set of codes; a write the host or
   relay cannot confirm (no answer, the relay's `unknown` or `unavailable`, which it also answers for a submit that may have landed, or
   any code outside that set) is reported unconfirmed, exit 7, never refused. Running it again answers `final` if it was written, or
-  `not-reading` once the host's renewal has seen the record final and let the reading go. **S4b-3**: the host's launch path and wiring.
+  `not-reading` once the host's renewal has seen the record final and let the reading go. **S4b-3** (Eng ruling Dec 14, option A):
+  the host starts each reader itself through the same ungranted fleet launch an agent's takes, with no credential: the same
+  admission (kill switch, `agents.launch.enabled`, `agents.restrictions` off, the signed-in account), approved workspace, dispatch
+  recheck, audit and request store. Its principal is `agent:<machine>/host:review-reader`, an agent-form principal no session can
+  hold (no session id has a `:`), so the reader carries `LaunchedBy` and the host's idle-reviewer end covers it. Only the review
+  consumer reaches it, for a family its coordinator has just claimed and only while that coordinator still holds this host's
+  `chief` seat, checked before the launch and again at dispatch. It starts only a `reviewer` (`copilot`, ending when idle, with
+  `ask` permissions), only with that family's `review.models` model, only in `review.workspace`, and at most 16 times in any rolling
+  hour on top of the 8 running at once. A start still unconfirmed is awaited on its own request record for the 10-minute handover
+  window. Without `review.workspace` no reader starts and every coordinator claim is released as in S4a-2.
 - Later: retention (pruning old heads).

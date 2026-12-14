@@ -80,8 +80,9 @@ public sealed class AgentPipeLaunch
         return credentials.LaunchGate.CheckPolicy() is { Allowed: false } off ? off.Reason ?? "agent launch is off on this machine" : null;
     }
 
-    // Who is launching: a local credential, or (G9) a remote subject its source host attested, with no local credential.
-    internal readonly record struct LaunchCaller(string Principal, string[] Chain, AgentCredential? Credential);
+    // Who is launching: a local credential, or (G9) a remote subject its source host attested, with no local credential, or (S4b-3) this
+    // host's own review reader launch, whose Holds is rechecked at dispatch.
+    internal readonly record struct LaunchCaller(string Principal, string[] Chain, AgentCredential? Credential, Func<string?>? Holds = null);
     // S3 row 3b: the remote route's start-slot revalidation of its source (LaunchSlotChallenger.ProveAsync). Unset, a remote launch
     // starts on the admission attestation as before; rollout across a fleet of mixed versions is its own decision.
     internal Func<FleetLaunchContext, Func<string?>, CancellationToken, Task<SlotProof>>? RemoteSlotProof { get; set; }
@@ -94,6 +95,19 @@ public sealed class AgentPipeLaunch
         GrantedAsync(new(AgentProtocol.Principal(subject.SourceHost, subject.Session), [], null),
             JsonSerializer.SerializeToElement(input, ProtocolJson.Options), (grants, parsed) => grants.PrepareRemoteAsync(subject, parsed),
             closed);
+    // review-records.md S4b-3 (Eng ruling Dec 14, option A): the host's review reader, with no credential, through this same ungranted
+    // fleet path. Reached only from ReviewReaderLaunch; holds says whether its coordinator still holds the chief seat.
+    internal Task<FleetLaunchReceipt> LaunchReviewerAsync(FleetLaunchInput input, Func<string?> holds) =>
+        GrantedAsync(new(credentials.SessionPrincipal(Fleet.ReviewReaderLaunch.Session), [], null, holds),
+            JsonSerializer.SerializeToElement(input, ProtocolJson.Options), (grants, parsed) => grants.PrepareReviewerAsync(parsed));
+    // The session a reviewer launch still unconfirmed registers by until: its own record, moved to launched only on a written audit row.
+    internal async Task<string?> ReviewerSessionAsync(Guid request, DateTimeOffset until, CancellationToken ct)
+    {
+        if (store is null) { return null; }
+        var key = Key(credentials.SessionPrincipal(Fleet.ReviewReaderLaunch.Session), request.ToString("D"));
+        await store.WatchAsync(key, until, ct);
+        return store.Get(key) is { State: LaunchRequestState.Launched, Session: { } session } ? session : null;
+    }
     // #4170: a refusal the receiver makes after the envelope verified. The caller is the authenticated peer device; its subject is not
     // known to be named by any grant, so the principal says only the device. Uses the same limiter as every other refused launch.
     internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
@@ -233,9 +247,9 @@ public sealed class AgentPipeLaunch
         if (fleet is not null) { fleet.Starting = true; }
         var result = await sessions.LaunchAgentAsync(request with { Request = id.ToString("D") }, principal, audit,
             () => fleet is null ? Still(caller.Credential!, request)
-                : caller.Credential is { } local ? fleetGrants!.Check(fleet, local) : fleetGrants!.CheckRemote(fleet), fleet?.Input.Grant.ToString(),
+                : caller.Credential is { } local ? fleetGrants!.Check(fleet, local) : fleetGrants!.CheckRemote(fleet) ?? caller.Holds?.Invoke(), fleet?.Input.Grant.ToString(),
             confirmed: fleet is null ? null : session => Registered(id, session, confirmed: true),
-            slotProof: fleet is not null && caller.Credential is null && RemoteSlotProof is { } prove ? (final, ct) => prove(fleet, final, ct) : null);
+            slotProof: fleet is not null && caller.Credential is null && caller.Holds is null && RemoteSlotProof is { } prove ? (final, ct) => prove(fleet, final, ct) : null);
         sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, result);
         if (result is { Outcome: LaunchOutcome.Started, Session: { } session })
         {

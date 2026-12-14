@@ -991,6 +991,43 @@ public sealed class AgentPipeLaunchTests : IDisposable
         if (!atDispatch) { Assert.NotEmpty(AuditRows()); }
     }
 
+    // review-records.md S4b-3: the host's review reader starts through the same ungranted path under its own agent principal, so the
+    // idle-reviewer end finds it by LaunchedBy; its seat is rechecked at dispatch and no remote slot proof is asked of it.
+    [Theory]
+    [InlineData(null, 1)]
+    [InlineData("policy", 0)]
+    public async Task A_review_reader_launches_ungranted_under_the_hosts_reader_principal_only_while_its_seat_holds(string? dispatch, int launches)
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
+        var asked = 0;
+        pipe.Launch.RemoteSlotProof = (_, _, _) => { asked++; return Task.FromResult(new SlotProof(null)); };
+        string? holds = null;
+        launcher.BeforeDispatch = () => holds = dispatch;
+        var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "review-gpt-7400-0123456789ab", "App", "claude",
+            Permissions: "ask", Prompt: "read", DisplayRole: "reviewer", EndWhenIdle: true);
+        var receipt = await pipe.Launch.LaunchReviewerAsync(input, () => holds);
+        Assert.Equal((dispatch is null, dispatch, launches, 0), (receipt.Registered, receipt.Reason, launcher.Launches, asked));
+        Assert.Equal(dispatch is null ? receipt.Result.Session : null,
+            await pipe.Launch.ReviewerSessionAsync(input.Request, DateTimeOffset.UtcNow, default));
+        if (dispatch is null) { Assert.Equal("agent:machine/host:review-reader", Assert.Single(launcher.Peers)); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_review_reader_launch_naming_a_grant_or_a_watch_is_refused_and_starts_nothing(bool grant)
+    {
+        using var key = P256KeyPair.Generate();
+        var pipe = Open(grantKey: key, grantOnly: true);
+        var input = new FleetLaunchInput(1, Guid.Parse(request), grant ? Guid.NewGuid() : Guid.Empty, "review-gpt-7400-0123456789ab", "App",
+            "claude", Permissions: "ask", DisplayRole: "reviewer", EndWhenIdle: true, WatchUntil: grant ? null : DateTimeOffset.UtcNow.AddMinutes(5));
+        var receipt = await pipe.Launch.LaunchReviewerAsync(input, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "policy", 0), (receipt.Result.Outcome, receipt.Reason, launcher.Launches));
+    }
+
     [Fact]
     public async Task An_unavailable_shared_request_store_does_not_change_the_ordinary_legacy_route()
     {

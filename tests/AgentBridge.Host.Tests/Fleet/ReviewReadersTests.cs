@@ -53,6 +53,8 @@ public sealed class ReviewReadersTests
         var launch = Assert.Single(launched);
         Assert.Equal(("gpt", "gpt-6.1-sol"), (launch.Family, launch.Model));
         Assert.Contains($"--repository danswett/agent-bridge --pr 7304 --head {Head}", launch.Prompt);
+        Assert.DoesNotContain("--profile", launch.Prompt);
+        Assert.Contains($"--head {Head} --profile work --verdict CLEAN", ReviewReaders.Prompt("danswett/agent-bridge", 7304, Head, "gpt", "work"));
         Assert.Equal("reader-gpt", sent[0].GetProperty("toSession").GetString());
         Assert.Null(readers.Of("reader-gpt"));
         published = true;
