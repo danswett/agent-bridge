@@ -115,7 +115,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
-        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null)
+        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -157,6 +157,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             HostProfile = hostProfile ?? "default",
             RecordOwner = recordOwner,
             Headless = headless,
+            InputOwnership = inputOwnership,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
     }
 
@@ -1533,6 +1534,25 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         // Live now: not on the list, and not resumed on top of itself.
         Assert.Equal(("refused", "that session is already running; two agents on one session would corrupt it"), Pair(await LaunchAsync(ch, new { resume = Id })));
         Assert.Single(starter.Specs);
+    }
+
+    [Fact]
+    public async Task An_inbox_owned_session_is_not_resumed_into_a_console()
+    {
+        // inbox-contract §9: its keeper may still hold it; a console agent on the same transcript would be a second writer.
+        const string Id = "56565656-5656-4565-8565-565656565656";
+        Resumable(Id, app, "Ship the release");
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id))).HandleAsync;
+        var ch = await OpenAsync();
+
+        Assert.Equal(("refused", IInputOwnership.ConsoleRetired), Pair(await LaunchAsync(ch, new { resume = Id, prompt = "carry on" })));
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class OwnedByInbox(string id) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => sessionId == id;
     }
 
     [Fact]

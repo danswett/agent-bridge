@@ -100,6 +100,7 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
             ["state"] = receipt?.State, ["error"] = error
         };
         if (receipt?.Reason is { } reason) { result["reason"] = reason; }
+        RelayMessageQueue.AddOutcome(result, receipt);
         return result;
     }
 

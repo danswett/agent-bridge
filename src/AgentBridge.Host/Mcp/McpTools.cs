@@ -14,7 +14,8 @@ public interface IMcpCalls
 }
 
 // The tools, with agent-ha-bridge's names and the results mcp/src/tools.mjs gives, over one host's pipe. Arguments arrive already
-// validated (the server does that, PR7b); nothing here widens what the host allows, and only send reaches another machine, by the host's own agent.send.
+// validated (the server does that, PR7b); nothing here widens what the host allows. Only send, and a launch pinned to another machine,
+// reach another machine, by the host's own agent.send and grantless remote launch route.
 public static class McpTools
 {
     const int Remembered = 200;
@@ -154,8 +155,10 @@ public static class McpTools
             if (results.Count > Remembered) { results.RemoveAt(0); }
         }
 
-        public JsonObject Read(string request) => results.TryGetValue(request, out var r) ? r.DeepClone().AsObject()
-            : new JsonObject { ["status"] = "unknown", ["reason"] = "No launch with that request id was made through this server." };
+        public JsonObject Read(string request, string? machine = null) =>
+            results.TryGetValue(request, out var r) && (machine is null || (string?)r["machine"] == machine) ? r.DeepClone().AsObject()
+            : new JsonObject { ["status"] = "unknown", ["reason"] = machine is null ? "No launch with that request id was made through this server."
+                : "No launch with that request id was made through this server to that machine." };
     }
 
     public static async Task<JsonObject> LaunchAsync(IMcpCalls host, LaunchLedger ledger, JsonObject options, CancellationToken ct = default,
@@ -168,15 +171,19 @@ public static class McpTools
         // #6071 (N9): the role class's brief goes first; refused before anything is sent when the two together are too long.
         var (prompt, tooLong) = FleetRoleCatalog.WithBrief(role, (string?)options["prompt"]);
         if (tooLong is not null) { throw new McpToolException(tooLong, McpFailure.Refused); }
+        var machine = (string?)options["machine"];
+        // A machine pin is another device of this account: the host's grantless remote route, as fleet launch --target (G9c2).
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
-            (string)options["workspace"]!, (string)options["agent"]!, Model: role is null ? (string?)options["model"] : role.Model,
+            (string)options["workspace"]!, (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
             LaunchProfile: (string?)options["profile"], Effort: role is null ? (string?)options["effort"] : role.Effort,
             Context: role is null ? (string?)options["context"] : role.Context, Permissions: permissions, Prompt: prompt,
             DisplayRole: role?.Kind);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
+        if (machine is not null) { answer["machine"] = machine; }
         try
         {
-            var wire = await host.CallAsync(LaunchProtocol.Launch, data, ct: ct);
+            // A remote launch is held as long as the CLI holds one (warm-up retries included); a local one keeps the ordinary timeout.
+            var wire = await host.CallAsync(LaunchProtocol.Launch, data, machine is null ? null : Lite.FleetRemoteLaunchSender.CallerWait, ct);
             if (wire.ValueKind != JsonValueKind.Object || !wire.TryGetProperty("grant", out _)
                 || !wire.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object
                 || !result.TryGetProperty("outcome", out var outcome) || outcome.ValueKind != JsonValueKind.String)
@@ -239,4 +246,19 @@ public static class McpTools
 
     public static async Task<JsonObject> UsageAsync(IMcpCalls host, CancellationToken ct = default) =>
         Node(await host.CallAsync("usage.get", new { }, ct: ct))?.AsObject() ?? [];
+
+    // An exact native fleet name, as sessions find --name: every fleet.list page, live current rows only. Names never route.
+    public static async Task<JsonObject> FindNameAsync(IMcpCalls host, string name, string? machine, CancellationToken ct = default)
+    {
+        List<JsonElement> found;
+        try { found = await SessionsFindCommands.FindNameAsync((op, data) => host.CallAsync(op, data, ct: ct), name, machine); }
+        catch (Exception e) when (e is AgentBridge.Local.HostErrorException or InvalidDataException or KeyNotFoundException or InvalidOperationException or FormatException)
+        { throw new McpToolException(e.Message, McpFailure.Refused); }
+        return found.Count switch
+        {
+            0 => new JsonObject { ["result"] = "notFound" },
+            1 => new JsonObject { ["result"] = "found", ["session"] = Node(found[0]) },
+            _ => new JsonObject { ["result"] = "ambiguous", ["candidates"] = new JsonArray([.. found.Select(Node)]) },
+        };
+    }
 }

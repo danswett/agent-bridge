@@ -33,6 +33,7 @@ public sealed class InjectorArchitectureTests
     [
         Constructor(typeof(WorkerInjector), typeof(string), typeof(Action<string>)),
         Constructor(typeof(GateTrackedInjector), typeof(IConsoleInjector), typeof(DeliveryGate)),
+        Constructor(typeof(InboxOwnedConsoleFence), typeof(IConsoleInjector), typeof(Func<int, IEnumerable<string>>), typeof(IInputOwnership), typeof(Action<string>)),
         Constructor(typeof(HostSettings).Assembly.GetType("NoScreens", throwOnError: true)!),
     ];
 
@@ -137,10 +138,14 @@ public sealed class InjectorArchitectureTests
         { Assert.Equal(sites, findings.Count(finding => finding.StartsWith(caller + ".", StringComparison.Ordinal))); }
     }
 
-    [Fact]
-    public void The_tracking_wrapper_only_forwards_the_supplied_plan()
+    // The wrappers only forward the plan they were handed, or (the inbox ownership fence) refuse it untyped.
+    static readonly Type[] Wrappers = [typeof(GateTrackedInjector), typeof(InboxOwnedConsoleFence)];
+
+    [Theory]
+    [InlineData(typeof(GateTrackedInjector)), InlineData(typeof(InboxOwnedConsoleFence))]
+    public void The_tracking_wrapper_only_forwards_the_supplied_plan(Type wrapper)
     {
-        var types = TypesWithin(typeof(GateTrackedInjector)).ToArray();
+        var types = TypesWithin(wrapper).ToArray();
         var call = Assert.Single(types.SelectMany(InjectionCalls));
         Assert.Equal(nameof(IConsoleInjector.InjectAsync), call.Method);
         Assert.Equal(PlanInjection, call.Target);
@@ -191,7 +196,7 @@ public sealed class InjectorArchitectureTests
             {
                 foreach (var parameter in method.GetParameters().Where(parameter => ContainsPlan(parameter.ParameterType)))
                 {
-                    if (!(trackingWrapper && method.DeclaringType == typeof(GateTrackedInjector) &&
+                    if (!(trackingWrapper && Wrappers.Contains(method.DeclaringType) &&
                         method.Name == nameof(IConsoleInjector.InjectAsync) && parameter.ParameterType == typeof(KeyPlan)))
                     { yield return $"{method}: incoming plan {parameter.Name}"; }
                 }
@@ -204,7 +209,10 @@ public sealed class InjectorArchitectureTests
                             !trackingWrapper && field.DeclaringType == typeof(StopService) && field.Name == "ExitKeys" ||
                             field.FieldType == typeof(KeyPlan) && field.DeclaringType!.Name.StartsWith('<'),
                         MethodBase planMember when planMember.DeclaringType == typeof(KeyPlan) =>
-                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed" or nameof(KeyPlan.Pinned),
+                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed" or nameof(KeyPlan.Pinned) ||
+                            // The fence re-asks ownership inside the typing slot: it chains onto the plan's own fences, never its sends.
+                            method.DeclaringType == typeof(InboxOwnedConsoleFence) && method.Name == nameof(IConsoleInjector.InjectAsync) &&
+                                planMember.Name is "<Clone>$" or "get_Proceed" or "set_Proceed" or "get_Final" or "set_Final",
                         MethodBase keyMember when keyMember.DeclaringType == typeof(KeySend) => false,
                         MethodInfo factory when ContainsPlan(factory.ReturnType) => false,
                         // A ref, out or in helper can swap the plan, and a by-value helper can edit the list behind Sends.
@@ -229,7 +237,7 @@ public sealed class InjectorArchitectureTests
             if (call.Owner.Assembly == typeof(IConsoleInjector).Assembly &&
                 call.Owner.FullName == "AgentBridge.Host.Delivery.CopilotDoorbellComposer") { continue; }
             if (call.Target == PlanInjection &&
-                (call.Owner == typeof(GateTrackedInjector) && call.Method == nameof(IConsoleInjector.InjectAsync) ||
+                (Wrappers.Contains(call.Owner) && call.Method == nameof(IConsoleInjector.InjectAsync) ||
                  call.Owner == typeof(StopService) && call.Method == "EndProcessAsync")) { continue; }
             yield return call.ToString();
         }

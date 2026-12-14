@@ -154,7 +154,8 @@ public static class SendCommands
             {
                 await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
                 exchange ??= async (op, data) => op == Ops.Hello
-                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
+                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
+                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout : null);
                 if (token is not null)
                 {
                     await exchange(Ops.Hello, null);
@@ -296,11 +297,12 @@ public static class SendCommands
                     }
 
                     // By role, every look names the role, never the holder it last named, so each one asks the seat again.
+                    // The first look rides out a host restart or relay blip like `sessions find` (#6877); the fresh re-check reads once.
                     object Selector(bool fresh) => (role, fresh) switch
                     {
-                        (null, false) => new { sessionId, machine = pin },
+                        (null, false) => new { sessionId, machine = pin, waitMs = FleetList.ClientFindWaitMs },
                         (null, true) => new { sessionId, machine = pin, fresh = true },
-                        (_, false) => new { role, machine = pin },
+                        (_, false) => new { role, machine = pin, waitMs = FleetList.ClientFindWaitMs },
                         _ => new { role, machine = pin, fresh = true },
                     };
 
