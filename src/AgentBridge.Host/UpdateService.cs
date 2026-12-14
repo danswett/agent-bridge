@@ -729,11 +729,12 @@ public sealed class UpdateService
                 protection = await RefreshPolicyAsync(cancellationToken);
                 parts.Eligibility.Refresh();
                 parts.OtherHosts.Refresh();
-                if (Ineligible(parts) is { } ineligible) { return UpdateDeparture.Refused(ineligible); }
+                // In CommitUpdateNow's order: the restart allowance, then its callback's consent window, cancellation and
+                // policy, then the commit's own checks (eligibility among the purpose's conditions).
+                if (!parts.Manage.UpdateNowSlotLeft()) { return UpdateDeparture.Refused(UpdateCode.RestartCap); }
                 if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var stillBusy and not UpdateBusyView.Cover.Covered) { return UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(stillBusy)); }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (PolicyCode(protection, press.Release, press.Batch, press.Unchecked) is { } changedPolicy) { return UpdateDeparture.Refused(changedPolicy); }
-                if (!parts.Manage.UpdateNowSlotLeft()) { return UpdateDeparture.Refused(UpdateCode.RestartCap); }
                 // Last, as the commit does: the lease still held and the machine still quiet, refused with the commit's codes.
                 if (parts.Lifecycle.CheckQuiet(held) is { } notQuiet)
                 {

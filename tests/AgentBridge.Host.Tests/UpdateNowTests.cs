@@ -899,6 +899,26 @@ public sealed class UpdateNowTests : IAsyncLifetime
         AssertServing();
     }
 
+    // With the allowance gone and the policy running out at the late look, both answer restart-cap first, as the commit does.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task With_no_restart_left_and_a_policy_running_out_late_both_modes_answer_restart_cap(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        await UpdateNowAsync(phone, ch);
+        Compose();
+        await RemoteRestartAsync(phone, ch);
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await RemoteRestartAsync(phone, ch);
+        policy = new(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow() - ReleaseDiscovery.GithubRevalidateEvery + TimeSpan.FromSeconds(1), true);
+        composedOtherHosts = () => { time.Advance(TimeSpan.FromSeconds(2)); return null; };
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, UpdateCode.RestartCap), Outcome(await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning)));
+    }
+
     [Fact]
     public async Task Busy_names_a_waiting_approval_as_an_approval_and_never_carries_any_text()
     {
