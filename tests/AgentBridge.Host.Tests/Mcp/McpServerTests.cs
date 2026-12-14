@@ -18,6 +18,7 @@ public sealed class McpServerTests
     {
         public readonly List<string> Ops = [];
         public readonly List<JsonNode?> Data = [];
+        public readonly List<TimeSpan?> Timeouts = [];
         public bool Open = true;
         public Func<string, JsonNode?> Answer = op => op == "session.get" ? new JsonObject { ["status"] = "idle", ["activity"] = new JsonObject { ["response"] = "r" } } : new JsonObject { ["sessions"] = new JsonArray(), ["outcome"] = "delivered", ["session"] = "s9" };
         public string? Principal => principal;
@@ -27,6 +28,7 @@ public sealed class McpServerTests
         {
             Ops.Add(op);
             Data.Add(JsonSerializer.SerializeToNode(data, ProtocolJson.Options));
+            Timeouts.Add(timeout);
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op)));
         }
     }
@@ -137,6 +139,59 @@ public sealed class McpServerTests
         Assert.Equal("s9", (string?)replies[2]["result"]!["structuredContent"]!["session"]);
     }
 
+    const string OtherHost = "0123456789abcdef0123456789abcdef";
+
+    // Chief P0 (Dec 13): a machine pin sends the launch to that device through the same grantless route as fleet launch --target, held
+    // as long as the CLI holds a remote launch; read_launch_result honours the pin; without one the launch stays on this machine as before.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_machine_pin_launches_on_that_device_and_read_launch_result_answers_only_for_that_machine(bool pinned)
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+        conn.Answer = op => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(Guid.Parse((string)conn.Data.Last()!["request"]!), Guid.Empty, 0,
+            new(LaunchOutcome.Started) { Session = "s9" }, "ask", true, null, null), ProtocolJson.Options);
+        var pin = pinned ? $",\"machine\":\"{OtherHost}\"" : "";
+        var replies = await RunAsync(With(conn), Call(1, "launch_agent_session", $$"""{"request":"k1","agent":"copilot","workspace":"repos"{{pin}}}"""),
+            Call(2, "read_launch_result", $$"""{"request":"k1"{{pin}}}"""), Call(3, "read_launch_result", """{"request":"k1","machine":"fedcba9876543210fedcba9876543210"}"""));
+        Assert.Equal(["session.launch"], conn.Ops);
+        Assert.Equal(pinned ? OtherHost : null, (string?)conn.Data[0]!["target"]);
+        Assert.Equal(pinned ? Lite.FleetRemoteLaunchSender.CallerWait : null, conn.Timeouts[0]);
+        var launched = replies[0]["result"]!["structuredContent"]!;
+        Assert.Equal("started", (string?)launched["outcome"]);
+        Assert.Equal(pinned ? OtherHost : null, (string?)launched["machine"]);
+        Assert.Equal("s9", (string?)replies[1]["result"]!["structuredContent"]!["session"]);
+        Assert.Equal("unknown", (string?)replies[2]["result"]!["structuredContent"]!["status"]);
+    }
+
+    // Chief P0 (Dec 13): find_fleet_session by an exact name reads every fleet.list page, as sessions find --name does; never fleet.find.
+    [Theory]
+    [InlineData("SG Lead", null, "ambiguous")]
+    [InlineData("SG Lead", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "found")]
+    [InlineData("sg lead", null, "notFound")]
+    public async Task Find_by_exact_name_reads_the_fleet_list_and_answers_found_ambiguous_or_notFound(string name, string? machine, string result)
+    {
+        const string A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        var conn = new Conn("agent:m/s", "sessions.read", "fleet.list");
+        conn.Answer = _ => JsonSerializer.SerializeToNode(new
+        {
+            machines = new[] { new { machine = A, state = "online", machineName = "VM", complete = true }, new { machine = B, state = "online", machineName = "VM", complete = true } },
+            sessions = new[]
+            {
+                new { machine = A, node = "agent_bridge_1234567890abcdef", name = "SG Lead", state = "idle", machineOnline = true, stale = false },
+                new { machine = B, node = "agent_bridge_fedcba0987654321", name = "SG Lead", state = "working", machineOnline = true, stale = false },
+                new { machine = B, node = "agent_bridge_0000000000000001", name = "SG Lead", state = "dead", machineOnline = true, stale = false },
+            },
+        });
+        var pin = machine is null ? "" : $",\"machine\":\"{machine}\"";
+        var replies = await RunAsync(With(conn), Call(1, "find_fleet_session", $$"""{"name":"{{name}}"{{pin}}}"""));
+        Assert.Equal(["fleet.list"], conn.Ops);
+        var answer = replies[0]["result"]!["structuredContent"]!;
+        Assert.Equal(result, (string?)answer["result"]);
+        if (result == "found") { Assert.Equal("agent_bridge_fedcba0987654321", (string?)answer["session"]!["node"]); }
+        if (result == "ambiguous") { Assert.Equal(2, answer["candidates"]!.AsArray().Count); }
+    }
+
     // #6862 N8c: role names a catalog class whose launch settings fill the request; a conflict or unknown class reaches nothing.
     [Fact]
     public async Task A_role_takes_the_catalogs_launch_settings_and_a_conflict_is_refused_before_anything_is_sent()
@@ -211,9 +266,16 @@ public sealed class McpServerTests
     [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"urgent"}""")]
     [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"normal","reason":"unused"}""")]
     [InlineData("send_to_agent_session", """{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":""}""")]
+    [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","machine":"DSWETT-DEV-VM5"}""")]
+    [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","machine":"0123456789ABCDEF0123456789ABCDEF"}""")]
+    [InlineData("read_launch_result", """{"request":"k1","machine":"agent_bridge_0123456789abcdef"}""")]
+    [InlineData("find_fleet_session", """{"name":"SG Lead","sessionId":"0123456789abcdef"}""")]
+    [InlineData("find_fleet_session", """{"name":"SG Lead","fresh":true}""")]
+    [InlineData("find_fleet_session", """{"name":"SG Lead","machine":"VM5"}""")]
+    [InlineData("find_fleet_session", """{"name":""}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
-        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage");
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage", "fleet.list");
         var replies = await RunAsync(With(conn), Call(1, tool, args));
         Assert.True((bool?)replies[0]["result"]!["isError"]);
         Assert.Empty(conn.Ops);
