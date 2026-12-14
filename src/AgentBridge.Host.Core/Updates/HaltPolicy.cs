@@ -44,6 +44,10 @@ public sealed partial class ReleaseDiscovery
             RetryAt = retry,
         };
     }
+    // The verified policy as this machine last renewed it (the shared file), with no request and no lock: for a reader that
+    // only gates on it (an update's admission, U5), never one that renews it.
+    public HaltPolicySnapshot CachedHaltPolicy() => PolicyView(Sane(Read(), time.GetUtcNow()));
+
     public async Task<HaltPolicySnapshot> ReadHaltPolicyAsync(
         Func<string, CancellationToken, Task<VerifiedHaltPolicy>> verify, CancellationToken cancellationToken = default)
     {

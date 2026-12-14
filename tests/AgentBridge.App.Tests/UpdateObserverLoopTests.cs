@@ -86,10 +86,11 @@ public sealed class UpdateObserverLoopTests : IDisposable
         _ => false, (_, _) => helperRunning);
 
     UpdateObserver.Identity? self;
+    Func<string, string?> halt = _ => null;
 
     async Task<string> Step(TimeSpan? lockWait = null, Action? looked = null, Func<bool>? idleMayAdvance = null)
     {
-        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked, Self = self }
+        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked, Self = self, Halt = halt }
             .StepAsync(Adapters(), CancellationToken.None));
         var (stepped, watchdog, idle) = (0, System.Diagnostics.Stopwatch.StartNew(), System.Diagnostics.Stopwatch.StartNew());
         while (!run.IsCompleted && watchdog.Elapsed < TimeSpan.FromSeconds(60))
@@ -488,6 +489,22 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.Equal("intent-cleared", await Step());
         Assert.Null(new WriterIntent(root, time).Read());
         Assert.Equal("idle", await Step());
+    }
+
+    // U5: a release the halt policy refuses is never admitted; the request is consumed and no intent is registered. Unset,
+    // the gate refuses everything.
+    [Fact]
+    public async Task A_halted_release_is_refused_at_admission()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        new UpdateRequest(root).Write(Asked());
+        halt = release => release == Next.Slot.Version ? "release-halted" : null;
+
+        Assert.Equal("request-refused: release-halted", await Step());
+        Assert.Null(new WriterIntent(root, time).Read());
+        Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+        Assert.Equal("halt-policy-unavailable", new UpdateObserverLoop(root, profile, time, _ => { }).Halt("0.2.0"));
     }
 }
 
