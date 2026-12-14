@@ -1,3 +1,5 @@
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Protocol;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -58,6 +60,99 @@ public sealed partial class AuditStorageBoundTests
         long retained = 0;
         GateAuditProjection.Load(Profile, boundary: (floor, _) => retained = floor);
         Assert.DoesNotContain("sequence-break", GateAuditProjection.Project(rows, complete, Guid.Empty, retainedThrough: retained).IncompleteReasons);
+    }
+
+    [Fact]
+    public async Task A_replay_of_a_launch_request_whose_day_retention_deleted_is_refused_as_expired_and_never_launched_again()
+    {
+        var writer = Writer(1_000_000);
+        writer.LiveSession = _ => false;
+        var first = clock.GetUtcNow();
+        var (intent, started) = Launch(Guid.NewGuid());
+        Assert.True(writer.Append(intent) && writer.Append(started));
+        Stop(writer);
+        for (var i = 0; i < 3; i++)
+        {
+            clock.Advance(TimeSpan.FromDays(31));
+            var (later, laterStarted) = Launch(Guid.NewGuid());
+            Assert.True(writer.Append(later) && writer.Append(laterStarted));
+            Stop(writer);
+        }
+        Assert.False(File.Exists(LaunchDay(first)));
+        Assert.Contains(intent.Request, File.ReadAllLines(Path.Combine(Audit, AgentAuditLog.RetiredLaunchesName)));
+        var launcher = new CountingLauncher();
+        var replay = new LaunchRequest { Request = intent.Request, Agent = "copilot", Workspace = "App", Prompt = "fixture prompt" };
+        var result = await GateLaunchAudit.LaunchAsync(launcher, replay, "fixture", writer, new("local", "agent", "agent:fixture/session", null));
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("expired", result.Reason!, StringComparison.Ordinal);
+        Assert.Equal(0, launcher.Calls);
+        // An unreadable list, or one lost after a retirement, cannot prove a request is new: refused, not launched.
+        var list = Path.Combine(Audit, AgentAuditLog.RetiredLaunchesName);
+        var fresh = replay with { Request = Guid.NewGuid().ToString("D") };
+        using (new FileStream(list, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Equal(LaunchOutcome.Refused, (await GateLaunchAudit.LaunchAsync(launcher, fresh, "fixture", writer,
+                new("local", "agent", "agent:fixture/session", null))).Outcome);
+        }
+        File.Move(list, list + ".lost");
+        Assert.Equal(LaunchOutcome.Refused, (await GateLaunchAudit.LaunchAsync(launcher, fresh, "fixture", writer,
+            new("local", "agent", "agent:fixture/session", null))).Outcome);
+        File.Move(list + ".lost", list);
+        Assert.Equal(0, launcher.Calls);
+        // A legacy HA launch still starts when its audit evidence is unreadable (owner decision (b)), but never a retired request.
+        File.AppendAllText(Directory.GetFiles(Audit, "agents-*.jsonl").Max()!, "not a row\n");
+        var ha = new GateLaunchIngress("legacy-ha", "ha-component", "ha-component:local", null);
+        Assert.Contains("expired", (await GateLaunchAudit.LaunchAsync(launcher, replay, "home-assistant", writer, ha)).Reason!, StringComparison.Ordinal);
+        Assert.Equal(0, launcher.Calls);
+        var haFresh = replay with { Request = Guid.NewGuid().ToString("D") };
+        Assert.Equal(LaunchOutcome.Started, (await GateLaunchAudit.LaunchAsync(launcher, haFresh, "home-assistant", writer, ha)).Outcome);
+        Assert.Equal(1, launcher.Calls);
+    }
+
+    [Fact]
+    public async Task Retiring_days_with_no_launch_requests_leaves_an_empty_retired_list_and_new_launches_open()
+    {
+        var writer = Writer(1_000_000);
+        writer.LiveSession = _ => false;
+        var first = clock.GetUtcNow();
+        for (var i = 0; i < 3; i++)
+        {
+            if (i > 0) { clock.Advance(TimeSpan.FromDays(31)); }
+            Assert.True(writer.Append(new("local", Guid.NewGuid().ToString(), "agent:fixture/lead", ["parent"], "fleet.role.accounting", new string('b', 64), "pending")
+            { RoleAuthorization = new("session.launch", "Engineering", "unknown", "builder", null, null, null) }));
+            Assert.True(writer.Append(Lookup));
+        }
+        Assert.False(File.Exists(LaunchDay(first)), string.Join("\n", messages));
+        Assert.Empty(File.ReadAllLines(Path.Combine(Audit, AgentAuditLog.RetiredLaunchesName)));
+        var launcher = new CountingLauncher();
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App", Prompt = "fixture prompt" };
+        var result = await GateLaunchAudit.LaunchAsync(launcher, request, "fixture", writer, new("local", "agent", "agent:fixture/session", null));
+        Assert.Equal((LaunchOutcome.Started, 1), (result.Outcome, launcher.Calls));
+        // Rotation rebuilds the head from the surviving list; with the list lost it is refused rather than forgetting the retirement.
+        File.Delete(Path.Combine(Audit, AgentAuditLog.RetiredLaunchesName));
+        Assert.Equal("the retired launch requests are missing; rotating would forget that they expired", AuditRotationTests.Rotate(writer, key));
+        // Nor does a rotation that crashed before the launches stream was rebuilt resume without it.
+        var list = Path.Combine(Audit, AgentAuditLog.RetiredLaunchesName);
+        File.WriteAllText(list, "");
+        var crashing = new AgentAuditLog(Profile, clock, messages.Add, 1_000_000) { DeviceKey = key, RotationStep = step => { if (step == 4) { throw new IOException("crash"); } } };
+        Assert.NotNull(AuditRotationTests.Rotate(crashing, key));
+        File.Delete(list);
+        Assert.False(writer.FinishRotation(key));
+        File.WriteAllText(list, "");
+        Assert.True(writer.FinishRotation(key));
+        Assert.Contains("\"retiredLaunches\":true", File.ReadAllText(Path.Combine(Audit, "launches.head")), StringComparison.Ordinal);
+    }
+
+    sealed class CountingLauncher : ISessionLauncher
+    {
+        internal int Calls;
+        public bool Available => true;
+        public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default)
+        { Calls++; return Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Guid.NewGuid().ToString("D") }); }
+        public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
+            CancellationToken cancellationToken = default)
+        { Calls++; return Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Guid.NewGuid().ToString("D") }); }
     }
 
     [Fact]

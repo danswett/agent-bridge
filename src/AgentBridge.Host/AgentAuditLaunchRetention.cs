@@ -40,9 +40,11 @@ public sealed partial class AgentAuditLog
             { SayOnce($"agent audit retention kept {name}: a live launch, an unresolved intent, an active run or the role accounting binding needs it"); break; }
             var removed = LastGateSequence(folder, true, files[i]);
             if (removed > floor) { SayOnce($"agent audit retention kept {name}: its gate rows are above the agents stream's retained floor"); break; }
+            try { CarryLaunchRequests(folder, files[i], expected.RetiredLaunches); }
+            catch (JsonException) { SayOnce($"agent audit retention kept {name}: its launch request ids could not be read"); break; }
             var next = Path.GetFileName(files[i + 1]);
             var nextHash = Hash(Encoding.UTF8.GetBytes(File.ReadLines(files[i + 1]).First()));
-            expected = expected with { Root = next, RootSha256 = nextHash, RetiringRoot = name,
+            expected = expected with { Root = next, RootSha256 = nextHash, RetiringRoot = name, RetiredLaunches = true,
                 AdoptedPrefix = RetireAdoptedPrefix(folder, expected, name, next, nextHash, launch: true),
                 RetainedThrough = Math.Max(expected.RetainedThrough, removed), Sequence = Math.Max(expected.Sequence, removed) };
             SaveHead(folder, true, expected);
@@ -92,5 +94,41 @@ public sealed partial class AgentAuditLog
         }
         foreach (var (operation, day) in opened) { if (!resolved.Contains(operation)) { held.Add(day); } }
         return new(held, accounting);
+    }
+
+    internal const string RetiredLaunchesName = "launches.retired";
+
+    // Eng's C2 ruling: the idempotency window is the retention window, so a replay of a launch request whose day retention deleted
+    // is refused as expired, never launched again. The day's request ids are carried here durably before the head lets it go; after
+    // a crash in between, an id may be listed while its rows are still live, and the replay check finds those rows first.
+    static void CarryLaunchRequests(string folder, string day, bool required)
+    {
+        var file = Path.Combine(folder, RetiredLaunchesName);
+        // Once the head records a retirement, a missing list is lost evidence: never rebuilt as empty.
+        if (required && !File.Exists(file)) { throw new IOException("the retired launch requests are missing"); }
+        var ids = new SortedSet<string>(File.Exists(file) ? File.ReadLines(file).Where(l => l.Length > 0) : [], StringComparer.Ordinal);
+        var before = ids.Count;
+        foreach (var raw in File.ReadLines(day).Where(l => l.Length > 0))
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object && Member(doc.RootElement, "action", out var action)
+                && action.GetString() == "session.launch" && Member(doc.RootElement, "request", out var request)
+                && request.ValueKind == JsonValueKind.String && Guid.TryParseExact(request.GetString(), "D", out var id))
+            { ids.Add(id.ToString("D")); }
+        }
+        if (ids.Count > before || !File.Exists(file)) { Durable(file, s => s.Write(Encoding.UTF8.GetBytes(string.Concat(ids.Select(i => i + "\n"))))); }
+    }
+
+    // Whether retention deleted launch request `id`'s day; null when the retired list cannot be read, or is gone after a retirement.
+    internal bool? LaunchRetired(Guid id)
+    {
+        var text = id.ToString("D");
+        var folder = Path.Combine(profile, FolderName);
+        try { return File.ReadLines(Path.Combine(folder, RetiredLaunchesName)).Any(l => l == text); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        // Missing: nothing was retired, unless the launches head says a retirement happened.
+        try { return ReadHead(folder, true)?.RetiredLaunches == true ? null : false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
 }

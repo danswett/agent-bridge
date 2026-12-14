@@ -56,6 +56,9 @@ public sealed partial class AgentAuditLog
                 if (rows.LastOrDefault(row => row.Action == "fleet.role.accounting") is { } binding
                     && (binding.Gate is not null || binding.Target is not { Length: 64 } digest || !digest.All(char.IsAsciiHexDigit)))
                 { return "the role accounting binding is invalid"; }
+                // The new launches head takes its retirement flag from the surviving list; a lost list must not reset it.
+                if (ReadHead(folder, true)?.RetiredLaunches == true && !File.Exists(Path.Combine(folder, RetiredLaunchesName)))
+                { return "the retired launch requests are missing; rotating would forget that they expired"; }
                 var record = Sign(key, new(Guid.NewGuid().ToString(), FirstGrantReason, grant.ToString(), time.GetUtcNow().ToUnixTimeSeconds(), Seal(folder), ""));
                 Durable(JournalFile(folder), s => s.Write(JsonSerializer.SerializeToUtf8Bytes(record, Strict)));
                 RotationStep?.Invoke(0);
@@ -82,6 +85,8 @@ public sealed partial class AgentAuditLog
     // Each step is durable before the next; a retry skips a finished stream and reuses a retired file that matches.
     void Complete(string folder, RotationRecord r, P256KeyPair key)
     {
+        if (ReadHead(folder, true)?.RetiredLaunches == true && !File.Exists(Path.Combine(folder, RetiredLaunchesName)))
+        { throw new IOException("the retired launch requests are missing"); }
         foreach (var launch in Streams)
         {
             var completed = GenesisOf(folder, launch, key) == r.Request;

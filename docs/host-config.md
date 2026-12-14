@@ -956,7 +956,11 @@ evidence. After each anchored append the host deletes the oldest closed launch d
   in the agents stream; a run whose agents rows, seal included, have all been retired was sealed and does not hold launch days),
   batch replay evidence, the latest `fleet.role.accounting` binding, a rotation genesis, or a row it cannot read or classify.
 The launches head commits the new root, its hash and the retained floor before the day is deleted, and a crash in between
-finishes the deletion on the next append. A replay of a launch request retired this way is no longer recognised.
+finishes the deletion on the next append. The 30-day window is also the launch idempotency window: before the head lets a day
+go, its launch request ids are added to `launches.retired` in the audit folder, and a replay of one is refused as expired and
+never launched again. The launches head records that a retirement happened, so a `launches.retired` that is unreadable, or
+missing after one, refuses every launch whose request is not in the retained rows and is never rebuilt as empty; a legacy Home
+Assistant launch still starts and is counted unaudited, as when its audit cannot be read, but never for a listed request.
 Each day file's first line records the hash of the previous day's last line, so the verified chain spans day boundaries
 (the rotation seal); a missing or edited interior day breaks verification. Launch-handler wiring remains in later #1401 slices.
 

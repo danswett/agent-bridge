@@ -499,7 +499,7 @@ public sealed partial class AgentAuditLog
         [property: JsonRequired] string Tail, [property: JsonRequired] string TailSha256,
         [property: JsonRequired] long Length, [property: JsonRequired] long Sequence = 0,
         [property: JsonRequired] string Fault = "none", long RetainedThrough = 0, string? RetiringRoot = null, bool Adopted = false,
-        long? AdoptedGatedRows = null, AdoptionPrefix? AdoptedPrefix = null);
+        long? AdoptedGatedRows = null, AdoptionPrefix? AdoptedPrefix = null, bool RetiredLaunches = false);
     sealed record AdoptionPrefix(string Root, string RootSha256, string Tail, string TailSha256, long Length, long Sequence, bool Empty = false);
     static string HeadFile(string folder, bool launch) => Path.Combine(folder, launch ? "launches.head" : "agents.head");
     internal static bool HasHeads(string folder) => Exists(HeadFile(folder, false)) || Exists(HeadFile(folder, true));
@@ -627,7 +627,9 @@ public sealed partial class AgentAuditLog
         head = head with { Root = previous?.Root ?? head.Root, RootSha256 = previous?.RootSha256 ?? head.RootSha256,
             Sequence = sequence, Fault = fault, RetainedThrough = previous?.RetainedThrough ?? 0,
             RetiringRoot = previous?.RetiringRoot, Adopted = previous?.Adopted ?? adopted,
-            AdoptedGatedRows = previous?.AdoptedGatedRows, AdoptedPrefix = previous?.AdoptedPrefix };
+            AdoptedGatedRows = previous?.AdoptedGatedRows, AdoptedPrefix = previous?.AdoptedPrefix,
+            // A rotation or adoption starts a new head; a surviving retired list still binds it.
+            RetiredLaunches = previous?.RetiredLaunches == true || launch && File.Exists(Path.Combine(folder, RetiredLaunchesName)) };
         if (adopted && previous is null && fault == "none")
         {
             var prefix = new AdoptionPrefix(head.Root, head.RootSha256, head.Tail, head.TailSha256, head.Length, sequence);
