@@ -1,0 +1,167 @@
+using System.Threading.Channels;
+using AgentBridge.Inbox.Keeper;
+using Xunit;
+
+// L3c (inbox-contract §6; Eng's L5 ruling, Dec 13): after its runtime starts, the keeper negotiates ACP, names its session to the host before
+// any prompt, takes its session's drain (one drainer per session), and drains on each host wake and on its timer until the runtime exits or
+// the host ends it. A refusal or a session another keeper drains ends the runtime; nothing is ever sent before the session is named.
+public sealed class KeeperServeTests
+{
+    const string Session = "6c3f8d2e-1b4a-4f5e-9a7b-2d1c0e9f8a76";
+    readonly List<string> steps = [];
+    readonly Channel<string> events = Channel.CreateUnbounded<string>();
+    readonly TaskCompletionSource<int> exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    int drains;
+
+    sealed class Owner(List<string> steps, Action? disposing = null) : IDisposable
+    {
+        public void Dispose() { disposing?.Invoke(); lock (steps) { steps.Add("dispose"); } }
+    }
+
+    Func<CancellationToken, Task> start = _ => Task.CompletedTask;
+    Func<Task> pass = () => Task.CompletedTask;
+    readonly List<Exception> failures = [];
+    bool timerCancelledBeforeDispose;
+    CancellationToken timerToken;
+
+    KeeperDrainHandle Drain() => new(
+        ct => { lock (steps) { steps.Add("start"); } return start(ct); },
+        _ => { Interlocked.Increment(ref drains); return pass(); },
+        ct => { timerToken = ct; return Task.Delay(Timeout.Infinite, ct); },
+        new Owner(steps, () => timerCancelledBeforeDispose = timerToken.IsCancellationRequested));
+
+    Func<CancellationToken, Task> negotiation = _ => Task.CompletedTask;
+
+    Task<int> Serve(string? session = Session, string? refused = null, bool drainable = true) => KeeperServe.RunAsync(
+        ct => { lock (steps) { steps.Add("negotiate"); } return negotiation(ct); },
+        () => session,
+        exited.Task,
+        (s, _) => { steps.Add($"name {s}"); return Task.FromResult(refused); },
+        s => { steps.Add($"drain {s}"); return drainable ? Drain() : null; },
+        events.Reader,
+        () => { lock (steps) { steps.Add("end"); } exited.TrySetResult(0); return Task.CompletedTask; },
+        failed: e => { lock (failures) { failures.Add(e); } });
+
+    // Self-review: the host's end is heard while a pass waits on the runtime (here the start's first drain never finishes).
+    [Fact]
+    public async Task The_hosts_end_is_heard_while_a_pass_is_blocked()
+    {
+        start = ct => Task.Delay(Timeout.Infinite, ct);
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.End);
+
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Contains("end", steps);
+        Assert.Equal("dispose", steps[^1]);
+    }
+
+    // Self-review round 3: the host's end is heard while negotiation waits on a runtime that never answers.
+    [Fact]
+    public async Task The_hosts_end_is_heard_during_negotiation()
+    {
+        negotiation = ct => Task.Delay(Timeout.Infinite, ct);
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.End);
+
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["negotiate", "end"], steps);
+    }
+
+    // Self-review round 3: a failed start is reported once, however many wakes are waiting on it, and no wake drains.
+    [Fact]
+    public async Task A_failed_start_is_reported_once_and_no_wake_drains()
+    {
+        var gate = new TaskCompletionSource();
+        start = async _ => { await gate.Task; throw new IOException("store unavailable"); };
+        var serving = Serve();
+        await WaitFor(() => { lock (steps) { return steps.Contains("start"); } });
+        await events.Writer.WriteAsync(KeeperServe.Wake);
+        await events.Writer.WriteAsync(KeeperServe.Wake);
+        await Task.Delay(100);
+        gate.SetResult();
+
+        Assert.Equal(KeeperServe.StartFailed, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Single(failures);
+        Assert.Equal(0, drains);
+    }
+
+    // Self-review round 2: a failed start is fatal (the drain's host would stay Starting and never deliver): reported, runtime ended.
+    [Fact]
+    public async Task A_failed_start_ends_the_runtime()
+    {
+        start = _ => throw new IOException("store unavailable");
+        Assert.Equal(KeeperServe.StartFailed, await Serve().WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.IsType<IOException>(Assert.Single(failures));
+        Assert.Contains("end", steps);
+        Assert.Equal("dispose", steps[^1]);
+    }
+
+    // Self-review: a wake's pass that throws is reported and the keeper keeps serving; at the end every worker stops before the drain goes.
+    [Fact]
+    public async Task A_failing_wake_pass_is_reported_and_workers_stop_before_the_drain_is_disposed()
+    {
+        pass = () => throw new IOException("store busy");
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.Wake);
+        await WaitFor(() => { lock (failures) { return failures.Count == 1; } });
+        Assert.False(serving.IsCompleted);
+
+        exited.SetResult(5);
+        Assert.Equal(5, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.IsType<IOException>(Assert.Single(failures));
+        Assert.True(timerCancelledBeforeDispose);
+    }
+
+    [Fact]
+    public async Task It_names_its_session_before_draining_and_drains_on_each_wake_until_the_runtime_exits()
+    {
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.Wake);
+        await events.Writer.WriteAsync(KeeperServe.Wake);
+        await WaitFor(() => Volatile.Read(ref drains) == 2);
+        exited.SetResult(7);
+
+        Assert.Equal(7, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["negotiate", $"name {Session}", $"drain {Session}", "start", "dispose"], steps);
+    }
+
+    [Fact]
+    public async Task The_hosts_end_ends_the_runtime()
+    {
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.End);
+
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["negotiate", $"name {Session}", $"drain {Session}", "start", "end", "dispose"], steps);
+    }
+
+    [Fact]
+    public async Task A_lost_host_connection_does_not_end_the_keeper()
+    {
+        var serving = Serve();
+        events.Writer.Complete();
+        await Task.Delay(200);
+        Assert.False(serving.IsCompleted);
+
+        exited.SetResult(3);
+        Assert.Equal(3, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Theory]
+    [InlineData(null, null, true, KeeperServe.NoSession)]
+    [InlineData(Session, "session-owned", true, KeeperMain.Refused)]
+    [InlineData(Session, null, false, KeeperServe.Drained)]
+    public async Task No_session_a_refused_name_or_another_drainer_ends_the_runtime_and_never_drains(string? session, string? refused, bool drainable, int code)
+    {
+        Assert.Equal(code, await Serve(session, refused, drainable).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal("end", steps[^1]);
+        Assert.DoesNotContain("start", steps);
+        Assert.Equal(0, drains);
+    }
+
+    static async Task WaitFor(Func<bool> done)
+    {
+        for (var i = 0; i < 200 && !done(); i++) { await Task.Delay(25); }
+        Assert.True(done());
+    }
+}
