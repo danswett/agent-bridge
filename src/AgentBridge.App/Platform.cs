@@ -274,6 +274,11 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
             request, Path.Combine(AppContext.BaseDirectory, "agent-bridge-hostw.exe"),
             (package, target, verified) => new SlotMigration(root, CoordinatorHandoff.RuntimeTarget).Prepare(package, target, verified));
         slotHandedOver = copy;
+        // The root aliases exist now (SlotMigration.Prepare): every enabled logon task and the Run entry, if on, start the
+        // stable entry from here, before the switch (D3c). Hosts are neither started nor stopped.
+        log?.Invoke($"update: {App.ManagerFor(profile).RouteSignInThroughStableEntry()} logon task(s) routed through the stable entry");
+        var signIn = new RunKey(Path.Combine(root, "AgentBridge.exe"));
+        if (signIn.Enabled) { signIn.Set(true); }
         using (System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("the update coordinator did not start; nothing was installed")) { }
         try { handedOverTo?.Invoke(); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log?.Invoke($"update: the hand-over could not be recorded: {e.Message}"); }
