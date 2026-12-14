@@ -52,7 +52,7 @@ public sealed class SwitchRequesterTests : IDisposable
         Assert.Equal(["--update-commit-v1", "--profile", "work", "--ask"], helper.ArgumentList.Take(4));
         var ask = CommitHelper.Decode(helper.ArgumentList[4])!;
         Assert.Equal((1L, (long?)null, Next), (ask.Generation, ask.OldGeneration, ask.Next));
-        Assert.Equal(new UpdateRequest.Request(ask.Transaction, 1, null, Next, 701, 7001), Asked);
+        Assert.Equal(new UpdateRequest.Request(ask.Transaction, 1, null, Next, 701, 7001, UpdateRequest.Explicit), Asked);
     }
 
     // The generation after every one used: the pointer's, and a legacy restoration's mark.
