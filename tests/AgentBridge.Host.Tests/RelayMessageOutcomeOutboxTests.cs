@@ -122,7 +122,26 @@ public sealed class RelayMessageOutcomeOutboxTests : IDisposable
         await Tick(outbox);
         await Tick(outbox);
         Assert.Equal(expected, string.Join(",", reports.Select(r => $"{r.Outcome} {r.Reason}".Trim())));
-        Assert.Empty(Directory.GetFiles(Path.Combine(folder, "relay-message-outcomes"), "*.json"));
+        Assert.Equal(how == "ended", Directory.GetFiles(Path.Combine(folder, "relay-message-outcomes"), "*.json").Length == 1);
+    }
+
+    // Once a failure was sent it stays the request's fence: a lost answer is followed by the same failure whatever the evidence says
+    // later, and a committed one leaves a tombstone, so a stale reoffer of a returning session is never handed to the lane.
+    [WindowsFact("The outcome outbox folder is private on Windows.")]
+    public async Task A_sent_failure_stays_the_requests_fence()
+    {
+        var outbox = Outbox(); var request = Guid.NewGuid();
+        outbox.TrackEnded(request, "s", "agent:h/s");
+        status = new(DeliveryOfferState.Refused, Code: "unknownRequest");
+        targetEnded = true;
+        answer = _ => throw new IOException("answer lost");
+        await Tick(outbox);
+        targetEnded = false;
+        answer = _ => ("failed", null);
+        await Tick(outbox);
+        await Tick(outbox);
+        Assert.Equal(["failed", "failed"], reports.Select(r => r.Outcome));
+        Assert.True(outbox.OwesEnded(request));
     }
 
     sealed class WindowsTheoryAttribute : TheoryAttribute

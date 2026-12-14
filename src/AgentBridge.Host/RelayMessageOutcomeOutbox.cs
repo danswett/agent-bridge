@@ -12,7 +12,11 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
 {
     internal delegate Task<(string? State, string? Error)> Report(Guid request, string session, string outcome, string? reason, CancellationToken ct);
     // Ended (S13): owed failed target-ended for a delivery never handed to the lane, while its target's ended evidence holds.
-    sealed record Tracked(Guid Request, string Session, string Principal, string? Committed, bool Ended = false);
+    // Sent: a failure went out once, so it is sent again whatever the evidence says later. DoneAt: answered; kept as the request's
+    // fence for a week, so a stale reoffer of a returning session is never handed to the lane.
+    sealed record Tracked(Guid Request, string Session, string Principal, string? Committed, bool Ended = false, bool Sent = false,
+        DateTimeOffset? DoneAt = null);
+    static readonly TimeSpan Tombstone = TimeSpan.FromDays(7);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     readonly string root = PrivateFolder.Ensure(Path.Combine(folder, "relay-message-outcomes"),
         "the relay outcome outbox", "no relay message session outcome is reported");
@@ -59,16 +63,18 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
             foreach (var path in Directory.EnumerateFiles(root, "*.json"))
             {
                 if (Read(path) is not { } owed) { continue; }
+                if (owed.DoneAt is { } done) { if (DateTimeOffset.UtcNow - done >= Tombstone) { File.Delete(path); } continue; }
                 var lane = status(owed.Request, owed.Session, new DeliverySender(owed.Principal));
                 (string Outcome, string? Reason)? next;
                 if (!owed.Ended) { next = Map(lane); }
                 // Failed target-ended only while the lane has no record of the request (nothing was sent) and the evidence still holds;
                 // if the lane has taken it since, its own outcome is reported, and if the session is back, the relay offers it again.
+                else if (owed.Sent) { next = ("failed", "target-ended"); }
                 else if (lane is null) { continue; }
                 else if (lane is not { State: DeliveryOfferState.Refused, Code: "unknownRequest", Mailbox: false })
                 { Save(owed with { Ended = false }); continue; }
                 else if (ended?.Invoke(owed.Session) != true) { Forget(owed, "its target is not ended now"); continue; }
-                else { next = ("failed", "target-ended"); }
+                else { Save(owed = owed with { Sent = true }); next = ("failed", "target-ended"); }
                 if (next is not { } chosen) { continue; }
                 if (chosen.Outcome == "uncertain" && owed.Committed == "uncertain") { continue; }
                 // The relay refuses a failure after uncertainty, and nothing later can be learned: stop.
@@ -78,7 +84,9 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
                 catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
                 { log($"relay message {owed.Request:D}: outcome report failed ({e.GetType().Name}); sent again next pass"); continue; }
                 sent++;
-                if (answer.Error is "state-regression" or "not-found" or "request-conflict" or "not-target" or "bad-request")
+                if (owed.Ended && (answer.State is not null || answer.Error is "state-regression" or "not-found" or "request-conflict" or "not-target" or "bad-request"))
+                { Save(owed with { DoneAt = DateTimeOffset.UtcNow }); }
+                else if (answer.Error is "state-regression" or "not-found" or "request-conflict" or "not-target" or "bad-request")
                 { Forget(owed, answer.Error); }
                 else if (answer.Error is not null || answer.State is null) { }
                 // Uncertainty is kept as the committed level, so a later confirmation (or a late one after expiry) is still sent.

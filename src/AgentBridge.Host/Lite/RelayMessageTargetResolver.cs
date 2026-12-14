@@ -41,15 +41,17 @@ internal sealed class RelayMessageTargetResolver(string folder, Action<string> l
         Write(session, known);
     }
 
-    // On a stable pass, the removals it now confirms: sessions still gone.
+    // On a stable pass, the removals it now confirms: sessions still gone. Read against that one pass; if it moves, they wait.
     internal void Settle(ISessionSource source)
     {
+        if (source.Held is not null || source.StopSafetyGeneration is not { } generation) { return; }
+        var revision = source.Revision;
         KeyValuePair<string, SessionProcess>[] pending;
-        lock (gate) { pending = [.. removed]; removed.Clear(); }
-        foreach (var (session, known) in pending)
-        {
-            if (source.ProcessOf(session) is null && source.Get(session) is null) { Write(session, known); }
-        }
+        lock (gate) { pending = [.. removed]; }
+        var gone = pending.Where(p => source.ProcessOf(p.Key) is null && source.Get(p.Key) is null).ToArray();
+        if (source.Held is not null || source.StopSafetyGeneration != generation || source.Revision != revision) { return; }
+        lock (gate) { foreach (var (session, _) in pending) { removed.Remove(session); } }
+        foreach (var (session, known) in gone) { Write(session, known); }
     }
 
     void Write(string session, SessionProcess known)
@@ -69,6 +71,7 @@ internal sealed class RelayMessageTargetResolver(string folder, Action<string> l
     {
         if (source.Held is not null || source.StopSafetyGeneration is not { } generation) { return false; }
         var revision = source.Revision;
+        Settle(source);
         var ended = source.ProcessOf(session) is null && source.Get(session) is null && Recorded(session);
         return ended && source.Held is null && source.StopSafetyGeneration == generation && source.Revision == revision;
     }
@@ -90,7 +93,7 @@ internal sealed class RelayMessageTargetResolver(string folder, Action<string> l
             var stable = source.Held is null && source.StopSafetyGeneration is not null;
             if (change.Kind == SessionChangeKind.Upserted && source.ProcessOf(change.Id) is { } process) { resolver.Seen(change.Id, process); }
             else if (change.Kind == SessionChangeKind.Removed) { resolver.Removed(change.Id, stable); }
-            if (stable) { resolver.Settle(source); }
+            resolver.Settle(source);
         };
         return resolver;
     }

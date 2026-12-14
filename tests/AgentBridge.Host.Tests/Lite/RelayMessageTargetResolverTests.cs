@@ -63,7 +63,8 @@ public sealed class RelayMessageTargetResolverTests : IDisposable
         Assert.False(resolver.Recorded("s"));
         if (back) { source.Up("s", Incarnation with { Id = 43 }); }
         source.Generation = 7;
-        source.Up("t", Incarnation with { Id = 44 });
+        // No later change is guaranteed: reading the evidence settles it against a stable pass.
+        Assert.Equal(!back, resolver.Ended(source, "s"));
         Assert.Equal(!back, resolver.Recorded("s"));
     }
 
@@ -79,7 +80,8 @@ public sealed class RelayMessageTargetResolverTests : IDisposable
         if (why == "held") { source.Held = new DiscoveryHeld("test", []); }
         if (why == "no-stable-pass") { source.Generation = null; }
         source.Down("s");
-        source.Held = null; source.Generation = 7;
+        // Held or unfinished discovery is read as it is: no evidence until a stable pass confirms the session gone.
+        if (why is "never-seen" or "no-start-time") { source.Held = null; source.Generation = 7; }
         Assert.False(resolver.Ended(source, "s"));
         Assert.False(resolver.Recorded("s"));
     }
