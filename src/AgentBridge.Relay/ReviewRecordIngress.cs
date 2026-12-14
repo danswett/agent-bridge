@@ -129,7 +129,9 @@ public sealed class ReviewRecordIngress
             readAll = await HolderOfReadAll(account, device, session, t) is not null;
             return true;
         }
-        return OwnerReply(id, holder, await store.ReleaseOwnerAsync(account, repository, (int)pr, holder, () => readAll, Releaser, ct));
+        // Gone: the holder's device no longer publishes the holder's session, judged in the same attempt.
+        bool Gone(string bound) => bound.IndexOf('/') is var at and > 0 && !hosts(account, bound[..at], bound[(at + 1)..]);
+        return OwnerReply(id, holder, await store.ReleaseOwnerAsync(account, repository, (int)pr, holder, () => readAll, Releaser, ct, Gone));
     }
 
     static JsonElement OwnerReply(long id, string holder, TableReviewRecordStore.OwnerResult result)

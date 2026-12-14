@@ -218,12 +218,15 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
                 History = owner.History.Contains(holder) ? owner.History : [.. owner.History, holder],
             }));
 
-    // readAll: whether the caller holds a read-all seat (S2b-2) now, asked after each attempt's authorization, so it may release a binding
-    // it does not hold, for a stuck owner.
+    // readAll: whether the caller holds a read-all seat (S2b-2) now; gone: whether the binding's holder is gone (Engineering's S5 ruling,
+    // Dec 14). Both are asked in each attempt, after its authorization, so a read-all seat holder releases a binding it does not hold only
+    // while that holder is gone: a live holder's binding is "held".
     public Task<OwnerResult> ReleaseOwnerAsync(string account, string repository, int pr, string holder, Func<bool>? readAll = null,
-        Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default) =>
+        Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default, Func<string, bool>? gone = null) =>
         ChangeOwner(account, repository, pr, holder, authorized, ct, (now, owner, _) =>
-            !owner.Bound(now) || owner.Holder != holder && readAll?.Invoke() != true ? new("stale") : new(null, owner with { Holder = null, ExpiresAt = null }));
+            !owner.Bound(now) || owner.Holder != holder && readAll?.Invoke() != true ? new("stale")
+            : owner.Holder != holder && gone?.Invoke(owner.Holder!) != true ? new("held")
+            : new(null, owner with { Holder = null, ExpiresAt = null }));
 
     async Task<OwnerResult> ChangeOwner(string account, string repository, int pr, string holder, Func<CancellationToken, Task<bool>>? authorized,
         CancellationToken ct, Func<DateTimeOffset, Owner, IReadOnlyList<ReviewRecord>, OwnerResult> decide)

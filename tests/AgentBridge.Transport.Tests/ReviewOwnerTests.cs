@@ -72,9 +72,22 @@ public sealed class ReviewOwnerTests
     }
 
     [Fact]
-    public async Task A_read_all_seat_holder_may_release_a_stuck_binding_and_an_unreadable_owner_row_fails_closed()
+    public async Task A_read_all_seat_holder_may_release_a_gone_holders_binding_and_an_unreadable_owner_row_fails_closed()
     {
         Assert.Null(Error(await Send(HostB, "review-owner", Other)));
+        Assert.Equal("held", Error(await Send(HostA, "review-owner-release", Chief)));   // the holder is live
+        published.Remove((HostB, Other));
+        var raced = false;
+        table.BeforeSubmit = () =>
+        {
+            if (raced) { return Task.CompletedTask; }
+            raced = true;
+            foreach (var row in table.Rows.Values) { row.ETag = new Azure.ETag("raced"); }
+            published.Add((HostB, Other));                                              // back before the next attempt
+            return Task.CompletedTask;
+        };
+        Assert.Equal("held", Error(await Send(HostA, "review-owner-release", Chief)));
+        published.Remove((HostB, Other));
         var released = await Send(HostA, "review-owner-release", Chief);
         Assert.Null(Error(released));
         Assert.False(released.GetProperty("owner").GetProperty("bound").GetBoolean());
@@ -89,6 +102,7 @@ public sealed class ReviewOwnerTests
     public async Task A_seat_lost_between_attempts_releases_nothing_and_a_refusal_keeps_what_it_saw_expire()
     {
         Assert.Null(Error(await Send(HostB, "review-owner", Other)));
+        published.Remove((HostB, Other));                                               // gone, so only the lost seat refuses
         table.BeforeSubmit = () =>
         {
             foreach (var row in table.Rows.Values) { row.ETag = new Azure.ETag("raced"); }
@@ -96,6 +110,7 @@ public sealed class ReviewOwnerTests
             return Task.CompletedTask;
         };
         Assert.Equal("stale", Error(await Send(HostA, "review-owner-release", Chief)));
+        published.Add((HostB, Other));
         Assert.Equal("held", Error(await Send(HostA, "review-owner", Builder)));
 
         // A reader's lapsed claim, refused to an owner, stays lapsed when the store's clock steps back.
