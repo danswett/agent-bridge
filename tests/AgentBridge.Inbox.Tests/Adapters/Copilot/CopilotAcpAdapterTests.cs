@@ -65,8 +65,11 @@ public sealed class CopilotAcpAdapterTests
         var caps = n.Capabilities.Declared;
         Assert.Equal((Support.Unsupported, "acp:one-prompt-per-turn"), (caps[Cap.Steer].Level, caps[Cap.Steer].Reason));
         Assert.Equal((Support.Qualified, "session", "cancel-unknown-only"), (caps[Cap.CancelScope].Level, caps[Cap.CancelScope].Reason, caps[Cap.CancelTurn].Reason));
+        // Questions and answers are qualified, but with no resolution evidence yet core routes no answer here.
+        Assert.Equal((Support.Qualified, Support.Qualified, Support.Unsupported, "unsupported:answer-resolution"), (caps[Cap.Questions].Level,
+            caps[Cap.Answer].Level, caps[Cap.AnswerResolution].Level, n.Capabilities.Missing(Answer(Guid.NewGuid(), "allow_once"))));
         Assert.Equal((true, false), (n.Capabilities.Allows(Cap.Append) && n.Capabilities.Allows(Cap.NextTurn),
-            n.Capabilities.Allows(Cap.NextEligibleBoundary) || n.Capabilities.Allows(Cap.Answer) || n.Capabilities.Allows(Cap.EffectTimeFencing)));
+            n.Capabilities.Allows(Cap.NextEligibleBoundary) || n.Capabilities.Allows(Cap.EffectTimeFencing)));
         Assert.Equal((256 * 1024, (string?)null, adapter.RuntimeEpoch), (n.Capabilities.MaxInputBytes, n.Snapshot.TurnId, n.RuntimeEpoch));
         Assert.Equal((Outcome.Unsupported, true), await adapter.SteerAsync(Env("now"), default) is var s ? (s.Outcome, s.ProvenNoEffect) : default);
         var big = await adapter.SendAsync(Env("", pad: 256 * 1024 + 1), default);
@@ -174,6 +177,227 @@ public sealed class CopilotAcpAdapterTests
         var call = client.RequestAsync("session/cancel", new AcpCancel("sess_1"), AcpJson.Default.AcpCancel, default);
         agent.Say($$"""{"jsonrpc":"2.0","id":{{(await agent.Next()).GetProperty("id").GetInt64()}}}""");
         await Assert.ThrowsAsync<AcpException>(() => call.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    // Live-shaped (CLI 1.0.125): the agent's own request id space, a tool call and three offered options.
+    void AskPermission(string id = "0", string session = "sess_1") => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{id}}},"method":"session/request_permission","params":{"sessionId":"{{{session}}}","toolCall":{"toolCallId":"toolu_1","title":"Set-Content probe.txt hi","kind":"execute","status":"pending"},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_always","kind":"allow_always","name":"Always allow"},{"optionId":"reject_once","kind":"reject_once","name":"Deny"}]}}""");
+    static Envelope Answer(Guid question, string option, OriginKind origin = OriginKind.Person, Guid? op = null) => Encoding.UTF8.GetBytes(option) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
+        new("ls", AddressMode.Exact, Guid.NewGuid()), Guid.Empty, 1, 1, Verb.Answer, MessageClass.Normal, Schedule.NextEligibleBoundary, "t", 0, question, "text/plain", bytes.Length,
+        Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(origin, "pc", null)) : null!;
+    async Task<JsonElement> Working(string text = "write it")
+    {
+        await Ready();
+        await adapter.SendAsync(Env(text), default);
+        return await Prompted(text);
+    }
+    async Task<Guid> Asked()
+    {
+        var question = await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question").AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        return question.QuestionId!.Value;
+    }
+
+    [Fact]
+    public async Task A_permission_request_is_an_open_question_a_person_answers_with_an_offered_option()
+    {
+        await Ready();
+        await adapter.SendAsync(Env("write it"), default);
+        await Prompted("write it");
+        AskPermission();
+        AskPermission(); // a duplicate keeps its mapping
+        var q = await Asked();
+        Assert.Equal(new HashSet<Guid> { q }, (await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        var shown = adapter.Question(q)!;
+        Assert.Equal(("Set-Content probe.txt hi", "execute"), (shown.Title, shown.Kind));
+        Assert.Equal<string>(["allow_once", "allow_always", "reject_once"], shown.Options.Select(o => o.Id));
+
+        var answer = Answer(q, "allow_once");
+        var result = await adapter.AnswerAsync(q, answer, default);
+        Assert.Equal((Outcome.Answered, S.ProviderAdmitted), (result.Outcome, result.State));
+        var response = await agent.Next();
+        Assert.Equal((0, "selected", "allow_once"), (response.GetProperty("id").GetInt32(),
+            response.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString(),
+            response.GetProperty("result").GetProperty("outcome").GetProperty("optionId").GetString()));
+        Assert.Equal(result, await adapter.AnswerAsync(q, answer, default));
+        Assert.Equal((Outcome.Refused, true, S.IdentityConflict), await adapter.AnswerAsync(q, Answer(q, "reject_once", op: answer.Fields.OperationId), default)
+            is var conflict ? (conflict.Outcome, conflict.ProvenNoEffect, conflict.State) : default);
+        Assert.Equal((Outcome.Stale, true), await adapter.AnswerAsync(q, Answer(q, "reject_once"), default) is var again ? (again.Outcome, again.ProvenNoEffect) : default);
+        Assert.Null(adapter.Question(q));
+        Assert.True(await agent.Silent());
+
+    }
+
+    [Theory]
+    [InlineData("unknown-question")]
+    [InlineData("not-offered")]
+    [InlineData("agent")]
+    public async Task An_answer_that_cannot_apply_has_no_effect_and_leaves_the_question_open(string kind)
+    {
+        await Working();
+        AskPermission();
+        var q = await Asked();
+        var result = kind switch
+        {
+            "unknown-question" => await adapter.AnswerAsync(Guid.NewGuid(), Answer(q, "allow_once"), default),
+            "not-offered" => await adapter.AnswerAsync(q, Answer(q, "allow_forever"), default),
+            _ => await adapter.AnswerAsync(q, Answer(q, "allow_once", OriginKind.Agent), default),
+        };
+        Assert.True(result.ProvenNoEffect);
+        Assert.NotEqual(Outcome.Answered, result.Outcome);
+        Assert.NotNull(adapter.Question(q));
+        Assert.True(await agent.Silent());
+    }
+
+    [Fact]
+    public async Task Past_the_open_question_cap_a_request_fails_closed_and_no_open_question_is_evicted()
+    {
+        var other = new FakeAgent();
+        var capped = new CopilotAcpAdapter(new AcpClient(other), @"C:\work", capacity: 1);
+        var negotiate = capped.NegotiateAsync(default);
+        other.Reply(await other.Next(), """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
+        other.Reply(await other.Next(), """{"sessionId":"sess_1"}""");
+        await negotiate;
+        await capped.SendAsync(Env("work"), default);
+        await other.Next();
+        other.Say("""{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"t1","title":"one"},"options":[{"optionId":"allow_once"}]}}""");
+        var first = (await capped.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question").AsTask().WaitAsync(TimeSpan.FromSeconds(5))).QuestionId;
+        other.Say("""{"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"t2","title":"two"},"options":[{"optionId":"allow_once"}]}}""");
+        var refused = await other.Next();
+        Assert.Equal((2, "cancelled"), (refused.GetProperty("id").GetInt32(), refused.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        Assert.Equal(new HashSet<Guid> { first!.Value }, (await capped.NegotiateAsync(default)).Snapshot.OpenQuestions);
+    }
+
+    [Fact]
+    public async Task A_cancel_given_up_before_it_starts_leaves_the_question_open_and_answerable()
+    {
+        await Ready();
+        var admitted = await adapter.SendAsync(Env("write it"), default);
+        await Prompted("write it");
+        AskPermission();
+        var q = await Asked();
+        using var gaveUp = new CancellationTokenSource();
+        gaveUp.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, admitted.NativeId!, 0, CancelScope.Session, gaveUp.Token));
+        Assert.True(await agent.Silent());
+        Assert.NotNull(adapter.Question(q));
+        Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(q, Answer(q, "reject_once"), default)).Outcome);
+    }
+
+    [Fact]
+    public async Task Cancel_answers_a_pending_permission_request_cancelled_before_cancelling_the_turn()
+    {
+        await Ready();
+        var admitted = await adapter.SendAsync(Env("write it"), default);
+        var prompt = await Prompted("write it");
+        AskPermission("7");
+        var q = await Asked();
+        var cancel = adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, admitted.NativeId!, 0, CancelScope.Session, default);
+        var first = await agent.Next();
+        Assert.Equal((7, "cancelled"), (first.GetProperty("id").GetInt32(), first.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        Assert.Equal("session/cancel", (await agent.Next()).GetProperty("method").GetString());
+        AskPermission("8"); // arrives while the turn is being cancelled: answered cancelled, never opened
+        var late = await agent.Next();
+        Assert.Equal((8, "cancelled"), (late.GetProperty("id").GetInt32(), late.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        agent.Reply(prompt, """{"stopReason":"cancelled"}""");
+        await cancel.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(q, Answer(q, "allow_once"), default)).Outcome);
+    }
+
+    [Fact]
+    public async Task Questions_close_with_the_transport_and_ids_never_collide_across_incarnations()
+    {
+        await Working();
+        AskPermission("0", "another-session");
+        AskPermission("0");
+        var q = await Asked();
+        Assert.Single((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+
+        var other = new FakeAgent();
+        var second = new CopilotAcpAdapter(new AcpClient(other), @"C:\work");
+        var negotiate = second.NegotiateAsync(default);
+        other.Reply(await other.Next(), """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
+        other.Reply(await other.Next(), """{"sessionId":"sess_1"}""");
+        await negotiate;
+        await second.SendAsync(Env("work"), default);
+        await other.Next();
+        other.Say("""{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"t1","title":"one"},"options":[{"optionId":"allow_once"}]}}""");
+        var q2 = (await second.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question").AsTask().WaitAsync(TimeSpan.FromSeconds(5))).QuestionId;
+        Assert.NotEqual(q, q2);
+
+        agent.Close();
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question-closed").AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(q, Answer(q, "allow_once"), default)).Outcome);
+    }
+
+    // ACP's permission toolCall is a ToolCallUpdate: only its id is required. What the turn's tool_call said fills in what it would allow.
+    [Fact]
+    public async Task An_id_only_permission_request_shows_what_the_tool_call_reported()
+    {
+        await Working();
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call","toolCallId":"tool","title":"Delete project directory","kind":"delete","status":"pending"}}}""");
+        agent.Say("""{"jsonrpc":"2.0","id":3,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"tool"},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"}]}}""");
+        var shown = adapter.Question(await Asked())!;
+        Assert.Equal(("Delete project directory", "delete"), (shown.Title, shown.Kind));
+    }
+
+    [Theory]
+    [InlineData("""{"toolCallId":"unknown"},"options":[{"optionId":"allow_once"}]""")]
+    [InlineData("""{"toolCallId":"t","title":"rm"},"options":[]""")]
+    [InlineData("""{"toolCallId":"t","title":"rm"},"options":[{"name":"Allow"}]""")]
+    public async Task A_request_that_cannot_say_what_it_would_allow_or_offers_no_usable_option_fails_closed(string rest)
+    {
+        await Working();
+        agent.Say("""{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":""" + rest + "}}");
+        var response = await agent.Next();
+        Assert.Equal((4, "cancelled"), (response.GetProperty("id").GetInt32(), response.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+    }
+
+    [Fact]
+    public async Task A_question_its_turn_outlived_is_closed_and_no_longer_answerable()
+    {
+        var prompt = await Working();
+        AskPermission("7");
+        var q = await Asked();
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        var closed = await agent.Next();
+        Assert.Equal((7, "cancelled"), (closed.GetProperty("id").GetInt32(), closed.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind.StartsWith("turn-end:", StringComparison.Ordinal)).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        Assert.Equal((Outcome.Stale, true), await adapter.AnswerAsync(q, Answer(q, "allow_once"), default) is var late ? (late.Outcome, late.ProvenNoEffect) : default);
+        Assert.True(await agent.Silent());
+    }
+
+    [Fact]
+    public async Task A_native_id_reused_in_a_later_turn_is_a_different_question()
+    {
+        var prompt = await Working("first");
+        AskPermission("7");
+        var first = await Asked();
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        await agent.Next(); // the closed question's "cancelled"
+        await adapter.SendAsync(Env("second"), default);
+        await Prompted("second");
+        AskPermission("7");
+        var second = (await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "question").Skip(1).FirstAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5))).QuestionId!.Value;
+        Assert.NotEqual(first, second);
+        Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(first, Answer(first, "allow_once"), default)).Outcome);
+        Assert.NotNull(adapter.Question(second));
+    }
+
+    [Fact]
+    public async Task A_finished_turns_cancelled_responses_reach_the_agent_before_the_next_prompt()
+    {
+        var prompt = await Working("first");
+        AskPermission("7");
+        await Asked();
+        var next = adapter.SendAsync(Env("second"), default);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        var closed = await agent.Next();
+        Assert.Equal((7, "cancelled"), (closed.GetProperty("id").GetInt32(), closed.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await next.WaitAsync(TimeSpan.FromSeconds(5))).Outcome);
     }
 
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.
