@@ -33,10 +33,12 @@ public sealed class RoleSeatSelfClaim(AgentCredentials? credentials, IRoleSeatCl
         var role = catalog().FirstOrDefault(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase))
             ?? throw new InvalidOperationException($"refused: {Op} role {name} is not in this host's role catalog");
         LocalApi.AuditAgentAction(credentials, caller, Op, "fleet", "attempted", audit);
-        if (activations.Count >= MaxActivations) { activations.Clear(); }
-        var activation = activations.GetOrAdd((caller.Session, role.Name.ToLowerInvariant()), _ => Guid.NewGuid().ToString("D"));
+        var key = (caller.Session, role.Name.ToLowerInvariant());
+        var activation = activations.TryGetValue(key, out var held) ? held : Guid.NewGuid().ToString("D");
         var claim = await seats.ClaimAsync(role.Name, role.Kind, caller.Session, activation, ct);
         if (claim.Error is { } why) { throw new InvalidOperationException($"refused: {Op} role {role.Name}: seat {why}"); }
+        // Only a claimed seat's activation is kept, never evicted; past the cap a claim still works but a re-claim may answer held.
+        if (held is null && activations.Count < MaxActivations) { activations.TryAdd(key, activation); }
         return new { role = role.Name, roleClass = role.Kind, roleId = claim.RoleId, epoch = claim.Epoch };
     }
 }
