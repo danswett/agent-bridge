@@ -30,6 +30,9 @@ public sealed record AgentPolicy
     public bool EndWhenIdleEnabled { get; init; }
     // Whether the person stated it: launched reviewers are ended when idle unless it is stated false (Chief S53 ruling, Dec 13).
     public bool EndWhenIdleSet { get; init; }
+    // agents.headless.copilot (docs/design/session-adoption.md section 4, Eng Dec 13 14:43): the person's switch that admits new headless
+    // Copilot launches and adoptions on this host. Off unless stated true; turning it off never strands an inbox-owned or adopting session.
+    public bool HeadlessCopilot { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -90,6 +93,14 @@ public sealed record AgentPolicy
                     {
                         if (f.Name == "enabled") { policy = policy with { FleetLaunchEnabled = Bool(f.Value, "agents.fleetLaunch.enabled", problems) }; }
                         else { Unknown($"agents.fleetLaunch.{f.Name}", problems); }
+                    }
+                    break;
+                case "headless":
+                    if (!Object(p.Value, "agents.headless", problems, out var headless)) { return Denied(problems); }
+                    foreach (var h in headless.EnumerateObject())
+                    {
+                        if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; }
+                        else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
                     break;
                 case "endWhenIdle":
