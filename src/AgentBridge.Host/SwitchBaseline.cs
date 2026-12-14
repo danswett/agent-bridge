@@ -23,7 +23,8 @@ static class SwitchBaseline
         var listed = new List<SwitchHealthFiles.Session>();
         foreach (var (session, process, _, _) in pass.Sessions)
         {
-            if (process is not { Id: > 0 } bound || bound.StartedAt is not { } started)
+            if (string.IsNullOrEmpty(session.Id)) { return "a session without an id"; }
+            if (process is not { Id: > 0 } bound || bound.StartedAt is not { UtcTicks: > 0 } started)
             {
                 return $"session {session.Id}: its process is unknown";
             }
