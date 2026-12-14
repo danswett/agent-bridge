@@ -153,7 +153,12 @@ public sealed partial class AgentAuditLog
         if (File.Exists(staged))
         {
             if (Hash(File.ReadAllBytes(staged)) != plan.Sha256) { throw new IOException("audit compaction image changed"); }
-            File.Move(staged, target, true);
+            // Not a replacing move: Windows refuses one onto a day a snapshot reader holds open, while a delete succeeds and,
+            // with POSIX delete semantics (NTFS, Windows 10 1809 on), frees the name at once. Without them the move fails and
+            // the plan stays pending until the reader closes. The staged image stays until it is moved, so a crash between
+            // the two still resumes here.
+            File.Delete(target);
+            File.Move(staged, target);
         }
         else if (!File.Exists(target) || Hash(File.ReadAllBytes(target)) != plan.Sha256)
         { throw new IOException("audit compaction image is missing"); }
