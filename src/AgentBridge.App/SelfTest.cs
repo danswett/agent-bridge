@@ -339,8 +339,7 @@ static partial class SelfTest
             await Task.Delay(700);
             Check(Fits(window, "LaunchPane"), "fits the Launch page's column in a wide window");
             var before = main.AllCards.Count();
-            const string launchedPrompt = "Summarize the open pull requests.";
-            launch.Prompt = launchedPrompt;
+            launch.Prompt = YoursPrompt;
             await Picture(window.RootElement, Path.ChangeExtension(outFile, ".launch.png"));
             if (ById<Button>(window.RootElement, "LaunchButton") is { } go)
             {
@@ -351,7 +350,7 @@ static partial class SelfTest
             }
             else { Check(false, "finds the Launch button"); }
             await Picture(window.RootElement, Path.ChangeExtension(outFile, ".launched.png"));
-            await CheckYourMessages(window, main, Check, outFile, launchedPrompt);
+            await CheckYourMessages(window, main, Check, outFile, YoursPrompt);
             await CheckPrompts(window, main, demo, Check, outFile);
             await CheckSentAttachments(window, main, demo, Check);
             Resize(window, 1000, 900);
@@ -438,6 +437,9 @@ static partial class SelfTest
             await CheckMoveStrip(window, main, demo, Check, outFile, result);
         contrast:
             if (!Stage("contrast")) { goto resize; }
+            // A shard without the launch stage has no launched session for high contrast's pictures of it: launch it as the
+            // whole run had, first.
+            if (yoursId is null && !shard.Runs("launch")) { await LaunchYours(window, main, launch); }
             // The gallery's sessions are gone, and the one open with them: high contrast's pass
             // draws the Sessions page as the theme passes did, a delegate in its strip and inspector.
             await ShowADelegate(window, main, Check);

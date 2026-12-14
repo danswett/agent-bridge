@@ -849,6 +849,8 @@ jobs:
   product-complete:
     needs: [plan, product]
     if: always()
+    # Hosted on purpose. On ab-ci-main (#7384) GitHub did not queue this always() job until the app chain finished: 6-12 min
+    # after its needs, with idle ab-ci-main runners, on 4 of 4 main pushes (Dec 14 CI runs 49393292605-49400039459).
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:

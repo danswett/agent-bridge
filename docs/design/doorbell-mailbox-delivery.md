@@ -151,7 +151,8 @@ Rules:
 - An uncertain doorbell paste or Enter is handled like any uncertain handoff today: the composer
   may hold text, so the lane parks and nothing more is typed into that session until the #5527
   rules resolve it. There is no time-based retry: a pending ring is never re-typed, its keys are
-  never replayed, and no Enter is pressed for it except under #5527's own-prefix proof.
+  never replayed, and no Enter is pressed for it except under #5527's own-prefix proof (or, for a pointer
+  whose Enter went but stayed in an idle box, the bounded re-entry below).
 - **Retirement** (the exit that stops a pending ring latching notifications off). A pending ring
   is retired only on positive evidence, re-checked at every safe point. After a restart a pending
   ring is recovered as pending, never re-typed, and retires only by these rules:
@@ -171,6 +172,13 @@ Rules:
     recorded as `lane-clear`, so an older host still replays the journal. A repeated pointer is
     harmless; a mailbox stranded behind an unknown ring is not. The first bound stays above the
     120 s window, so unknown evidence never retires a ring inside it.
+  - Re-entered pointer (owner P0, Dec 14, 2026): a ring whose Enter went (typed, or an own-prefix
+    recovery Enter) but whose words still sit in the box of a positively idle session never settles,
+    and the bounded park needs an empty box. Past the same bound from its last key the host tries
+    one more Enter, at most twice per ring (a refused try counts). The composer presses it only for
+    words it wrote whole into that incarnation's box and entered, on a fresh exact one-row read of
+    them under the same fences as the recovery Enter; any other box spends that evidence, so a
+    person's words, a longer line or a partial prefix get no Enter.
   - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
     changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
     as `doorbell-parked` with the #5527 reason (an unknown transcript alone only until the bounded park above). A person clears the draft at the machine or runs
