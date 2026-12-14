@@ -244,18 +244,24 @@ public sealed class SwitchCompletionTests : IDisposable
     {
         var record = Published();
         var looks = 0;
-        var hosts = Hosts() with
+        UpdateTransaction.Pair first = new(299, 399, 298, 398);
+        var plain = Hosts();
+        var hosts = plain with
         {
+            // The first pair still runs: only the replacement tells it apart.
+            Alive = (pid, started) => (pid, started) == (first.HostPid, first.HostStarted) || (pid, started) == (first.LauncherPid, first.LauncherStarted)
+                || plain.Alive(pid, started),
             NewPair = () =>
             {
                 // Seen once, then another pair (a relaunch) whose result passes.
-                if (++looks == 1) { return new(299, 399, 298, 398); }
+                if (++looks == 1) { return first; }
                 Healthy();
                 return NewPair;
             },
         };
 
         Assert.Equal("recovered", await Drive(Run(record, hosts)));
+        Assert.Equal(2, looks);
         Assert.Equal(["stop", "start", "account"], recovered);
     }
 
