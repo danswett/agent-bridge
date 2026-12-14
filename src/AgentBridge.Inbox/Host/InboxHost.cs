@@ -36,7 +36,7 @@ public sealed class InboxHost : IDisposable
     readonly string? session;
     readonly Lock gate = new();
     readonly HashSet<Guid> live = [];
-    bool started;
+    bool started, reconciled;
     HostPhase phase = HostPhase.Starting;
     DateTimeOffset phaseAt;
 
@@ -71,7 +71,8 @@ public sealed class InboxHost : IDisposable
         }
         if (await Negotiate(ct) is { } n)
         {
-            if (n.Capabilities.Allows(Cap.DurableIngestionQuery)) { foreach (var id in ops) { await ReconcileAsync(id, ct); } }
+            var complete = await ReconcileAll(ops, n, ct);
+            lock (gate) { reconciled = complete; }
             // A session-scoped host leaves the first dispatch to its keeper's ordered pass (KeeperDrain), whose retry barrier keeps later mail
             // from overtaking an operation that is still queued for a retry.
             if (session is null) { foreach (var id in ops) { await Dispatch(id, ct); } }
@@ -80,6 +81,27 @@ public sealed class InboxHost : IDisposable
     }
 
     bool Live(Guid id) { lock (gate) { return live.Contains(id); } }
+
+    // §7.5 reattach retried: StartAsync runs once, so when its negotiation or a query failed, the retained claims are reconciled here instead,
+    // on the keeper's serialized pass, until one attempt negotiates and every query answers. False when the runtime could not be negotiated,
+    // so the caller hands nothing off this pass either. Live claims stay excluded and the evidence still moves receipts forward only.
+    public async Task<bool> ReconcileAsync(CancellationToken ct = default)
+    {
+        lock (gate) { if (phase != HostPhase.Running || reconciled) { return true; } }
+        if (await Negotiate(ct) is not { } n) { return false; }
+        var complete = await ReconcileAll(store.Outbox(0).Select(o => o.Op).Distinct().Where(Mine).ToList(), n, ct);
+        lock (gate) { reconciled = complete; }
+        return true;
+    }
+
+    // Without a declared query nothing more can be learned, so that counts as complete; a query that threw is retried on a later attempt.
+    async Task<bool> ReconcileAll(List<Guid> ops, Negotiation n, CancellationToken ct)
+    {
+        if (!n.Capabilities.Allows(Cap.DurableIngestionQuery)) { return true; }
+        var complete = true;
+        foreach (var id in ops) { complete &= await ReconcileAsync(id, ct); }
+        return complete;
+    }
 
     // §7.3: no new custody outside Running; an existing ID still gets its retained evidence (§2.4), with the truthful pending status.
     // The phase check and the custody commit share the gate, so no new operation is taken in after Quiesce returns.
@@ -158,16 +180,18 @@ public sealed class InboxHost : IDisposable
     }
 
     // §7.5: queried evidence moves reconciling claims and retained admitted progress forward only; a live claim of this incarnation is skipped.
-    async Task ReconcileAsync(Guid id, CancellationToken ct)
+    // False only when the query threw, so a retrying caller asks again.
+    async Task<bool> ReconcileAsync(Guid id, CancellationToken ct)
     {
         if (Live(id) || store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision }
-            || !r.Reconciling && r.State is not (ProviderAdmitted or RuntimeIngested or Applied)) { return; }
+            || !r.Reconciling && r.State is not (ProviderAdmitted or RuntimeIngested or Applied)) { return true; }
         AdapterResult q;
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
-        catch (Exception error) when (error is not OutOfMemoryException) { return; }
+        catch (Exception error) when (error is not OutOfMemoryException) { return false; }
         var next = q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
             : q.ProvenNoEffect && r.State == Queued ? new Receipt(Queued) : null;
         if (next is not null) { store.Transition(id, revision, next, q.ProvenNoEffect); }
+        return true;
     }
 
     static Receipt? Forward(Receipt r, ReceiptState state)
