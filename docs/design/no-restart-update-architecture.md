@@ -132,7 +132,10 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    failed twice (`switch-failures.json`, never last-healthy recovery); a journal whose history was lost counts as one
    failure for every release. The committer asks the release's gates (its halt, its lockout) again under the lock (U5):
    closed before its record, nothing is published; closed by the commit point (a halt published after registration),
-   the record moves to aborting and the old pointer stands. Then durably
+   the record moves to aborting and the old pointer stands. An aborted switch is completed by the observer once the old
+   host acknowledged the abort (`UpdateReconciler.CompleteAbort`, U5): its record, handoff and intent cleared, so the next
+   update may come; while no effect is fenced on the old host (fencing is its own slice), there is nothing to restore and
+   the observer acknowledges it. Then durably
    register PID/start, transaction/expected generation, `startedAt`, `updateDeadline = startedAt + 60 s`
    and a nonrenewable 5 s writer deadline in `writer-intent.json`; unlock, then admit the sole helper.
    No helper lock request before that registration. Stagers recheck intent under the mutex BEFORE extraction;

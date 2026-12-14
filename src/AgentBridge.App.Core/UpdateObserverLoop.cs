@@ -24,6 +24,10 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
     public UpdateObserver.Identity? Self { get; init; }
     // Whether a requested helper provably runs (positive proof: same pid and exact start), before it is admitted.
     public Func<int, long, bool> HelperProvenRunning { get; init; } = UpdateObserver.Running;
+    // Whether the old host restored normal writes and safe effects for this aborted switch (the abort handoff's
+    // acknowledgment, section 5): then the abort is completed (UpdateReconciler.CompleteAbort) and the next update may
+    // come. Unset, none is, and the abort stands.
+    public Func<BaselineHandoff.Record, bool> AbortAcknowledged { get; init; } = _ => false;
     // The halt gate for a requested release (AdmissionGates.Halt): null admits; otherwise why not. Unset refuses everything.
     public Func<string, string?> Halt { get; init; } = _ => "halt-policy-unavailable";
     // The trigger's eligibility (AdmissionGates.Window): null admits. Unset, only an explicit trigger is.
@@ -114,6 +118,18 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
             using var held = new WriterIntent(root, time).Recover(LockWait, adapters.Alive);
             if (held is null) { return "lock-held"; }
             found = new UpdateReconciler(root, time, adapters.HelperRunning).Reconcile(held);
+            if (found == "aborted")
+            {
+                BaselineHandoff.Record? aborting;
+                try { aborting = new BaselineHandoff(root, time).Read(); }
+                catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
+                if (aborting is { Phase: BaselineHandoff.Phase.Aborting } && AbortAcknowledged(aborting))
+                {
+                    var done = new UpdateReconciler(root, time, adapters.HelperRunning)
+                        .CompleteAbort(held, new(aborting.Transaction, aborting.Generation), adapters.Alive);
+                    return $"abort-{done}";
+                }
+            }
             // A committed switch whose handoff could not be cleared at its commit: cleared now, so it never blocks the next
             // update (its intent follows on the next look, once nothing of the handoff stands).
             if (found == "pointer-changed" && new BaselineHandoff(root, time).ClearCommitted(held) is null)
