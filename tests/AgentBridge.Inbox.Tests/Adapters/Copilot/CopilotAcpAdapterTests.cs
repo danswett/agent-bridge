@@ -370,6 +370,40 @@ public sealed class CopilotAcpAdapterTests
     }
 
     [Fact]
+    public async Task A_replayed_request_never_reopens_a_question_already_answered()
+    {
+        await Working();
+        AskPermission("7");
+        var q = await Asked();
+        await adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Next();
+        AskPermission("7");
+        Assert.True(await agent.Silent());
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(q, Answer(q, "reject_once"), default)).Outcome);
+        Assert.True(await agent.Silent());
+    }
+
+    [Fact]
+    public async Task Refused_requests_never_crowd_out_the_record_of_an_answered_question()
+    {
+        await Working();
+        AskPermission("7");
+        var q = await Asked();
+        await adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Next();
+        for (var i = 100; i < 100 + CopilotAcpAdapter.Capacity + 5; i++)
+        {
+            agent.Say($$$"""{"jsonrpc":"2.0","id":{{{i}}},"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"x"},"options":[{"optionId":"allow_once"}]}}""");
+        }
+        AskPermission("7");
+        await adapter.NegotiateAsync(default);
+        await Task.Delay(200);
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(q, Answer(q, "reject_once"), default)).Outcome);
+    }
+
+    [Fact]
     public async Task A_native_id_reused_in_a_later_turn_is_a_different_question()
     {
         var prompt = await Working("first");

@@ -42,6 +42,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     sealed record Asked(JsonElement NativeId, string? ToolCall, string Turn, AcpQuestion Question);
     // What the turn's tool calls said of themselves (title, kind), so an id-only permission request still shows what it would allow.
     readonly Dictionary<string, (string? Title, string? Kind, string? Turn)> tools = [];
+    // Questions answered or closed in the live turn: a replayed request never reopens one. Scoped to the turn (cleared at its end, so a
+    // later turn asking again is a new question a person must answer) and never evicted: past the cap, new requests fail closed.
+    readonly Dictionary<Guid, string> retired = [];
     readonly Lock gate = new();
     readonly Dictionary<Guid, Asked> questions = [];
     // Reserved before the response is written, so a retry shares the one attempt and a conflicting fingerprint never claims a question.
@@ -141,6 +144,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                         if (answers.Count >= capacity) { answers.Remove(answers.First(a => a.Value.Result.IsCompleted).Key); }
                         questions.Remove(questionId); // claimed: no second answer or cancel can respond to the same request
                         holdPrompts++; // and no next prompt (which may reuse its native id) is written before its response
+                        Retire(questionId, asked.Turn);
                         attempt = new(TaskCreationOptions.RunContinuationsAsynchronously);
                         answers[op] = (envelope.Fingerprint, attempt.Task);
                     }
@@ -201,7 +205,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var tool in tools.Where(x => x.Value.Turn == turn.Id).Select(x => x.Key).ToArray()) { tools.Remove(tool); }
             // A question its turn outlived is closed for good: it can no longer be answered, and the agent is told "cancelled".
             orphaned = [.. questions.Values.Where(q => q.Turn == turn.Id)];
-            foreach (var q in orphaned) { questions.Remove(q.Question.Id); Emit("question-closed", null, null, q.Question.Id); }
+            foreach (var q in orphaned) { questions.Remove(q.Question.Id); Retire(q.Question.Id, q.Turn); Emit("question-closed", null, null, q.Question.Id); }
+            foreach (var gone in retired.Where(x => x.Value == turn.Id).Select(x => x.Key).ToArray()) { retired.Remove(gone); }
             // Their "cancelled" must reach the agent before any next prompt: a later turn may reuse a native request id.
             if (orphaned.Length > 0) { holdPrompts++; }
             Emit("turn-end:" + stop, turn, stop == "cancelled" ? null : Processed);
@@ -254,7 +259,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 (cancelling, holdPrompts, holding) = (turn.Id, holdPrompts + 1, true);
                 pending = [.. questions.Values];
                 questions.Clear();
-                foreach (var a in pending) { Emit("question-closed", null, null, a.Question.Id); }
+                foreach (var a in pending) { Retire(a.Question.Id, a.Turn); Emit("question-closed", null, null, a.Question.Id); }
             }
             foreach (var a in pending) { await acp.RespondAsync(a.NativeId, new AcpPermissionResult(new("cancelled", null)), AcpJson.Default.AcpPermissionResult, CancellationToken.None); }
             await acp.NotifyAsync("session/cancel", new AcpCancel(sessionId!), AcpJson.Default.AcpCancel, CancellationToken.None);
@@ -315,7 +320,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     static string? Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     // session/request_permission for our session becomes one open question, bound to the turn it was asked in. Its id is derived from this
-    // incarnation and the agent's request id, so a duplicate keeps its mapping (a replay after it was answered is a later slice),
+    // incarnation and the agent's request id, so a duplicate keeps its mapping, a replay after it was answered or closed never reopens it,
     // and the same native id in another session or incarnation never collides (§6). The request's toolCall may carry only its id
     // (ToolCallUpdate): what the turn's tool calls said of themselves fills in the rest. A request that still cannot say what it would allow,
     // or comes outside any turn, fails closed ("cancelled": the tool does not run), as does one offering no usable option, so no request is left unanswered.
@@ -334,11 +339,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // for an earlier one can ever claim.
             var turn = (current ?? writing)?.Id;
             var qid = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{session}|{turn}|{id.GetRawText()}")).AsSpan(0, 16));
-            if (questions.ContainsKey(qid)) { return; }
+            if (questions.ContainsKey(qid) || retired.ContainsKey(qid)) { return; }
             var toolCall = Text(call, "toolCallId");
             var known = toolCall is null ? default : tools.GetValueOrDefault(toolCall);
             var (title, kind) = (Text(call, "title") ?? known.Title, Text(call, "kind") ?? known.Kind);
-            if (cancelling is not null && cancelling == current?.Id || questions.Count >= capacity
+            // Refused requests never opened, so they retire nothing: a duplicate of one is simply refused again.
+            if (cancelling is not null && cancelling == current?.Id || questions.Count >= capacity || retired.Count >= capacity
                 || string.IsNullOrWhiteSpace(title) || turn is null || options.Length == 0 || options.Any(x => x.Id is null))
             {
                 _ = acp.RespondAsync(id, new AcpPermissionResult(new("cancelled", null)), AcpJson.Default.AcpPermissionResult, default)
@@ -349,6 +355,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             Emit("question", current, null, qid);
         }
     }
+    // Under gate: an opened question leaves for good within its turn.
+    void Retire(Guid question, string turn) => retired[question] = turn;
     void Lose(Turn t) { lock (gate) { (t.Op.Now.Reconciling, early) = (true, false); Emit("unknown", t, null); } }
     void OnClosed()
     {
@@ -358,7 +366,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             (lost, dropped) = (true, [.. held]);
             if (current is { } t) { t.Op.Now.Reconciling = true; }
             Emit("unknown", current, null);
-            foreach (var q in questions.Values) { Emit("question-closed", null, null, q.Question.Id); } // no response can reach the agent any more
+            foreach (var q in questions.Values) { Retire(q.Question.Id, q.Turn); Emit("question-closed", null, null, q.Question.Id); } // no response can reach the agent any more
             questions.Clear();
         }
         foreach (var op in dropped) { Withdraw(op, "acp:transport-closed"); }
