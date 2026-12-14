@@ -12,8 +12,9 @@ namespace AgentBridge.App.Core;
 // No caller yet.
 public sealed class SwitchRequester(string root, string profile, Func<ProcessStartInfo, SwitchRequester.Started> start, TimeProvider? time = null)
 {
-    // A process this requester started: its identity, and its exit code once it has ended.
-    public sealed record Started(int Pid, long StartedTicks, Func<CancellationToken, Task<int>> Exited);
+    // A process this requester started: its identity, its exit code once it has ended, and Release, which lets go of its
+    // handle without ending it (the watchdog is never waited for).
+    public sealed record Started(int Pid, long StartedTicks, Func<CancellationToken, Task<int>> Exited, Action Release);
 
     readonly string root = Path.GetFullPath(root);
     readonly TimeProvider time = time ?? TimeProvider.System;
@@ -34,7 +35,8 @@ public sealed class SwitchRequester(string root, string profile, Func<ProcessSta
 
         if (new UpdateObserver(root).Refusal() is not null)
         {
-            start(Start("--update-watchdog-v1"));
+            // A second requester's watchdog leaves at once: watchdogs are singletons too.
+            start(Start("--update-watchdog-v1")).Release();
             var until = time.GetUtcNow() + ReadinessWait;
             while (new UpdateObserver(root).Refusal() is { } notReady)
             {
@@ -44,7 +46,9 @@ public sealed class SwitchRequester(string root, string profile, Func<ProcessSta
         }
 
         var helper = start(Start("--update-commit-v1", "--ask", CommitHelper.Encode(new(transaction, generation, pointer, next))));
-        new UpdateRequest(root).Write(new(transaction, generation, pointer, next, helper.Pid, helper.StartedTicks));
+        // Unasked, the helper is never admitted and leaves by itself.
+        try { new UpdateRequest(root).Write(new(transaction, generation, pointer, next, helper.Pid, helper.StartedTicks)); }
+        catch { helper.Release(); throw; }
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct);
         bounded.CancelAfter(HelperWait);
         try
@@ -69,7 +73,7 @@ public sealed class SwitchRequester(string root, string profile, Func<ProcessSta
                     return process.ExitCode;
                 }
                 finally { process.Dispose(); }
-            });
+            }, process.Dispose);
         }
         catch { process.Dispose(); throw; }
     }
