@@ -125,8 +125,11 @@ jobs:
           # A pull request's checkout is its merge commit, whose first parent is the base it merges
           # into, so the change is HEAD^1..HEAD: what merging adds, even when the branch is behind;
           # two commits are enough. Main diffs from its last passed commit, which may be any
-          # number of commits back, so it fetches the whole history.
+          # number of commits back, so it fetches the whole history: commits and trees, without old file contents
+          # (blob:none). Every plan step on a push reads names, trees and the checked-out files only (the selector's
+          # name diffs, the catalog check, PR-result reuse's ls-tree), so the self-hosted clone stops paying for every blob.
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+          filter: ${{ github.event_name == 'push' && 'blob:none' || '' }}
       - name: Use the PR head only when its files equal the merge checkout
         id: reuse-head
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
