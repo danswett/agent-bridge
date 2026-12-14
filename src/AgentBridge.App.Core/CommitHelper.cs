@@ -36,8 +36,9 @@ public sealed class CommitHelper(string root, InstallProcesses install, TimeProv
         catch (Exception e) when (e is FormatException or JsonException or InvalidDataException) { return null; }
     }
 
+    // gates: the release's admission gates, asked again by the committer under the lock (UpdateCommitter).
     public async Task<string?> RunAsync(Ask ask, UpdateObserver.Identity self, Func<UpdateTransaction.Record, UpdateObserver.Identity?>? acknowledge = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, Func<string?>? gates = null)
     {
         var intents = new WriterIntent(root, time);
         var until = time.GetUtcNow() + AdmissionWait;
@@ -68,6 +69,7 @@ public sealed class CommitHelper(string root, InstallProcesses install, TimeProv
         }
         catch (InvalidOperationException e) { return e.Message; }
         return new UpdateCommitter(root, time).Commit(new(self.Pid, self.Started, ask.Transaction, ask.Generation, ask.OldGeneration, ask.Next),
-            acknowledge ?? (record => new UpdateAcknowledgment(root, time).WaitAsync(record, intent.WriterDeadline, Poll).GetAwaiter().GetResult()));
+            acknowledge ?? (record => new UpdateAcknowledgment(root, time).WaitAsync(record, intent.WriterDeadline, Poll).GetAwaiter().GetResult()),
+            gates: gates);
     }
 }

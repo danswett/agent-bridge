@@ -130,7 +130,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    profile's window is open and nothing is held, read from its settings (unreadable settings refuse). The person's hold is
    this machine's update kill switch for unasked updates. `AdmissionGates.Lockout` (U5) refuses a release whose activation
    failed twice (`switch-failures.json`, never last-healthy recovery); a journal whose history was lost counts as one
-   failure for every release. Then durably
+   failure for every release. The committer asks the release's gates (its halt, its lockout) again under the lock (U5):
+   closed before its record, nothing is published; closed by the commit point (a halt published after registration),
+   the record moves to aborting and the old pointer stands. Then durably
    register PID/start, transaction/expected generation, `startedAt`, `updateDeadline = startedAt + 60 s`
    and a nonrenewable 5 s writer deadline in `writer-intent.json`; unlock, then admit the sole helper.
    No helper lock request before that registration. Stagers recheck intent under the mutex BEFORE extraction;

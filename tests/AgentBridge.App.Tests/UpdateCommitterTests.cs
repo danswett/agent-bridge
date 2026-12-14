@@ -282,4 +282,45 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(UpdateTransaction.Phase.Aborting, Transaction!.Phase);
         Assert.Equal(1, new SlotPointer(Root).Generation());
     }
+
+    // U5: the release's gates are asked again under the lock. Closed before the record, nothing is published; closed by the
+    // commit point (a halt published after registration), the record is aborting and the old pointer stands; a gate that
+    // cannot be asked refuses.
+    [Theory]
+    [InlineData("before", "release-halted", false)]
+    [InlineData("at-commit", "release-halted", true)]
+    [InlineData("throws", "gates-unavailable: IOException", false)]
+    public void The_releases_gates_are_asked_again_under_the_lock(string when, string refusal, bool published)
+    {
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        var request = Admitted(PointerTarget("new"), 7, 1);
+        var asked = 0;
+        string? Gates()
+        {
+            asked++;
+            return when switch
+            {
+                "before" => "release-halted",
+                "at-commit" => asked > 1 ? "release-halted" : null,
+                _ => throw new IOException("unreadable"),
+            };
+        }
+
+        Assert.Equal(refusal, new UpdateCommitter(Root, commitTime).Commit(request, _ => Acknowledger, Running, Gates));
+
+        Assert.Equal(published, Transaction is not null);
+        if (published) { Assert.Equal(UpdateTransaction.Phase.Aborting, Transaction!.Phase); }
+        Assert.Equal(1, new SlotPointer(Root).Generation());
+    }
+
+    [Fact]
+    public void The_helper_asks_the_releases_halt_and_lockout()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains("gates: () => HaltOf(commitProfile, release) ?? AdmissionGates.Lockout(commit.Root, release)",
+            File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.HostLauncher", "ObserverMode.cs")));
+    }
 }
+
