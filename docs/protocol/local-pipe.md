@@ -800,6 +800,19 @@ it retries after 1, 2, 4, 8, 16, then at most 30 seconds, and renews acknowledge
 seconds until the pipe closes. A successful same-pipe inbox read also reconciles registration immediately;
 it never creates CLI proof.
 
+### `review.own` (review records S5c-1, dark)
+
+`agent-bridge-host review own --repo <owner/name> --pr <number> [--release] [--json] [--profile <name>]` sends
+`{ "version": 1, "repository": "<owner/name>", "pr": <n>, "release"?: true }` after `agent.hello`, as the session
+that owns the pull request ([review-records.md S5](../design/review-records.md)). Only a live agent session
+credential may call it (no script, app or CLI without one), and the session bound is always the credential's own:
+the request has no session field. The host sends `review-owner` (or `review-owner-release`) to the relay with
+that session, which judges admission, publication, the kill and first-bind-wins. The reply is the caller's own
+view, `{ repository, pr, bound, generation, expiresAt }`, or only `{ error }`: `bad-request` (any other field,
+a repository that is not a GitHub owner/name, a PR below 1, a non-boolean `release`), `unavailable` (no relay
+connection or an unreadable reply), or the relay's own code (`held`, `conflict`, `stale`, `not-allowed`, ...).
+Each call is written to the agent audit as `review.own` on `<owner/name>#<pr>`: `attempted` before the relay is asked (no audit, nothing is sent), then `done` or `refused`.
+
 ### The MCP server (`mcp/`)
 
 An agent reaches this pipe through `agent-bridge-host mcp` (.NET) or the legacy

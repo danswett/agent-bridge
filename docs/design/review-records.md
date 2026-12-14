@@ -115,6 +115,6 @@ at most three times per connection, and again after a pass the store could not c
 kill and the notice still being outstanding to that very holder are judged once the connection's send slot is held, within
 five seconds, moments before the write: a notice reaches only a session that was the PR's owner at that last check (a
 release in the instant before the write can still let it through), and an owner is never one of the PR's readers. Each pass reads every owner
-row and record of the account. The host's verb and delivery (S5c) follow.
+row and record of the account. **S5c-1** (`agent-bridge-host review own`, pipe op `review.own`, docs/protocol/local-pipe.md): the owning session binds, renews or releases its own PR with its own live session credential; the request names no session. The host's delivery of notices (S5c-2: a system-class mailbox notice, re-resolved by session id at delivery, once per head, then `review-notice-ack`) follows MESSAGING's answer on the filing route.
 
 **Engineering's ruling (Dec 14).** A, built in order (#7336, S5a #7351, S5b #7357, then S5c, the host verb and delivery), dark and sensitive. Bind: only the owning session itself (first bind wins); release by the holder; a read-all principal only when the holder is gone. The 14-day expiry stands; closed-clears is best effort. The push carries identity only, and the owner reads the summary through its owner view. Alternative B (Quality relays by message, nothing built) was not taken.

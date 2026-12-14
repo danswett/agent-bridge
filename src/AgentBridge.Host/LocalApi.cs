@@ -345,6 +345,20 @@ public static class LocalApi
             }
             catch (JsonException) { throw Refuse(op, ending, "fleet end batch needs a valid bounded request", log); }
         }
+        // S5c-1 (review-records.md S5): the owning session binds or releases its own PR, as itself: only a live agent session credential.
+        if (op == ReviewOwnCommands.Op)
+        {
+            var owning = callers.Classify(channel, fresh: true);
+            if (credentials is null || owning.Kind != CallerKind.Agent || credentials.Of(channel) is not { Kind: "session" } owner)
+            { throw Refuse(op, owning, "review own needs the owning session's own live session credential", log); }
+            // The attempt is audited before the relay changes anything (fail closed: no audit, nothing sent); its outcome after, best effort.
+            var target = ReviewOwnCommands.Read(data) is { } r ? $"{r.Repository}#{r.Pr}" : "";
+            AuditAgentAction(credentials, owner, op, target, "attempted", audit);
+            var answer = await ReviewOwnCommands.HandleAsync(owner.Session, data, (fleet?.Seats as AgentBridge.Host.Fleet.RoleSeatClient) is { } seats ? seats.ReviewRequestAsync : null);
+            try { AuditAgentAction(credentials, owner, op, target, ReviewOwnCommands.Outcome(answer), audit); }
+            catch (Exception e) { log?.Invoke($"review own: outcome not audited ({e.GetType().Name})"); }
+            return answer;
+        }
         if (op == FleetResumeCommands.Op)
         {
             // Only a live agent session credential, as for fleet.end; the handler decides whether it is a coordinator's.
