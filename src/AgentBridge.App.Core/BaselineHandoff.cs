@@ -108,7 +108,9 @@ public sealed class BaselineHandoff(string root, TimeProvider? time = null)
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
         { return "unreadable"; }
         if (record.Phase != Phase.Handoff || pointer != record.Generation) { return "not-committed"; }
-        File.Delete(HandoffFile);
+        // Still held open by something: tried again on a later look.
+        try { File.Delete(HandoffFile); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return "handoff-held"; }
         return null;
     }
 

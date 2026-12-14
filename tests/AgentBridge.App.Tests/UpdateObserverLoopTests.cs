@@ -593,6 +593,8 @@ public sealed class UpdateObserverLoopTests : IDisposable
         using (new FileStream(handoff, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             Assert.Equal("committed", await Step());
+            // Still held at the next look: nothing ends, it is looked at again.
+            Assert.Equal("pointer-changed", await Step());
         }
         Assert.True(File.Exists(handoff));
         Assert.Null(TransactionNow);
