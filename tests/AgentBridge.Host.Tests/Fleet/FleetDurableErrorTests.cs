@@ -43,8 +43,16 @@ public sealed class FleetDurableErrorTests : IDisposable
         Assert.True(await Publish(publisher));
         var activation = Row.GetProperty("activationId").GetString();
         Assert.Matches("^[0-9a-f]{32}$", activation);
+        // The launch index binds the same activation, with its process's start (launch-request index L3 follow-up).
+        Assert.Equal((activation!, started), publisher.ActivationOf(source.Sessions[0].Id));
         Assert.Equal("durable-v1", Row.GetProperty("errorSupport").GetString());
         Assert.Equal(JsonValueKind.Null, Row.GetProperty("error").ValueKind);
+        // A pass without durable-error support (another relay) binds nothing and clears what was bound.
+        var other = new FleetPublisher(source, "machine", time: time, activations: new FleetActivations(folder, time), errors: new DurableSessionErrors(folder, time));
+        Assert.True(await Publish(other));
+        Assert.NotNull(other.ActivationOf(source.Sessions[0].Id));
+        Assert.True(await other.PublishAsync(Put, force: true, relaySupportsEvidence: true, relaySupportsLaneErrors: true));
+        Assert.Null(other.ActivationOf(source.Sessions[0].Id));
 
         var failedAt = time.GetUtcNow().AddSeconds(-30);
         source.Sessions[0] = source.Sessions[0] with { Attention = new Attention { Kind = AttentionKind.Error, ErrorClass = ErrorClass.Rate, Since = failedAt } };
@@ -93,6 +101,8 @@ public sealed class FleetDurableErrorTests : IDisposable
         source.Binding = _ => new SessionProcess(10, null);
         Assert.True(await Publish(publisher));
         Assert.Equal("unknown", Row.GetProperty("errorSupport").GetString());
+        // An activation for a process whose start is unknown is never bound for the launch index.
+        Assert.Null(publisher.ActivationOf(source.Sessions[0].Id));
         Assert.False(Row.TryGetProperty("error", out _));
         // An unread transcript is no observation that there is no error.
         source.Binding = _ => new SessionProcess(12, time.GetUtcNow());

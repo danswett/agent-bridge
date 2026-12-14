@@ -35,6 +35,7 @@ public sealed class FleetPublication
     }
 
     public FleetPublicationStatus Status => Volatile.Read(ref status);
+    public (string Activation, DateTimeOffset StartedAt)? ActivationOf(string sessionId) => publisher.ActivationOf(sessionId);
 
     public async Task<bool> PollAsync(Func<JsonElement, CancellationToken, Task> put, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,

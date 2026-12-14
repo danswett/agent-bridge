@@ -924,6 +924,7 @@ async Task<int> ServeAsync(HostHandover handover)
         // write nothing until then.
         activations: new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, TimeProvider.System, Log),
         errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, TimeProvider.System, Log));
+    launchIndex.ActivationOf = fleetPublication.ActivationOf;
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;

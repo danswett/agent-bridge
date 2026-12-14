@@ -75,6 +75,32 @@ public sealed class LaunchIndexPublisherTests
         Assert.Equal(2, Puts.Count(p => p.GetProperty("requestId").GetString() == Local));
     }
 
+    // Registered is published true only with the activation the fleet publisher bound to the launched process: one started no
+    // later than the launch reported started. A later process of the same session (a resume) is another execution.
+    [Fact]
+    public async Task Registration_is_true_only_with_the_launched_processs_activation()
+    {
+        using var publisher = Publisher();
+        const string Bound = "0123456789abcdef0123456789abcdef";
+        var processStart = DateTimeOffset.UnixEpoch.AddSeconds(-5);
+        publisher.ActivationOf = _ => (Bound, processStart);
+        // As the real journal stores it: registered false; the evidence is the fleet publisher's binding.
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "started", registered: false, session: Session)];
+        await publisher.PublishAsync();
+        var put = Puts.Last();
+        Assert.Equal((true, Bound), (put.GetProperty("registered").GetBoolean(), put.GetProperty("activationId").GetString()));
+
+        processStart = DateTimeOffset.UnixEpoch.AddSeconds(1);
+        time.Advance(LaunchIndexPublisher.Reobserve);
+        await publisher.PublishAsync();
+        Assert.Equal((JsonValueKind.Null, JsonValueKind.Null), (Puts.Last().GetProperty("registered").ValueKind, Puts.Last().GetProperty("activationId").ValueKind));
+        // Not yet started: not registered, whatever the session's binding.
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "starting", session: Session)];
+        processStart = DateTimeOffset.UnixEpoch.AddSeconds(-5);
+        await publisher.PublishAsync();
+        Assert.Equal((false, JsonValueKind.Null), (Puts.Last().GetProperty("registered").GetBoolean(), Puts.Last().GetProperty("activationId").ValueKind));
+    }
+
     // L2 review: two callers may use one request ID; each scope keeps its own revision.
     [Fact]
     public async Task Two_callers_with_one_request_id_are_published_apart()

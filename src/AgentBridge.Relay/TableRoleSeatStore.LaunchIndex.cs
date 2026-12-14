@@ -76,7 +76,7 @@ internal sealed partial class TableRoleSeatStore
             var changed = update.Outcome != row.Outcome;
             var next = row with
             {
-                SourceRequestId = source, Outcome = update.Outcome, SessionId = Uuid(update.SessionId), ActivationId = Uuid(update.ActivationId),
+                SourceRequestId = source, Outcome = update.Outcome, SessionId = Uuid(update.SessionId), ActivationId = Activation(update.ActivationId),
                 Permissions = update.Permissions, Registered = update.Registered, Revision = row.Revision + 1,
                 ChangedAt = changed ? s.Now : row.ChangedAt, ExpiresAt = changed ? s.Now + LaunchHorizon : row.ExpiresAt, ObservedAt = s.Now, Source = "host",
             };
@@ -167,10 +167,13 @@ internal sealed partial class TableRoleSeatStore
     }
 
     static bool Valid(LaunchUpdate u) => Outcomes.Contains(u.Outcome)
-        && (u.SessionId is null || Uuid(u.SessionId) is not null) && (u.ActivationId is null || Uuid(u.ActivationId) is not null)
+        && (u.SessionId is null || Uuid(u.SessionId) is not null) && (u.ActivationId is null || Activation(u.ActivationId) is not null)
         && (u.SourceRequestId is null || Uuid(u.SourceRequestId) is not null) && u.Permissions is null or "ask" or "allowAll"
         // Registered needs both execution IDs; started alone never proves it.
         && (u.Registered != true || u.SessionId is not null && u.ActivationId is not null);
+
+    // The host's activation ID (FleetActivations, as the registry publishes it): 32 lowercase hex.
+    static string? Activation(string? text) => text is { Length: 32 } && text.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f') ? text : null;
 
     static bool Scope(string? key) => key is { Length: 64 } && key.All(c => char.IsAsciiDigit(c) || c is >= 'a' and <= 'f');
 

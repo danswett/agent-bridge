@@ -185,13 +185,15 @@ caller session the envelope's subject signs; the open waits at most 2 seconds an
 target host reads its launch-status journal every 2 seconds and puts each remote launch's row (principal
 `agent:<caller device>/<session>` from another device) for its own machine: at once when its state changed and every 20
 seconds to re-observe it. A `stale` put answers the relay's current revision, which a restarted target resumes from; a
-row nobody opened is retried for 60 seconds, then left alone. The journal has no activation ID yet, so `Q.registered` is
-published false or unknown, never true, until a later slice binds one.
+row nobody opened is retried for 60 seconds, then left alone. `Q.activationId` is the activation the fleet publisher
+bound to the session's process (`FleetActivations`, 32 lowercase hex, as the registry publishes it, so under
+`rosterDurableErrorV1`), and only for a process started no later than the launch reported started: a later resume of the
+same session is another execution. Only then is `Q.registered` published true; otherwise false (not registered) or unknown.
 
 L3 (`launch.index` on the local pipe, [local-pipe.md](../protocol/local-pipe.md)): the caller reads its own row by its exact
 primary or alias key (the scope re-derived from its host's device and its session) and gets the recovery table's
 decision. Only a fresh `started` row with `registered: true` and both execution IDs is `started`; every other gap is
-`hold` with its reason. There is no relaunch or retry path; until the host binds activation IDs, `started` cannot occur.
+`hold` with its reason. There is no relaunch or retry path.
 
 ## Acceptance cases for the later implementation
 

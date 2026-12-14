@@ -9,8 +9,10 @@ namespace AgentBridge.Host.Fleet;
 // Caller: before a remote fleet launch is sent, OpenAsync asks the relay to open its row (best effort: the launch never waits on
 // the index). Target: every Tick, each committed launch-status row of a remote launch (principal agent:<caller device>/<session>)
 // is put to the relay for this machine, naming that caller and session, at once when it changed and again every Reobserve; a put
-// never moves the durable outcome time by itself. This host's journal has no activation ID yet, so registration is published as
-// false or unknown, never true.
+// never moves the durable outcome time by itself. The journal does not keep registration (LaunchStatusLedger stores it false), so
+// registration is the fleet publisher's evidence: a started launch whose session is live with the activation it bound to that
+// session's process, a process started no later than the launch reported started (a later resume of the same session is another
+// execution). Then registered is true with that activation; a started launch without it is unknown; before started, false.
 public sealed class LaunchIndexPublisher : IDisposable
 {
     public const string Capability = "launchIndexV1";
@@ -30,6 +32,8 @@ public sealed class LaunchIndexPublisher : IDisposable
     readonly ConcurrentDictionary<string, Sent> sent = new(StringComparer.Ordinal);
     RelayClient? relay;
     int publishing;
+    // The fleet publisher's binding: the session's current activation and its process start (FleetPublisher.ActivationOf).
+    public Func<string, (string Activation, DateTimeOffset StartedAt)?>? ActivationOf { get; set; }
 
     public LaunchIndexPublisher(Func<IReadOnlyList<LaunchStatus>> read, Func<string?> self, TimeProvider? time = null, Action<string>? log = null)
         : this(read, self, time, log, null) { }
@@ -124,16 +128,19 @@ public sealed class LaunchIndexPublisher : IDisposable
     async Task PutAsync(string key, LaunchStatus row, string me, string caller, string session, CancellationToken ct)
     {
         var now = time.GetUtcNow();
-        var registered = row.Registered ? (bool?)null : false;
         var sessionId = row.Session is { } s && Guid.TryParse(s, out var g) ? g.ToString("D") : null;
-        var state = string.Join('|', row.Outcome, sessionId, row.Permissions, registered, row.SourceRequest);
+        var registered = row.Outcome == "started" ? (bool?)null : false;
+        string? activationId = null;
+        if (row.Outcome == "started" && row.Session is { } raw && ActivationOf?.Invoke(raw) is { } bound && bound.StartedAt <= row.Time)
+        { (activationId, registered) = (bound.Activation, true); }
+        var state = string.Join('|', row.Outcome, sessionId, activationId, row.Permissions, registered, row.SourceRequest);
         sent.TryGetValue(key, out var last);
         if (last is { Done: true } || last is not null && last.State == state && now - last.At < Reobserve) { return; }
         var revision = last?.Revision ?? 1;
         var reply = await RequestAsync(id => new
         {
             t = "launch-index-put", id, machine = me, callerDevice = caller, principal = session, requestId = row.Request, revision,
-            outcome = row.Outcome, sessionId, permissions = row.Permissions, registered, sourceRequestId = row.SourceRequest,
+            outcome = row.Outcome, sessionId, activationId, permissions = row.Permissions, registered, sourceRequestId = row.SourceRequest,
         }, ct);
         var first = last?.First ?? now;
         sent[key] = Error(reply) switch
