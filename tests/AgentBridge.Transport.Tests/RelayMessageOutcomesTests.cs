@@ -214,28 +214,23 @@ public class RelayMessageOutcomesTests
         Assert.Equal("delivered-to-host", (await Queue().LookupAsync(Account, Host, Sender, "principal", offer.Request))!.State);
     }
 
+    // A receipt reads uncertain (exactly true, on host custody) and late (delivered or uncertain, on expiry); out of place it is unreadable.
     [Theory]
-    [InlineData("""{"t":"message-result","host":"H","request":"R","state":"failed","reason":"expired","late":"delivered"}""", "delivered", false)]
-    [InlineData("""{"t":"message-result","host":"H","request":"R","state":"delivered-to-session","uncertain":true}""", null, true)]
-    public void A_receipt_reads_uncertain_and_late(string json, string? late, bool uncertain)
+    [InlineData("\"state\":\"failed\",\"reason\":\"expired\",\"late\":\"delivered\"", "delivered", false)]
+    [InlineData("\"state\":\"delivered-to-session\",\"uncertain\":true", null, true)]
+    [InlineData("\"state\":\"queued\",\"uncertain\":true", "-", false)]
+    [InlineData("\"state\":\"delivered-to-host\",\"uncertain\":false", "-", false)]
+    [InlineData("\"state\":\"delivered-to-host\",\"uncertain\":\"true\"", "-", false)]
+    [InlineData("\"state\":\"delivered-to-host\",\"late\":\"delivered\"", "-", false)]
+    [InlineData("\"state\":\"failed\",\"reason\":\"refused\",\"late\":\"delivered\"", "-", false)]
+    [InlineData("\"state\":\"failed\",\"reason\":\"expired\",\"late\":\"typed\"", "-", false)]
+    public void A_receipt_reads_uncertain_and_late_only_where_they_belong(string fields, string? late, bool uncertain)
     {
         var request = Guid.NewGuid();
-        var receipt = RelayMessages.Read(Encoding.UTF8.GetBytes(json.Replace("\"H\"", $"\"{Host}\"").Replace("\"R\"", $"\"{request:D}\"")), new(Account, Host, request, "s"));
+        var json = Encoding.UTF8.GetBytes($"{{\"t\":\"message-result\",\"host\":\"{Host}\",\"request\":\"{request:D}\",{fields}}}");
+        if (late == "-") { Assert.Throws<RelayMessageException>(() => RelayMessages.Read(json, new(Account, Host, request, "s"))); return; }
+        var receipt = RelayMessages.Read(json, new(Account, Host, request, "s"));
         Assert.Equal((late, uncertain), (receipt.Late, receipt.Uncertain));
-    }
-
-    [Theory]
-    [InlineData("\"state\":\"queued\",\"uncertain\":true")]
-    [InlineData("\"state\":\"delivered-to-host\",\"uncertain\":false")]
-    [InlineData("\"state\":\"delivered-to-host\",\"uncertain\":\"true\"")]
-    [InlineData("\"state\":\"delivered-to-host\",\"late\":\"delivered\"")]
-    [InlineData("\"state\":\"failed\",\"reason\":\"refused\",\"late\":\"delivered\"")]
-    [InlineData("\"state\":\"failed\",\"reason\":\"expired\",\"late\":\"typed\"")]
-    public void A_receipt_with_uncertain_or_late_out_of_place_is_unreadable(string fields)
-    {
-        var request = Guid.NewGuid();
-        var json = $"{{\"t\":\"message-result\",\"host\":\"{Host}\",\"request\":\"{request:D}\",{fields}}}";
-        Assert.Throws<RelayMessageException>(() => RelayMessages.Read(Encoding.UTF8.GetBytes(json), new(Account, Host, request, "s")));
     }
 
     static (string, bool) Shape(RelayMessageQueue.Receipt receipt) => (receipt.State, receipt.Uncertain);
