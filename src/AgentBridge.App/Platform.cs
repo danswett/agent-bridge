@@ -102,6 +102,8 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     // until this process ends. It is in this profile's own folder, which no other profile's updater
     // writes, so the bytes checked are the ones Update.exe opens once the app has exited (#984).
     static FileStream? handedOver;
+    // The coordinator's staged copy, held until this process exits (D3c W2).
+    static IDisposable? slotHandedOver;
 
     // A release an earlier run downloaded and nobody has restarted into yet (#516): ready from this
     // start on, before any check, so the app offers Restart to update offline, or while the feed
@@ -168,6 +170,10 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     }
 
     public bool ReportsDownloadFacts => true;
+
+    // D3c (C2/C3): the hosts stay for a slot install, which only the activation setting turns on (SlotInstall).
+
+    public bool KeepsHostRunning => VelopackLocator.IsCurrentSet && SlotInstall.On(VelopackLocator.Current.RootAppDir);
     public PackageDigest? PendingDigest => pending is { } p ? PackageDigest.Of(p.TargetFullRelease.SHA256, p.TargetFullRelease.SHA1)
         : local is { } cached && source is not null ? mark.DigestFor(cached.Version.ToString(), source) : null;
     public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, (_, _) => { });
@@ -223,6 +229,12 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         if (LifecycleGuard.Refusal() is { } why) { throw new InvalidOperationException($"this is running {why}, so nothing was installed: updating is for a person"); }
         handedOver?.Dispose();
         handedOver = null;
+        if (SlotInstall.On(root))
+        {
+            ApplyThroughSlots(root, packages, file, version, profileFolder!, PackageDigest.Of(release.SHA256, release.SHA1)
+                ?? throw new PackageMismatchException($"the release feed gives no checksum for {version}, so nothing was installed"), handedOverTo);
+            return;
+        }
         var copy = handoff.Prepare(file, version, source!);
         // #3343: started through a copy of this app outside the installation, which installs in place when a held file refuses Update.exe.
         var helper = InPlaceHandoff.CopyHelper(Path.Combine(root, "current"), Path.Combine(profileFolder!, "app-update-helper"), "AgentBridge.exe");
@@ -237,6 +249,26 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         // The helper waits for this process to exit before Update.exe starts.
         Program.CompleteRun();
         locator.Process.Exit(0);
+    }
+
+    // D3c W2: the coordinator, from this installation's slot-apply hostw, publishes the prepared slot once this app has
+    // exited and starts the app from it; the hosts keep running. Nothing else of the legacy hand-over runs.
+    void ApplyThroughSlots(string root, string packages, string file, string version, string folder, PackageDigest digest, Action? handedOverTo)
+    {
+        slotHandedOver?.Dispose();
+        slotHandedOver = null;
+        using var me = System.Diagnostics.Process.GetCurrentProcess();
+        var request = new UpdateCoordinatorRequest(root, packages, file, digest, "AgentBridgeApp", version,
+            ["--background", "--profile", profile], me.Id, me.StartTime.ToUniversalTime().Ticks);
+        var (copy, start) = SlotInstall.Stage(new CoordinatorHandoff(Path.Combine(folder, "app-update-coordinator"), CoordinatorHandoff.RuntimeTarget),
+            request, Path.Combine(AppContext.BaseDirectory, "agent-bridge-hostw.exe"),
+            (package, target, verified) => new SlotMigration(root, CoordinatorHandoff.RuntimeTarget).Prepare(package, target, verified));
+        slotHandedOver = copy;
+        using (System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("the update coordinator did not start; nothing was installed")) { }
+        try { handedOverTo?.Invoke(); }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log?.Invoke($"update: the hand-over could not be recorded: {e.Message}"); }
+        Program.CompleteRun();
+        VelopackLocator.Current.Process.Exit(0);
     }
 }
 
