@@ -224,6 +224,28 @@ public sealed class CopilotAcpAdapterTests
         Assert.Null(adapter.Question(q));
         Assert.True(await agent.Silent());
 
+        // Resolution is the agent's own evidence: its tool call moving on after the response, never the write.
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","status":"in_progress"}}}""");
+        var resolved = await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question-resolved").AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal((q, answer.Fields.OperationId, S.AnswerResolved), (resolved.QuestionId!.Value, resolved.OperationId!.Value, resolved.State!.Value));
+    }
+
+    [Fact]
+    public async Task A_written_answer_without_the_agents_evidence_is_never_resolved()
+    {
+        await Ready();
+        await adapter.SendAsync(Env("write it"), default);
+        await Prompted("write it");
+        AskPermission();
+        var q = await Asked();
+        await adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Next();
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_other","status":"in_progress"}}}""");
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","status":"pending"}}}""");
+        agent.Close();
+        var kinds = await adapter.SubscribeAsync(0, default).Select(e => e.Kind).TakeWhile(k => k != "unknown").ToListAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains("question-answered", kinds);
+        Assert.DoesNotContain("question-resolved", kinds);
     }
 
     [Theory]
