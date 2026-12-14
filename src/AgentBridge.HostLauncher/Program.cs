@@ -15,6 +15,8 @@ var stableEntry = Environment.GetEnvironmentVariable(AgentBridge.Local.HostLaunc
 Environment.SetEnvironmentVariable(AgentBridge.Local.HostLauncherContract.StableEntryVariable, null);
 // The update coordinator's own run of this image (update-coordinator.md), only for --coordinator-v1.
 if (CoordinatorMode.Requested(args)) { return await CoordinatorMode.RunAsync(args); }
+// The update watchdog's and root observer's own runs of this image (ObserverMode), before any forwarding to a slot.
+if (ObserverMode.Requested(args)) { return await ObserverMode.RunAsync(args); }
 // A root copy beside Update.exe only forwards to the active slot's own copy (SlotEntry, #6636).
 if (await StableEntryMode.RunGuardedAsync(Environment.ProcessPath, args,
     LauncherLog.For(LauncherLog.ProfileFolder(args)), resumed: stableEntry is "switch") is { } stableEntryCode) { return stableEntryCode; }

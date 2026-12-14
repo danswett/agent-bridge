@@ -1,0 +1,98 @@
+using AgentBridge.App.Core;
+using AgentBridge.HostLauncher;
+using Xunit;
+
+// U4 N1: the launcher image's watchdog and observer modes take only a profile, find their installation from the image,
+// and keep the observer a singleton.
+public sealed class ObserverModeTests : IDisposable
+{
+    readonly string root = Directory.CreateTempSubdirectory("observer-mode-").FullName;
+    public ObserverModeTests() => File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+    public void Dispose() => Directory.Delete(root, recursive: true);
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("slots/0.2.0-abc")]
+    [InlineData("current")]
+    public void The_installation_is_the_images_own(string folder)
+    {
+        var image = Directory.CreateDirectory(Path.Combine(root, folder)).FullName;
+
+        Assert.Equal((root, "work"), ObserverMode.Parse([ObserverMode.Observer, "--profile", "work"], image));
+        Assert.Equal((root, "work"), ObserverMode.Parse([ObserverMode.Watchdog, "--profile", "work"], image));
+    }
+
+    [Theory]
+    [InlineData("--update-observer-v1", "--profile", "..\\other")]
+    [InlineData("--update-observer-v1", "--root", "work")]
+    [InlineData("--update-observer-v2", "--profile", "work")]
+    [InlineData("--update-observer-v1", "--profile", "work", "extra")]
+    [InlineData("--update-observer-v1")]
+    public void Anything_else_is_refused(params string[] args) => Assert.Null(ObserverMode.Parse(args, root));
+
+    [Fact]
+    public void An_image_outside_an_installation_is_refused() =>
+        Assert.Null(ObserverMode.Parse([ObserverMode.Observer, "--profile", "work"], Directory.CreateTempSubdirectory("not-installed-").FullName));
+
+    [Fact]
+    public void The_watchdog_keeps_the_observer_running_from_the_same_image()
+    {
+        var image = Path.Combine(root, "agent-bridge-hostw.exe");
+        var info = ObserverMode.ObserverStart(image, "work");
+
+        Assert.Equal((image, root), (info.FileName, info.WorkingDirectory));
+        Assert.Equal([ObserverMode.Observer, "--profile", "work"], info.ArgumentList);
+        Assert.Equal((false, true), (info.UseShellExecute, info.CreateNoWindow));
+    }
+
+    [Fact]
+    public async Task A_second_observer_leaves_at_once()
+    {
+        // Held on a thread of the test's own: a mutex is its thread's.
+        using var release = new ManualResetEventSlim();
+        using var holding = new ManualResetEventSlim();
+        var holder = new Thread(() => { using var held = new UpdateObserver(root).Take(TimeSpan.Zero); holding.Set(); release.Wait(TimeSpan.FromSeconds(30)); }) { IsBackground = true };
+        holder.Start();
+        Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+        var ran = false;
+        try
+        {
+            Assert.Equal(0, await ObserverMode.ObserveAsync(root, root, "work", _ => { }, CancellationToken.None, () => { ran = true; throw new InvalidOperationException(); })
+                .WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.False(ran);
+        }
+        finally { release.Set(); holder.Join(TimeSpan.FromSeconds(10)); }
+    }
+
+    [Fact]
+    public async Task The_observer_holds_the_singleton_while_its_loop_runs()
+    {
+        using var stop = new CancellationTokenSource();
+        var looking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        UpdateObserverLoop.Adapters Adapters()
+        {
+            looking.TrySetResult();
+            return new(_ => throw new InvalidOperationException(), (_, _) => true, new(_ => false, _ => false, _ => { }), _ => false, (_, _) => true);
+        }
+
+        var run = Task.Run(() => ObserverMode.ObserveAsync(root, root, "work", _ => { }, stop.Token, Adapters));
+        await looking.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var other = Task.Run(() => { var taken = new UpdateObserver(root).Take(TimeSpan.Zero); taken?.Dispose(); return taken; });
+        Assert.Null(await other.WaitAsync(TimeSpan.FromSeconds(10)));
+        stop.Cancel();
+
+        Assert.Equal(0, await run.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    // Program's top-level code is read: the modes run before any forwarding to a slot.
+    [Fact]
+    public void The_launcher_runs_the_modes_before_the_stable_entry_forwards()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.HostLauncher", "Program.cs"));
+
+        var modes = program.IndexOf("if (ObserverMode.Requested(args)) { return await ObserverMode.RunAsync(args); }", StringComparison.Ordinal);
+        Assert.InRange(modes, 0, program.IndexOf("StableEntryMode.RunGuardedAsync", StringComparison.Ordinal));
+    }
+}
