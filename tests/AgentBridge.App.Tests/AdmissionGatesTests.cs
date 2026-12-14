@@ -62,6 +62,8 @@ public sealed class AdmissionGatesTests
     [InlineData(UpdateRequest.Window, """{"installWindowStart":"02:00","installWindowEnd":"05:00"}""", true, "outside-install-window")]
     [InlineData(UpdateRequest.Window, """{"installHold":true}""", false, "updates-held")]
     [InlineData(UpdateRequest.Window, "{damaged", false, "settings-unreadable")]
+    [InlineData(UpdateRequest.Window, "null", false, "settings-unreadable")]
+    [InlineData(UpdateRequest.Window, "<unreachable>", false, "settings-unreadable")]
     [InlineData("later", null, false, "trigger-unknown")]
     public void A_trigger_is_held_by_the_window_only_when_the_window_started_it(string trigger, string? settings, bool noon, string? refused)
     {
@@ -69,7 +71,9 @@ public sealed class AdmissionGatesTests
         try
         {
             var file = Path.Combine(folder, "work-settings.json");
-            if (settings is not null) { File.WriteAllText(file, settings); }
+            // One that cannot be reached (here a folder where the file should be) is never taken for absent.
+            if (settings == "<unreachable>") { Directory.CreateDirectory(file); }
+            else if (settings is not null) { File.WriteAllText(file, settings); }
             Assert.Equal(refused, AdmissionGates.Window(trigger, file, noon ? Noon : Night));
         }
         finally { Directory.Delete(folder, recursive: true); }

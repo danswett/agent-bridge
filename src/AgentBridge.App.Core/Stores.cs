@@ -242,10 +242,12 @@ public sealed record AppPreferences
         Converters = { new TolerantEnumConverterFactory() },
     };
 
-    // As Load, but null for a file there that cannot be read, for a reader that must not take damage for the defaults.
+    // As Load, but null for settings that cannot be read, for a reader that must not take damage for the defaults: only a
+    // file that is not there is the defaults (File.Exists says false for one it cannot reach too, so it is not asked).
     public static AppPreferences? TryLoad(string path)
     {
-        try { return File.Exists(path) ? JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(path), Json) : new(); }
+        try { return JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(path), Json); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return new(); }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return null; }
     }
 
