@@ -259,6 +259,44 @@ public sealed class LifecycleCoordinator
         return QuietResult<PlannedStateReceipt>.Blocked(failure);
     }
 
+    // D3c, a slot install (UpdateService KeepRunning): CommitDeparture's lease, quiet and purpose-condition checks, committing
+    // nothing and leaving the lease to its holder; null when every one passes. There is no announcement to check.
+    public DepartureBlocker? CheckQuiet(QuietLease lease)
+    {
+        lock (state)
+        {
+            if (RejectReentry()) { return DepartureBlocker.ConditionFault; }
+            try
+            {
+                if (!Current(lease) || lease.Committed || !lease.Fence.StillHeld(out var fenceBlocker))
+                {
+                    return Expired(lease) ? DepartureBlocker.LeaseExpired : DepartureBlocker.ConditionFault;
+                }
+                DepartureBlocker? blocked = fenceBlocker switch
+                {
+                    DeliveryGate.Blocker.JournalUncertain => DepartureBlocker.JournalUncertain,
+                    DeliveryGate.Blocker.Typing => DepartureBlocker.Typing,
+                    DeliveryGate.Blocker.DeliveryInFlight => DepartureBlocker.DeliveryInFlight,
+                    _ => null,
+                };
+                if (!conditions.TryGetValue(lease.Purpose, out var registered)) { blocked = DepartureBlocker.ConditionFault; }
+                reentryFault = false;
+                evaluatingConditions = true;
+                try
+                {
+                    foreach (var (kind, condition) in registered ?? [])
+                    {
+                        try { if (condition.IsBlocking()) { blocked ??= kind; } }
+                        catch { blocked = DepartureBlocker.ConditionFault; }
+                    }
+                }
+                finally { evaluatingConditions = false; }
+                return reentryFault ? DepartureBlocker.ConditionFault : blocked;
+            }
+            catch { return DepartureBlocker.ConditionFault; }
+        }
+    }
+
     public DepartureResult CommitDeparture(QuietLease lease)
     {
         CancellationWork? cancel = null;

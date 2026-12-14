@@ -385,6 +385,23 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.False(restarted.Task.IsCompleted);
     }
 
+    // Parity with the commit's last look: a lease that ran out during the late look refuses both, changed (try again).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_quiet_lease_that_expires_before_the_last_look_refuses_a_slot_install_as_a_departure(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        composedOtherHosts = () => { time.Advance(LifecycleCoordinator.LeaseLifetime + TimeSpan.FromSeconds(1)); return null; };
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, "changed"), (result.Outcome, result.Code));
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
     [Fact]
     public async Task A_cleared_slot_install_announces_commits_and_stops_nothing_and_lets_the_lease_go()
     {
@@ -395,6 +412,8 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Equal(UpdateDepartureOutcome.Cleared, (await updates.DepartAsync(RequestOf(press), keepRunning: true)).Outcome);
 
         Assert.False(restarted.Task.IsCompleted);
+        // The press is spent: neither mode can go on it again.
+        foreach (var again in new[] { true, false }) { Assert.Equal("changed", (await updates.DepartAsync(RequestOf(press), keepRunning: again)).Code); }
         // The lease went: a departure for another press can take it at once.
         await UpdateNowAsync(phone, ch);
     }

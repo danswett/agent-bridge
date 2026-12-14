@@ -733,6 +733,16 @@ public sealed class UpdateService
                 if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var stillBusy and not UpdateBusyView.Cover.Covered) { return UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(stillBusy)); }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (PolicyCode(protection, press.Release, press.Batch, press.Unchecked) is { } changedPolicy) { return UpdateDeparture.Refused(changedPolicy); }
+                // Last, as the commit does: the lease still held and the machine still quiet, refused with the commit's codes.
+                if (parts.Lifecycle.CheckQuiet(held) is { } notQuiet)
+                {
+                    return UpdateDeparture.Refused(notQuiet switch
+                    {
+                        DepartureBlocker.Ineligible => Ineligible(parts) ?? ManageReason.Changed,
+                        DepartureBlocker.OtherHostRunning => UpdateCode.OtherProfile,
+                        var k => ManageService.Reason(k),
+                    });
+                }
                 log($"update now: cleared for a slot install of {press.Release}, asked from {press.Signed.By}; the host keeps running");
                 return UpdateDeparture.Cleared();
             }
