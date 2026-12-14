@@ -24,6 +24,14 @@ public sealed class SlotInstallTests : IDisposable
     UpdateCoordinatorRequest Request() => new(Root, Path.GetDirectoryName(Package)!, Package,
         HostwBundleTests.Digest(File.ReadAllBytes(Package)), "AgentBridgeApp", "0.2.0", ["--background", "--profile", "default"], 11, 123);
 
+    [Theory]
+    [InlineData(@"C:\AgentBridge\slots\0.2.0-abc\AgentBridge.exe", true)]
+    [InlineData(@"C:\AgentBridge\current\AgentBridge.exe", false)]
+    [InlineData(@"C:\slots\current\AgentBridge.exe", false)]
+    [InlineData(null, false)]
+    public void Only_an_app_started_from_a_slot_takes_the_slot_locator(string? image, bool slot) =>
+        Assert.Equal(slot, SlotInstall.RunsFromSlot(OperatingSystem.IsWindows() || image is null ? image : image.Replace('\\', '/')));
+
     [Fact]
     public void Only_a_person_turning_the_setting_on_turns_slot_installs_on()
     {

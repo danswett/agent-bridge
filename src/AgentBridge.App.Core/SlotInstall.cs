@@ -11,6 +11,13 @@ public static class SlotInstall
 {
     public static bool On(string? root) => root is { Length: > 0 } && SlotActivation.IsOn(root);
 
+    // An app started from root\slots\<name>\ by the coordinator, which needs the slot-aware locator (D3b) for its installed
+    // identity. Legacy current never counts, even in an installation whose root is named slots.
+    public static bool RunsFromSlot(string? image) => image is not null
+        && Path.GetDirectoryName(Path.GetFullPath(image)) is { } folder
+        && !string.Equals(Path.GetFileName(folder), "current", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(Path.GetFileName(Path.GetDirectoryName(folder)), "slots", StringComparison.OrdinalIgnoreCase);
+
     // The staged copy (held until this process exits) and the coordinator's start. prepareSlot is SlotMigration.Prepare.
     public static (CoordinatorHandoff.Copy Copy, ProcessStartInfo Start) Stage(CoordinatorHandoff handoff, UpdateCoordinatorRequest request,
         string installedHostw, Action<string, string, PackageDigest> prepareSlot)

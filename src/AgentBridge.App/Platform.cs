@@ -205,6 +205,15 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     // Only the release named, downloaded here from the source selected now (Ready, which the mark
     // vouches for): anything else throws, before anything is replaced. A check or a download from
     // Settings may have replaced the one the person chose while the host stopped (r4487830884).
+    // The mode the install's gates were passed in (D3c); null when the caller did not say.
+    bool? pinnedKeep;
+    public void ApplyAndRestart(string version, Action? handedOverTo, bool keepsHostRunning)
+    {
+        pinnedKeep = keepsHostRunning;
+        try { ApplyAndRestart(version, handedOverTo); }
+        finally { pinnedKeep = null; }
+    }
+
     public void ApplyAndRestart(string version, Action? handedOverTo = null)
     {
         if (Ready is not { } ready) { throw new InvalidOperationException("no downloaded update to install; check for updates again"); }
@@ -229,7 +238,9 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         if (LifecycleGuard.Refusal() is { } why) { throw new InvalidOperationException($"this is running {why}, so nothing was installed: updating is for a person"); }
         handedOver?.Dispose();
         handedOver = null;
-        if (SlotInstall.On(root))
+        var slots = SlotInstall.On(root);
+        if (pinnedKeep is { } keep && keep != slots) { throw new InvalidOperationException("the install's mode changed while it was prepared (the slot setting was switched); nothing was installed"); }
+        if (slots)
         {
             ApplyThroughSlots(root, packages, file, version, profileFolder!, PackageDigest.Of(release.SHA256, release.SHA1)
                 ?? throw new PackageMismatchException($"the release feed gives no checksum for {version}, so nothing was installed"), handedOverTo);

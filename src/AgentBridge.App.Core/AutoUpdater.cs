@@ -2149,7 +2149,7 @@ public sealed class AutoUpdater
                 Journalled(UpdateStepCode.Install, started, to);
                 handedOff = true;
                 JournalWrites.Wait(JournalFlushAtMost);
-                updater.ApplyAndRestart(to, HandedOver(prefs, save));
+                updater.ApplyAndRestart(to, HandedOver(prefs, save), keep);
             }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep);
             return null;
         }
