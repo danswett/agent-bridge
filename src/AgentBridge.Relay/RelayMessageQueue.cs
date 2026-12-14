@@ -189,7 +189,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
                 var retirementBytes = document.Entries.Where(e => e.State == Queued).Sum(e =>
                     Math.Max(0, 31 + DeliveredToHost.Length - Queued.Length + 2 - 4 * ((e.Capsule!.Length + 2) / 3)));
                 // And room for each entry's session outcome still to come, so a report is never refused for space.
-                retirementBytes += document.Entries.Count(e => e.State is Queued or DeliveredToHost or FailedExpired) * OutcomeReserve;
+                retirementBytes += document.Entries.Sum(OutcomeRoom);
                 if (bytes.Length + retirementBytes > MaxDocumentBytes) { throw new RelayQueueException("queue-bound"); }
                 if (await store.WriteAsync(name, bytes, stored?.ETag, token) is not null) { return result.Receipt; }
             }

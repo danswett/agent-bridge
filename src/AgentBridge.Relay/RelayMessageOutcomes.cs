@@ -9,9 +9,21 @@ public sealed partial class RelayMessageQueue
     public const string DeliveredToSession = "delivered-to-session";
     const string Failed = "failed:", FailedTargetEnded = "failed:target-ended", FailedRefused = "failed:refused";
     const int OutcomeVersion = 4;
-    // The most one entry's outcome adds: ,"Uncertain":true (17), ,"OutcomeAt":"<33-char round-trip time>" (47) and a
-    // longer state (3), or ,"Late":"uncertain" (18) and the time on an expired entry.
-    public const int OutcomeReserve = 72;
+    // What an entry's outcomes can still add to the document: delivered-to-host becoming delivered-to-session (3),
+    // ,"Uncertain":true (17), ,"OutcomeAt":"<round-trip time, at most 33>" (48) and, on expiry, ,"Late":"delivered" (19).
+    const int StateRoom = 3, UncertainBytes = 17, OutcomeAtBytes = 48, LateBytes = 19;
+    public const int OutcomeReserve = StateRoom + UncertainBytes + OutcomeAtBytes;
+
+    // Only the remaining growth, so a report already reserved for is never refused for space; a later outcome time may be longer.
+    static int OutcomeRoom(Entry e) => e.State switch
+    {
+        Queued => OutcomeReserve,
+        DeliveredToHost => StateRoom + (e.Uncertain == true ? 0 : UncertainBytes) + OutcomeAtBytes - Written(e.OutcomeAt),
+        FailedExpired => (e.Late is null ? LateBytes : 0) + OutcomeAtBytes - Written(e.OutcomeAt),
+        _ => 0,
+    };
+
+    static int Written(DateTimeOffset? at) => at is { } time ? 13 + System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(time).Length : 0;
 
     // The host argument must be the reporting socket's authenticated device, as for AcknowledgeAsync.
     public Task<Receipt> OutcomeAsync(string account, string host, Guid request, string session, string outcome, string? reason,

@@ -151,6 +151,46 @@ public class RelayMessageOutcomesTests
         await Refused("unavailable", () => Queue().LookupAsync(Account, Host, Sender, "principal", offer.Request));
     }
 
+    // Each entry reserves only its remaining outcome growth, so on a document filled to its bound every report still commits.
+    [Fact]
+    public async Task On_a_full_document_every_reserved_outcome_still_commits()
+    {
+        var ttl = TimeSpan.FromMinutes(10);
+        var old = await Accepted(ack: false, session: "session-old");
+        clock.Advance(TimeSpan.FromMinutes(5));
+        var acked = await Accepted(session: "session-acked");
+        var queued = await Accepted(ack: false, session: "session-queued");
+        Task Fill(int size) => Queue(ttl).AcceptAsync(Account, Host, new(Guid.NewGuid(), Sender, "principal", "session-fill", new byte[size]));
+        while (true)
+        {
+            try { await Fill(RelayMessageQueue.MaxCapsuleBytes); }
+            catch (RelayQueueException e) when (e.Code == "queue-bound") { break; }
+        }
+        // The last filler is the largest that fits, found by probes whose successful writes are put back: the bound is left tight.
+        var name = Assert.Single(store.Names);
+        async Task<bool> Fits(int size)
+        {
+            var before = (await store.ReadAsync(name, default))!;
+            try { await Fill(size); }
+            catch (RelayQueueException e) when (e.Code == "queue-bound") { return false; }
+            Assert.NotNull(await store.WriteAsync(name, before.Body, (await store.ReadAsync(name, default))!.ETag, default));
+            return true;
+        }
+        int low = 0, high = RelayMessageQueue.MaxCapsuleBytes;
+        while (low < high) { var mid = (low + high + 1) / 2; if (await Fits(mid)) { low = mid; } else { high = mid - 1; } }
+        Assert.True(low > 0);
+        await Fill(low);
+        clock.Advance(TimeSpan.FromMinutes(6));
+        var queue = Queue(ttl);
+        Assert.True((await Report(queued.Request, "uncertain", session: "session-queued", queue: queue)).Uncertain);
+        Assert.Equal("delivered-to-session", (await Report(queued.Request, "delivered", session: "session-queued", queue: queue)).State);
+        Assert.True((await Report(acked.Request, "uncertain", session: "session-acked", queue: queue)).Uncertain);
+        Assert.Equal("delivered-to-session", (await Report(acked.Request, "delivered", session: "session-acked", queue: queue)).State);
+        Assert.Equal("uncertain", (await Report(old.Request, "uncertain", session: "session-old", queue: queue)).Late);
+        Assert.Equal("delivered", (await Report(old.Request, "delivered", session: "session-old", queue: queue)).Late);
+        Assert.True((await store.ReadAsync(Assert.Single(store.Names), default))!.Body.Length <= RelayMessageQueue.MaxDocumentBytes);
+    }
+
     // The wire: only the target host's socket reports; results carry uncertain and late, which the typed receipt reads.
     [Fact]
     public async Task The_target_hosts_message_outcome_is_answered_with_uncertain_and_late()
