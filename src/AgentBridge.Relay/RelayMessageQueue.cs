@@ -73,7 +73,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
             entries.Add(new(offer.Request, host.ToLowerInvariant(), offer.SenderHost, offer.Principal, offer.Session,
                 digest, capsule, clock.GetUtcNow(), Queued, Evidence: evidence));
             return (new Receipt(offer.Request, Queued), true);
-        }, ct);
+        }, ct, admission: true);
     }
 
     // Looks up a named put's committed entry (the same mailbox read as LookupAsync), so a retry the roster no longer
@@ -170,7 +170,7 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
     }
 
     Task<Receipt> ChangeAsync(string account, string host, Func<List<Entry>, (Receipt Receipt, bool Changed)> change,
-        CancellationToken ct) => RunAsync(async token =>
+        CancellationToken ct, bool admission = false) => RunAsync(async token =>
         {
             var name = Name(account, host);
             for (var attempt = 0; attempt < 4; attempt++)
@@ -188,8 +188,9 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
                 // Reserve 31 bytes for null becoming a maximum-length JSON terminal timestamp.
                 var retirementBytes = document.Entries.Where(e => e.State == Queued).Sum(e =>
                     Math.Max(0, 31 + DeliveredToHost.Length - Queued.Length + 2 - 4 * ((e.Capsule!.Length + 2) / 3)));
-                // And room for each entry's session outcome still to come, so a report is never refused for space.
-                retirementBytes += document.Entries.Sum(OutcomeRoom);
+                // Admission also keeps room for each entry's session outcome still to come, so a report is never refused
+                // for space. Only admission: a document from before S9 reserved none, and its acks must still commit.
+                if (admission) { retirementBytes += document.Entries.Sum(OutcomeRoom); }
                 if (bytes.Length + retirementBytes > MaxDocumentBytes) { throw new RelayQueueException("queue-bound"); }
                 if (await store.WriteAsync(name, bytes, stored?.ETag, token) is not null) { return result.Receipt; }
             }
