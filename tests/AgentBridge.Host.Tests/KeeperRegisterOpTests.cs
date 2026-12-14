@@ -56,11 +56,11 @@ public sealed class KeeperRegisterOpTests : IDisposable
     }
 
     [Fact]
-    public async Task Keeper_session_is_dark_while_headless_is_off_and_takes_exactly_a_request_and_a_session()
+    public async Task Keeper_session_takes_exactly_a_request_and_a_session_and_refuses_naming_the_setting_before_it_is_composed()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         await Spawned();
-        var off = new KeeperSessionOp(() => false, () => launch, _ => Keeper).Handle(new Chan(), Named(request));
+        var off = new KeeperSessionOp(() => false, () => null, _ => Keeper).Handle(new Chan(), Named(request));
         var uncomposed = new KeeperSessionOp(() => true, () => null, _ => Keeper).Handle(new Chan(), Named(request));
         var extra = new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(),
             JsonSerializer.SerializeToElement(new { request = request.ToString("D"), session = Session, keeper = "4242:1" }));
@@ -69,6 +69,46 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(("refused", "unavailable"), (Of(uncomposed, "result"), Of(uncomposed, "reason")));
         Assert.Equal(("refused", "bad-argument"), (Of(extra, "result"), Of(extra, "reason")));
         Assert.Equal(InputOwner.Legacy, store!.OwnerOf(Session));
+    }
+
+    // session-adoption.md section 4: the switch admits new launches only. An admitted keeper names its session while it is off, and renames it
+    // after a host restart (the store reopened), while the session is still inbox-owned.
+    [Fact]
+    public async Task With_headless_turned_off_an_admitted_keeper_names_and_renames_its_session_after_a_restart()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await new KeeperRegisterOp(() => false, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal("committed", Of(new KeeperSessionOp(() => false, () => launch, _ => Keeper).Handle(new Chan(), Named(request)), "result"));
+
+        store!.Dispose();
+        store = InboxStore.Open(root, "acct", () => now);
+        var reopened = new HeadlessLaunch(store, new KeeperSpawner((_, _, _) => Task.FromResult(Keeper)), () => now);
+        Assert.Equal("committed", Of(new KeeperSessionOp(() => false, () => reopened, _ => Keeper).Handle(new Chan(), Named(request)), "result"));
+    }
+
+    // A session whose ownership was released (an end, or a move back to the console) is never re-owned by a late replay, and no other launch
+    // names it, so the reverse lookup finds its one launch.
+    [Fact]
+    public async Task A_released_session_is_neither_replayed_nor_named_by_another_launch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await new KeeperRegisterOp(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal("committed", Of(new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request)), "result"));
+        Assert.Null(store!.SetOwner(Session, InputOwner.Inbox, InputOwner.Legacy));
+
+        var replay = new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request));
+        Assert.Equal(("refused", "session-released"), (Of(replay, "result"), Of(replay, "reason")));
+        Assert.Equal(InputOwner.Legacy, store.OwnerOf(Session));
+
+        var second = Guid.NewGuid();
+        await launch.LaunchAsync(second);
+        var other = Keeper with { Pid = 5151 };
+        Assert.Null(store.Register(second, store.Launch(second)!.Nonce, other.Identity));
+        var taken = new KeeperSessionOp(() => true, () => launch, _ => other).Handle(new Chan(), Named(second));
+        Assert.Equal(("refused", "session-named-elsewhere"), (Of(taken, "result"), Of(taken, "reason")));
+        Assert.Equal(request, store.LaunchOf(Session));
     }
 
     static JsonElement Body(Guid request, Guid nonce) => JsonSerializer.SerializeToElement(new { request = request.ToString("D"), nonce = nonce.ToString("D") });

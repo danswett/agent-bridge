@@ -805,9 +805,13 @@ The host takes it only from the keeper registered for that request, identified b
 session's input as inbox-owned before it acks; the first prompt is then an ordinary inbox append, never typed. The reply is
 `{ "result": "committed" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `headless-off`, `unavailable`, `bad-argument`,
 `keeper-not-spawned` (the client process could not be read), `unknown-request`, `not-registered`, `wrong-keeper`, `bad-session`,
-`session-named` (this launch already named another session), `session-owned` (the session is already inbox-owned by something else), and the
-sessions gate's `backpressure: sessions`. The launch row records the named session in the same transaction, so the same keeper naming the
-same session again, after a lost ack or a host restart (reattach), is acked again. On a refusal the keeper ends its runtime. Windows only.
+`session-named` (this launch already named another session), `session-owned` (the session is already inbox-owned by something else),
+`session-released` (this launch's session is no longer inbox-owned: ended or moved back to the console; a late replay never re-owns it),
+`session-named-elsewhere` (another launch named this session, so a launch is found by its session unambiguously), and the sessions gate's
+`backpressure: sessions`. The launch row records the named session in the same transaction, so the same keeper naming the same session again,
+after a lost ack or a host restart (reattach), is acked again while the session is inbox-owned. `agents.headless.copilot` admits new launches
+only: an admitted keeper names its session while it is off; `headless-off` means the path is not composed and the switch is off. On a refusal
+the keeper ends its runtime. Windows only.
 
 ### `inbox.register` (#6156)
 
