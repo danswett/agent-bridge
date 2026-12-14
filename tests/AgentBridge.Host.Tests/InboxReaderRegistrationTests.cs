@@ -50,8 +50,9 @@ public sealed class InboxReaderRegistrationTests : IDisposable
     MessageRoute Route() => MailboxRouting.Decide(MessageDeliverySettings.All, AgentKind.Copilot, true, MailboxHealth.Healthy, readers,
         new(S, 42, started.UtcTicks), new(0, 1, 1, 1, S)).Route;
 
-    // The proof ends on the pipe's Closed task, whose continuations run asynchronously.
-    bool TypedSoon() => SpinWait.SpinUntil(() => Route() == MessageRoute.Typed, TimeSpan.FromSeconds(5));
+    // The proof ends on the pipe's Closed task, whose continuations run asynchronously: on the thread pool, which a loaded CI runner can
+    // hold up for seconds, so wait generously (SpinUntil returns as soon as the route changes).
+    bool TypedSoon() => SpinWait.SpinUntil(() => Route() == MessageRoute.Typed, TimeSpan.FromSeconds(30));
 
     [Fact]
     public async Task A_cold_reader_is_registered_after_a_successful_read_on_the_same_MCP_pipe_without_CLI_proof()
@@ -77,7 +78,7 @@ public sealed class InboxReaderRegistrationTests : IDisposable
             MailboxHealth.Healthy, proof, new(S, 42, started.UtcTicks), new(0, 1, 1, 1, S)).Route);
         Assert.Empty(cli);
         await pipe.DisposeAsync();
-        Assert.True(SpinWait.SpinUntil(() => !proof.Proven(new(S, 42, started.UtcTicks)), TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => !proof.Proven(new(S, 42, started.UtcTicks)), TimeSpan.FromSeconds(30)));
     }
 
     [Fact]

@@ -22,7 +22,8 @@ $commit = '0123456789abcdef0123456789abcdef01234567'
 # unless a test puts it elsewhere.
 $ancestor = 'fedcba9876543210fedcba9876543210fedcba98'
 $descendant = '89abcdef0123456789abcdef0123456789abcdef'
-$global:PpDotnet = (Get-Command dotnet -CommandType Application).Source
+# The dotnet a bare `dotnet` runs: the first on PATH. A runner with two (its tool cache and Program Files) must not get both.
+$global:PpDotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
 $env:GH_TOKEN = 'stand-in-token'
 Remove-Item Env:GITHUB_STEP_SUMMARY, Env:GITHUB_RUN_ID, Env:GITHUB_ACTIONS, Env:GITHUB_OUTPUT -ErrorAction SilentlyContinue
 
