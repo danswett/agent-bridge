@@ -43,7 +43,7 @@ public static class KeeperServe
         async Task<int> Halt()
         {
             if (exited.IsCompleted) { return await exited; }
-            if (ended.IsCompletedSuccessfully && ended.Result) { await EndRuntime(); return await exited; }
+            if (ended.IsCompletedSuccessfully && ended.Result) { await EndRuntime(); return await exited.WaitAsync(stop.Token); }
             throw new OperationCanceledException(stop.Token);
         }
         try
@@ -88,7 +88,8 @@ public static class KeeperServe
             await Task.WhenAny(exited, ended, startFailed);
             if (Halted()) { return await Halt(); }
             await EndRuntime();
-            await exited;
+            // A runtime slow to exit after its end still yields to cancellation, so the drain is always disposed.
+            await exited.WaitAsync(stop.Token);
             return StartFailed;
         }
         catch

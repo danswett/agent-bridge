@@ -31,6 +31,7 @@ public sealed class KeeperServeTests
         new Owner(steps, () => timerCancelledBeforeDispose = timerToken.IsCancellationRequested));
 
     Func<CancellationToken, Task> negotiation = _ => Task.CompletedTask;
+    bool endExits = true;
 
     Task<int> Serve(string? session = Session, string? refused = null, bool drainable = true, CancellationToken ct = default) => KeeperServe.RunAsync(
         ct => { lock (steps) { steps.Add("negotiate"); } return negotiation(ct); },
@@ -39,7 +40,7 @@ public sealed class KeeperServeTests
         (s, _) => { steps.Add($"name {s}"); return Task.FromResult(refused); },
         s => { steps.Add($"drain {s}"); return drainable ? Drain() : null; },
         events.Reader,
-        () => { lock (steps) { steps.Add("end"); } exited.TrySetResult(0); return Task.CompletedTask; },
+        () => { lock (steps) { steps.Add("end"); } if (endExits) { exited.TrySetResult(0); } return Task.CompletedTask; },
         ct, e => { lock (failures) { failures.Add(e); } });
 
     // Self-review: the host's end is heard while a pass waits on the runtime (here the start's first drain never finishes).
@@ -207,6 +208,22 @@ public sealed class KeeperServeTests
         Assert.Equal(0, await Serve().WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.DoesNotContain("start", steps);
         Assert.Contains("end", steps);
+    }
+    // Self-review (R5 round 2): a runtime that outlives its end still yields to cancellation, and the drain is disposed.
+    [Fact]
+    public async Task Cancellation_is_heard_while_an_ended_runtime_has_not_exited()
+    {
+        endExits = false;
+        using var cancel = new CancellationTokenSource();
+        var serving = Serve(ct: cancel.Token);
+        await WaitFor(() => { lock (steps) { return steps.Contains("start"); } });
+        await events.Writer.WriteAsync(KeeperServe.End);
+        await WaitFor(() => { lock (steps) { return steps.Contains("end"); } });
+        Assert.False(serving.IsCompleted);
+        cancel.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal("dispose", steps[^1]);
     }
     static async Task WaitFor(Func<bool> done)
     {
