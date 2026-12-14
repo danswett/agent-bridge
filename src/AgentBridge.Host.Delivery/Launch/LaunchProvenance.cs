@@ -115,6 +115,12 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // A launch record not yet bound to a process (prepared, its session not yet registered): a replay after a host restart finishes it.
+    public bool Unfinished(Guid request)
+    {
+        lock (gate) { Check(); return origins.TryGetValue(request, out var origin) && origin.Process is null; }
+    }
+
     public void Abandon(Guid request)
     {
         lock (gate) { Check(); origins.Remove(request); superseding.Remove(request); Save(); }

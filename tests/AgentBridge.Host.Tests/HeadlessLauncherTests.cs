@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
@@ -20,8 +21,10 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => DateTimeOffset.UtcNow);
 
-    HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null) => new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: alive) { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) };
+    HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
+        Func<KeeperProcess>? starts = null) => new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, alive: alive, ancestry: ancestry)
+    { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) };
 
     static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
         key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat" }) { Committed = committed, Ended = ended };
@@ -170,6 +173,47 @@ public sealed class HeadlessLauncherTests : IDisposable
         headless.Committed(key, Guid.NewGuid().ToString("D"));
         Assert.Empty(told);
         Assert.Equal(1, Volatile.Read(ref ended));
+    }
+
+    // The session's registered process is this launch's only when it runs under the keeper started for it (pid and start), read from the
+    // process tree now; after a host restart, under the keeper its launch row holds. Another tree, a reused pid or an unread tree is no.
+    [Fact]
+    public async Task Only_a_process_under_the_launchs_keeper_is_its_session()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var copilot = new SessionProcess(5001, DateTimeOffset.UtcNow);
+        AgentBridge.Local.PeerProcess P(int id, DateTimeOffset? at) => new(id, at, null);
+        var trees = new Dictionary<int, AgentBridge.Local.ProcessAncestry>();
+        HeadlessLauncher Over(AgentBridge.Local.ProcessAncestry tree) { trees[5001] = tree; return Open(ancestry: id => trees.GetValueOrDefault(id, AgentBridge.Local.ProcessAncestry.Unknown)); }
+
+        var headless = Over(new([P(5001, copilot.StartedAt), P(5000, null), P(Keeper.Pid, Keeper.StartedAt)], true));
+        var (key, _, _) = await Begin(headless);
+        Assert.True(headless.Owns(key, copilot));
+        Assert.False(headless.Owns(Guid.NewGuid(), copilot));
+        Assert.False(headless.Owns(key, copilot with { StartedAt = copilot.StartedAt!.Value.AddSeconds(5) }));
+
+        trees[5001] = new([P(5001, copilot.StartedAt), P(Keeper.Pid, Keeper.StartedAt.AddMinutes(-3))], true);
+        Assert.False(headless.Owns(key, copilot));
+        trees[5001] = AgentBridge.Local.ProcessAncestry.Unknown;
+        Assert.False(headless.Owns(key, copilot));
+
+        // A restarted host knows the keeper from the launch row it registered.
+        trees[5001] = new([P(5001, copilot.StartedAt), P(Keeper.Pid, Keeper.StartedAt)], true);
+        var restarted = Open(ancestry: id => trees.GetValueOrDefault(id, AgentBridge.Local.ProcessAncestry.Unknown));
+        Assert.True(restarted.Owns(key, copilot));
+    }
+
+    // A keeper that cannot be started fails the launch at once and tells it, once; nothing waits out the commit wait.
+    [Fact]
+    public async Task A_keeper_that_cannot_be_started_fails_the_launch_at_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var ended = 0;
+        var headless = Open(starts: () => throw new System.ComponentModel.Win32Exception(2));
+        var result = await headless.LaunchAsync(Start(Guid.NewGuid(), ended: () => Interlocked.Increment(ref ended)), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(LaunchOutcome.Failed, result.Outcome);
+        Assert.Equal(1, ended);
     }
 
     // After a host restart no launch has run yet, but a keeper that outlived it is told the same details when it registers again.

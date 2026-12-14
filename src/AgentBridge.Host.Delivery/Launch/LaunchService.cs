@@ -1188,7 +1188,31 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (agentPrincipal is not null && (fleet || !worker))
         { return Refused("an agent's headless launch is an ungranted fleet worker's new session in a plain workspace; nothing was started"); }
         if (plan.AgentScope is not null) { return Refused("a headless session cannot be given the agent launch scope yet; nothing was started"); }
-        if (headless.Named(key) is { } named) { return new(LaunchOutcome.Started) { Session = named }; }
+        // launch.workerMcp narrows a role's MCP servers by Copilot's command line (#1525), which the keeper's ACP runtime does not take yet.
+        if (plan.Role is not null) { return Refused("a headless session cannot take a worker role yet (launch.workerMcp is not applied to it); nothing was started"); }
+        var launched = new LaunchedWith
+        {
+            Agent = plan.Launcher.Id,
+            Workspace = plan.Workspace,
+            Cwd = plan.Directory,
+            Model = plan.Model.Length > 0 ? plan.Model : null,
+            Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
+        };
+        async Task<LaunchResult> Registered(Task<LaunchResult> registering, string? session)
+        {
+            var waited = await Task.WhenAny(registering, Task.Delay(options.RegistrationWait, options.Time, CancellationToken.None));
+            return waited == registering ? await registering : new(LaunchOutcome.Unconfirmed,
+                $"the headless Copilot session started in {plan.Where}, but it had not registered after {options.RegistrationWait.TotalSeconds:0} s; check the host log")
+            { Session = session, Launched = launched };
+        }
+        // A replay (a host restart between the keeper naming its session and that session registering) finishes the launch's record; nothing
+        // is spawned or audited again (the audit's own replay answers an audited one).
+        if (headless.Named(key) is { } named)
+        {
+            if (!provenance.Unfinished(key)) { return new(LaunchOutcome.Started) { Session = named }; }
+            var once = 0;
+            return await Registered(RegisterHeadlessAsync(key, named, peer, launched, null, () => false, () => Interlocked.Exchange(ref once, 1) == 0), named);
+        }
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
         var account = await CheckAccount(key, ct);
         if (account.Refusal is { } why) { return Refused(why); }
@@ -1202,14 +1226,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
         provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: agentPrincipal is not null ? 1 : 0,
             sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null);
-        var launched = new LaunchedWith
-        {
-            Agent = plan.Launcher.Id,
-            Workspace = plan.Workspace,
-            Cwd = plan.Directory,
-            Model = plan.Model.Length > 0 ? plan.Model : null,
-            Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
-        };
         var registered = new TaskCompletionSource<LaunchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var settled = 0;
         // Once: the keeper gone before it named a session, or its session never seen registering.
@@ -1244,24 +1260,24 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
         if (result.Outcome != LaunchOutcome.Started) { return result; }
-        var waited = await Task.WhenAny(registered.Task, Task.Delay(options.RegistrationWait, options.Time, CancellationToken.None));
-        return waited == registered.Task ? await registered.Task : new(LaunchOutcome.Unconfirmed,
-            $"the headless Copilot session started in {plan.Where}, but it had not registered after {options.RegistrationWait.TotalSeconds:0} s; check the host log")
-        { Session = result.Session, Launched = launched };
+        return await Registered(registered.Task, result.Session);
     }
 
-    // The keeper named this session: followed until it registers, as a console launch's is (FollowAsync), then bound and registered once
-    // (claim: nothing gave the launch up first). Not seen within FollowFor: the launch's record is given up (no process to bind it to).
+    // The keeper named this session: followed until it registers from a process under that keeper (IHeadlessLauncher.Owns; a console launch's
+    // starter proves its own), then bound and registered once (claim: nothing gave the launch up first). Not seen within FollowFor: the
+    // launch's record is given up (no process to bind it to).
     async Task<LaunchResult> RegisterHeadlessAsync(Guid key, string session, string principal, LaunchedWith launched, Action<string>? auditRegistered,
         Func<bool> givenUp, Func<bool> claim)
     {
         const string Ended = "the headless keeper ended before its session registered";
         var until = options.Time.GetUtcNow() + options.FollowFor;
+        SessionProcess bound;
         while (true)
         {
             if (givenUp()) { return new(LaunchOutcome.Unconfirmed, Ended); }
             try { await source.RefreshAsync(); } catch (Exception) { }
-            if (source.Get(session) is not null && source.ProcessOf(session) is { StartedAt: not null } process) { break; }
+            if (source.Get(session) is not null && source.ProcessOf(session) is { StartedAt: not null } process && options.Headless!.Owns(key, process))
+            { bound = process; break; }
             if (options.Time.GetUtcNow() >= until)
             {
                 if (!claim()) { return new(LaunchOutcome.Unconfirmed, Ended); }
@@ -1273,7 +1289,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             await Task.Delay(options.PollInterval, options.Time);
         }
         if (!claim()) { return new(LaunchOutcome.Unconfirmed, Ended); }
-        var bound = source.ProcessOf(session)!;
         try { provenance.Bound(key, session, bound); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: process provenance could not be bound: {e.Message}"); }

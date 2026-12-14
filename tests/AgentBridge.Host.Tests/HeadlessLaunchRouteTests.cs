@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
@@ -87,6 +88,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public LaunchOutcome Answer = LaunchOutcome.Started;
         public bool KeeperEnds;
         public string? NamedBefore;
+        public bool OwnsIt = true;
 
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
@@ -100,6 +102,39 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }
 
         public string? Named(Guid key) => NamedBefore;
+
+        public bool Owns(Guid key, SessionProcess process) => OwnsIt && process.Id == 7100;
+    }
+
+    // A process the keeper does not run, registered under the session the keeper named, is never taken for it: the launch's record is
+    // given up once FollowFor runs out, nothing is registered and no terminal row is written.
+    [Fact]
+    public async Task A_session_registered_by_a_process_the_keeper_does_not_run_is_never_bound()
+    {
+        var playing = new Playing(f) { OwnsIt = false };
+        var launcher = Launcher(Config(), headless: playing, follow: TimeSpan.FromMilliseconds(300));
+        var steps = new List<string>();
+        launcher.RequestRegistered += (_, s) => steps.Add($"registered {s}");
+
+        var result = await launcher.LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => s => steps.Add($"terminal {s}"), () => null);
+
+        Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
+        Assert.Empty(steps);
+        Assert.False(launcher.LaunchedSession(Session, source.ProcessOf(Session)));
+    }
+
+    // A worker role's MCP narrowing (launch.workerMcp) rides Copilot's command line, which the keeper's ACP runtime does not take yet.
+    [Fact]
+    public async Task A_headless_launch_with_a_worker_role_is_refused_before_anything_is_prepared()
+    {
+        var playing = new Playing(f);
+        var prepared = 0;
+        var result = await Launcher(Config(), headless: playing)
+            .LaunchWorkerAuditedAsync(Request() with { Role = "builder" }, "agent:worker", _ => { prepared++; return _ => { }; }, () => null);
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("worker role", result.Reason);
+        Assert.Equal(0, prepared);
+        Assert.Empty(playing.Seen);
     }
 
     // MESSAGING's m144: an audited headless launch, an ungranted fleet worker's or a person's, is held to what a console launch is: the audit's
@@ -168,16 +203,31 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.False(launcher.LaunchedSession(Session, null));
     }
 
-    // A replay of a launch whose keeper already named its session (after a host restart) answers with it; nothing is prepared again.
-    [Fact]
-    public async Task A_replayed_headless_launch_answers_with_its_named_session_and_prepares_nothing()
+    // A replay of a launch whose keeper already named its session (after a host restart) answers with it; nothing is prepared again. Its
+    // record left unfinished by the restart is bound once the session registers under the keeper.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_replayed_headless_launch_answers_with_its_named_session_and_prepares_nothing(bool unfinished)
     {
         var playing = new Playing(f) { NamedBefore = Session };
+        var key = Guid.NewGuid();
+        if (unfinished)
+        {
+            new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Preparing(key, "", "fleet");
+            f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+        }
+        var launcher = Launcher(Config(), headless: playing);
+        var registered = new List<string>();
+        launcher.RequestRegistered += (_, s) => registered.Add(s);
         var prepared = 0;
-        var result = await Launcher(Config(), headless: playing).LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => { prepared++; return _ => { }; }, () => null);
+        var result = await launcher.LaunchWorkerAuditedAsync(Request() with { Request = key.ToString("D") }, "agent:worker", _ => { prepared++; return _ => { }; }, () => null);
 
         Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
         Assert.Equal(0, prepared);
         Assert.Empty(playing.Seen);
+        Assert.Equal(unfinished ? [Session] : [], registered);
+        if (unfinished) { Assert.True(launcher.LaunchedSession(Session, source.ProcessOf(Session))); }
     }
 }
