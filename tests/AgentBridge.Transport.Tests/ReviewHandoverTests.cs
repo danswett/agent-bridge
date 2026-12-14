@@ -71,6 +71,27 @@ public sealed class ReviewHandoverTests
     }
 
     [Fact]
+    public async Task One_coordinator_claims_every_family_at_a_head_and_hands_each_to_its_own_reader()
+    {
+        Assert.Null(Error(await Send(HostA, "review-claim", Coordinator, extra: new { model = "m", handover = true })));
+        Assert.Null(Error(await Send(HostA, "review-claim", Coordinator, "claude", new { model = "m", handover = true })));
+        Assert.Null(Error(await Handover(HostA, Reader)));
+        Assert.Equal("conflict", Error(await Handover(HostA, Reader, family: "claude"))); // the reader's read stays one family
+        Assert.Null(Error(await Handover(HostA, Other, family: "claude")));
+        Assert.Null(Error(await Send(HostA, "review-verdict", Reader, extra: new { verdict = "CLEAN" })));
+        Assert.Null(Error(await Send(HostA, "review-verdict", Other, "claude", new { verdict = "CLEAN" })));
+    }
+
+    [Fact]
+    public async Task A_pending_coordinator_claim_does_not_stop_its_session_reading_another_family()
+    {
+        Assert.Null(Error(await Send(HostA, "review-claim", Coordinator, extra: new { model = "m", handover = true })));
+        Assert.Null(Error(await Send(HostA, "review-claim", Coordinator, "claude", new { model = "m" })));
+        Assert.Null(Error(await Send(HostA, "review-release", Coordinator)));
+        Assert.Null(Error(await Send(HostA, "review-claim", Coordinator, extra: new { model = "m", handover = true }))); // and the reverse
+    }
+
+    [Fact]
     public async Task Handover_rechecks_both_sessions_on_every_attempt_and_never_goes_to_a_reader_that_wrote_another_family()
     {
         Assert.Null(Error(await Send(HostA, "review-claim", Other, "claude", new { model = "m" })));

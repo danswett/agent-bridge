@@ -47,10 +47,11 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         {
             if (current?.Final == true) { return new("final", current); }
             if (current is not null && current.Claimed(now) && current.Holder != holder) { return new("held", current); }
-            // Two families' reads stay independent: a reader that holds or wrote another family at this head may not take this one.
-            if (head.Any(r => r.Key.Family != key.Family && (r.Writer == holder || r.Claimed(now) && r.Holder == holder))) { return new("conflict"); }
             // The holder's renewal keeps whether it awaits handover; a new claim is a coordinator's only when it says so.
             var pending = current is not null && current.Claimed(now) && current.Holder == holder ? current.PendingHandover : coordinator;
+            // Two families' reads stay independent: a reader that holds or wrote another family at this head may not take this one.
+            // A coordinator claim, which can never write, is not a read: it may sit beside others, and handover checks the reader.
+            if (!pending && head.Any(r => r.Key.Family != key.Family && ReadBy(r, holder, now))) { return new("conflict"); }
             return new(null, new ReviewRecord(key, (current?.Revision ?? 0) + 1, holder, now + Lease, readerSession, model, PendingHandover: pending));
         });
     }
@@ -84,9 +85,12 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         return Change(account, key, authorized, ct, (now, current, head) =>
             current?.Final == true ? new("final", current)
             : current is null || !current.Claimed(now) || current.Holder != from || !current.PendingHandover ? new("stale", current)
-            : head.Any(r => r.Key.Family != key.Family && (r.Writer == to || r.Claimed(now) && r.Holder == to)) ? new("conflict")
+            : head.Any(r => r.Key.Family != key.Family && ReadBy(r, to, now)) ? new("conflict")
             : new(null, current with { Revision = current.Revision + 1, Holder = to, ReaderSession = readerSession, PendingHandover = false }));
     }
+
+    // The principal wrote this record, or holds it live as a reader (not a coordinator's claim awaiting handover).
+    static bool ReadBy(ReviewRecord r, string principal, DateTimeOffset now) => r.Writer == principal || r.Claimed(now) && r.Holder == principal && !r.PendingHandover;
 
     // Every family's record at one exact head, in family order: what CI's review-need read (S1) consumes.
     public async Task<ReviewResult> ReadAsync(string account, string repository, int pr, string head, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
