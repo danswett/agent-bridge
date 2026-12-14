@@ -101,9 +101,6 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public string? Named(Guid key) => store()?.Launch(key) is { Session: { } named } ? named : null;
 
-    // Read only while the switch is on: the store is made on demand, and a host with headless off has none to make.
-    public bool Knows(Guid key) => enabled() && store()?.Launch(key) is not null;
-
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
     public bool Owns(Guid key, SessionProcess process)

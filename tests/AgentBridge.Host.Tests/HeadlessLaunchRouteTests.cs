@@ -131,24 +131,49 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var unnamed = Guid.NewGuid();
         var console = Guid.NewGuid();
         var file = new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
-        foreach (var key in new[] { named, unnamed, console }) { file.Preparing(key, "", "fleet"); }
+        foreach (var key in new[] { named, unnamed }) { file.Preparing(key, "", "fleet", headless: true); }
+        file.Preparing(console, "", "fleet");
         f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
         f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
-        var launcher = Launcher(Config(), headless: new Recovering(new Playing(f) { NamedBefore = Session }, named, unnamed));
+        var launcher = Launcher(Config(), headless: new Recovering(new Playing(f) { NamedBefore = Session }, named));
 
         launcher.RecoverHeadless();
 
         // Read once, after the recovery logged (a reader holding the file while the launcher saves would fault the launcher's record).
         Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("recovered after a restart")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
-        Assert.Equal([console], new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).UnfinishedRequests());
+        var reread = new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
+        Assert.Empty(reread.UnfinishedHeadless());
+        Assert.True(reread.Unfinished(console));
     }
 
-    sealed class Recovering(Playing inner, Guid named, Guid unnamed) : IHeadlessLauncher
+    // The followers of one headless launch never undo each other: its record is bound or given up once, never both, each only while unbound.
+    [Fact]
+    public void A_headless_record_is_bound_or_given_up_once_and_never_both()
+    {
+        var file = new LaunchProvenance(Path.Combine(f.Root, "profile", "once.json"), _ => { });
+        var process = new SessionProcess(7100, DateTimeOffset.UtcNow);
+        var (bound, gone, console) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        file.Preparing(bound, "", "fleet", headless: true);
+        file.Preparing(gone, "", "fleet", headless: true);
+        file.Preparing(console, "", "fleet");
+        Assert.Equal(new[] { bound, gone }.Order(), file.UnfinishedHeadless().Order());
+
+        Assert.True(file.BindUnfinished(bound, Session, process));
+        Assert.False(file.AbandonUnbound(bound));
+        Assert.False(file.BindUnfinished(bound, Session, process with { Id = 7101 }));
+        Assert.True(file.Matches(bound, Session, process));
+
+        Assert.True(file.AbandonUnbound(gone));
+        Assert.False(file.BindUnfinished(gone, Session, process));
+        Assert.False(file.Unfinished(gone));
+        Assert.Empty(file.UnfinishedHeadless());
+    }
+
+    sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher
     {
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => inner.LaunchAsync(start, ct);
         public string? Named(Guid key) => key == named ? inner.NamedBefore : null;
         public bool Owns(Guid key, SessionProcess process) => key == named && inner.Owns(key, process);
-        public bool Knows(Guid key) => key == named || key == unnamed;
     }
 
     // A process the keeper does not run, registered under the session the keeper named, is never taken for it: the launch's record is
@@ -259,7 +284,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var key = Guid.NewGuid();
         if (unfinished)
         {
-            new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Preparing(key, "", "fleet");
+            new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Preparing(key, "", "fleet", headless: true);
             f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
             f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
         }
