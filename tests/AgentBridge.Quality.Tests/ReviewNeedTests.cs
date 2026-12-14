@@ -174,5 +174,90 @@ public sealed class ReviewNeedTests : IDisposable
         Assert.Contains("relay: the host could not be read", Run("--source", "auto", "--host", Path.Combine(root, "no-such-host.exe")).Text, StringComparison.Ordinal);
     }
 
+    (int Code, string Text) Shadow()
+    {
+        using var output = new StringWriter();
+        var code = Program.Run(["review-shadow", "--repo", "danswett/agent-bridge", "--verdicts", root], output);
+        return (code, output.ToString());
+    }
+
+    void Age(string path, TimeSpan age) => File.SetLastWriteTimeUtc(path, DateTime.UtcNow - age);
+
+    string ClaimAt(string family, TimeSpan age, string folder = "claims", string suffix = "")
+    {
+        var path = Path.Combine(Directory.CreateDirectory(Path.Combine(root, folder)).FullName, $"agent-bridge-7205-{Head[..8]}-{family}{suffix}.claim");
+        File.WriteAllText(path, "");
+        Age(path, age);
+        return path;
+    }
+
+    // The watcher launched both readers before any verdict existed: agreement, logged once, and a re-run adds nothing.
+    [Fact]
+    public void A_launch_review_need_would_also_make_agrees_and_is_compared_once()
+    {
+        ClaimAt("gpt", TimeSpan.FromHours(3));
+        ClaimAt("sonnet", TimeSpan.FromHours(3));
+        Age(Write("processed", Head[..8], "gpt", $"VERDICT agent-bridge#7205 {Head} gpt-6.1-sol FULL CLEAN"), TimeSpan.FromHours(2));
+        Age(Write("processed", Head[..8], "sonnet", $"VERDICT agent-bridge#7205 {Head} claude-sonnet-5.5 NOT CLEAN"), TimeSpan.FromHours(2));
+        Assert.Contains("compared now: 2 decisions (0 disagree); all: 2 decisions, 1 heads (0 disagree); agreeing heads in a row: 1", Shadow().Text, StringComparison.Ordinal);
+        var log = Assert.Single(Directory.GetFiles(Path.Combine(root, "shadow"), "*.txt"));
+        Assert.Equal(2, File.ReadAllLines(log).Count(l => l.Contains($"#7205@{Head}/", StringComparison.Ordinal) && l.Contains(" AGREE", StringComparison.Ordinal)));
+        Assert.Contains("compared now: 0 decisions", Shadow().Text, StringComparison.Ordinal);
+    }
+
+    // A launch for a family that already had a whole read of this exact head is a disagreement, named with the record.
+    [Fact]
+    public void A_launch_after_this_heads_read_exists_disagrees()
+    {
+        Age(Write("processed", Head[..8], "gpt", $"VERDICT agent-bridge#7205 {Head} gpt-6.1-sol FULL CLEAN"), TimeSpan.FromHours(4));
+        ClaimAt("gpt", TimeSpan.FromHours(3));
+        ClaimAt("sonnet", TimeSpan.FromHours(3));
+        Age(Write("processed", Head[..8], "sonnet", $"VERDICT agent-bridge#7205 {Head} claude-sonnet-5.5 FULL CLEAN"), TimeSpan.FromHours(2));
+        var text = Shadow().Text;
+        Assert.Contains("(1 disagree)", text, StringComparison.Ordinal);
+        Assert.Contains($"DISAGREE danswett/agent-bridge#7205@{Head}/gpt", text, StringComparison.Ordinal);
+        Assert.Contains("says clean where the watcher launched it", text, StringComparison.Ordinal);
+        Assert.Contains("agreeing heads in a row: 0", text, StringComparison.Ordinal);
+    }
+
+    // A family review-need needs that the watcher never launched disagrees, once the head's first launch is a claim's life old;
+    // a claim later moved aside under claims/ still counts as a launch.
+    [Fact]
+    public void A_needed_family_the_watcher_never_launched_disagrees_unless_a_moved_claim_shows_it_did()
+    {
+        ClaimAt("sonnet", TimeSpan.FromHours(3));
+        Age(Write("processed", Head[..8], "sonnet", $"VERDICT agent-bridge#7205 {Head} claude-sonnet-5.5 FULL CLEAN"), TimeSpan.FromHours(2));
+        Assert.Contains("review-need needs it; the watcher never launched it", Shadow().Text, StringComparison.Ordinal);
+
+        // A later launch for a newer head of the same pull request means a push superseded this one: not a miss.
+        Directory.Delete(Path.Combine(root, "shadow"), recursive: true);
+        var newer = Path.Combine(root, "claims", $"agent-bridge-7205-{Older[..8]}-gpt.claim");
+        File.WriteAllText(newer, "");
+        Age(newer, TimeSpan.FromHours(1));
+        Assert.DoesNotContain("never launched", Shadow().Text, StringComparison.Ordinal);
+        File.Delete(newer);
+
+        Directory.Delete(Path.Combine(root, "shadow"), recursive: true);
+        ClaimAt("gpt", TimeSpan.FromHours(3), Path.Combine("claims", "stale-S52"), "-1937");
+        Assert.Contains("(0 disagree); agreeing heads in a row: 1", Shadow().Text, StringComparison.Ordinal);
+    }
+
+    // A relaunch while an earlier claim in claims/ (any name) still held disagrees; one whose earlier claim was moved aside
+    // (declared dead) agrees. A launch older than the reporting window still counts as a launch.
+    [Fact]
+    public void A_relaunch_over_a_live_claim_disagrees_over_a_moved_one_agrees_and_an_old_launch_is_not_a_miss()
+    {
+        ClaimAt("gpt", TimeSpan.FromHours(3), Path.Combine("claims", "stale-S52"), "-0100");
+        ClaimAt("gpt", TimeSpan.FromHours(2.8));
+        ClaimAt("gpt", TimeSpan.FromHours(2.5), suffix: "-2");
+        Age(Write("processed", Head[..8], "gpt", $"VERDICT agent-bridge#7205 {Head} gpt-6.1-sol FULL CLEAN"), TimeSpan.FromHours(2));
+        ClaimAt("sonnet", TimeSpan.FromHours(50), Path.Combine("claims", "stale-S51"));
+        var text = Shadow().Text;
+        Assert.Contains("compared now: 3 decisions (1 disagree)", text, StringComparison.Ordinal);
+        Assert.Contains("says claimed where the watcher launched it: agent-bridge-7205-3adab36a-gpt.claim", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("never launched", text, StringComparison.Ordinal);
+        Assert.All(File.ReadAllLines(Path.Combine(root, "shadow", "compared.tsv")), l => Assert.StartsWith("danswett/agent-bridge|7205|", l, StringComparison.Ordinal));
+    }
+
     public void Dispose() => Directory.Delete(root, recursive: true);
 }
