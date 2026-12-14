@@ -78,6 +78,50 @@ public sealed class TableRoleSeatStoreCustodyTests
         Assert.Null((await store.ReleaseCustodyAsync(Account, "builder", Pr, SeatA, 1, A, ActA, 1)).Error);
     }
 
+    // Review (gpt, #7215 P1): a read-only answer is one view. A read that a writer keeps racing (committing between the fence and
+    // the rows, as between Azure pages) is decided again and then refused busy, never returned as a complete list or a no-match.
+    [Fact]
+    public async Task A_read_a_writer_keeps_racing_is_refused_busy_never_answered_from_a_mixed_view()
+    {
+        await Held();
+        var n = 0;
+        table.BeforeQuery = async () =>
+        {
+            table.BeforeQuery = null;
+            Assert.Null((await store.AssignCustodyAsync(Account, "builder", Subject.Lane("race", $"k{++n}")!, SeatA, 1, A, ActA, 0)).Error);
+            table.BeforeQuery = Racing;
+        };
+        async Task Racing()
+        {
+            table.BeforeQuery = null;
+            Assert.Null((await store.AssignCustodyAsync(Account, "builder", Subject.Lane("race", $"k{++n}")!, SeatA, 1, A, ActA, 0)).Error);
+            table.BeforeQuery = Racing;
+        }
+        Assert.Equal("busy", (await store.ListCustodyAsync(Account)).Error);
+        Assert.Equal("busy", (await store.ResolveCustodyAsync(Account, "builder", Pr)).Error);
+        table.BeforeQuery = null;
+        Assert.Equal(n, (await store.ListCustodyAsync(Account)).Records!.Count);
+        Assert.Equal(Outcome.NoMatch, (await store.ResolveCustodyAsync(Account, "builder", Pr)).Outcome);
+    }
+
+    // Review (gpt and sonnet, #7170 P1 on 68998aff): a seat binding that lapses before its custody is fenced by the custody refusal
+    // that sees it, so store time running backwards cannot let the lapsed binding renew custody again.
+    [Fact]
+    public async Task A_lapsed_seat_binding_seen_by_custody_stays_lapsed_when_store_time_runs_backwards()
+    {
+        await Held();
+        table.Now += TimeSpan.FromSeconds(10);
+        Assert.Null((await AssignA(0)).Error);
+        table.Now += TimeSpan.FromSeconds(50);
+        Assert.Equal("stale", (await store.RenewCustodyAsync(Account, "builder", Pr, SeatA, 1, A, ActA, 1)).Error);
+
+        table.Now -= TimeSpan.FromSeconds(5);
+        var reopened = new TableRoleSeatStore(new RoleSeatFence(table, [.. Enumerable.Range(1, 32).Select(i => (byte)i)]));
+        Assert.Equal("stale", (await reopened.RenewCustodyAsync(Account, "builder", Pr, SeatA, 1, A, ActA, 1)).Error);
+        Assert.Equal("stale", (await store.ReleaseCustodyAsync(Account, "builder", Pr, SeatA, 1, A, ActA, 1)).Error);
+        Assert.Equal(1L, (await reopened.ResolveCustodyAsync(Account, "builder", Pr)).Custody!.Revision);
+    }
+
     // Review (gpt, #7170 P1): an expiry a read observes is committed, so store time running backwards afterwards, with no seat
     // change in between and through another store instance, never makes the same revision assigned or renewable again.
     [Fact]

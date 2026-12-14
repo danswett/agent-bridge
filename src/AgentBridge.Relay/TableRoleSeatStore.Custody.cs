@@ -121,9 +121,11 @@ internal sealed partial class TableRoleSeatStore
             { return new Decision<CustodyResult>(new("unavailable"), []); }
             var writes = new List<TableTransactionAction>();
             var answer = decide(s, seats, custody, writes);
-            // An expiry seen for the first time is committed (F's SeenAt advances past it) even by a read or a refusal, so a later
-            // store response carrying an earlier time can never make the same revision assigned, or renewable, again.
-            var expirySeen = custody.Values.Any(r => r.Custody.State == CustodyState.Assigned && r.Custody.ExpiresAt <= s.Now && s.Fence.SeenAt < r.Custody.ExpiresAt);
+            // An expiry seen for the first time, of a custody record or of a seat binding custody checks, is committed (F's SeenAt
+            // advances past it) even by a read or a refusal, so a later store response carrying an earlier time can never make the
+            // same revision assigned or renewable, or the lapsed binding able to change custody, again.
+            var expirySeen = custody.Values.Any(r => r.Custody.State == CustodyState.Assigned && r.Custody.ExpiresAt <= s.Now && s.Fence.SeenAt < r.Custody.ExpiresAt)
+                || seats.Values.Any(r => r.Seat.Holder is { } h && h.ExpiresAt <= s.Now && s.Fence.SeenAt < h.ExpiresAt);
             return new Decision<CustodyResult>(answer, writes, writes.Count == 0 && expirySeen ? s.Fence : null);
         }, ct, authorized);
         return status switch
