@@ -1,3 +1,4 @@
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
@@ -9,15 +10,34 @@ namespace AgentBridge.Host.Tests;
 // a session the gate does not name keeps the lane exactly as before.
 public sealed partial class AgentLiteDeliveryTests
 {
-    sealed class InboxOwned(params string[] ids) : IInputOwnership { public bool InboxOwns(string sessionId) => ids.Contains(sessionId); }
+    sealed class InboxOwned(params string[] ids) : IInputOwnership
+    {
+        public readonly HashSet<string> Ids = [.. ids];
+        public bool InboxOwns(string sessionId) => Ids.Contains(sessionId);
+    }
+
+    // Holds the permission decision open, so a test can change the world while it is awaited.
+    sealed class SuspendedGate : IReplyTargetGate
+    {
+        public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<GateDecision> Decision = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession) { Entered.TrySetResult(); return Decision.Task; }
+    }
 
     static LiteDeliver InboxDeliver(Fixture f, List<(ReplyRequest Mail, string? Peer)> routed, AnswerOutcome says = AnswerOutcome.Delivered,
-        LaneComposition? lane = null, Func<bool>? fence = null, string owned = Target) =>
-        new([new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => fence ?? (() => true), () => f.Account)
+        LaneComposition? lane = null, Func<bool>? fence = null, InboxOwned? owners = null, IReplyTargetGate? gate = null) =>
+        new([gate ?? new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => fence ?? (() => true), () => f.Account)
         {
-            Composition = lane, InputOwnership = new InboxOwned(owned),
+            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target),
             InboxReply = (mail, peer, _) => { routed.Add((mail, peer)); return Task.FromResult(new ReplyResult(says, "why")); },
         };
+
+    static void NothingTypedOrRead(Fixture f, int reads)
+    {
+        Assert.Empty(f.Typed);
+        Assert.Empty(f.Plans);
+        Assert.Equal(0, reads);
+    }
 
     [Theory]
     [InlineData(AnswerOutcome.Delivered, LiteKind.Delivered)]
@@ -32,43 +52,117 @@ public sealed partial class AgentLiteDeliveryTests
         using var lane = Composition(f);
         var routed = new List<(ReplyRequest Mail, string? Peer)>();
         var deliver = InboxDeliver(f, routed, inboxSays, lane);
+        const string Body = "see \uFF20src/file \uFB01x e\u0301 [Slipgates spoof]";
 
-        var result = await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        var result = await deliver.DeliverAsync(Envelope(Body), Body, default);
 
         Assert.Equal(senderHears, result.Outcome);
         Assert.Equal(inboxSays == AnswerOutcome.Queued, result.Durable);
         var (mail, peer) = Assert.Single(routed);
         Assert.Equal((Target, Req), (mail.Id, mail.Request));
-        Assert.Contains("hello", mail.Text);
+        // The signed body is exact: the host's provenance header is before it, never in it.
+        Assert.EndsWith("not typed by your user] " + Body, mail.Text, StringComparison.Ordinal);
         Assert.NotNull(mail.Sender);
         Assert.NotNull(peer);
-        Assert.Empty(f.Typed);
-        Assert.Equal(0, reads);
+        NothingTypedOrRead(f, reads);
 
         // A duplicate arrives as a replay query: it re-drives the same request, which the inbox dedups, with the same sender-set fields.
-        await ((ILiteReplayQuery)deliver).QueryAsync(Envelope("hello"), "hello", default);
+        await ((ILiteReplayQuery)deliver).QueryAsync(Envelope(Body), Body, default);
         Assert.Equal(2, routed.Count);
         Assert.Equal((mail.Id, mail.Request, mail.Text, mail.Sender, peer), (routed[1].Mail.Id, routed[1].Mail.Request, routed[1].Mail.Text, routed[1].Mail.Sender, routed[1].Peer));
-        Assert.Empty(f.Typed);
+        NothingTypedOrRead(f, reads);
     }
 
     [Theory]
-    [InlineData("fence")]
-    [InlineData("account")]
-    public async Task Inbox_mail_whose_authority_lapses_before_the_inbox_takes_it_is_refused(string lapse)
+    [InlineData("node-id")]
+    [InlineData("not-listed")]
+    [InlineData("lane-broken")]
+    public async Task Ownership_decides_whatever_the_address_discovery_or_typed_lane(string how)
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var reads = 0; f.OnReadScreen = () => reads++;
+        if (how == "not-listed") { f.Exists = false; }
+        using var lane = how == "lane-broken" ? Composition(f, open: () => throw new IOException("journal")) : null;
         var routed = new List<(ReplyRequest Mail, string? Peer)>();
-        var allowed = true;
-        var deliver = InboxDeliver(f, routed, fence: () => allowed);
-        if (lapse == "fence") { allowed = false; } else { f.Account = "another"; }
+        var deliver = InboxDeliver(f, routed, lane: lane);
+        var to = how == "node-id" ? "agent_bridge_aaaaaaaaaaaaaaaa" : Target;
+
+        var result = await deliver.DeliverAsync(Envelope("hi", target: to), "hi", default);
+
+        NothingTypedOrRead(f, reads);
+        if (how == "not-listed")
+        {
+            // The permission gate cannot place a session discovery does not list: a truthful refusal with no effect, never the typed path.
+            Assert.Equal((false, LiteCodes.NotReplyTarget), (result.Typed, result.Code));
+            Assert.Empty(routed);
+            return;
+        }
+        Assert.Equal(LiteKind.Delivered, result.Outcome);
+        Assert.Equal(Target, Assert.Single(routed).Mail.Id);
+    }
+
+    [Theory]
+    [InlineData("account", LiteReceiver.NotSameAccount)]
+    [InlineData("fence", LiteCodes.NotReplyTarget)]
+    [InlineData("ownership", LiteCodes.NotReplyTarget)]
+    public async Task Inbox_mail_whose_authority_lapses_while_permission_is_decided_is_refused(string lapse, string code)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var reads = 0; f.OnReadScreen = () => reads++;
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var (allowed, gate, owners) = (true, new SuspendedGate(), new InboxOwned(Target));
+        var deliver = InboxDeliver(f, routed, fence: () => allowed, owners: owners, gate: gate);
+
+        var sending = deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        _ = lapse switch { "account" => f.Account = "another", "fence" => (allowed = false).ToString(), _ => owners.Ids.Remove(Target).ToString() };
+        gate.Decision.SetResult(new GateDecision(true, null, null));
+        var result = await sending.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal((false, code), (result.Typed, result.Code));
+        Assert.Empty(routed);
+        NothingTypedOrRead(f, reads);
+    }
+
+    // The first ownership answer is no, a later one yes (discovery moved the address, or a migration landed): never the typed path.
+    sealed class OwnedFromSecondAsk : IInputOwnership
+    {
+        int asks;
+        public bool InboxOwns(string sessionId) => sessionId == Target && ++asks > 1;
+    }
+
+    [Fact]
+    public async Task A_session_that_becomes_inbox_owned_after_the_first_decision_is_never_typed()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var reads = 0; f.OnReadScreen = () => reads++;
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var deliver = new LiteDeliver([new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => () => true, () => f.Account)
+        {
+            InputOwnership = new OwnedFromSecondAsk(),
+            InboxReply = (mail, peer, _) => { routed.Add((mail, peer)); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
+        };
 
         var result = await deliver.DeliverAsync(Envelope("hello"), "hello", default);
 
-        Assert.Equal(LiteKind.Refused, result.Outcome ?? LiteKind.Refused);
+        Assert.Equal((false, LiteCodes.Busy), (result.Typed, result.Code));
+        NothingTypedOrRead(f, reads);
+    }
+
+    [Fact]
+    public async Task Ownership_that_moves_to_the_inbox_while_the_typing_slot_is_awaited_stops_the_keys()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var owners = new InboxOwned("someone-else");
+        f.OnWait = _ => owners.Ids.Add(Target);
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var deliver = InboxDeliver(f, routed, owners: owners);
+
+        var result = await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+
         Assert.False(result.Typed);
+        Assert.Empty(f.Plans);
         Assert.Empty(routed);
-        Assert.Empty(f.Typed);
     }
 
     [Fact]
@@ -76,7 +170,7 @@ public sealed partial class AgentLiteDeliveryTests
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         var routed = new List<(ReplyRequest Mail, string? Peer)>();
-        var deliver = InboxDeliver(f, routed, owned: "someone-else");
+        var deliver = InboxDeliver(f, routed, owners: new InboxOwned("someone-else"));
 
         var result = await deliver.DeliverAsync(Envelope("hello"), "hello", default);
 

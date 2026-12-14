@@ -84,13 +84,16 @@ public sealed class LiteDeliver(
     {
         ct.ThrowIfCancellationRequested();
         var body = envelope.Body;
-        // Unset (production today), nothing here is read and every path below is unchanged.
-        var inboxOwned = InputOwnership is { } owners && InboxReply is not null && owners.InboxOwns(target) && source.GetForDelivery(target) is not null;
-        if (query && !inboxOwned && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
+        // Unset (production today), nothing here is read and every path below is unchanged. Set, ownership is authoritative: a session the
+        // gate names never falls to a typed path, whether discovery lists it now or the sender used its node id.
+        var inboxTarget = InputOwnership is { } owners && InboxReply is not null
+            ? owners.InboxOwns(target) ? target : FromNodeId(target) is { } named && owners.InboxOwns(named) ? named : null
+            : null;
+        if (query && inboxTarget is null && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
         string safe;
         string? preview = null;
         if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(Encoding.UTF8.GetBytes(text)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
-        if (inboxOwned) { return await InboxAsync(envelope, text, target, InputOwnership!, InboxReply!, ct); }
+        if (inboxTarget is not null) { return await InboxAsync(envelope, text, target, inboxTarget, InputOwnership!, InboxReply!, ct); }
         var id = target;
         Session? session = null;
         var byNode = false;
@@ -160,6 +163,10 @@ public sealed class LiteDeliver(
             if (Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         }
         if (lane is not null) { Resolve(); }
+        // Ownership is rechecked on the final resolution, which may differ from the first (discovery moved, or a lane binding named it):
+        // a session the gate names inbox-owned never reaches a screen read or the typed path. Busy: the sender retries and is routed then.
+        bool InboxNow() => InputOwnership is { } gateNow && InboxReply is not null && gateNow.InboxOwns(id);
+        if (InboxNow()) { return Refused(LiteCodes.Busy); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
         if (priority.Priority == "urgent" && (lane is null || !SubmitGuard.Supports(session.Agent)))
         { return Refused("urgent-unavailable"); }
@@ -167,6 +174,7 @@ public sealed class LiteDeliver(
         var allowed = await AllowedAsync(envelope, id);
         if (lane is not null && Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         if (!allowed) { return Refused(LiteCodes.NotReplyTarget); }
+        if (InboxNow()) { return Refused(LiteCodes.Busy); } // ownership moved to the inbox during the permission await
         // claudeBusyQueue (#3828): a working Claude is typed once and Claude Code queues it. Read once per send; a pending question still refuses.
         var busyQueue = lane is null && session.Agent == AgentKind.Claude && BusyQueueOn();
         if (!SubmitGuard.Supports(session.Agent) || session.ProcessId is not { } pid ||
@@ -182,7 +190,7 @@ public sealed class LiteDeliver(
             var incarnation = source.ProcessOf(id) is { Id: > 0, StartedAt: not null } captured && captured.Id == pid ? captured : null;
             bool Revoked() => account?.Invoke() is { Length: > 0 } signedIn && signedIn != body.Account ||
                 incarnation is not null && source.ProcessOf(id) is { Id: > 0, StartedAt: not null } live && live != incarnation;
-            bool Current() => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id) &&
+            bool Current() => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id) && !InboxNow() &&
                 source.GetForDelivery(id) is { Question: null } live && live.Agent == session.Agent && live.ProcessId == pid &&
                 (incarnation is null || source.ProcessOf(id) == incarnation) &&
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
@@ -242,8 +250,8 @@ public sealed class LiteDeliver(
         var keysWent = false;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox, RequireSoftWrap = handoff,
             HandoffText = handoff ? () => safe : null,
-            StillCurrent = handoff || byNode || stillAllowed is not null || account is not null
-                ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
+            StillCurrent = handoff || byNode || stillAllowed is not null || account is not null || InputOwnership is not null && InboxReply is not null
+                ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) && !InboxNow() : null,
             KeysGoing = () =>
             {
                 // After arming: a failure above leaves keysWent false, so an exception that follows frees the slot instead of wedging it.
@@ -365,28 +373,28 @@ public sealed class LiteDeliver(
         void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
     }
 
-    // r-l staging: mail to an inbox-owned session, addressed by its exact session id (a lossy node address never routes here), is one inbox
-    // append. It never enters the typed lane, its mailbox doorbell or a screen read, and a stopped typed lane does not block it. A replay
-    // query re-drives the same request key: inbox admission is idempotent and recognizes a retry by everything its sender set. The account,
-    // the launch-captured target fence, ownership and the session are rechecked after the permission await, with nothing awaited before
-    // the inbox takes it.
-    async Task<LiteDelivery> InboxAsync(VerifiedEnvelope envelope, string text, string id, IInputOwnership owners,
+    // r-l staging: mail to an inbox-owned session is one inbox append. It never enters the typed lane, its mailbox doorbell or a screen read,
+    // and a stopped typed lane does not block it. Ownership decides, not whether discovery lists the session now. A node id is followed to
+    // its session, rechecked after the permission await, and refused if this host's lane already bound the request elsewhere. The body stays
+    // exactly as signed (inbox-contract §2: never normalized): the host's provenance header goes before it, never into it. A replay query
+    // re-drives the same request key: inbox admission is idempotent and recognizes a retry by everything its sender set. The account, the
+    // launch-captured target fence and ownership are rechecked after the permission await, with nothing awaited before the inbox takes it.
+    async Task<LiteDelivery> InboxAsync(VerifiedEnvelope envelope, string text, string target, string id, IInputOwnership owners,
         Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>> inbox, CancellationToken ct)
     {
         var body = envelope.Body;
         LiteDelivery Refused(string code) { LiteRefusals.Log(log, id, body.Request, LiteRefusals.Cause(code)); return new(false, code); }
         bool Signed() => account is null || account() == body.Account;
+        bool Addressed() => id == target || FromNodeId(target) == id;
         if (!Signed()) { return Refused(LiteReceiver.NotSameAccount); }
-        string escaped;
-        try { escaped = Escape(text).Replace("\uFF20", "(at)", StringComparison.Ordinal); }
-        catch (ArgumentException) { return Refused(LiteCodes.NotReplyTarget); } // not valid Unicode
+        var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}");
+        if (id != target && (Lane ?? Composition?.Built)?.BoundTarget(Guid.Parse(body.Request), sender) is { } bound && bound != id) { return Refused(LiteCodes.NotReplyTarget); }
         var stillAllowed = targetFence?.Invoke(id);
         if (!await AllowedAsync(envelope, id)) { return Refused(LiteCodes.NotReplyTarget); }
         if (!Signed()) { return Refused(LiteReceiver.NotSameAccount); }
-        if (targetFence is not null && stillAllowed?.Invoke() != true || !owners.InboxOwns(id) || source.GetForDelivery(id) is null)
+        if (targetFence is not null && stillAllowed?.Invoke() != true || !owners.InboxOwns(id) || !Addressed())
         { return Refused(LiteCodes.NotReplyTarget); }
-        var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}");
-        var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, escaped), Sender = sender };
+        var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender };
         return FromInbox(await inbox(mail, Principal(body.Principal), ct));
     }
 
