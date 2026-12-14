@@ -333,6 +333,83 @@ uncertain and how terminal retention interacts with later authenticated outcomes
 Never label socket/paste/queued evidence `delivered-to-session`, erase uncertainty,
 regress a terminal failure or retry potentially typed keys to obtain a receipt.
 
+**O3 proposal (LANE-NATIVE, Dec 14, for Engineering's ruling; nothing here is approved).**
+It keeps the relay's host-custody fact and the session fact apart, and makes every
+transition monotonic under the existing account-document CAS.
+
+1. *States.* The four visible states stay: `queued`, `delivered-to-host`,
+   `delivered-to-session` and `failed` with a fixed reason. Uncertainty is not a fifth
+   state. It is a sticky `uncertain: true` set on a `delivered-to-host` entry, with its
+   `OutcomeAt`, and kept if that entry later becomes `delivered-to-session`. The custody fact stays true and stays visible.
+2. *Transitions.* Anything not listed is refused as `state-regression` and logged by
+   code only. The same report repeated is idempotent.
+   - `queued` to `delivered-to-host`: the host's ack (today).
+   - `queued` to `failed:expired`: the TTL. It records a missing committed ack, not proof
+     that nothing was written (O2), so it keeps item 6's `late`. Admission bounds such as
+     `queue-bound` refuse a new put and never fail an accepted entry.
+   - Any other failure of an accepted request, in any relay state, needs the target
+     host's authenticated proof that no send was possible (item 5). S13's ended or
+     incarnation evidence alone is not enough, because an ack can be lost after the
+     host typed.
+   - `queued` to an outcome: an authenticated, durably bound outcome may establish host
+     custody and apply its outcome in one CAS, so a lost ack never blocks reporting. This
+     never reoffers keys or asks for retyping.
+   - `delivered-to-host` to `delivered-to-session`: the host reports a journal outcome
+     `delivered` (typed and confirmed, or a mailbox `read`).
+   - `delivered-to-host` to `failed`: `target-ended` or `refused`, only when the host's
+     journal proves no possible send for the request. That means no handoff or typed
+     record and no send evidence (`DeliveryJournal` `sendEvidence`).
+   - `delivered-to-host` to `uncertain`: a handoff, typed or unconfirmed record, or a
+     later drop or target end that follows a possible send.
+   - `uncertain` to `delivered-to-session`: allowed when a late authentic confirmation
+     arrives. `uncertain` never becomes `failed`, so it is never offered as safe to resend.
+   - `delivered-to-session` and `failed` are terminal and never change.
+3. *Who.* Only the mailbox's target host advances an entry. As with `message-ack`, the
+   account and device come from the approved, authenticated socket, which locates that
+   account's target-host and request entry and checks its session. A wrong claimed host
+   is `not-target`, a session mismatch is `request-conflict`, and an absent entry is
+   `not-found`. A digest check would be new and needs its own wire field.
+4. *Wire.* `message-outcome {request, host, session, outcome: "delivered" | "uncertain"
+   | "failed", reason?}`, answered by the correlated `message-result` with the stored
+   state plus `uncertain` and `late` when set. The host's `RelayMessageOutcomeOutbox` saves each report before sending
+   it and resends until the relay commits it or answers with a terminal or
+   `expired-retention` receipt. A lost report repeats safely because every step is
+   idempotent. The host never re-types to obtain a report.
+5. *Host mapping* (from `DeliveryJournal.Terminal` and the lane's query):
+   - `delivered` reports delivered.
+   - Any record with send evidence reports uncertain, even when its last terminal is a
+     drop or `targetEnded`.
+   - `targetEnded` with no possible send reports `failed:target-ended`.
+   - `refused` with no possible send reports `failed:refused`. The host's own code stays
+     host-side, and a fixed relay reason list is the O2 extension.
+   - Mailbox `queued` and lane pending report nothing yet.
+6. *Retention.* `receiptRetention` runs from the latest committed transition (`TerminalAt`,
+   or `OutcomeAt` when later). A report for a retained-out tombstone is answered
+   `expired-retention`, and the host stops resending it.
+   - **Question for Eng:** `failed:expired` means no committed host ack, not "never
+     written" (O2). An authenticated outcome that arrives for it later keeps the failure
+     (no regression) and adds `late: delivered | uncertain`. Lookup then tells the sender
+     not to resend. The alternative is to drop the late report. Recommended: keep `late`.
+7. *Schema.* New optional entry fields: `Uncertain`, `OutcomeAt`, `Reason` and `Late`.
+   A document that holds any of them is written as version 4, fenced exactly like
+   version 3's evidence. An older replica misses the ETag and fails closed. The reader
+   validates each state's allowed fields.
+8. *Sender view* (S10 lookup and the put retry). `uncertain` and `late` travel in both
+   receipts, the transport and the typed receipt model (`RelayMessages`). The flag is
+   history and is kept after a confirmation, so `uncertain` may sit on
+   `delivered-to-session`. As in the lane's `Query`, an authenticated
+   `delivered-to-session` wins; otherwise the flags are checked before the ordinary mapping:
+   - `uncertain`, or `late` on a failure, reads as Unconfirmed `handoff unconfirmed`;
+     never resend.
+   - `delivered-to-session` reads as Delivered.
+   - `failed:target-ended` reads as Refused `targetEnded`.
+   - `delivered-to-host` reads as Queued `delivered-to-host`.
+   - Socket, paste or queued evidence never reads as `delivered-to-session`.
+
+S9 then builds items 1-5 and 7. S10 builds item 8's lookup. S13 makes the target
+host's `target-ended` report visible, gated by item 5's no-possible-send proof.
+Item 6's question needs a ruling before S9.
+
 **O4 - Seats:** decide authenticated successor resolution and immutable logical-seat
 versus exact-session binding/custody transfer. No accepted request is silently
 resealed, retargeted or assigned a new retry ID. S13 exposes a visible failure first;
