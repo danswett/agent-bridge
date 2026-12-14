@@ -10,7 +10,20 @@ public sealed class SwitchCompletionTests : IDisposable
 {
     readonly string root = Directory.CreateTempSubdirectory("switch-completion-").FullName;
     readonly string profile = Directory.CreateTempSubdirectory("switch-completion-profile-").FullName;
-    readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 13, 12, 0, 0, TimeSpan.Zero));
+    readonly SteppedTime time = new();
+
+    // Counts the waits the worker registers, so the driver moves time only as fast as the worker reaches them.
+    sealed class SteppedTime() : FakeTimeProvider(new DateTimeOffset(2026, 12, 13, 12, 0, 0, TimeSpan.Zero))
+    {
+        public int Timers;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            // Counted once registered, so an advance it prompts always reaches it.
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            Interlocked.Increment(ref Timers);
+            return timer;
+        }
+    }
     const string Txn = "0123456789abcdef0123456789abcdef";
     static readonly UpdateTransaction.Pair OldPair = new(100, 200, 101, 201);
     static readonly (int Pid, long Started) NewHost = (300, 400);
@@ -59,15 +72,29 @@ public sealed class SwitchCompletionTests : IDisposable
     UpdateReconciler.RecoveryActions Recovery() => new(
         _ => { recovered.Add("stop"); return true; }, _ => { recovered.Add("start"); return true; }, _ => recovered.Add("account"));
 
-    // Drives fake time until the run finishes (bounded far beyond any deadline here).
-    async Task<string> Drive(Task<string> run)
+    // Drives fake time one poll per wait the worker registers, until the run finishes; a real-time watchdog only
+    // catches a hang. beforeAdvance sees the time the next step reaches.
+    async Task<string> Drive(Task<string> run, Action<DateTimeOffset>? beforeAdvance = null)
     {
-        for (var i = 0; i < 2000 && !run.IsCompleted; i++) { time.Advance(TimeSpan.FromMilliseconds(250)); await Task.Delay(2); }
+        var (stepped, watchdog) = (0, System.Diagnostics.Stopwatch.StartNew());
+        while (!run.IsCompleted && watchdog.Elapsed < TimeSpan.FromSeconds(60))
+        {
+            var timers = Volatile.Read(ref time.Timers);
+            if (timers > stepped)
+            {
+                stepped = timers;
+                beforeAdvance?.Invoke(time.GetUtcNow() + Poll);
+                time.Advance(Poll);
+            }
+            await Task.Delay(1);
+        }
         return await run.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
+    static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
+
     Task<string> Run(UpdateTransaction.Record record, SwitchCompletion.Hosts hosts, DateTimeOffset? exitBy = null) =>
-        Task.Run(() => new SwitchCompletion(root, profile, time, _ => { }).RunAsync(record, true, exitBy ?? record.UpdateDeadline, Reserve, hosts, Recovery()));
+        Task.Run(() => new SwitchCompletion(root, profile, time, _ => { }) { Poll = Poll, LockWait = TimeSpan.FromMilliseconds(50) }.RunAsync(record, true, exitBy ?? record.UpdateDeadline, Reserve, hosts, Recovery()));
 
     UpdateTransaction.Record? TransactionNow => new UpdateTransaction(root, time).Read();
 
@@ -150,5 +177,78 @@ public sealed class SwitchCompletionTests : IDisposable
 
         Assert.Equal("recovered", await Drive(Run(record, Hosts())));
         Assert.True(time.GetUtcNow() < record.UpdateDeadline - Reserve);
+    }
+
+    [Fact]
+    public async Task A_pass_found_only_after_the_cutoff_does_not_commit()
+    {
+        var record = Published();
+        Healthy();
+        // The look itself takes the clock past the cutoff.
+        var hosts = Hosts(() => time.SetUtcNow(record.UpdateDeadline - Reserve));
+
+        Assert.Equal("recovered", await Drive(Run(record, hosts)));
+        Assert.Equal(["stop", "start", "account"], recovered);
+    }
+
+    [Fact]
+    public async Task A_cutoff_that_passes_while_the_commit_waits_for_the_lock_recovers_instead()
+    {
+        var record = Published();
+        Healthy();
+        using var holding = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var holder = new Thread(() =>
+        {
+            using var held = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5));
+            holding.Set();
+            release.Wait();
+        });
+        holder.Start();
+        holding.Wait();
+
+        // Released just before the step that crosses the cutoff: the next attempt gets the lock past it.
+        var outcome = await Drive(Run(record, Hosts()), next =>
+        {
+            if (next >= record.UpdateDeadline - Reserve && !release.IsSet) { release.Set(); holder.Join(); }
+        });
+
+        Assert.Equal("recovered", outcome);
+        Assert.Equal(["stop", "start", "account"], recovered);
+    }
+
+    [Fact]
+    public async Task A_new_host_replaced_before_passing_recovers_even_if_the_replacement_passes()
+    {
+        var record = Published();
+        var looks = 0;
+        var hosts = Hosts() with
+        {
+            NewHost = () =>
+            {
+                // Seen once, then another host (a relaunch) whose result passes.
+                if (++looks == 1) { return (299, 399); }
+                Healthy();
+                return NewHost;
+            },
+        };
+
+        Assert.Equal("recovered", await Drive(Run(record, hosts)));
+        Assert.Equal(["stop", "start", "account"], recovered);
+    }
+
+    // A helper that died holding the package lock leaves it abandoned; its registered writer has provably exited, so
+    // recovery's lock takes it.
+    [Fact]
+    public async Task A_lock_abandoned_by_an_exited_helper_is_taken()
+    {
+        var record = Published();
+        Healthy(restored: false);
+        var dying = new Thread(() => new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)));
+        dying.Start();
+        dying.Join();
+
+        Assert.Equal("recovered", await Drive(Run(record, Hosts())));
+        Assert.Equal(["stop", "start", "account"], recovered);
     }
 }

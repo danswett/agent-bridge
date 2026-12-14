@@ -21,7 +21,7 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         Func<(int Pid, long Started)?> NewHost);
 
     // committed, recovered, failed-recovery, or why it stopped with the transaction left for the next observer
-    // (lock-held, or the reconciler's or transaction's own reason).
+    // (lock-held, lock-abandoned, or the reconciler's or transaction's own reason).
     public async Task<string> RunAsync(UpdateTransaction.Record record, bool launcherPassesSwitch, DateTimeOffset exitBy,
         TimeSpan rollbackReserve, Hosts hosts, UpdateReconciler.RecoveryActions recovery, CancellationToken ct = default)
     {
@@ -32,16 +32,20 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         var exited = await new SwitchExit(profileFolder, time, log) { Poll = Poll }
             .RunAsync(record, launcherPassesSwitch, exitBy < cutoff ? exitBy : cutoff, hosts.AskRestart, hosts.Alive, hosts.StartRootAlias, ct);
         var failed = exited ? await HealthAsync(record, cutoff, hosts, ct) : "the old pair did not leave by its cutoff";
-        if (failed is null)
+        while (failed is null)
         {
-            var committed = Locked(held => new UpdateTransaction(root, time).Clear(held, record) ?? "committed");
-            if (committed != "transaction-changed") { return committed; }
+            // Inside the lock as well: a pass is only this switch's while the cutoff has not passed.
+            var committed = Locked(hosts, held => time.GetUtcNow() >= cutoff ? "past-cutoff" : new UpdateTransaction(root, time).Clear(held, record) ?? "committed");
+            if (committed == "lock-held" && time.GetUtcNow() < cutoff) { await Task.Delay(Poll, time, ct); continue; }
             // Recovery began meanwhile (another observer, past the cutoff): it is finished below, never undone.
-            failed = "recovery began before the commit";
+            if (committed is "lock-held" or "past-cutoff" or "transaction-changed") { failed = Expired; break; }
+            return committed;
         }
         log($"switch completion: {failed}; recovering");
-        return await RecoverAsync(record, rollbackReserve, failed, recovery, ct);
+        return await RecoverAsync(record, rollbackReserve, failed, hosts, recovery, ct);
     }
+
+    const string Expired = "no passing health result by the cutoff";
 
     // Null on a pass; otherwise why the switch failed (or "no passing health result by the cutoff").
     async Task<string?> HealthAsync(UpdateTransaction.Record record, DateTimeOffset cutoff, Hosts hosts, CancellationToken ct)
@@ -52,6 +56,8 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
             var host = hosts.NewHost();
             if (host is { } now)
             {
+                // The root alias starts the new pair once: another host is a replacement, so the first one ended.
+                if (seen is { } first && first != now) { return "the new host was replaced before passing"; }
                 seen = now;
                 SwitchHealthFiles.Result? result;
                 SwitchHealthFiles.Baseline? baseline;
@@ -73,17 +79,17 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
             else if (seen is { } gone && !hosts.Alive(gone.Pid, gone.Started)) { return "the new host ended before passing"; }
             await Task.Delay(Poll, time, ct);
         }
-        return "no passing health result by the cutoff";
+        return Expired;
     }
 
-    async Task<string> RecoverAsync(UpdateTransaction.Record record, TimeSpan rollbackReserve, string failed,
+    async Task<string> RecoverAsync(UpdateTransaction.Record record, TimeSpan rollbackReserve, string failed, Hosts hosts,
         UpdateReconciler.RecoveryActions recovery, CancellationToken ct)
     {
         var reconciler = new UpdateReconciler(root, time);
-        var evidence = failed == "no passing health result by the cutoff" ? null : new UpdateReconciler.CandidateFailure(record.Transaction, record.Generation);
+        var evidence = failed == Expired ? null : new UpdateReconciler.CandidateFailure(record.Transaction, record.Generation);
         while (true)
         {
-            var step = Locked(held =>
+            var step = Locked(hosts, held =>
             {
                 var begun = reconciler.BeginRecovery(held, rollbackReserve, evidence);
                 if (begun is not ("recovering" or "already-recovering")) { return begun; }
@@ -99,9 +105,13 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         }
     }
 
-    string Locked(Func<WriterIntent.PackageLock, string> action)
+    // Recovery's lock (section 5 step 7), for the commit too: an abandoned mutex is taken once its registered helper has
+    // provably exited; one that cannot be proven stays quarantined for this process (lock-abandoned).
+    string Locked(Hosts hosts, Func<WriterIntent.PackageLock, string> action)
     {
-        using var held = new WriterIntent(root, time).Lock(LockWait);
-        return held is null ? "lock-held" : action(held);
+        WriterIntent.PackageLock? held;
+        try { held = new WriterIntent(root, time).Recover(LockWait, hosts.Alive); }
+        catch (InvalidOperationException e) when (e.Message == "package-lock-abandoned") { return "lock-abandoned"; }
+        using (held) { return held is null ? "lock-held" : action(held); }
     }
 }
