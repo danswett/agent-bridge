@@ -33,6 +33,7 @@ public sealed class InjectorArchitectureTests
     [
         Constructor(typeof(WorkerInjector), typeof(string), typeof(Action<string>)),
         Constructor(typeof(GateTrackedInjector), typeof(IConsoleInjector), typeof(DeliveryGate)),
+        Constructor(typeof(InboxOwnedConsoleFence), typeof(IConsoleInjector), typeof(Func<int, IEnumerable<string>>), typeof(IInputOwnership), typeof(Action<string>)),
         Constructor(typeof(HostSettings).Assembly.GetType("NoScreens", throwOnError: true)!),
     ];
 
@@ -137,10 +138,14 @@ public sealed class InjectorArchitectureTests
         { Assert.Equal(sites, findings.Count(finding => finding.StartsWith(caller + ".", StringComparison.Ordinal))); }
     }
 
-    [Fact]
-    public void The_tracking_wrapper_only_forwards_the_supplied_plan()
+    // The wrappers only forward the plan they were handed, or (the inbox ownership fence) refuse it untyped.
+    static readonly Type[] Wrappers = [typeof(GateTrackedInjector), typeof(InboxOwnedConsoleFence)];
+
+    [Theory]
+    [InlineData(typeof(GateTrackedInjector)), InlineData(typeof(InboxOwnedConsoleFence))]
+    public void The_tracking_wrapper_only_forwards_the_supplied_plan(Type wrapper)
     {
-        var types = TypesWithin(typeof(GateTrackedInjector)).ToArray();
+        var types = TypesWithin(wrapper).ToArray();
         var call = Assert.Single(types.SelectMany(InjectionCalls));
         Assert.Equal(nameof(IConsoleInjector.InjectAsync), call.Method);
         Assert.Equal(PlanInjection, call.Target);
@@ -191,7 +196,7 @@ public sealed class InjectorArchitectureTests
             {
                 foreach (var parameter in method.GetParameters().Where(parameter => ContainsPlan(parameter.ParameterType)))
                 {
-                    if (!(trackingWrapper && method.DeclaringType == typeof(GateTrackedInjector) &&
+                    if (!(trackingWrapper && Wrappers.Contains(method.DeclaringType) &&
                         method.Name == nameof(IConsoleInjector.InjectAsync) && parameter.ParameterType == typeof(KeyPlan)))
                     { yield return $"{method}: incoming plan {parameter.Name}"; }
                 }
@@ -229,7 +234,7 @@ public sealed class InjectorArchitectureTests
             if (call.Owner.Assembly == typeof(IConsoleInjector).Assembly &&
                 call.Owner.FullName == "AgentBridge.Host.Delivery.CopilotDoorbellComposer") { continue; }
             if (call.Target == PlanInjection &&
-                (call.Owner == typeof(GateTrackedInjector) && call.Method == nameof(IConsoleInjector.InjectAsync) ||
+                (Wrappers.Contains(call.Owner) && call.Method == nameof(IConsoleInjector.InjectAsync) ||
                  call.Owner == typeof(StopService) && call.Method == "EndProcessAsync")) { continue; }
             yield return call.ToString();
         }
