@@ -744,6 +744,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var launchOwners = new LaunchOwnerLog(identity.Folder, identity.Key, Log);
     launchOwners.Prune(id => source.Get(id) is not null, DateTimeOffset.UtcNow);
     launcher.SessionOwned += (session, principal) => launchOwners.Record(session, principal, DateTimeOffset.UtcNow);
+    // A launch day stays while a session it started is live or still has its owner record (docs/host-config.md).
+    agentAudit.LiveSession = session => source.Get(session) is not null || launchOwners.OwnerOf(session) is not null;
     launcher.StartScanning();
     // One kill switch feeds receiving, sending and the final typing fences.
     var liteKill = new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);
