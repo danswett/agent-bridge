@@ -12,6 +12,8 @@ public sealed class RoleSeatBackend
     internal TableRoleSeatStore? Store { get; }
     // Review records (review-records.md), their own table and fence; null unless Relay:ReviewRecords:Enabled.
     internal TableReviewRecordStore? Reviews { get; }
+    // The seat IDs of the roles whose active holder reads every family (ReadAllRoles); none when the setting is empty or malformed.
+    internal IReadOnlyList<string> ReviewReadAllSeats { get; } = [];
 
     public RoleSeatBackend(RelayOptions options)
     {
@@ -19,6 +21,17 @@ public sealed class RoleSeatBackend
         Reviews = CreateReviews(options);
         // The account kill is the seat fence's; it is mirrored onto the review fence before a kill or unkill completes.
         if (Store is { } seats && Reviews is { } reviews) { seats.KillChanged = (account, ct) => MirrorAsync(seats, reviews, account, ct); }
+        var roles = (options.ReviewRecords.ReadAllRoles ?? "chief,quality").Split(',', StringSplitOptions.TrimEntries);
+        ReviewReadAllSeats = roles.All(r => AgentBridge.Protocol.LaunchProtocol.IsRole(r)) ? [.. roles.Select(RoleSeatIdOf).Distinct()] : [];
+    }
+
+    // The seat ID of a catalog role, exactly as the host's RoleSeatId computes it (a version-4 UUID from SHA-256 of the name).
+    internal static string RoleSeatIdOf(string roleName)
+    {
+        var bytes = SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("agent-bridge role seat v1\n" + roleName.Trim().ToLowerInvariant()))[..16];
+        bytes[6] = (byte)((bytes[6] & 0x0F) | 0x40);
+        bytes[8] = (byte)((bytes[8] & 0x3F) | 0x80);
+        return new Guid(bytes, bigEndian: true).ToString("D");
     }
 
     internal static async Task<bool> MirrorAsync(TableRoleSeatStore seats, TableReviewRecordStore reviews, string account, CancellationToken ct) =>

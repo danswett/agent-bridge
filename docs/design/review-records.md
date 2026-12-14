@@ -40,9 +40,14 @@ Quality or the Chief watcher arms or merges.
   holds or writes two families at one head (`conflict`), so the two reads stay independent even if a host misstates a family.
   The account kill (the seat fence; unreadable is killed, so review records need `Relay:RoleSeats`) and the device's admission
   are checked inside every fenced attempt.
-- **S2b-2**: the read op CI's S1 command is a thin client of. Read access: the Quality and Chief principals read
-  every family at a head; a reader reads only its own claim and never another family's verdict before writing its own, so
-  the two reads stay independent.
+- **S2b-2** (`review-read {repository, pr, head, readerSession?}`, answered by a `review-result` with `head`, `at` and
+  the records): CI's S1 command is a thin client of it. A person device, or a reader session that is the active holder
+  of a seat for a `Relay:ReviewRecords:ReadAllRoles` role (comma-separated; absent is `chief,quality`; seat IDs hashed
+  exactly as the host's `RoleSeatId`; an empty or malformed setting grants nobody), claimed from that same host device,
+  sees every family in full; the holder is checked before and after the records are read, so one that lapsed meanwhile
+  reads own scope. Any other reader session (published by its host) sees its own record in full and other families only
+  as `claimed` or `needed` until it has written its own verdict at that head, so the two reads stay independent. No
+  holder device, scope key or seat ID is returned.
 - **S3**: the GitHub App webhook (pull_request opened, synchronize, ready_for_review) to the relay, HMAC-checked, delivery-id
   deduplicated and replay-windowed; the payload is a hint only, confirmed by one GraphQL head read before any claim. No polling.
 - Later: retention (pruning old heads).
