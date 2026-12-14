@@ -3,7 +3,9 @@ namespace AgentBridge.Relay;
 // S5b (review-records.md S5, proposal A, dark): outstanding owner notices to the owner's host. A notice goes only to a connection of the
 // bound device that asked for them in hello, and every push, first or replay, re-checks that the device is admitted now, publishes the
 // owner session and the account is not killed; the binding's currency and expiry come from the store's fresh read. It never claims,
-// arms, merges or posts. Sends are best effort: an outstanding notice is pushed again on the next trigger until it is acknowledged.
+// arms, merges or posts. It carries the record's identity only (Engineering's S5 ruling): never its summary or model, which the owner
+// reads through review-read's owner view; session routes it. Sends are best effort: an outstanding notice is pushed again on the next
+// trigger until it is acknowledged.
 internal sealed class ReviewNoticePush(TableReviewRecordStore store, Func<string, IEnumerable<ReviewNoticePush.Target>> hosts,
     Func<string, string, string, bool> publishes, Func<string, CancellationToken, Task<bool>> killed)
 {
@@ -72,7 +74,7 @@ internal sealed class ReviewNoticePush(TableReviewRecordStore store, Func<string
                 var r = n.Record;
                 try
                 {
-                    if (await target.SendIf(new { t = "review-notice", notice = n.Id, repository = r.Key.Repository, pr = r.Key.Pr, head = r.Key.Head, family = r.Key.Family, model = r.Model, summary = r.Summary, session }, Still))
+                    if (await target.SendIf(new { t = "review-notice", notice = n.Id, repository = r.Key.Repository, pr = r.Key.Pr, head = r.Key.Head, family = r.Key.Family, verdict = r.Verdict, session }, Still))
                     { sent++; }
                 }
                 catch (Exception e) when (e is not OutOfMemoryException) { }

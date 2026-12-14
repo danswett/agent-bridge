@@ -64,8 +64,10 @@ public sealed class ReviewNoticeTests
         Assert.Equal(1, await Push());
         var notice = Assert.Single(received[HostA]);
         Assert.Empty(received[HostB]);
-        Assert.Equal(("review-notice", Builder, "gpt", "P1: the fence", Head), (notice.GetProperty("t").GetString(), notice.GetProperty("session").GetString(),
-            notice.GetProperty("family").GetString(), notice.GetProperty("summary").GetString(), notice.GetProperty("head").GetString()));
+        Assert.Equal(("review-notice", Builder, "gpt", "NOT CLEAN", Head), (notice.GetProperty("t").GetString(), notice.GetProperty("session").GetString(),
+            notice.GetProperty("family").GetString(), notice.GetProperty("verdict").GetString(), notice.GetProperty("head").GetString()));
+        // Identity only (Engineering's S5 ruling): the summary and the model stay in the record, for the owner view.
+        Assert.Equal(["t", "notice", "repository", "pr", "head", "family", "verdict", "session"], notice.EnumerateObject().Select(p => p.Name));
         var id = notice.GetProperty("notice").GetString()!;
 
         Assert.Equal("stale", Error(await Ack(HostB, id)));                       // another device acknowledges nothing
