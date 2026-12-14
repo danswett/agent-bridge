@@ -82,6 +82,9 @@ public sealed class AgentPipeLaunch
 
     // Who is launching: a local credential, or (G9) a remote subject its source host attested, with no local credential.
     internal readonly record struct LaunchCaller(string Principal, string[] Chain, AgentCredential? Credential);
+    // S3 row 3b: the remote route's start-slot revalidation of its source (LaunchSlotChallenger.ProveAsync). Unset, a remote launch
+    // starts on the admission attestation as before; rollout across a fleet of mixed versions is its own decision.
+    internal Func<FleetLaunchContext, Func<string?>, CancellationToken, Task<SlotProof>>? RemoteSlotProof { get; set; }
     LaunchCaller Local(AgentCredential caller) => new(credentials.PrincipalOf(caller), caller.Chain, caller);
 
     public Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data) => LaunchAsync(Local(caller), data, null);
@@ -231,7 +234,8 @@ public sealed class AgentPipeLaunch
         var result = await sessions.LaunchAgentAsync(request with { Request = id.ToString("D") }, principal, audit,
             () => fleet is null ? Still(caller.Credential!, request)
                 : caller.Credential is { } local ? fleetGrants!.Check(fleet, local) : fleetGrants!.CheckRemote(fleet), fleet?.Input.Grant.ToString(),
-            confirmed: fleet is null ? null : session => Registered(id, session, confirmed: true));
+            confirmed: fleet is null ? null : session => Registered(id, session, confirmed: true),
+            slotProof: fleet is not null && caller.Credential is null && RemoteSlotProof is { } prove ? (final, ct) => prove(fleet, final, ct) : null);
         sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, result);
         if (result is { Outcome: LaunchOutcome.Started, Session: { } session })
         {
