@@ -216,6 +216,8 @@ public sealed class ObserverRecoveryTests : IDisposable
     [InlineData("null")]
     [InlineData("{}")]
     [InlineData("""{"HistoryLost":false,"Failures":null}""")]
+    [InlineData("""{"HistoryLost":false,"Failures":[null]}""")]
+    [InlineData("""{"HistoryLost":false,"Failures":[{"Generation":2}]}""")]
     public void A_damaged_journal_is_kept_aside_and_its_loss_recorded(string damaged)
     {
         var actions = Actions;

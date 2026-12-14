@@ -125,7 +125,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         {
             // Absent: a fresh history, unless damaged evidence says one was lost (a crash after it was set aside).
             journal = !File.Exists(path) ? new(Directory.EnumerateFiles(root, "switch-failures.damaged-*.json").Any(), [])
-                : JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path)) is { Failures: not null } read ? read
+                : JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path)) is { Failures: { } failures } read
+                    && failures.All(f => f is { Release.Length: > 0, Generation: > 0 } && f.At != default) ? read
                 : throw new JsonException("incomplete");
         }
         catch (JsonException)
