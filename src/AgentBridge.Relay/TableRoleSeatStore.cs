@@ -219,6 +219,20 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
     }
 
     // The binding that routes now, by store time, or null.
+    // The routing holder with the host device that claimed it, for review read-all (a session ID another host publishes is not it).
+    internal async Task<(string Session, int Epoch, string HostDevice)?> ActiveHolderHostAsync(string account, string roleId, CancellationToken ct = default)
+    {
+        if (Bad(account) || Id(roleId) is not { } id) { return null; }
+        string? host = null;
+        var result = await RunAsync(account, (s, rows, writes) =>
+        {
+            if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
+            host = row.HostDevice;
+            return new(null, Routing(row.Seat, s.Now, s.Fence));
+        }, ct);
+        return result.Error is null && result.Seat?.Holder is { } h && host is not null ? (h.HolderSessionId, h.HolderEpoch, host) : null;
+    }
+
     public async Task<(string? Error, Binding? Holder)> ActiveHolderAsync(string account, string roleId, CancellationToken ct = default)
     {
         if (Bad(account) || Id(roleId) is not { } id) { return ("bad-request", null); }

@@ -104,6 +104,9 @@ public sealed class ReviewRecordOptions
     public string? TableEndpoint { get; set; }
     public string TableName { get; set; } = "reviewrecords";
     public string? ManagedIdentityClientId { get; set; }
+    // Comma-separated catalog roles whose active seat holder reads every family at a head (Eng ruling). Absent: chief and
+    // quality; empty, or any malformed entry, grants nobody. A string, so configuration replaces it rather than appending.
+    public string? ReadAllRoles { get; set; }
     // Test only: an in-memory table in place of Azure.
     internal ISessionLogTable? Table { get; set; }
 }

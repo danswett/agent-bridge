@@ -886,7 +886,11 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
     }
 
-    // Review-record writes, with their own in-flight cap so they never crowd out seat renewals.
+    // A seat's active holder (open, unexpired, account not killed), for the review read-all check; null on any refusal.
+    async Task<(string Session, int Epoch, string HostDevice)?> SeatHolderAsync(string account, string seat, CancellationToken ct) =>
+        seatBackend.Store is { } seats ? await seats.ActiveHolderHostAsync(account, seat, ct) : null;
+
+    // Review-record messages, with their own in-flight cap so they never crowd out seat renewals.
     void ReviewMessage(Connection c, TableReviewRecordStore store, JsonElement message)
     {
         var id = message.TryGetProperty("id", out var ip) && ip.ValueKind == JsonValueKind.Number && ip.TryGetInt64(out var n) && n > 0 ? n : 0;
@@ -903,7 +907,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             try
             {
                 reply = await new ReviewRecordIngress(store, registry.HostsSession, (account, device, _) => SeatAdmittedAsync(c, account, device),
-                    (account, ct) => seatBackend.Store?.KilledAsync(account, ct) ?? Task.FromResult(true)).HandleAsync(c.Account.Id, c.DeviceId, c.Kind, c.Pending, message);
+                    (account, ct) => seatBackend.Store?.KilledAsync(account, ct) ?? Task.FromResult(true), SeatHolderAsync, seatBackend.ReviewReadAllSeats)
+                    .HandleAsync(c.Account.Id, c.DeviceId, c.Kind, c.Pending, message);
             }
             catch (Exception e)
             {

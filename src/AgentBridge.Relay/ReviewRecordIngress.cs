@@ -16,9 +16,15 @@ public sealed class ReviewRecordIngress
     readonly Func<string, string, string, bool> hosts;
     readonly Func<string, string, CancellationToken, Task<bool>> admitted;
     readonly Func<string, CancellationToken, Task<bool>> killed;
+    // S2b-2: the active holder (session and epoch) of a seat, by seat ID, and the seats whose holder reads every family.
+    readonly Func<string, string, CancellationToken, Task<(string Session, int Epoch, string HostDevice)?>>? seatHolder;
+    readonly IReadOnlyList<string> readAllSeats;
+    static readonly HashSet<string> PersonKinds = ["app", "pwa", "phone"];
 
     internal ReviewRecordIngress(TableReviewRecordStore store, Func<string, string, string, bool> hosts, Func<string, string, CancellationToken, Task<bool>> admitted,
-        Func<string, CancellationToken, Task<bool>> killed) => (this.store, this.hosts, this.admitted, this.killed) = (store, hosts, admitted, killed);
+        Func<string, CancellationToken, Task<bool>> killed, Func<string, string, CancellationToken, Task<(string Session, int Epoch, string HostDevice)?>>? seatHolder = null,
+        IReadOnlyList<string>? readAllSeats = null) =>
+        (this.store, this.hosts, this.admitted, this.killed, this.seatHolder, this.readAllSeats) = (store, hosts, admitted, killed, seatHolder, readAllSeats ?? []);
 
     static readonly string[] Record = ["t", "id", "repository", "pr", "head", "family", "readerSession"];
     static readonly Dictionary<string, string[]> Members = new(StringComparer.Ordinal)
@@ -26,6 +32,7 @@ public sealed class ReviewRecordIngress
         ["review-claim"] = [.. Record, "model"],
         ["review-release"] = Record,
         ["review-verdict"] = [.. Record, "verdict", "summary"],
+        ["review-read"] = ["t", "id", "repository", "pr", "head", "readerSession"],
     };
 
     public async Task<JsonElement> HandleAsync(string account, string device, string kind, bool pending, JsonElement message, CancellationToken ct = default)
@@ -37,6 +44,7 @@ public sealed class ReviewRecordIngress
         if (!await admitted(account, device, ct)) { return Reply(id, "not-allowed"); }
         if (message.ValueKind != JsonValueKind.Object || id == 0 || RoleSeatIngress.Text(message, "t") is not { } op || !Members.TryGetValue(op, out var allowed)
             || !RoleSeatIngress.Strict(message, allowed)) { return Reply(id, "bad-request"); }
+        if (op == "review-read") { return await ReadAsync(account, device, kind, id, message, ct); }
         if (kind != "host") { return Reply(id, "not-allowed"); }
         string? Text(string name) => RoleSeatIngress.Text(message, name);
         if (Text("repository") is not { } repository || RoleSeatIngress.Long(message, "pr") is not { } pr || pr is < 1 or > int.MaxValue || Text("head") is not { } head
@@ -55,6 +63,50 @@ public sealed class ReviewRecordIngress
             "review-release" => await store.ReleaseAsync(account, key, holder, Writer, ct),
             _ => Text("verdict") is { } verdict ? await store.WriteVerdictAsync(account, key, holder, verdict, Text("summary"), Writer, ct) : new("bad-request"),
         });
+    }
+
+    // CI's S1 read (review-records.md "Read access"): a person device, or a reader session that is the active holder of a read-all
+    // seat (before and after the records, so a holder that changed meanwhile reads own scope), sees every family. Any other reader
+    // sees its own record in full and other families only as claimed or needed until it has written its own verdict at that head.
+    // Never a holder device, scope key or seat ID.
+    async Task<JsonElement> ReadAsync(string account, string device, string kind, long id, JsonElement message, CancellationToken ct)
+    {
+        var person = PersonKinds.Contains(kind);
+        if (!person && kind != "host") { return Reply(id, "not-allowed"); }
+        var session = RoleSeatIngress.Text(message, "readerSession");
+        if (RoleSeatIngress.Text(message, "repository") is not { } repository || RoleSeatIngress.Long(message, "pr") is not { } pr || pr is < 1 or > int.MaxValue
+            || RoleSeatIngress.Text(message, "head") is not { } head || !person && session is not { Length: > 0 and <= 128 } || session?.Contains('/') == true)
+        { return Reply(id, "bad-request"); }
+        async Task<bool> Reader(CancellationToken t) => await admitted(account, device, t) && (person || hosts(account, device, session!));
+        var before = person ? null : await HolderOfReadAll(account, device, session!, ct);
+        var read = await store.ReadAsync(account, repository, (int)pr, head, Reader, ct);
+        if (read.Error is not null) { return Reply(id, read.Error); }
+        var all = person || before is { } b && await HolderOfReadAll(account, device, session!, ct) == b;
+        var holder = person ? null : device + "/" + session;
+        var at = read.At ?? DateTimeOffset.MinValue;
+        var mine = read.Records!.Where(r => r.Holder == holder || r.Writer == holder).ToList();
+        var wrote = mine.Any(r => r.Final);
+        return JsonSerializer.SerializeToElement(new
+        {
+            t = "review-result", id, error = (string?)null, head, at,
+            records = read.Records!.Select(r => all || wrote || mine.Contains(r)
+                ? (object)new { family = r.Key.Family, state = State(r, at), r.Verdict, r.Summary, r.WrittenAt, r.Model, r.ReaderSession, r.Revision }
+                : new { family = r.Key.Family, state = r.Final || r.Claimed(at) ? "claimed" : "needed" }),
+        }, Json);
+    }
+
+    static string State(TableReviewRecordStore.ReviewRecord r, DateTimeOffset at) => r.Final ? "final" : r.Claimed(at) ? "claimed" : "needed";
+
+    // The read-all seat this session actively holds now, claimed from this very host device, as (seat, epoch); null when none
+    // (or the seats cannot be read). Another host publishing the same session ID is not the holder.
+    async Task<(string, int)?> HolderOfReadAll(string account, string device, string session, CancellationToken ct)
+    {
+        if (seatHolder is null) { return null; }
+        foreach (var seat in readAllSeats)
+        {
+            if (await seatHolder(account, seat, ct) is { } h && h.Session == session && h.HostDevice == device) { return (seat, h.Epoch); }
+        }
+        return null;
     }
 
     static JsonElement Reply(long id, string error) => JsonSerializer.SerializeToElement(new { t = "review-result", id, error }, Json);
