@@ -887,7 +887,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
       - run: dotnet build tools/AgentBridge.Quality -c Release
-      # A Windows runner whose PATH lists System32 first resolves bash to WSL's launcher, which fails with no distro (ab-ci-vm3, Dec 14:
+      # A Windows runner whose PATH lists System32 first resolves bash to WSL's launcher, which fails with no distro (a main pool VM, Dec 14:
       # this step failed on 4 of 4 main pushes and Re-run known flakes repeated it 6-12 min later). Git's bash goes first.
       - name: Git's bash for the shard evidence check
         if: runner.os == 'Windows'
