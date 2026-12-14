@@ -139,6 +139,7 @@ public static class FleetLaunchCommands
             if (!seen.Add(flag)) { Invalid(); }
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
             if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
+            if (flag == "--headless") { values.Add("headless", true); continue; }
             if (flag == "--wait")
             {
                 var seconds = 600;
