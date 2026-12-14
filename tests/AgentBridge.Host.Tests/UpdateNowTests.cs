@@ -345,6 +345,61 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.False(restarted.Task.IsCompleted);
     }
 
+    // D3c, a slot install (KeepRunning): the same policy refusals as a departure (parity, Eng's ruling Dec 13).
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_slot_install_is_refused_by_the_same_policy_checks_as_a_departure(bool halted, bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var args = Args();
+        args["batch"] = true;
+        args["unchecked"] = true;
+        var press = Sign(phone.Key, args);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        policy = new(new(1, "{}", halted ? [Release] : []), Now.AddHours(-7), false);
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, halted ? "halted" : "policy-unreadable"), (result.Outcome, result.Code));
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Policy_that_expires_while_a_slot_install_or_departure_is_prepared_refuses(bool keepRunning)
+    {
+        policy = new(new(1, """{"v":1,"halted":[]}""", []), Now - ReleaseDiscovery.GithubRevalidateEvery + TimeSpan.FromSeconds(1), true);
+        var (phone, ch) = await OpenAsync();
+        var args = Args();
+        args["batch"] = true;
+        var press = Sign(phone.Key, args);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        composedOtherHosts = () => { time.Advance(TimeSpan.FromSeconds(2)); return null; };
+        // A slot install reads eligibility, not the other hosts, at its late look; the clock moves either way.
+        if (keepRunning) { time.Advance(TimeSpan.FromSeconds(2)); }
+
+        Assert.Equal("policy-unreadable", (await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning)).Code);
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
+    [Fact]
+    public async Task A_cleared_slot_install_announces_commits_and_stops_nothing_and_lets_the_lease_go()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+
+        Assert.Equal(UpdateDepartureOutcome.Cleared, (await updates.DepartAsync(RequestOf(press), keepRunning: true)).Outcome);
+
+        Assert.False(restarted.Task.IsCompleted);
+        // The lease went: a departure for another press can take it at once.
+        await UpdateNowAsync(phone, ch);
+    }
+
     // #6516: a caller that stops waiting never cancels the host's renewal, nor spends the accepted
     // press: the renewal finishes, and the next departure goes on that press with no second one.
     [Fact]
