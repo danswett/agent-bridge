@@ -89,6 +89,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     sealed record Rig(DeliveryJournal Journal, DeliveryLaneScheduler Lane, List<byte[]> Lines, Dictionary<Guid, DeliveryQueueItem> Blobs, DoorbellRinger Ringer, DeliveryGate Gate, MailboxStore Store, MailboxDelivery? Mail);
     sealed class Fence(Action end) : IDisposable { public void Dispose() => end(); }
 
+    readonly List<string> logged = [];
+
     Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null)
     {
         var lines = from?.Lines ?? new List<byte[]>();
@@ -102,7 +104,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
             _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current && !stale.Contains(e.Id), () => revoked || gone.Contains(e.Id)) : null,
-            _ => new HashSet<Guid>()) { Current = bound } : null;
+            _ => new HashSet<Guid>()) { Current = bound, Log = logged.Add } : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -208,9 +210,10 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Empty(composer.Typed);
     }
 
-    // Mailbox-default PR2: an unproven covered incarnation's agent mail waits two minutes from one probe, which leaves no ring record.
+    // Owner HOLD (Dec 13 12:50 PT): an unproven covered incarnation's agent mail stays in custody, never typed as a fallback; its probe is
+    // repeated every Reprobe, which leaves no ring record, and a hold still standing after StuckAfter is flagged once in the host log.
     [Fact]
-    public async Task An_unproven_Copilot_incarnation_gets_one_probe_and_its_agent_mail_is_typed_only_two_minutes_after_it()
+    public async Task An_unproven_Copilot_incarnation_holds_its_agent_mail_and_is_probed_again_every_ten_minutes_never_typed()
     {
         var live = target; doors.Close(target); bound = _ => live;
         var rig = Open();
@@ -218,27 +221,30 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         box = (true, false); // a draft: no probe yet, and nothing typed
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Empty(composer.Typed);
-        box = (true, true); time.Advance(TimeSpan.FromMinutes(5)); // the window starts at the probe, not the offer
+        box = (true, true); time.Advance(TimeSpan.FromMinutes(5));
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal($"[ab:inbox n=0 run: agent-bridge-host inbox read --session-id {FleetSessionId.Short(S)}]", Assert.Single(composer.Typed));
         Assert.Null(Doorbell.Parse(composer.Typed[0]));
         Assert.Empty(rig.Journal.Rings(S));
         Assert.False(rig.Lane.HasPending(S));
-        Assert.Equal(time.GetUtcNow() + TimeSpan.FromMinutes(2), rig.Lane.WakeAt(S));
-        time.Advance(TimeSpan.FromSeconds(119));
+        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.Reprobe, rig.Lane.WakeAt(S));
+        time.Advance(DeliveryLaneScheduler.Reprobe - TimeSpan.FromSeconds(1));
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Empty(typed);
+        Assert.Single(logged, l => l == $"mailbox hold: session={S} reason=reader-unproven held=1");
+        Assert.Single(logged, l => l.StartsWith($"mailbox stuck: session={S} reason=reader-unproven held=1 ", StringComparison.Ordinal));
         time.Advance(TimeSpan.FromSeconds(1));
         Assert.True(rig.Lane.HasPending(S));
-        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
-        Assert.Contains("private words", Assert.Single(typed));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // the probe again, never the words
+        Assert.Equal(2, composer.Typed.Count); Assert.Empty(typed);
         Offer(rig, "later words");
-        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
-        Assert.Equal(2, typed.Count); Assert.Single(composer.Typed); Assert.Empty(rig.Journal.Rings(S));
-        live = target with { Pid = 43 }; // a restarted process is probed once more
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(typed); Assert.Empty(rig.Journal.Rings(S));
+        Assert.Single(logged, l => l.StartsWith("mailbox stuck:", StringComparison.Ordinal)); // flagged once per hold
+        live = target with { Pid = 43 }; // a restarted process is probed at once
         Offer(rig, "words for the new process", pid: 43);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
-        Assert.Equal(2, composer.Typed.Count); Assert.Equal(2, typed.Count);
+        Assert.Equal(3, composer.Typed.Count); Assert.Empty(typed);
     }
 
     [Fact]
@@ -268,7 +274,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         (composer.RefuseEnter, composer.Proof) = (false, true); time.Advance(TimeSpan.FromMinutes(3));
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(1, composer.Entered); Assert.Single(composer.Typed); Assert.False(rig.Lane.HasPending(S));
-        Assert.Equal(time.GetUtcNow() + TimeSpan.FromMinutes(2), rig.Lane.WakeAt(S));
+        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.Reprobe, rig.Lane.WakeAt(S));
         Assert.Empty(typed);
     }
 
@@ -307,17 +313,40 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Contains("owner words", Assert.Single(typed)); Assert.Single(composer.Typed);
     }
 
+    // Owner HOLD: a reader proven while the mailbox is full does not release its held mail to typing; migration tries again every Refile.
     [Fact]
-    public async Task A_probe_that_cannot_fit_the_console_ends_probing_and_the_mail_is_typed_at_once()
+    public async Task A_proven_readers_mail_a_full_mailbox_cannot_file_is_held_never_typed()
+    {
+        DeliveryQueueItem Sample(string words) => new(Guid.NewGuid(), S, S, new DeliverySender("peer"), words, "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        doors.Close(target); bound = _ => target;
+        var rig = Open(caps: new MailboxCaps(MailboxStore.Charge(Sample("private words")) + 8, 0, 0));
+        Offer(rig); // held in the lane while the reader is unproven
+        doors.Advertise(target);
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, "other words").State); // filed: the mailbox is now full
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(typed);
+        Assert.Contains($"mailbox hold: session={S} reason=mailbox-unfiled held=1", logged);
+        Assert.Equal(time.GetUtcNow() + DeliveryLaneScheduler.Refile, rig.Lane.WakeAt(S));
+        Assert.True(rig.Lane.HasPending(S)); // the filed mail is still owed its doorbell
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // the held head does not block it
+        Assert.NotNull(Doorbell.Parse(Assert.Single(composer.Typed)));
+        Assert.Empty(typed);
+    }
+
+    // Owner HOLD: a probe that does not fit this console keeps the mail held and is tried again at the next Reprobe.
+    [Fact]
+    public async Task A_probe_that_cannot_fit_the_console_holds_the_mail_and_is_tried_again_later()
     {
         doors.Close(target); bound = _ => target; composer.Fit = false;
         var rig = Open();
         Offer(rig);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(typed); Assert.Empty(composer.Typed); Assert.False(rig.Lane.HasPending(S));
+        Assert.Contains($"mailbox hold: session={S} reason=probe-unfit held=1", logged);
+        composer.Fit = true; time.Advance(DeliveryLaneScheduler.Reprobe);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
-        Assert.Contains("private words", Assert.Single(typed)); Assert.Empty(composer.Typed);
-        Offer(rig, "later words");
-        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
-        Assert.Equal(2, typed.Count); Assert.Empty(composer.Typed);
+        Assert.Single(composer.Typed); Assert.Empty(typed);
     }
 
     [Theory, InlineData("off"), InlineData("fleet-only"), InlineData("claude"), InlineData("proven"), InlineData("no-mailbox")]

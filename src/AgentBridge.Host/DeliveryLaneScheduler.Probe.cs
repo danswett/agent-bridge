@@ -3,27 +3,78 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 // Mailbox-default PR2 (docs/design/doorbell-mailbox-delivery.md, section 5; owner GO Dec 12, 2026): a covered, unproven Copilot
-// incarnation on a healthy mailbox gets one probe line asking for an inbox read, and its agent and system mail waits up to two
-// minutes from that probe. A read proves the reader, so migration files the held backlog and the doorbell rings; with no read
-// it is typed as before. Owner words never wait, nor does a granted urgent item, which stays typed even for a proven reader.
+// incarnation on a healthy mailbox gets a probe line asking for an inbox read. A read proves the reader, so migration files the held
+// backlog and the doorbell rings. Owner HOLD (Dec 13 12:50 PT): a full message is never typed as a fallback. Until the read, the
+// incarnation's agent and system mail stays in custody and the probe is repeated every Reprobe, also when it did not fit the console.
+// A proven reader's mail the mailbox could not file (full, below its disk floor) stays held too, and migration tries again every Refile.
+// (Damaged mailbox history already holds its mail, and an uncertain journal stops the lane.) A hold still standing after StuckAfter is
+// flagged once in the host log (session, reason, held count); owner words going first do not restart its clock. The setting turned off
+// is the person's choice of the typed route, not a fallback, so it releases the hold. Owner words never wait, nor does a
+// granted urgent item, which stays typed even for a proven reader.
 internal sealed partial class DeliveryLaneScheduler
 {
-    static readonly TimeSpan ProbeWindow = TimeSpan.FromMinutes(2);
-    // When each incarnation's probe was typed. In memory: a restarted host may probe once more.
+    internal static readonly TimeSpan Reprobe = TimeSpan.FromMinutes(10), StuckAfter = TimeSpan.FromMinutes(10), Refile = TimeSpan.FromMinutes(1);
+    // When each incarnation's probe was typed (or found not to fit). In memory: a restarted host may probe once more.
     readonly Dictionary<DoorbellTarget, DateTimeOffset> probed = [];
+    readonly HashSet<DoorbellTarget> unfit = [];
+    // Each held session's current hold, for its once-only log lines.
+    readonly Dictionary<string, (DoorbellTarget Target, string Reason, DateTimeOffset Since, bool Flagged)> holds = new(StringComparer.Ordinal);
+    readonly Dictionary<string, DateTimeOffset> refile = new(StringComparer.Ordinal);
     // Incarnations whose probe sits whole in the box without its Enter, to submit as the composer's own text.
     readonly HashSet<DoorbellTarget> leftover = [];
 
-    // Under sync: the incarnation whose head item waits, and whether its probe is still owed.
-    (DoorbellTarget Target, bool Owed)? Probing(string session)
+    // Under sync: the incarnation whose head item is held, whether a probe is owed now, and when the lane looks again. Null: not held.
+    (DoorbellTarget Target, bool Owed, DateTimeOffset? Wake)? Probing(string session)
     {
-        if (Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null } || Mailbox?.Unproven(session) is not { } target) { return null; }
-        if (!probed.TryGetValue(target, out var at)) { return (target, true); }
-        return time.GetUtcNow() - at < ProbeWindow ? (target, false) : null;
+        if (Mailbox is not { } mail || !sessions.TryGetValue(session, out var lanes) || !lanes.Urgent.Concat(lanes.Queueable).Any(i => i.Sender != DeliveryClass.Owner))
+        { holds.Remove(session); refile.Remove(session); return null; }
+        // Owner words (or a granted urgent item) at the head go first; the hold behind them keeps its clock and flag.
+        if (Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null }) { return null; }
+        var now = time.GetUtcNow();
+        if (mail.Unproven(session) is { } target)
+        {
+            Hold(session, target, unfit.Contains(target) ? "probe-unfit" : "reader-unproven", now);
+            return probed.TryGetValue(target, out var at) && now - at < Reprobe ? (target, false, at + Reprobe) : (target, true, null);
+        }
+        if (!refile.ContainsKey(session)) { holds.Remove(session); }
+        return null;
     }
 
-    // Under sync: a typed probe's window is not pending work; the pump looks again when it closes.
-    DateTimeOffset? ProbeWake(string session) => Probing(session) is { Owed: false, Target: var target } ? probed[target] + ProbeWindow : null;
+    // Under sync, after this pass's migration: a proven reader's agent or system mail still in the lane is mail the mailbox could not
+    // file (full, below its disk floor). It is held, never typed, and the lane looks again (and migrates again) every Refile.
+    bool Unfiled(string session)
+    {
+        if (Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null } || Mailbox?.Filing(session) is not { } target)
+        { refile.Remove(session); return false; }
+        var now = time.GetUtcNow();
+        Hold(session, target, "mailbox-unfiled", now);
+        if (!refile.TryGetValue(session, out var at) || at <= now) { refile[session] = now + Refile; }
+        return true;
+    }
+
+    // Under sync: an unfiled hold is not pending work until its next look.
+    bool Refiling(string session) => HeldUnfiled(session) && time.GetUtcNow() < refile[session];
+    // Under sync: the head is held mail the mailbox could not file (owner words or a granted urgent item at the head are not).
+    bool HeldUnfiled(string session) => refile.ContainsKey(session) && Head(session) is { Sender: not DeliveryClass.Owner, Receiver: null };
+
+    // Under sync: logs a hold once when it starts (or its reason changes), and once more if it still stands after StuckAfter.
+    void Hold(string session, DoorbellTarget target, string reason, DateTimeOffset now)
+    {
+        var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).Count(i => i.Sender != DeliveryClass.Owner) : 0;
+        if (!holds.TryGetValue(session, out var hold) || hold.Target != target || hold.Reason != reason)
+        {
+            holds[session] = hold = (target, reason, now, false);
+            Mailbox?.Log?.Invoke($"mailbox hold: session={session} reason={reason} held={count}");
+        }
+        if (!hold.Flagged && now - hold.Since >= StuckAfter)
+        {
+            holds[session] = hold with { Flagged = true };
+            Mailbox?.Log?.Invoke($"mailbox stuck: session={session} reason={reason} held={count} since={hold.Since:O}");
+        }
+    }
+
+    // Under sync: a held head is not pending work; the pump looks again at the next probe.
+    DateTimeOffset? ProbeWake(string session) => Probing(session) is { Owed: false, Wake: var wake } ? wake : null;
 
     // A probe's answer wakes the lane for the mail it held, though nothing is mailboxed yet.
     internal bool Probed(string session)
@@ -68,10 +119,12 @@ internal sealed partial class DeliveryLaneScheduler
                 dispatching.Remove(session);
                 leftover.RemoveWhere(k => k.Session == session && (k != target || keys is MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Unfit));
                 if (keys == MailboxDelivery.ProbeKeys.Left) { leftover.Add(target); }
+                // A probe that does not fit this console is tried again at the next Reprobe (the console may widen); its mail stays held.
                 if (keys == MailboxDelivery.ProbeKeys.Landed || fresh && keys == MailboxDelivery.ProbeKeys.Unfit)
                 {
-                    foreach (var old in probed.Keys.Where(k => k.Session == session).ToArray()) { probed.Remove(old); }
-                    probed[target] = keys == MailboxDelivery.ProbeKeys.Landed ? time.GetUtcNow() : DateTimeOffset.MinValue;
+                    foreach (var old in probed.Keys.Where(k => k.Session == session).ToArray()) { probed.Remove(old); unfit.Remove(old); }
+                    probed[target] = time.GetUtcNow();
+                    if (keys == MailboxDelivery.ProbeKeys.Unfit) { unfit.Add(target); }
                 }
                 LatchJournalUncertainty();
             }

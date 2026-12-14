@@ -570,16 +570,22 @@ the head of its typed lane does not type at once. The host first types one probe
 `[ab:inbox n=0 run: agent-bridge-host inbox read --session-id <id>]`, once per incarnation, at a
 typed handoff's safe point and under a doorbell's claim, typing slot and doubt fences, but with no
 ring record: it owes no sighting, parks nothing and never fences a later doorbell, and it never
-parses as a pointer. Its mail then waits up to 2 minutes from the probe's Enter (a busy composer
-retries later; a probe left whole in the box without its Enter stays owed and is submitted as the
-composer's own text first, as a ring's is, even ahead of owner words; a probe a fresh read shows
-cannot fit the console ends probing for that incarnation), and the lane pump wakes when that window closes. A read in the window proves the
-reader; its proof wakes the lane, migration files the held mail and the doorbell rings, so that
-mail is never typed. With no read it is typed exactly as before, and that incarnation is not probed
-again; a restarted process gets its own probe. Owner words never wait, and a granted urgent agent
-item, which stays typed even for a proven reader, does not wait either. Probe state is in memory,
-so a restarted host may probe a session once more. No `--profile` is named: only the `default`
-profile activates the mailbox.
+parses as a pointer. Its mail then waits (a busy composer retries later; a probe left whole in the
+box without its Enter stays owed and is submitted as the composer's own text first, as a ring's is,
+even ahead of owner words). A read proves the reader; its proof wakes the lane, migration files the
+held mail and the doorbell rings, so that mail is never typed. **Owner HOLD (Dec 13, 2026, 12:50 PT,
+via Chief S53):** a full message is never typed as a fallback. With no read, the mail stays in custody
+and the probe is typed again every 10 minutes (`DeliveryLaneScheduler.Reprobe`); a probe a fresh read
+shows cannot fit the console is tried again at the same interval, and the mail stays held meanwhile.
+A proven reader's mail that migration could not file (the store full or below its disk floor) is held
+too, and migration tries again every minute (`Refile`). The setting turned off is the person's choice
+of the typed route, not a fallback, so it releases the hold. A hold still standing after 10 minutes
+(`StuckAfter`) is flagged once in the host log, and owner words going first do not restart its clock:
+`mailbox stuck: session=<id> reason=reader-unproven|probe-unfit|mailbox-unfiled held=<count> since=<time>`,
+beside the `mailbox hold:` line logged when it starts. A restarted process gets its own probe at once. Owner
+words never wait, and a granted urgent agent item, which stays typed even for a proven reader, does
+not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
+`--profile` is named: only the `default` profile activates the mailbox.
 
 **Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
 `inbox.read`/`inbox.commit` pipe ops serve once the lane is up (`unavailable` before), a successful

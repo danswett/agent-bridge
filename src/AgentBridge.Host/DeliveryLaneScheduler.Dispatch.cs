@@ -388,7 +388,7 @@ internal sealed partial class DeliveryLaneScheduler
                     return LaneResult.Waiting;
                 }
                 // Mailbox-default PR2: agent and system mail waits for its probe (ProbeReady types it) and through the probe's window.
-                if (Probing(session) is not null) { return LaneResult.Waiting; }
+                if (Probing(session) is not null || Unfiled(session)) { return LaneResult.Waiting; }
                 var box = screen(session);
                 agent = Adapter(session);
                 var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");

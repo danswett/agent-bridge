@@ -63,7 +63,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            return Head(session) is not null && Probing(session) is not { Owed: false } || parked.ContainsKey(session) || Watching(session) ||
+            return Head(session) is not null && Probing(session) is not { Owed: false } && !Refiling(session) || parked.ContainsKey(session) || Watching(session) ||
                 Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null ||
                 Mailbox?.Endable(session) == true && TargetFailure?.Invoke(session) is not null;
         }
@@ -72,7 +72,7 @@ internal sealed partial class DeliveryLaneScheduler
     internal DateTimeOffset? WakeAt(string session)
     {
         DateTimeOffset? probe;
-        lock (sync) { probe = ProbeWake(session); }
+        lock (sync) { probe = ProbeWake(session) ?? (Refiling(session) ? refile[session] : null); }
         return new[] { Mailbox?.WakeAt(session), probe }.Min();
     }
 
@@ -106,7 +106,9 @@ internal sealed partial class DeliveryLaneScheduler
             // #5968 F2: a failed revoked-mail drop inside Authorized latches the scheduler and the shared gate, as a ring's would.
             try
             {
-                if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null || parked.ContainsKey(session) ||
+                // Owner HOLD: mail the mailbox could not file does not keep the doorbell from announcing what it did file, so a read makes room.
+                if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null && !HeldUnfiled(session) ||
+                    parked.ContainsKey(session) ||
                     mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot ||
                     screen(session) is not { Idle: true, Empty: true } || !mail.Authorized(session)) { return null; }
                 dispatching.Add(session);
