@@ -20,8 +20,8 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => DateTimeOffset.UtcNow);
 
-    HeadlessLauncher Open(TimeSpan? wait = null) => new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }) { CommitWait = wait ?? TimeSpan.FromSeconds(30) };
+    HeadlessLauncher Open(TimeSpan? wait = null, bool composed = true) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }) { CommitWait = wait ?? TimeSpan.FromSeconds(30) }, composed);
 
     static HeadlessStart Start(Guid key) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
         key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat" });
@@ -29,8 +29,9 @@ public sealed class HeadlessLauncherTests : IDisposable
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Prompt, string Peer)> held = new();
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Session)> delivered = new();
 
-    HeadlessLauncher Watch(HeadlessLauncher headless)
+    HeadlessLauncher Watch(HeadlessLauncher headless, bool bind = true)
     {
+        if (!bind) { return headless; }
         headless.HoldFirstPrompt = (request, prompt, peer) => held.Enqueue((request, prompt, peer));
         headless.DeliverFirstPrompt = (request, session, _) => { delivered.Enqueue((request, session)); return Task.CompletedTask; };
         return headless;
@@ -109,12 +110,12 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(SpinWait.SpinUntil(() => delivered.Count == 1, TimeSpan.FromSeconds(5)));
     }
 
-    // A replay of a committed launch, on a host started again over the same store, answers with its session and starts nothing.
-    [Fact]
-    public async Task A_replayed_committed_launch_answers_its_session_and_starts_no_keeper()
+    // A committed launch's replay after a restart answers its session and starts nothing, even unbound: it needs no first prompt.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_replayed_committed_launch_answers_its_session_and_starts_no_keeper(bool composed)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var first = Watch(Open());
+        var first = Open();
         var (key, _, launching) = await Begin(first);
         var session = Guid.NewGuid().ToString("D");
         Assert.Null(first.Launch()!.CommitSession(key, Keeper.Identity, session));
@@ -122,7 +123,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(session, (await launching).Session);
 
         held.Clear();
-        var again = Watch(Open());
+        var again = Open(composed: composed);
         var replay = await again.LaunchAsync(Start(key), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Started, session), (replay.Outcome, replay.Session));
         Assert.Single(spawned);
@@ -159,34 +160,17 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.NotNull(Open().Registration());
     }
 
-    // Until both first-prompt seams are bound (HostInboxDelivery), the path is not Composed: a launch is refused and nothing is started, held
-    // or made, so a session never starts with a first prompt nothing would deliver.
-    [Theory]
-    [InlineData("neither")]
-    [InlineData("hold only")]
-    [InlineData("deliver only")]
-    public async Task Without_both_first_prompt_seams_it_is_not_composed_and_refuses(string bound)
-    {
-        var headless = Open();
-        if (bound == "hold only") { headless.HoldFirstPrompt = (request, prompt, peer) => held.Enqueue((request, prompt, peer)); }
-        if (bound == "deliver only") { headless.DeliverFirstPrompt = (_, _, _) => Task.CompletedTask; }
-        Assert.False(headless.Composed);
-        var result = await headless.LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
-        Assert.Equal((LaunchOutcome.Refused, HeadlessLauncher.Unbound), (result.Outcome, result.Reason));
-        Assert.Empty(spawned);
-        Assert.Empty(held);
-        Assert.False(Directory.Exists(root));
-        Assert.True(Watch(Open()).Composed);
-    }
-
     [Theory]
     [InlineData("off", HeadlessLauncher.Off)]
     [InlineData("signed-out", "this host is not signed in to an account, so no headless session was started")]
-    public async Task Off_or_signed_out_it_is_refused_and_starts_nothing(string why, string reason)
+    [InlineData("unbound", HeadlessLauncher.NotComposed)]
+    public async Task Off_signed_out_or_unbound_it_is_refused_and_starts_nothing(string why, string reason)
     {
         on = why != "off";
         if (why == "signed-out") { account = null; }
-        var result = await Watch(Open()).LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
+        var headless = Open(composed: why != "unbound");
+        Assert.Equal(why != "unbound", headless.Composed);
+        var result = await headless.LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Refused, reason), (result.Outcome, result.Reason));
         Assert.Empty(spawned);
         if (why == "off") { Assert.False(Directory.Exists(root)); }
