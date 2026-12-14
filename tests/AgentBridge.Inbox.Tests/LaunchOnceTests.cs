@@ -60,8 +60,10 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Single(spawner.Spawned);
     }
 
+    // The keeper reconnect (Dec 14): a row a host restart left starting is given up after the grace, never replaced (its spawn parameters are
+    // not persisted). Its late original is refused, its request answers host-restarted, and this incarnation's own launch is untouched.
     [Fact]
-    public async Task A_late_original_loses_to_one_replacement_spawned_after_the_grace_under_the_same_request()
+    public async Task A_row_left_starting_by_a_restart_is_given_up_after_the_grace_and_its_late_original_refused()
     {
         Restart();
         await host.LaunchAsync(request);
@@ -69,21 +71,16 @@ public sealed class LaunchOnceTests : IDisposable
         var t0 = now;
         Restart().Reattach();
         var mine = Guid.NewGuid();
-        await host.LaunchAsync(mine); // this incarnation's own launch is never replaced
+        await host.LaunchAsync(mine);
         now = t0 + HeadlessLaunch.RegistrationGrace - TimeSpan.FromTicks(1);
         Assert.Equal(0, await host.SweepAsync());
         now = t0 + HeadlessLaunch.RegistrationGrace;
         Assert.Equal(1, await host.SweepAsync());
-        var (replacedRequest, fresh) = spawner.Spawned[2];
-        Assert.Equal((request, 3), (replacedRequest, spawner.Spawned.Count));
-        now += TimeSpan.FromSeconds(15); // the replacement takes a nonzero startup; it is not replaced again meanwhile
         Assert.Equal(0, await host.SweepAsync());
-        Assert.Equal("stale-nonce", await original.RegisterAsync());
-        var replacement = Keeper(fresh, "keeper-2");
-        Assert.Null(await replacement.RegisterAsync());
-        Assert.Equal("stale-nonce", await original.RegisterAsync());
-        Assert.Equal((false, true, 1), (original.Started, replacement.Started, starts));
-        Assert.True(now - t0 <= TimeSpan.FromSeconds(30)); // inside the §7 reattach/reconcile/dispatch allocation
+        Assert.Equal(2, spawner.Spawned.Count);
+        Assert.Equal(("given-up", false, 0), (await original.RegisterAsync(), original.Started, starts));
+        Assert.Equal((LaunchStatus.Refused, "host-restarted"), (host.Status(request).Status, host.Status(request).Refused));
+        Assert.Equal(LaunchStatus.Starting, host.Status(mine).Status);
     }
 
     [Fact]
@@ -103,23 +100,23 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Equal(new LaunchReply(LaunchStatus.Refused, "backpressure: launches"), await host.LaunchAsync(Guid.NewGuid()));
     }
 
+    // A sweep that fails after a give-up commits resumes on the next call, and gives each row up once.
     [Fact]
-    public async Task A_sweep_failing_after_its_replacement_commit_resumes_and_spawns_that_replacement_once()
+    public async Task A_sweep_failing_after_a_give_up_resumes_and_gives_each_row_up_once()
     {
         Restart();
         await host.LaunchAsync(request);
+        var second = Guid.NewGuid();
+        await host.LaunchAsync(second);
         Restart().Reattach();
         now += HeadlessLaunch.RegistrationGrace;
-        store!.Fault = p => { if (p == "after-replace") { throw new IOException("store failed"); } };
+        store!.Fault = p => { if (p == "after-give-up") { throw new IOException("store failed"); } };
         await Assert.ThrowsAsync<IOException>(() => host.SweepAsync());
         store.Fault = null;
-        spawner.Fail = true; // then its spawn fails: the candidate stays, same nonce
-        Assert.Equal((1, 0, 2), (spawner.Spawned.Count, await host.SweepAsync(), spawner.Spawned.Count));
-        spawner.Fail = false;
-        Assert.Equal((1, 0), (await host.SweepAsync(), await host.SweepAsync()));
-        Assert.Equal((3, spawner.Spawned[1].Nonce), (spawner.Spawned.Count, spawner.Spawned[2].Nonce));
-        Assert.Null(await Keeper(spawner.Spawned[2].Nonce).RegisterAsync());
-        Assert.Equal((request, 1), (spawner.Spawned[2].Request, starts));
+        Assert.Equal(1, await host.SweepAsync());
+        Assert.Equal(0, await host.SweepAsync());
+        Assert.Equal(("host-restarted", "host-restarted"), (host.Status(request).Refused, host.Status(second).Refused));
+        Assert.Equal(2, spawner.Spawned.Count);
     }
 
     // The v2-to-v3 migration charges the larger bootstrap; a store it would push over the DB cap stays version 2, unopened.
@@ -233,23 +230,6 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.True(store.ReplaceNonce(other, old, Guid.NewGuid()));
         Assert.False(store.GiveUpStarting(other, old));
         Assert.Equal(LaunchStatus.Starting, host.Status(other).Status);
-    }
-
-    // A replacement whose spawn failed keeps its candidate; a give-up of its fresh nonce meanwhile stops the next sweep from spawning it.
-    [Fact]
-    public async Task A_sweep_retry_never_spawns_a_given_up_row()
-    {
-        Restart();
-        await host.LaunchAsync(request);
-        Restart().Reattach();
-        now += HeadlessLaunch.RegistrationGrace;
-        spawner.Fail = true;
-        Assert.Equal(0, await host.SweepAsync());
-        var (_, fresh) = spawner.Spawned[1];
-        Assert.True(store!.GiveUpStarting(request, fresh));
-        spawner.Fail = false;
-        Assert.Equal(0, await host.SweepAsync());
-        Assert.Equal(2, spawner.Spawned.Count);
     }
 
     sealed class Spawner : IKeeperSpawner

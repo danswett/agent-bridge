@@ -46,6 +46,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public TimeSpan CommitWait { get; init; } = TimeSpan.FromSeconds(90);
     // Past CommitWait, how often the keeper is looked at until it names a session or is gone (HeadlessStart.Ended).
     public TimeSpan KeeperCheck { get; init; } = TimeSpan.FromSeconds(2);
+    // After a composition over a store, when the rows a host restart left starting are given up (HeadlessLaunch's registration grace).
+    public TimeSpan SweepAfter { get; init; } = HeadlessLaunch.RegistrationGrace;
 
     // A session's keeper channel (L4): StopOptions.InboxEnd and the inbox's wake reach the keeper through it.
     public KeeperChannels Channels { get; }
@@ -86,7 +88,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             {
                 var spawner = new KeeperSpawner((request, nonce, _) => Task.FromResult(Spawn(request, nonce)));
                 var launch = new HeadlessLaunch(current, spawner, clock);
+                // Before this composition launches anything: the rows still starting are snapshotted, and given up after the grace unless
+                // their keeper registers again meanwhile (a keeper that outlived the host reconnects, KeeperLink).
+                launch.Reattach();
                 composed = held = (current, launch, new KeeperRegistration(launch, spawner, current));
+                _ = SweepAsync(launch);
             }
             return (held.Launch, held.Registration);
         }
@@ -95,6 +101,20 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Made on demand only while the switch is on; off, only a store a launch already made is read. A host that never ran the pilot gets none.
     InboxStore? Existing() =>
         enabled() || account() is { Length: > 0 } signedIn && File.Exists(InboxStore.FileOf(root, signedIn)) ? store() : null;
+
+    // At host start: composes over a store a launch already made (never making one), so a restart's starting rows are swept even if nothing
+    // launches or registers afterwards.
+    public void Recover() => Compose();
+
+    async Task SweepAsync(HeadlessLaunch launch)
+    {
+        try
+        {
+            await Task.Delay(SweepAfter);
+            if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: the restart sweep failed ({e.GetType().Name}); it runs again at the next composition"); }
+    }
 
     public HeadlessLaunch? Launch() => Compose()?.Launch;
     public KeeperRegistration? Registration() => Compose()?.Registration;

@@ -108,6 +108,7 @@ public sealed partial class InboxStore
         using var t = Begin();
         if (Exec("UPDATE launches SET keeper = '' WHERE request = $0 AND nonce = $1 AND keeper IS NULL", requestId, nonce) != 1) { return false; }
         Commit();
+        Fault?.Invoke("after-give-up");
         return true;
     });
 }
