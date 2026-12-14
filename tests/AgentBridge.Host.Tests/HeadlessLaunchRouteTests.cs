@@ -77,4 +77,107 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Contains("headless", result.Reason);
         Assert.Empty(starter.Specs);
     }
+
+    const string Session = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+
+    // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
+    sealed class Playing(Fixture f) : IHeadlessLauncher
+    {
+        public readonly List<HeadlessStart> Seen = [];
+        public LaunchOutcome Answer = LaunchOutcome.Started;
+        public bool KeeperEnds;
+        public string? NamedBefore;
+
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
+        {
+            Seen.Add(start);
+            if (KeeperEnds) { start.Ended?.Invoke(); }
+            if (Answer != LaunchOutcome.Started) { return Task.FromResult(new LaunchResult(Answer, "the headless launch was refused (test)")); }
+            f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+            start.Committed?.Invoke(Session);
+            return Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session });
+        }
+
+        public string? Named(Guid key) => NamedBefore;
+    }
+
+    // MESSAGING's m144: an audited headless launch, an ungranted fleet worker's or a person's, is held to what a console launch is: the audit's
+    // intent before anything starts, then, once its session registers, the launch's record bound to the session's process, the audit's
+    // terminal row and RequestRegistered (the fleet name, the role seat), in that order.
+    [Theory]
+    [InlineData("worker")]
+    [InlineData("person")]
+    public async Task An_audited_headless_launch_is_prepared_bound_and_registered_as_a_console_launch_is(string who)
+    {
+        var playing = new Playing(f);
+        var launcher = Launcher(Config(), headless: playing);
+        var steps = new List<string>();
+        launcher.RequestRegistered += (_, s) => steps.Add($"registered {s}");
+        Action<string>? Prepare(Guid _) { steps.Add($"intent {playing.Seen.Count}"); return s => steps.Add($"terminal {s}"); }
+        var request = Request();
+
+        var result = who == "worker" ? await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", Prepare, () => null)
+            : await launcher.LaunchAuditedAsync(request, "phone", Prepare);
+
+        Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+        Assert.Equal(["intent 0", $"terminal {Session}", $"registered {Session}"], steps);
+        var process = source.ProcessOf(Session);
+        Assert.True(launcher.LaunchedSession(Session, process));
+        Assert.Equal(who == "worker", launcher.LaunchedBy(Guid.Parse(request.Request), Session, process));
+        Assert.Empty(starter.Specs);
+    }
+
+    // The pilot's agent launch is the plain ungranted worker's (the owner's Dec 13 16:24 rule); a grant's or a script's fleet launch needs an
+    // isolated worktree, which a headless session does not take yet. Refused before anything is prepared.
+    [Fact]
+    public async Task An_agents_granted_or_a_scripts_fleet_headless_launch_is_refused_before_anything_is_prepared()
+    {
+        var playing = new Playing(f);
+        var launcher = Launcher(Config(), headless: playing);
+        var prepared = 0;
+        Action<string>? Prepare(Guid _) { prepared++; return _ => { }; }
+
+        var granted = await launcher.LaunchAuditedAsync(Request(), "agent:worker", Prepare, () => null);
+        var fleet = await launcher.LaunchFleetAsync(Request(), "agent:script", Prepare);
+
+        Assert.Equal((LaunchOutcome.Refused, LaunchOutcome.Refused), (granted.Outcome, fleet.Outcome));
+        Assert.Equal(0, prepared);
+        Assert.Empty(playing.Seen);
+    }
+
+    // A refusal from the keeper path, or the keeper gone before it named a session, leaves no unfinished launch record behind (one would
+    // refuse every by-record check: "an unfinished launch has no durable process binding"), and nothing is registered.
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("keeper-ended")]
+    public async Task A_headless_launch_that_starts_nothing_gives_up_what_it_prepared(string how)
+    {
+        var playing = how == "refused" ? new Playing(f) { Answer = LaunchOutcome.Refused } : new Playing(f) { Answer = LaunchOutcome.Unconfirmed, KeeperEnds = true };
+        var launcher = Launcher(Config(), headless: playing);
+        var gone = new List<string>();
+        launcher.RequestNotStarted += _ => gone.Add("not-started");
+        launcher.RequestFailed += _ => gone.Add("failed");
+        var terminal = 0;
+
+        var result = await launcher.LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => terminal++, () => null);
+
+        Assert.NotEqual(LaunchOutcome.Started, result.Outcome);
+        Assert.Equal([how == "refused" ? "not-started" : "failed"], gone);
+        Assert.Equal(0, terminal);
+        Assert.False(launcher.LaunchedSession(Session, null));
+    }
+
+    // A replay of a launch whose keeper already named its session (after a host restart) answers with it; nothing is prepared again.
+    [Fact]
+    public async Task A_replayed_headless_launch_answers_with_its_named_session_and_prepares_nothing()
+    {
+        var playing = new Playing(f) { NamedBefore = Session };
+        var prepared = 0;
+        var result = await Launcher(Config(), headless: playing).LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => { prepared++; return _ => { }; }, () => null);
+
+        Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+        Assert.Equal(0, prepared);
+        Assert.Empty(playing.Seen);
+    }
 }

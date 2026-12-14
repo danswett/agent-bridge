@@ -20,11 +20,11 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => DateTimeOffset.UtcNow);
 
-    HeadlessLauncher Open(TimeSpan? wait = null) => new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }) { CommitWait = wait ?? TimeSpan.FromSeconds(30) };
+    HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null) => new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: alive) { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) };
 
-    static HeadlessStart Start(Guid key) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
-        key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat" });
+    static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
+        key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat" }) { Committed = committed, Ended = ended };
 
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Prompt, string Peer)> held = new();
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Session)> delivered = new();
@@ -123,10 +123,53 @@ public sealed class HeadlessLauncherTests : IDisposable
 
         held.Clear();
         var again = Watch(Open());
+        Assert.Equal(session, again.Named(key));
+        Assert.Null(again.Named(Guid.NewGuid()));
         var replay = await again.LaunchAsync(Start(key), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Started, session), (replay.Outcome, replay.Session));
         Assert.Single(spawned);
         Assert.Empty(held);
+    }
+
+    // The launch is told its session once, on the keeper's first ack, a late one too (LaunchService then follows its registration).
+    [Fact]
+    public async Task The_launch_is_told_its_session_once_even_when_the_keeper_names_it_after_the_wait()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var told = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var headless = Open(TimeSpan.FromMilliseconds(50), alive: _ => true);
+        var key = Guid.NewGuid();
+        var launching = headless.LaunchAsync(Start(key, told.Enqueue), CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await launching).Outcome);
+
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        headless.Committed(key, session);
+        Assert.Equal([session], told);
+    }
+
+    // A keeper gone without naming a session (past the wait): the launch is told it ended, once, and a later ack tells it nothing.
+    [Fact]
+    public async Task A_keeper_gone_without_naming_a_session_ends_its_launch_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var ended = 0;
+        var told = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var headless = Open(TimeSpan.FromMilliseconds(50), alive: k => k == Keeper && Volatile.Read(ref running));
+        var key = Guid.NewGuid();
+        var launching = headless.LaunchAsync(Start(key, told.Enqueue, () => Interlocked.Increment(ref ended)), CancellationToken.None);
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await launching).Outcome);
+        await Task.Delay(50);
+        Assert.Equal(0, Volatile.Read(ref ended));
+
+        Volatile.Write(ref running, false);
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref ended) == 1, TimeSpan.FromSeconds(5)));
+        headless.Committed(key, Guid.NewGuid().ToString("D"));
+        Assert.Empty(told);
+        Assert.Equal(1, Volatile.Read(ref ended));
     }
 
     // After a host restart no launch has run yet, but a keeper that outlived it is told the same details when it registers again.
