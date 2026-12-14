@@ -63,6 +63,23 @@ public sealed class TableRoleSeatStoreCustodyTests
         Assert.Empty((await store.ListCustodyAsync("account-b")).Records!);
     }
 
+    // Review (gpt, #7170 P1): an expiry a read observes is committed, so store time running backwards afterwards, with no seat
+    // change in between and through another store instance, never makes the same revision assigned or renewable again.
+    [Fact]
+    public async Task An_observed_expiry_is_durable_even_when_store_time_later_runs_backwards()
+    {
+        await Held();
+        Assert.Null((await AssignA(0)).Error);
+        table.Now += SubjectCustodyRegistry.Lease;
+        Assert.Equal(Outcome.Unknown, (await store.ResolveCustodyAsync(Account, "builder", Pr)).Outcome);
+
+        table.Now -= SubjectCustodyRegistry.Lease / 2;
+        var reopened = new TableRoleSeatStore(new RoleSeatFence(table, [.. Enumerable.Range(1, 32).Select(i => (byte)i)]));
+        Assert.Equal(Outcome.Unknown, (await reopened.ResolveCustodyAsync(Account, "builder", Pr)).Outcome);
+        Assert.Equal("stale", (await reopened.RenewCustodyAsync(Account, "builder", Pr, SeatA, 1, A, ActA, 1)).Error);
+        Assert.Equal(1L, (await reopened.ResolveCustodyAsync(Account, "builder", Pr)).Custody!.Revision);
+    }
+
     [Fact]
     public async Task Only_the_seats_current_binding_of_its_class_may_change_custody()
     {
