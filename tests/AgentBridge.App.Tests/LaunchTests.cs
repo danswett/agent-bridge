@@ -693,6 +693,37 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_account_is_offered_only_where_the_agent_lists_some_and_goes_only_when_picked()
+    {
+        options = options with
+        {
+            Agents =
+            [
+                new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot, Accounts = ["login", "work"], Defaults = new LaunchTuning { Account = "work" } },
+                new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude },
+            ],
+        };
+        await launch.RefreshAsync();
+        Assert.True(launch.ShowAccount);
+        Assert.Equal(["Default account (Token: work)", "Own sign-in", "Token: work"], launch.Accounts.Select(c => c.Label));
+        Assert.Equal("", launch.Account!.Value);
+        Assert.Null(launch.Settings().Account);
+
+        ui.Post(() => launch.Account = Pick(launch.Accounts, "login"));
+        Assert.Equal("login", launch.Settings().Account);
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "claude"));
+        Assert.False(launch.ShowAccount);
+        Assert.Null(launch.Settings().Account);
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        Assert.Equal("", launch.Account!.Value);
+
+        ui.Post(() => { launch.Account = Pick(launch.Accounts, "work"); launch.Launch(); });
+
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.Equal("work", Assert.Single(Sent()).GetProperty("account").GetString());
+    }
+
+    [Fact]
     public async Task The_status_is_announced_only_when_it_changes()
     {
         ui.Post(launch.Launch);
