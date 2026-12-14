@@ -169,7 +169,8 @@ internal static class ObserverMode
         var recovery = new ObserverRecovery(root, profileFolder, profile, install, control: ControlOf(self, new UpdateObserver(root).Read)) { Log = log };
         try
         {
-            new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log) { Self = self, Halt = release => HaltOf(profileFolder, release) }
+            new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log) { Self = self, Halt = release => HaltOf(profileFolder, release),
+                Trigger = trigger => AdmissionGates.Window(trigger, SettingsOf(profileFolder, profile), DateTimeOffset.UtcNow) }
                 .RunAsync(adapters?.Invoke() ?? new(hosts.For, WriterIntent.Alive, recovery.Actions, install.LauncherPassesSwitch, WriterIntent.Alive), ct)
                 .GetAwaiter().GetResult();
         }
@@ -184,6 +185,10 @@ internal static class ObserverMode
         using var discovery = new AgentBridge.Host.Core.Updates.ReleaseDiscovery(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(profileFolder))!, "app"));
         return AdmissionGates.Halt(discovery.CachedHaltPolicy(), release);
     }
+
+    // The profile's app settings (its install window and hold), where the app keeps them: the app folder beside the profiles.
+    internal static string SettingsOf(string profileFolder, string profile) =>
+        Path.Combine(Path.GetDirectoryName(Path.GetFullPath(profileFolder))!, "app", $"{profile}-settings.json");
 
     // The observer, from this same image, for the watchdog to keep running.
     internal static ProcessStartInfo ObserverStart(string image, string profile)
