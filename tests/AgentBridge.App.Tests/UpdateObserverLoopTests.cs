@@ -556,5 +556,30 @@ public sealed class UpdateObserverLoopTests : IDisposable
         // Its own marker gone, no later look can start it again.
         Assert.Equal(!ours, File.Exists(marker));
     }
+
+    // U5: a committed switch leaves no custody behind (its handoff, record and, once its helper has ended, its intent), so
+    // the next look is idle and the next update may come; a helper still running keeps its intent until it has ended.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_committed_switch_leaves_no_custody_behind(bool helperStillRuns)
+    {
+        Pending();
+        Healthy();
+        if (helperStillRuns) { running.Add((10, 20)); }
+
+        Assert.Equal("committed", await Step());
+        Assert.Null(TransactionNow);
+        Assert.Null(new BaselineHandoff(root, time).Read());
+        Assert.Equal(helperStillRuns, new WriterIntent(root, time).Read() is not null);
+
+        if (helperStillRuns)
+        {
+            Assert.Equal("helper-admitted", await Step());
+            running.Remove((10, 20));
+            Assert.Equal("intent-cleared", await Step());
+        }
+        Assert.Equal("idle", await Step());
+    }
 }
 

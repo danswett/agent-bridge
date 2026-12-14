@@ -253,8 +253,10 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    failed verdict, a damaged health file, an old pair still running at its cutoff, a new pair that ended or was
    replaced before its pass was committed, or the cutoff itself starts recovery, carried to completion under the lock.
    It acts only on its own transaction: a newer generation is never recovered or cleared from it. No caller yet. Still
-   to come: recovery clears its transaction before any rollback health gate (U5), and a commit leaves the writer
-   intent and baseline handoff to the registry-writer handoff's cleanup.
+   to come: recovery clears its transaction before any rollback health gate (U5). A commit clears the switch's custody
+   (U5): its baseline handoff while its record still stands, the record, then the writer intent once its helper has
+   provably ended (else the observer's next look does). U4 queues no registrations; once the registry-writer queue
+   comes, its replay acknowledgment must precede the handoff's clearing.
    `UpdateObserverLoop` (U4) is the root observer's loop around it: each look carries on a recovery already
    begun, leaves terminal failed recovery, and otherwise reconciles under the lock, completing a published switch
    pending health. A relaunched observer finds the old pair gone and does not exit it again; a legacy start its

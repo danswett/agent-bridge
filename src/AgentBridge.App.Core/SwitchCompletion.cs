@@ -12,7 +12,9 @@ namespace AgentBridge.App.Core;
 // Without evidence, recovery starts at the cutoff. A result for another switch or host is ignored. Everything acts only
 // on this switch's own transaction: a newer one (another generation) wins, untouched. No caller yet. Not yet here (U5 and
 // the registry-writer handoff): recovery clears its transaction once its steps are done, before any rollback health
-// gate, and a commit clears only the transaction record, leaving the writer intent and baseline handoff to that cleanup.
+// gate. A commit clears the switch's custody (U5): its baseline handoff while its record still stands, then the record, then
+// the writer intent once its helper has provably ended (otherwise the observer's next look clears it); U4 queues no
+// registrations, so none waits on the handoff.
 public sealed class SwitchCompletion(string root, string profileFolder, TimeProvider time, Action<string> log)
 {
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(250);
@@ -64,7 +66,7 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
             var committed = Locked(hosts, held => time.GetUtcNow() >= cutoff ? "past-cutoff"
                 : !Serving(hosts, passed!) ? "candidate-gone"
                 : time.GetUtcNow() >= cutoff ? "past-cutoff"
-                : new UpdateTransaction(root, time).Clear(held, record) ?? "committed");
+                : Commit(held, record, hosts.Alive) ?? "committed");
             if (committed == "lock-held" && time.GetUtcNow() < cutoff) { await Task.Delay(Poll, time, ct); continue; }
             if (committed == "candidate-gone") { failed = "the new pair ended or was replaced before its pass was committed"; break; }
             // Recovery began meanwhile (another observer, past the cutoff): it is finished below, never undone.
@@ -76,6 +78,30 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
     }
 
     const string Expired = "no passing health result by the cutoff";
+
+    // Under the lock: the record cleared is the commit; the handoff before it (it goes only while its record stands) and
+    // the intent after it are its custody, kept (and said) when they cannot be cleared, never in the commit's way.
+    string? Commit(WriterIntent.PackageLock held, UpdateTransaction.Record record, Func<int, long, bool> alive)
+    {
+        try
+        {
+            var handoffs = new BaselineHandoff(root, time);
+            if (handoffs.Read() is { } handoff && handoff.Transaction == record.Transaction && handoff.Generation == record.Generation
+                && handoffs.Clear(held, handoff) is { } kept) { log($"switch completion: its baseline handoff is kept: {kept}"); }
+        }
+        catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
+        { log($"switch completion: its baseline handoff is kept: {e.Message}"); }
+        if (new UpdateTransaction(root, time).Clear(held, record) is { } refused) { return refused; }
+        try
+        {
+            var intents = new WriterIntent(root, time);
+            if (intents.Read() is { } intent && intent.Transaction == record.Transaction && intent.Generation == record.Generation
+                && intents.Clear(held, intent, alive) is { } kept) { log($"switch completion: its writer intent is kept: {kept}"); }
+        }
+        catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
+        { log($"switch completion: its writer intent is kept: {e.Message}"); }
+        return null;
+    }
 
     // A relaunched observer carries on a recovery already begun for this record (section 5 step 7): the same steps, from
     // the journal, under the lock. recovered, failed-recovery, or why it stopped.
