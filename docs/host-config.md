@@ -939,7 +939,8 @@ intents after retention only through an index that is valid and bound to the cur
 kept. Its read budget is the audit quota (64 MiB agents, 16 MiB launches, plus 16 MiB), not a fixed scan size.
 The 30-day window is also the stop idempotency window: a stop whose request id is listed in a stop index that verifies with
 the device key, bound or not, and that is not in the live rows is refused as expired and never performed again. When the index
-cannot be read or verified, the stop still proceeds, as when its audit cannot be read.
+cannot be read or verified, the stop still proceeds, as when its audit cannot be read, and the host log says so, so an index
+that is present but fails its MAC is visible.
 Agent sessions are refused by the host CLI.
 
 `session.launch` records use a separate owner-only file,

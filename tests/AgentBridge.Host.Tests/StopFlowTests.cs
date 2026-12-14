@@ -400,6 +400,12 @@ public sealed class StopFlowTests : IAsyncLifetime
         Assert.Contains("has expired", (await Stop(request)).Reason!, StringComparison.Ordinal);
         Assert.Equal(StopOutcome.Stale, (await Stop(Guid.NewGuid().ToString())).Outcome);
         Assert.Equal(plans, injector.Plans.Count);
+
+        Assert.DoesNotContain(logged, line => line.Contains("stops.index", StringComparison.Ordinal));
+        var index = Path.Combine(StopAuditProfile, AgentAuditLog.FolderName, AgentAuditLog.StopIndexName);
+        File.WriteAllText(index, File.ReadAllText(index).Replace(request, Guid.NewGuid().ToString(), StringComparison.Ordinal));
+        Assert.Equal(StopOutcome.Stale, (await Stop(request)).Outcome);
+        Assert.Contains(logged, line => line.Contains("stops.index failed verification", StringComparison.Ordinal));
     }
 
     string StopAuditProfile => Path.Combine(f.Root, "gate");
