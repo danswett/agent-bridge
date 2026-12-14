@@ -413,15 +413,17 @@ static class ReportCommand
 
     /// <summary>
     /// Whether main is red now, as merge-rule's ReadMain judges it: the newest finished run decides,
-    /// and anything but success (cancelled or skipped too) is red; a run being re-run is red; a new
-    /// run still going doesn't count. Unlike ReadMain, it doesn't read a cancelled run's jobs to
-    /// pass over one replaced before it started, so it can call main red where merge-rule doesn't.
+    /// and anything but success (skipped too) is red, except a cancelled run, which tested nothing
+    /// (a run main moved past stands down, ci.yml's stand-down) and is passed over; a run being
+    /// re-run is red; a new run still going doesn't count.
     /// Null when no run in the window decides.
     /// </summary>
     internal static bool? MainRed(IEnumerable<(long Id, string? Status, string? Conclusion, int Attempt)> runs)
     {
         foreach (var run in runs.OrderByDescending(r => r.Id))
         {
+            if (run.Status == "completed" && run.Conclusion == "cancelled")
+                continue;
             if (run.Status == "completed")
                 return run.Conclusion != "success";
             if (run.Attempt > 1)

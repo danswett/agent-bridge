@@ -1507,7 +1507,10 @@ Linux), `ha-integration`, the three `light-*` jobs, and `app (win-x64)` as a **b
 `cancel-in-progress: false`; the shared `ci-main` group is gone. Untested and
 unpublished changes carry into the next run's cumulative plan (section 4, item 7); the merge rule judges the
 newest usable finished product evidence, not a run per commit. Pull requests keep one group per PR with `cancel-in-progress: true`. A re-run keeps its own group, as
-now. Release order no longer rests on `ci.yml`: the release train orders releases.
+now. Release order no longer rests on `ci.yml`: the release train orders releases. A push's first attempt that main has already moved past
+cancels itself (the `stand-down` job, outside `quality-gate`'s needs) when main's head has its own pushed CI run waiting, running or finished
+green or red, unless it is the latest release's commit or its publish has started: in a merge burst the older runs held the runners the
+tip's run queued behind (Dec 14: R0 42-90 min). The tip's run covers it, as FULL's does (#7205); a cancelled run reads as having tested nothing.
 
 **Where jobs run.** The Windows x64 product build-and-test jobs (`product (windows-latest, N/9)`; `N/4` before Dec 12, `N/6` from #7095) can run on
 the **`ab-ci` pool**, labels `[self-hosted, windows, x64, ab-ci]`, ephemeral repo-level runners that SRE R4 registers on

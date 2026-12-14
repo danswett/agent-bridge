@@ -33,8 +33,9 @@ permissions:
 
 # A newer push to a pull request cancels that pull request's older run: only the latest head's
 # result counts, and a superseded run only holds runners other work is queued for. Every push to
-# main runs at once, in a group of its own (its run id), never replaced or cancelled: sharing one
-# group made each merge wait for the whole previous run (18 minutes on Dec 12; owner P0). With
+# main runs at once, in a group of its own (its run id), never replaced by concurrency: sharing one
+# group made each merge wait for the whole previous run (18 minutes on Dec 12; owner P0). Once main
+# has moved past a push, its run stands down (the stand-down job) and main's head's run validates it. With
 # AB_CI_RUNNER_POOLS, a shard no idle ab-ci-main runner can take runs hosted instead of waiting. GitHub promises no
 # order between them, so nothing here relies on one: each run plans from the last commit main's CI
 # passed on and the latest published release, so untested and unpaid app changes reach a later run, merge-rule
@@ -63,6 +64,50 @@ env:
   APP_SIGNING: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
 
 jobs:
+  stand-down:
+    # A push's first attempt that main has already moved past cancels its own run when main's head has its own pushed CI run that is
+    # waiting, running or finished having tested (green or red): that run's plan covers every commit since main's last passed CI, so it
+    # validates this one as its ancestor (full.yml's trigger does the same, #7205). In a merge burst each run otherwise holds ab-ci-main and
+    # hosted runners the tip's run queues behind (Dec 14: plan queued 33-60 min, R0 42-90). Never the latest published release's commit,
+    # which a later run may rely on (plan-base relied-parent), and never once this run's publish-gate, sign or publish has started.
+    # Cancelled, never passed, so merge-rule, main-red and the plan read it as having tested nothing. Otherwise, or if the cancel doesn't
+    # take, the run tests its commit as usual. Outside quality-gate's needs: a stood-down run has nothing to gate, and this job always passes.
+    if: github.event_name == 'push' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # read CI runs and this run's jobs, and cancel this run; nothing else
+      contents: read
+    steps:
+      - name: A push main has moved past cancels itself
+        env:
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha) || { echo "::warning::couldn't read main's head; testing $SHA"; exit 0; }
+          if ! [[ "$main" =~ ^[0-9a-f]{40}$ ]] || [ "$main" = "$SHA" ]; then exit 0; fi
+          state=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$main&branch=main&event=push&per_page=1" \
+            --jq '.workflow_runs[0] | select(. != null) | "\(.status) \(.conclusion // "none")"') || { echo "::warning::couldn't read $main's CI run; testing $SHA"; exit 0; }
+          case "$state" in
+            "queued none"|"waiting none"|"pending none"|"requested none"|"in_progress none"|"completed success"|"completed failure") ;;
+            *) echo "main is at $main, whose CI run is '${state:-absent}'; testing $SHA" >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+          esac
+          tags=$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[] | select(.draft == false) | .tag_name') || { echo "::warning::couldn't read the releases; testing $SHA"; exit 0; }
+          latest=$(grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$tags" | sort -V | tail -n 1) || latest=
+          if [ -n "$latest" ]; then
+            released=$(gh api "repos/$REPO/commits/$latest" --jq .sha) || { echo "::warning::couldn't read $latest's commit; testing $SHA"; exit 0; }
+            if [ "$released" = "$SHA" ]; then echo "$SHA is the latest release, $latest, which a later run may rely on; testing it" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          fi
+          started=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
+            --jq '[.jobs[] | select((.name == "publish-gate" or .name == "sign" or .name == "publish") and .status != "queued" and .status != "waiting" and .status != "pending")] | length') || { echo "::warning::couldn't read this run's jobs; testing $SHA"; exit 0; }
+          if [ "$started" != 0 ]; then echo "this run's delivery has started; testing $SHA" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          echo "main is at $main, past $SHA; its CI run ($state) validates this commit" >> "$GITHUB_STEP_SUMMARY"
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" >/dev/null || { echo "::warning::couldn't cancel; testing $SHA"; exit 0; }
+          sleep 120
+          echo "::warning::the cancel didn't take; testing $SHA"
+
   plan:
     # What this run tests (quality/README.md §4): the selector reads quality/catalog.yml and the
     # change, and each job below runs only when a suite it runs is selected. A ready pull request
@@ -194,8 +239,8 @@ jobs:
           $known = $env:EVENT -eq 'pull_request'
           if ($env:EVENT -eq 'push') {
             # First attempts run at once, so the first parent's own run is often still in progress here; a rerun of it counts too.
-            # While the first parent's own run is in progress it will test the parent's change (never cancelled by a later
-            # push), so this run may test only its own diff, and then records the parent as what it relied on (the judges then count this run green only if
+            # While the first parent's own run is in progress it will test the parent's change (relied on only when the parent is the
+            # latest release, which stand-down never cancels), so this run may test only its own diff, and then records the parent as what it relied on (the judges then count this run green only if
             # that parent is). A parent still running after 2 hours is a zombie, not relied on; one that failed or was cancelled carries its change
             # forward through the passed base below, as before. The parent replaces that base only when the published release is the parent (below).
             $relied = $null

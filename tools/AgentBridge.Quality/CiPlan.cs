@@ -20,7 +20,7 @@ static partial class CiPlan
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
     const string WholeRing = "whole-ring";
-    // Jobs that deliver or report rather than check, so quality-gate doesn't wait on them, each with
+    // Jobs that deliver, report or stand a superseded main run down rather than check, so quality-gate doesn't wait on them, each with
     // the jobs it follows.
     static readonly Dictionary<string, string[]> DeliveryNeeds = new(StringComparer.Ordinal)
     {
@@ -30,6 +30,7 @@ static partial class CiPlan
         ["attest"] = ["publish"],
         ["relay-image-sarif"] = ["product"],
         ["ring-drift"] = [Gate, AppGate],
+        ["stand-down"] = [],
     };
     static readonly HashSet<string> Delivery = new(DeliveryNeeds.Keys, StringComparer.Ordinal);
     static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];

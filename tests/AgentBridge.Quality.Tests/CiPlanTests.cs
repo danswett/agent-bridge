@@ -222,7 +222,7 @@ public class CiPlanTests
     [Fact]
     public void A_check_job_missing_from_the_gate_is_reported_whether_or_not_it_reads_the_plan()
     {
-        const string Problem = " isn't in quality-gate's needs, so its result wouldn't count (only attest, publish, publish-gate, relay-image-sarif, ring-drift, sign may stay out)";
+        const string Problem = " isn't in quality-gate's needs, so its result wouldn't count (only attest, publish, publish-gate, relay-image-sarif, ring-drift, sign, stand-down may stay out)";
 
         Assert.Equal(["ci.yml job ha-integration" + Problem], Check(Wired.Replace("needs: [plan, product, ha-integration, app]", "needs: [plan, product, app]")));
         Assert.Equal(["ci.yml job lint" + Problem], Check(Wired.Replace("  quality-gate:", "  lint:\n    runs-on: ubuntu-latest\n  quality-gate:")));
@@ -376,6 +376,15 @@ public class CiPlanTests
         var problems = Check(Wired.Replace("relay-image-sarif:\n    needs: product", "relay-image-sarif:\n    needs: plan").Replace("relay-image-sarif:\r\n    needs: product", "relay-image-sarif:\r\n    needs: plan"));
 
         Assert.Equal(["ci.yml delivery job relay-image-sarif must need exactly [product]"], problems);
+    }
+
+    [Fact]
+    public void Stand_down_stays_out_of_the_gate_only_while_it_needs_nothing()
+    {
+        Assert.Empty(Check(Wired.Replace("  quality-gate:", "  stand-down:\n    runs-on: ubuntu-latest\n  quality-gate:")));
+        // Waiting on the plan, it would hold a superseded run's runners until the plan ran, and it stays out of the gate by name.
+        Assert.Equal(["ci.yml delivery job stand-down must need exactly []"],
+            Check(Wired.Replace("  quality-gate:", "  stand-down:\n    needs: plan\n    runs-on: ubuntu-latest\n  quality-gate:")));
     }
 
     [Fact]

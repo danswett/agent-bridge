@@ -84,7 +84,8 @@ public sealed class ReportTests
         Assert.Equal(expected, WeeklyReport.StuckOn(Open(1, rule: state, description: description), "main", mainRed: false));
 
     [Theory]
-    [InlineData("completed", "cancelled", 1, true)]
+    [InlineData("completed", "cancelled", 1, false)]
+    [InlineData("completed", "failure", 1, true)]
     [InlineData("completed", "success", 1, false)]
     [InlineData("in_progress", null, 1, false)]
     [InlineData("in_progress", null, 2, true)]
