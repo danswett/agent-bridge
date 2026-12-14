@@ -2142,8 +2142,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
             return Task.FromResult(JsonSerializer.SerializeToElement(
                 FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, "scope"), ProtocolJson.Options));
         });
-        var sender = new FleetRemoteLaunchSender(link, credentials, new Mode(true), () => (new EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]));
-        var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: true, credentials: credentials, remoteLaunch: sender);
+        // L2: the launch-request index row is opened before the envelope goes (link.Calls still 0), for the target, request and caller session.
+        var opens = new List<(string Device, string Request, string Session, int CallsBefore)>();
+        var sender = new FleetRemoteLaunchSender(link, credentials, new Mode(true), () => (new EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]))
+        { IndexOpen = (device, req, session, _) => { opens.Add((device, req, session, link.Calls)); return Task.CompletedTask; } };
+        var callerSession = Guid.NewGuid().ToString();
+        var pipe = Open(session: callerSession, grantKey: key, grantOnly: true, credentials: credentials, remoteLaunch: sender);
         var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.NewGuid(), "SG Builder 266", "App", "claude",
             Target: remote ? new string('b', 32) : null, Model: "small", Effort: "medium", Context: "default", Permissions: "ask", Prompt: "hello"), ProtocolJson.Options);
 
@@ -2152,6 +2156,29 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(remote ? 1 : 0, link.Calls);
         Assert.Equal(0, launcher.Launches);
         if (remote) { Assert.Equal("scope", receipt.Reason); }
+        Assert.Equal(remote ? [(new string('b', 32), request, callerSession, 0)] : [], opens);
+    }
+
+    // L2 review: the kill switch thrown while the index open waits refuses the launch before the envelope goes.
+    [Fact]
+    public async Task A_kill_during_the_index_open_sends_nothing()
+    {
+        using var key = P256KeyPair.Generate();
+        var credentials = new AgentCredentials(folder, "machine");
+        var sign = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var q = sign.ExportParameters(false).Q;
+        var link = new Link(Wire.DeviceId(RandomNumberGenerator.GetBytes(32)), [new(new('b', 32), "Target", "host", DateTimeOffset.UtcNow)],
+            _ => throw new InvalidOperationException("never sent"));
+        var mode = new Mode(true);
+        var sender = new FleetRemoteLaunchSender(link, credentials, mode, () => (new EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]))
+        { IndexOpen = (_, _, _, _) => { mode.On = false; return Task.CompletedTask; } };
+        var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: true, credentials: credentials, remoteLaunch: sender);
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.NewGuid(), "SG Builder 266", "App", "claude",
+            Target: new string('b', 32), Model: "small", Effort: "medium", Context: "default", Permissions: "ask", Prompt: "hello"), ProtocolJson.Options);
+
+        var receipt = await GrantedLaunch(pipe, body);
+
+        Assert.Equal((0, "kill-switch"), (link.Calls, receipt.Reason));
     }
 
     [Theory]

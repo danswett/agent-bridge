@@ -523,7 +523,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                         case "feedback-result":
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
                             break;
-                        case "seat-result":
+                        case "seat-result" or "launch-index-result":
                             if (j.TryGetProperty("id", out var sid) && sid.TryGetInt64(out var skey) && seatRequests.TryRemove(skey, out var seat)) { seat.TrySetResult(j.Clone()); }
                             else { Unhandled?.Invoke(j.Clone()); }
                             break;

@@ -119,6 +119,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         public int RosterInFlight;
         // Seat messages this socket has running.
         public int SeatsInFlight;
+        // Launch-index requests have their own cap, so index traffic never crowds out seat renewals.
+        public int LaunchIndexInFlight;
         // Enforce only: the key is not in the roster. No control messages, no presence; it answers only a device that sent to it first.
         public volatile bool Pending;
         public readonly ConcurrentDictionary<string, byte> HeardFrom = new();
@@ -432,7 +434,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 if (seatBackend.Store is { } seats && m.TryGetProperty("t", out var seatType) && seatType.GetString() is { } seatOp && seatOp.StartsWith("seat-", StringComparison.Ordinal))
                 {
                     var seatMessage = m.Clone();
-                    SeatMessage(conn, "seat-result", seatMessage, () => new RoleSeatIngress(seats, registry.HostsSession, (account, device, _) => SeatAdmittedAsync(conn, account, device))
+                    SeatMessage(conn, false, "seat-result", seatMessage, () => new RoleSeatIngress(seats, registry.HostsSession, (account, device, _) => SeatAdmittedAsync(conn, account, device))
                         .HandleAsync(conn.Account.Id, conn.DeviceId, conn.Kind, conn.Pending, seatMessage));
                     continue;
                 }
@@ -441,7 +443,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     && launchType.GetString() is { } launchOp && launchOp.StartsWith("launch-index-", StringComparison.Ordinal))
                 {
                     var launchMessage = m.Clone();
-                    SeatMessage(conn, "launch-index-result", launchMessage, () => new LaunchIndexIngress(launches, scopeKey, (account, device, _) => SeatAdmittedAsync(conn, account, device))
+                    SeatMessage(conn, true, "launch-index-result", launchMessage, () => new LaunchIndexIngress(launches, scopeKey, (account, device, _) => SeatAdmittedAsync(conn, account, device))
                         .HandleAsync(conn.Account.Id, conn.DeviceId, conn.Kind, conn.Pending, launchMessage));
                     continue;
                 }
@@ -889,13 +891,15 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
     }
 
-    void SeatMessage(Connection c, string resultType, JsonElement message, Func<Task<JsonElement>> handle)
+    static ref int InFlight(Connection c, bool index) => ref index ? ref c.LaunchIndexInFlight : ref c.SeatsInFlight;
+
+    void SeatMessage(Connection c, bool index, string resultType, JsonElement message, Func<Task<JsonElement>> handle)
     {
         var id = message.TryGetProperty("id", out var ip) && ip.ValueKind == JsonValueKind.Number && ip.TryGetInt64(out var n) && n > 0 ? n : 0;
         object Unavailable() => new { t = resultType, id, error = "unavailable" };
-        if (Interlocked.Increment(ref c.SeatsInFlight) > MaxRosterInFlight)
+        if (Interlocked.Increment(ref InFlight(c, index)) > MaxRosterInFlight)
         {
-            Interlocked.Decrement(ref c.SeatsInFlight);
+            Interlocked.Decrement(ref InFlight(c, index));
             _ = Task.Run(async () => { try { await c.SendJsonAsync(Unavailable()); } catch (Exception) { } });
             return;
         }
@@ -911,7 +915,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 log.LogWarning(e, "seat message failed");
                 reply = Unavailable();
             }
-            finally { Interlocked.Decrement(ref c.SeatsInFlight); }
+            finally { Interlocked.Decrement(ref InFlight(c, index)); }
             try { await c.SendJsonAsync(reply); } catch (Exception) { }
         });
     }

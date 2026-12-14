@@ -1,0 +1,129 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Transport;
+
+namespace AgentBridge.Host.Fleet;
+
+// The launch-request index host side (roster-launch-request-index.md, L2; Eng grant Dec 13), behind the relay's launchIndexV1.
+// Caller: before a remote fleet launch is sent, OpenAsync asks the relay to open its row (best effort: the launch never waits on
+// the index). Target: every Tick, each committed launch-status row of a remote launch (principal agent:<caller device>/<session>)
+// is put to the relay for this machine, naming that caller and session, at once when it changed and again every Reobserve; a put
+// never moves the durable outcome time by itself. This host's journal has no activation ID yet, so registration is published as
+// false or unknown, never true.
+public sealed class LaunchIndexPublisher : IDisposable
+{
+    public const string Capability = "launchIndexV1";
+    public static readonly TimeSpan Tick = TimeSpan.FromSeconds(2), Reobserve = TimeSpan.FromSeconds(20), OpenWait = TimeSpan.FromSeconds(2);
+    // A row nobody opened (yet: the caller's open can land late) is retried this long, then left alone.
+    public static readonly TimeSpan NoRowFor = TimeSpan.FromSeconds(60);
+
+    sealed record Sent(long Revision, string State, DateTimeOffset At, DateTimeOffset First, bool Done);
+
+    readonly Func<IReadOnlyList<LaunchStatus>> read;
+    readonly Func<string?> self;
+    readonly TimeProvider time;
+    readonly Action<string>? log;
+    readonly ITimer timer;
+    // Test seam: answers a request in place of the relay connection.
+    readonly Func<Func<long, object>, CancellationToken, Task<JsonElement?>>? send;
+    readonly ConcurrentDictionary<string, Sent> sent = new(StringComparer.Ordinal);
+    RelayClient? relay;
+    int publishing;
+
+    public LaunchIndexPublisher(Func<IReadOnlyList<LaunchStatus>> read, Func<string?> self, TimeProvider? time = null, Action<string>? log = null)
+        : this(read, self, time, log, null) { }
+
+    internal LaunchIndexPublisher(Func<IReadOnlyList<LaunchStatus>> read, Func<string?> self, TimeProvider? time, Action<string>? log,
+        Func<Func<long, object>, CancellationToken, Task<JsonElement?>>? send)
+    {
+        (this.read, this.self, this.time, this.log, this.send) = (read, self, time ?? TimeProvider.System, log, send);
+        timer = this.time.CreateTimer(_ => _ = PublishAsync(), null, Tick, Tick);
+    }
+
+    public void Attach(RelayClient? connection) => Volatile.Write(ref relay, connection);
+
+    // The caller's open, before the envelope goes: the relay derives the scope from this socket's device and the session. Any
+    // failure is logged by code only and the launch goes on; the index then has no row, which a reader treats as HOLD.
+    public async Task OpenAsync(string targetDevice, string requestId, string session, CancellationToken ct = default)
+    {
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        wait.CancelAfter(OpenWait);
+        var error = Error(await RequestAsync(id => new { t = "launch-index-open", id, machine = targetDevice, requestId, principal = session }, wait.Token));
+        if (error is not null) { log?.Invoke($"launch index: open {error}"); }
+    }
+
+    // At most this many puts in flight: the relay answers two launch-index requests per connection at a time.
+    const int Concurrency = 2;
+
+    internal async Task PublishAsync(CancellationToken ct = default)
+    {
+        if (Interlocked.Exchange(ref publishing, 1) == 1) { return; }
+        try
+        {
+            if (self() is not { } me) { return; }
+            var rows = read();
+            // Keyed by principal and request: two callers may use the same request ID, each in its own scope.
+            var due = new List<(string Key, LaunchStatus Row, string Caller, string Session)>();
+            foreach (var row in rows)
+            {
+                if (Remote(row.Principal, me, out var caller, out var session)) { due.Add((row.Principal + "\n" + row.Request, row, caller, session)); }
+            }
+            await Parallel.ForEachAsync(due, new ParallelOptions { MaxDegreeOfParallelism = Concurrency, CancellationToken = ct },
+                async (d, token) => await PutAsync(d.Key, d.Row, me, d.Caller, d.Session, token));
+            foreach (var gone in sent.Keys.Except(due.Select(d => d.Key))) { sent.TryRemove(gone, out _); }
+        }
+        catch (Exception e) when (e is not OperationCanceledException) { log?.Invoke($"launch index: publish failed: {e.GetType().Name}"); }
+        finally { Volatile.Write(ref publishing, 0); }
+    }
+
+    async Task PutAsync(string key, LaunchStatus row, string me, string caller, string session, CancellationToken ct)
+    {
+        var now = time.GetUtcNow();
+        var registered = row.Registered ? (bool?)null : false;
+        var sessionId = row.Session is { } s && Guid.TryParse(s, out var g) ? g.ToString("D") : null;
+        var state = string.Join('|', row.Outcome, sessionId, row.Permissions, registered, row.SourceRequest);
+        sent.TryGetValue(key, out var last);
+        if (last is { Done: true } || last is not null && last.State == state && now - last.At < Reobserve) { return; }
+        var revision = last?.Revision ?? 1;
+        var reply = await RequestAsync(id => new
+        {
+            t = "launch-index-put", id, machine = me, callerDevice = caller, principal = session, requestId = row.Request, revision,
+            outcome = row.Outcome, sessionId, permissions = row.Permissions, registered, sourceRequestId = row.SourceRequest,
+        }, ct);
+        var first = last?.First ?? now;
+        sent[key] = Error(reply) switch
+        {
+            null => new(revision + 1, state, now, first, false),
+            // The relay's current revision (this host restarted, or an earlier reply was lost): resend at it next tick.
+            "stale" when reply!.Value.TryGetProperty("revision", out var r) && r.TryGetInt64(out var current) => new(current, "", now, first, false),
+            "no-row" => new(revision, "", now, first, now - first >= NoRowFor),
+            "expired" or "conflict" or "bad-request" or "stale" => new(revision, state, now, first, true),
+            _ => new(revision, "", now, first, false),
+        };
+    }
+
+    // A remote fleet launch's journal principal: agent:<caller device>/<session>, from another device than this one.
+    static bool Remote(string? principal, string me, out string caller, out string session)
+    {
+        (caller, session) = ("", "");
+        if (principal is null || !principal.StartsWith("agent:", StringComparison.Ordinal) || principal.IndexOf('/') is not (> 6 and var slash)) { return false; }
+        (caller, session) = (principal[6..slash], principal[(slash + 1)..]);
+        return caller.Length == 32 && caller.All(char.IsAsciiHexDigit) && !caller.Equals(me, StringComparison.OrdinalIgnoreCase) && session.Length > 0;
+    }
+
+    async Task<JsonElement?> RequestAsync(Func<long, object> message, CancellationToken ct)
+    {
+        try
+        {
+            if (send is not null) { return await send(message, ct); }
+            return Volatile.Read(ref relay) is { } r && r.Capabilities.Contains(Capability) ? await r.SeatRequestAsync(message, ct) : null;
+        }
+        catch (Exception e) when (e is TimeoutException or IOException or System.Net.WebSockets.WebSocketException or ObjectDisposedException or OperationCanceledException) { return null; }
+    }
+
+    static string? Error(JsonElement? reply) => reply is not { ValueKind: JsonValueKind.Object } r || !r.TryGetProperty("error", out var e) ? "unavailable"
+        : e.ValueKind switch { JsonValueKind.Null => null, JsonValueKind.String => e.GetString(), _ => "unavailable" };
+
+    public void Dispose() => timer.Dispose();
+}

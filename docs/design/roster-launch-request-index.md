@@ -179,6 +179,15 @@ returned. A get answers `answer`, `view {generation, revision, complete}` (compl
 `request` with one `observations` entry per `Q.` path (`observedAt`, `revision`, `source`, `quality`, `expiresAt` 60
 seconds on). A wrong caller, principal or request answers exactly as no row.
 
+L2 (`LaunchIndexPublisher`, host, only with the relay's `launchIndexV1`): the caller's host opens the row
+(`FleetRemoteLaunchSender.IndexOpen`) after signing and before the envelope goes, naming the target, the request and the
+caller session the envelope's subject signs; the open waits at most 2 seconds and never blocks or fails the launch. The
+target host reads its launch-status journal every 2 seconds and puts each remote launch's row (principal
+`agent:<caller device>/<session>` from another device) for its own machine: at once when its state changed and every 20
+seconds to re-observe it. A `stale` put answers the relay's current revision, which a restarted target resumes from; a
+row nobody opened is retried for 60 seconds, then left alone. The journal has no activation ID yet, so `Q.registered` is
+published false or unknown, never true, until a later slice binds one.
+
 ## Acceptance cases for the later implementation
 
 Use bounded fakes, not live hosts or load tests:

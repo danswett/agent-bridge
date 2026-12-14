@@ -37,6 +37,9 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     public static readonly TimeSpan CallerWait = TimeSpan.FromMinutes(8);
     public IScopedFleetRoster? AvailabilityRoster { get; init; }
     public LaunchSlotResponder? SlotResponder { get; init; }
+    // The launch-request index (L2): opens this launch's row at the relay before the envelope goes (target device, request, caller
+    // session); best effort, so the launch never waits on the index beyond its short open wait.
+    public Func<string, string, string, CancellationToken, Task>? IndexOpen { get; init; }
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly LocalApi.RefusalAudits refusals = new(clock ?? TimeProvider.System);
 
@@ -154,6 +157,13 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         // S3 row 2: the target revalidates this exact binding at its start slot; the binding is the admitted payload's digest.
         SlotResponder?.Remember(new(account, source, device, input.Request, payloadSha, input.Grant, new(subject.Account, subject.SourceHost,
             subject.Session, subject.Credential, subject.ProcessInstance.Pid, subject.ProcessInstance.StartedAt)), caller, FleetGrantLaunch.Ungranted(input), aliveAt);
+
+        if (IndexOpen is { } open)
+        {
+            await open(device, input.Request.ToString("D"), subject.Session, ct);
+            // The open waited: the kill switch is checked again before the envelope goes.
+            if (!On()) { return Refuse("kill-switch"); }
+        }
 
         // From here a request may have reached the peer: any failure, a cancel, or a kill while waiting is unconfirmed, never a resend with a fresh nonce.
         using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct);

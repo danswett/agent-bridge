@@ -49,6 +49,9 @@ public sealed class LaunchIndexIngressTests
         Assert.Equal("not-allowed", Error(await Put(from: Third)));
         Assert.Equal("not-allowed", Error(await Put(machine: Third)));
         Assert.Null(Error(await Put()));
+        // A restarted target learns the current revision from a stale put (its key already proved the scope).
+        var stale = await Put();
+        Assert.Equal(("stale", 2L), (Error(stale), stale.GetProperty("revision").GetInt64()));
 
         var found = await Get();
         Assert.Equal(("found", "started", true, true), (found.GetProperty("answer").GetString(), found.GetProperty("request").GetProperty("outcome").GetString(),

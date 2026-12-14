@@ -64,7 +64,10 @@ public sealed class LaunchIndexIngress
                     || RoleSeatIngress.Text(message, "outcome") is not { } outcome || !Flag(message, out var registered)) { return Reply(id, "bad-request"); }
                 var update = new TableRoleSeatStore.LaunchUpdate(outcome, RoleSeatIngress.Text(message, "sessionId"), RoleSeatIngress.Text(message, "activationId"),
                     RoleSeatIngress.Text(message, "permissions"), registered, RoleSeatIngress.Text(message, "sourceRequestId"));
-                return Reply(id, await store.UpdateLaunchAsync(account, Scope(account, caller!, principal), device, request, revision, update, Admitted, ct));
+                var put = await store.UpdateLaunchAsync(account, Scope(account, caller!, principal), device, request, revision, update, Admitted, ct);
+                // Stale carries the current revision so a restarted target can resume; the key already proved the scope.
+                return put is { Error: "stale", Row: { } at } ? JsonSerializer.SerializeToElement(new { t = "launch-index-result", id, error = "stale", revision = at.Revision }, Json)
+                    : Reply(id, put);
             default:
                 var source = RoleSeatIngress.Text(message, "sourceRequestId");
                 if ((request is null) == (source is null)) { return Reply(id, "bad-request"); }

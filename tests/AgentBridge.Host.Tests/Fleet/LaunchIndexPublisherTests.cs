@@ -1,0 +1,101 @@
+using System.Text.Json;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Fleet;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// The launch-request index host side, L2 (roster-launch-request-index.md): a target host puts each remote launch's committed
+// status for its own machine, naming the caller device and session; local launches are never published.
+public sealed class LaunchIndexPublisherTests
+{
+    const string Me = "0123456789abcdef0123456789abcdef", Caller = "00112233445566778899aabbccddeeff";
+    const string Request = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Local = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", Session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+    readonly FakeTimeProvider time = new(DateTimeOffset.UnixEpoch);
+    readonly List<JsonElement> sent = [];
+    readonly Queue<object> replies = new();
+    List<LaunchStatus> rows = [];
+
+    // Puts run two at a time, so the fake relay is locked.
+    LaunchIndexPublisher Publisher() => new(() => rows, () => Me, time, null, (message, _) =>
+    {
+        lock (sent)
+        {
+            sent.Add(JsonSerializer.SerializeToElement(message(1)));
+            return Task.FromResult<JsonElement?>(JsonSerializer.SerializeToElement(replies.Count > 0 ? replies.Dequeue() : new { error = (string?)null }));
+        }
+    });
+
+    static LaunchStatus Row(string request, string principal, string outcome = "starting", bool registered = false, string? session = null) =>
+        new(request, outcome, session, "ask", registered, DateTimeOffset.UnixEpoch) { Principal = principal };
+
+    IEnumerable<JsonElement> Puts => sent.Where(m => m.GetProperty("t").GetString() == "launch-index-put");
+
+    [Fact]
+    public async Task A_remote_launch_is_put_for_this_machine_naming_its_caller_once_per_change_and_again_to_reobserve()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/caller-session"), Row(Local, $"agent:{Me}/local"), Row(Session, "person:phone")];
+
+        await publisher.PublishAsync();
+        var put = Assert.Single(Puts);
+        Assert.Equal((Me, Caller, "caller-session", Request, 1L, "starting"), (put.GetProperty("machine").GetString(), put.GetProperty("callerDevice").GetString(),
+            put.GetProperty("principal").GetString(), put.GetProperty("requestId").GetString(), put.GetProperty("revision").GetInt64(), put.GetProperty("outcome").GetString()));
+
+        await publisher.PublishAsync();
+        Assert.Single(Puts);
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "started", registered: true, session: Session.ToUpperInvariant())];
+        await publisher.PublishAsync();
+        var started = Puts.Last();
+        // No activation ID in this host's journal yet: registered is never published true.
+        Assert.Equal((2L, "started", Session, JsonValueKind.Null), (started.GetProperty("revision").GetInt64(), started.GetProperty("outcome").GetString(),
+            started.GetProperty("sessionId").GetString(), started.GetProperty("registered").ValueKind));
+        time.Advance(LaunchIndexPublisher.Reobserve);
+        await publisher.PublishAsync();
+        Assert.Equal(3, Puts.Count());
+    }
+
+    [Fact]
+    public async Task A_stale_put_resumes_at_the_relays_revision_and_a_row_nobody_opened_is_retried_then_left()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/caller-session")];
+        replies.Enqueue(new { error = "stale", revision = 4 });
+        await publisher.PublishAsync();
+        await publisher.PublishAsync();
+        Assert.Equal([1L, 4L], Puts.Select(p => p.GetProperty("revision").GetInt64()));
+
+        rows = [Row(Local, $"agent:{Caller}/caller-session")];
+        replies.Enqueue(new { error = "no-row" });
+        await publisher.PublishAsync();
+        time.Advance(LaunchIndexPublisher.NoRowFor);
+        replies.Enqueue(new { error = "no-row" });
+        await publisher.PublishAsync();
+        await publisher.PublishAsync();
+        Assert.Equal(2, Puts.Count(p => p.GetProperty("requestId").GetString() == Local));
+    }
+
+    // L2 review: two callers may use one request ID; each scope keeps its own revision.
+    [Fact]
+    public async Task Two_callers_with_one_request_id_are_published_apart()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/one")];
+        await publisher.PublishAsync();
+        rows = [Row(Request, $"agent:{Caller}/one"), Row(Request, $"agent:{Caller}/two")];
+        await publisher.PublishAsync();
+        rows = [Row(Request, $"agent:{Caller}/two", "failed")];
+        await publisher.PublishAsync();
+        Assert.Equal([("one", 1L), ("two", 1L), ("two", 2L)], Puts.Select(p => (p.GetProperty("principal").GetString()!, p.GetProperty("revision").GetInt64())));
+    }
+
+    [Fact]
+    public async Task The_callers_open_names_the_target_request_and_session()
+    {
+        using var publisher = Publisher();
+        await publisher.OpenAsync(Me, Request, "caller-session");
+        var open = Assert.Single(sent);
+        Assert.Equal(("launch-index-open", Me, Request, "caller-session"), (open.GetProperty("t").GetString(), open.GetProperty("machine").GetString(),
+            open.GetProperty("requestId").GetString(), open.GetProperty("principal").GetString()));
+    }
+}
