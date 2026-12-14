@@ -73,6 +73,14 @@ public sealed class GitHubHeadReader(HttpMessageHandler handler, Func<string?> t
     }
 }
 
+// The GitHub read token for review-head re-reads (Eng ruling Dec 14): read at use, read scope only, never in argv, logs, status or
+// the relay. The only implementation is the agent-accounts vault's review.readToken, bound when that vault lands; until then none is
+// registered, so every hint is unreadable and nothing is claimed.
+public interface IReviewReadToken
+{
+    string? Read();
+}
+
 // What acting on a current head is (review-records.md S4a-2): as this host's chief seat holder (the coordinator), read the head's
 // records once (review-read) and, for each configured family with no verdict and no live claim, take a coordinator claim
 // (handover: true), which only review-handover to the reader this host launches for that family can turn into a verdict. The
