@@ -50,6 +50,9 @@ Quality or the Chief watcher arms or merges.
   reads own scope. Any other reader session (published by its host) sees its own record in full and other families only
   as `claimed` or `needed` until it has written its own verdict at that head, so the two reads stay independent. No
   holder device, scope key or seat ID is returned.
+- **S1b** (CI): the host's local `review.read` op and `agent-bridge-host review read` send `review-read` as the calling
+  session (its own credential, never a named one) and pass the answer on; CI's `review-need --source relay|auto` reads it, with
+  the verdict folder kept as the fallback until cutover.
 - **S3**: the GitHub App webhook (pull_request opened, synchronize, ready_for_review) to the relay, HMAC-checked, delivery-id
   deduplicated and replay-windowed; the payload is a hint only, confirmed by one GraphQL head read before any claim. No polling.
 - Later: retention (pruning old heads).
