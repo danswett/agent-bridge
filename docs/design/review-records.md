@@ -78,8 +78,8 @@ a pull request: every PR is authored by the one stored login, and branch names a
 **Proposal A (recommended): the owner binds, the relay delivers.**
 - *Binding.* `review-owner {repository, pr, readerSession}` from an admitted host, for a session it publishes, binds the
   pull request (every head) to `<device>/<session>` with a generation number. Admission, publication and the kill are
-  checked inside the fenced attempt, as for a claim. **Who may bind:** the first bind wins; replacing a live binding needs
-  the holder's `review-owner-release`, or a read-all seat holder (S2b-2) rebinding it. **Independence:** a session that
+  checked inside the fenced attempt, as for a claim. **Who may bind:** the first bind wins and only a session binds itself;
+  replacing a live binding needs the holder's `review-owner-release`, or a read-all seat holder (S2b-2) releasing it. **Independence:** a session that
   holds or wrote any claim on that PR cannot bind it, and a session that is or ever was bound to it (the PR's owner history
   is kept with the binding row, and outlives release and expiry) is `conflict` for any claim or handover on it, so an owner
   is never one of its own readers and owner notices never open another family's findings to a reader. The binding expires
@@ -99,6 +99,12 @@ a pull request: every PR is authored by the one stored login, and branch names a
   notice is for its own record, and a newer head's records are new records with their own notices.
 - *Edges.* No binding: nothing is sent and review-read says `ownerNotice: none`. `CLEAN` records send nothing. A notice
   never claims, arms, merges or posts; Quality still reads every record through review-read.
+
+*Built dark, held for the ruling:* **S5a** (`BindOwnerAsync`, `ReleaseOwnerAsync`; `review-owner` and
+`review-owner-release {repository, pr, readerSession}`, answered with the caller's own view: generation, expiry and
+`bound`): one owner row per PR beside its records, with its history (at most 16 holders) and readers (at most 32); every
+claim and handover reads it in the same transaction, refuses a past or present owner and records a new reader; an
+unreadable owner row fails the claim. Notices (S5b) and the host's verb and delivery (S5c) follow the ruling.
 
 **Alternative B: no new relay path.** Quality (or the Chief watcher) reads `NOT CLEAN` records through review-read and sends
 the builder a role or ID message as today. Nothing is built, but the product does not close the gap.

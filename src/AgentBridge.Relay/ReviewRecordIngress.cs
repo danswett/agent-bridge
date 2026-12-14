@@ -35,6 +35,9 @@ public sealed class ReviewRecordIngress
         ["review-release"] = Record,
         ["review-verdict"] = [.. Record, "verdict", "summary"],
         ["review-read"] = ["t", "id", "repository", "pr", "head", "readerSession"],
+        // S5a (dark): the pull request's owner binding, for the owning session itself.
+        ["review-owner"] = ["t", "id", "repository", "pr", "readerSession"],
+        ["review-owner-release"] = ["t", "id", "repository", "pr", "readerSession"],
     };
 
     public async Task<JsonElement> HandleAsync(string account, string device, string kind, bool pending, JsonElement message, CancellationToken ct = default)
@@ -48,6 +51,7 @@ public sealed class ReviewRecordIngress
             || !RoleSeatIngress.Strict(message, allowed)) { return Reply(id, "bad-request"); }
         if (op == "review-read") { return await ReadAsync(account, device, kind, id, message, ct); }
         if (kind != "host") { return Reply(id, "not-allowed"); }
+        if (op is "review-owner" or "review-owner-release") { return await OwnerAsync(account, device, id, op, message, ct); }
         string? Text(string name) => RoleSeatIngress.Text(message, name);
         if (Text("repository") is not { } repository || RoleSeatIngress.Long(message, "pr") is not { } pr || pr is < 1 or > int.MaxValue || Text("head") is not { } head
             || Text("family") is not ("gpt" or "claude") || Text("readerSession") is not { Length: > 0 and <= 128 } session || session.Contains('/')
@@ -104,6 +108,36 @@ public sealed class ReviewRecordIngress
             records = read.Records!.Select(r => all || wrote || mine.Contains(r)
                 ? (object)new { family = r.Key.Family, state = State(r, at), r.Verdict, r.Summary, r.WrittenAt, r.Model, r.ReaderSession, r.Revision }
                 : new { family = r.Key.Family, state = r.Final || r.Claimed(at) ? "claimed" : "needed" }),
+        }, Json);
+    }
+
+    // S5a: bound, renewed or released by the owning session's own host, for a session it publishes, under the same per-attempt checks as a
+    // claim; a read-all seat holder (as for review-read) may release a binding it does not hold. The answer is the caller's own view: the
+    // generation, the expiry and whether the caller is the holder, never another holder, the history or the readers.
+    async Task<JsonElement> OwnerAsync(string account, string device, long id, string op, JsonElement message, CancellationToken ct)
+    {
+        if (RoleSeatIngress.Text(message, "repository") is not { } repository || RoleSeatIngress.Long(message, "pr") is not { } pr || pr is < 1 or > int.MaxValue
+            || RoleSeatIngress.Text(message, "readerSession") is not { Length: > 0 and <= 128 } session || session.Contains('/')) { return Reply(id, "bad-request"); }
+        var holder = device + "/" + session;
+        async Task<bool> Writer(CancellationToken t) => await admitted(account, device, t) && hosts(account, device, session) && !await killed(account, t);
+        if (op == "review-owner") { return OwnerReply(id, holder, await store.BindOwnerAsync(account, repository, (int)pr, holder, Writer, ct)); }
+        // The read-all seat is asked again inside every fenced attempt, so a seat lost meanwhile releases nothing it does not hold.
+        var readAll = false;
+        async Task<bool> Releaser(CancellationToken t)
+        {
+            if (!await Writer(t)) { return false; }
+            readAll = await HolderOfReadAll(account, device, session, t) is not null;
+            return true;
+        }
+        return OwnerReply(id, holder, await store.ReleaseOwnerAsync(account, repository, (int)pr, holder, () => readAll, Releaser, ct));
+    }
+
+    static JsonElement OwnerReply(long id, string holder, TableReviewRecordStore.OwnerResult result)
+    {
+        return JsonSerializer.SerializeToElement(new
+        {
+            t = "review-result", id, error = result.Error,
+            owner = result.Error is null && result.Owner is { } o ? new { o.Repository, o.Pr, o.Generation, o.ExpiresAt, bound = o.Holder == holder } : null,
         }, Json);
     }
 

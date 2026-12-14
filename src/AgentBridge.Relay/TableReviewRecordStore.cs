@@ -154,21 +154,117 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
     async Task<ReviewResult> Change(string account, Key key, Func<CancellationToken, Task<bool>>? authorized, CancellationToken ct, Decide decide)
     {
         var row = RowKey(key);
-        var (status, result) = await fence.RunAsync(account, [HeadPrefix(key.Repository, key.Pr, key.Head)], s =>
+        var ownerRow = OwnerRow(key.Repository, key.Pr);
+        var (status, result) = await fence.RunAsync(account, [HeadPrefix(key.Repository, key.Pr, key.Head), ownerRow], s =>
         {
             var records = new Dictionary<string, (ReviewRecord Record, ETag ETag)>(StringComparer.Ordinal);
-            try { foreach (var e in s.Rows.Values) { records[e.RowKey] = (Read(e), e.ETag); } }
+            Owner? owner;
+            try
+            {
+                foreach (var e in s.Rows.Values.Where(e => e.RowKey != ownerRow)) { records[e.RowKey] = (Read(e), e.ETag); }
+                owner = s.Rows.TryGetValue(ownerRow, out var o) ? ReadOwner(o) : null;
+            }
             catch (Exception e) when (e is RequestFailedException or FormatException or InvalidOperationException) { return new Decision<ReviewResult>(new("unavailable"), []); }
             records.TryGetValue(row, out var current);
             var answer = decide(s.Now, current.Record, records.Values.Select(r => r.Record).ToList());
             if (answer.Error is not null || answer.Record is not { } next)
             { return new Decision<ReviewResult>(answer with { At = s.Now }, [], ExpirySeen(s, records.Values.Select(r => r.Record)) ? s.Fence : null); }
-            if (current.Record is null && records.Count >= MaxFamilies) { return new Decision<ReviewResult>(new("too-many"), []); }
+            // A refusal still commits a lease it saw expire, as the decision's own refusals do.
+            Decision<ReviewResult> Refuse(string error) => new(new(error), [], ExpirySeen(s, records.Values.Select(r => r.Record)) ? s.Fence : null);
+            if (current.Record is null && records.Count >= MaxFamilies) { return Refuse("too-many"); }
             TableTransactionAction write = current.Record is null ? new(TableTransactionActionType.Add, Entity(row, next))
                 : new(TableTransactionActionType.UpdateReplace, Entity(row, next), current.ETag);
-            return new Decision<ReviewResult>(answer with { At = s.Now }, [write]);
+            // S5: whoever now reads this PR (a live holder, not a coordinator's pending claim) never was its owner, and is kept as one of
+            // its readers, so it can never become its owner either (the owner row, in the same transaction).
+            if (next.Holder is not { } reader || next.PendingHandover) { return new Decision<ReviewResult>(answer with { At = s.Now }, [write]); }
+            if (owner?.History.Contains(reader) == true) { return Refuse("conflict"); }
+            if (owner?.Readers.Contains(reader) == true) { return new Decision<ReviewResult>(answer with { At = s.Now }, [write]); }
+            var known = owner ?? new Owner(key.Repository, key.Pr, null, 0, null, [], []);
+            if (known.Readers.Count >= MaxReaders) { return Refuse("too-many"); }
+            return new Decision<ReviewResult>(answer with { At = s.Now }, [write, OwnerWrite(ownerRow, known with { Readers = [.. known.Readers, reader] }, s.Rows.GetValueOrDefault(ownerRow))]);
         }, ct, authorized);
         return Map(status, result);
+    }
+
+    // S5a (review-records.md S5, proposal A, dark): one owner row per pull request. The owner is bound by its own session (first
+    // bind wins while it is live; the holder renews or releases it, and a read-all seat holder may release it); a new holder takes a
+    // new generation. History (every holder ever) and readers (every live reader ever) are kept with it, so no session is ever both.
+    internal static readonly TimeSpan OwnerFor = TimeSpan.FromDays(14);
+    internal const int MaxOwnerHistory = 16, MaxReaders = 32;
+    const string OwnerPrefix = "O~";
+
+    internal sealed record Owner(string Repository, int Pr, string? Holder, long Generation, DateTimeOffset? ExpiresAt, IReadOnlyList<string> History, IReadOnlyList<string> Readers)
+    {
+        public bool Bound(DateTimeOffset now) => Holder is not null && now < ExpiresAt;
+    }
+
+    public sealed record OwnerResult(string? Error, Owner? Owner = null);
+
+    public Task<OwnerResult> BindOwnerAsync(string account, string repository, int pr, string holder, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default) =>
+        ChangeOwner(account, repository, pr, holder, authorized, ct, (now, owner) =>
+            owner.Readers.Contains(holder) ? new("conflict")
+            : owner.Bound(now) && owner.Holder != holder ? new("held")
+            : !owner.History.Contains(holder) && owner.History.Count >= MaxOwnerHistory ? new("too-many")
+            : new(null, owner with
+            {
+                Holder = holder, ExpiresAt = now + OwnerFor,
+                Generation = owner.Bound(now) && owner.Holder == holder ? owner.Generation : owner.Generation + 1,
+                History = owner.History.Contains(holder) ? owner.History : [.. owner.History, holder],
+            }));
+
+    // readAll: whether the caller holds a read-all seat (S2b-2) now, asked after each attempt's authorization, so it may release a binding
+    // it does not hold, for a stuck owner.
+    public Task<OwnerResult> ReleaseOwnerAsync(string account, string repository, int pr, string holder, Func<bool>? readAll = null,
+        Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default) =>
+        ChangeOwner(account, repository, pr, holder, authorized, ct, (now, owner) =>
+            !owner.Bound(now) || owner.Holder != holder && readAll?.Invoke() != true ? new("stale") : new(null, owner with { Holder = null, ExpiresAt = null }));
+
+    async Task<OwnerResult> ChangeOwner(string account, string repository, int pr, string holder, Func<CancellationToken, Task<bool>>? authorized,
+        CancellationToken ct, Func<DateTimeOffset, Owner, OwnerResult> decide)
+    {
+        if (Bad(account) || !Valid(new Key(repository, pr, new string('0', 40), "x")) || !Text(holder, 256)) { return new("bad-request"); }
+        var row = OwnerRow(repository, pr);
+        var (status, result) = await fence.RunAsync(account, [row], s =>
+        {
+            Owner owner;
+            try { owner = s.Rows.TryGetValue(row, out var e) ? ReadOwner(e) : new Owner(repository, pr, null, 0, null, [], []); }
+            catch (Exception e) when (e is RequestFailedException or FormatException or InvalidOperationException) { return new Decision<OwnerResult>(new("unavailable"), []); }
+            var answer = decide(s.Now, owner);
+            // A binding seen expired is committed even by a refusal, so an earlier store time can never make it live again.
+            var expirySeen = owner.ExpiresAt is { } ends && ends <= s.Now && s.Fence.SeenAt < ends;
+            return answer.Error is not null || answer.Owner is not { } next ? new Decision<OwnerResult>(answer, [], expirySeen ? s.Fence : null)
+                : new Decision<OwnerResult>(answer, [OwnerWrite(row, next, s.Rows.GetValueOrDefault(row))]);
+        }, ct, authorized);
+        return status switch
+        {
+            Status.Committed or Status.ReadOnly => result!, Status.Busy => new("busy"), Status.NotAllowed => new("not-allowed"),
+            Status.Unknown => new("unknown"), _ => new("unavailable"),
+        };
+    }
+
+    static string OwnerRow(string repository, int pr) =>
+        OwnerPrefix + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{repository.ToLowerInvariant()}#{pr}")));
+
+    static TableTransactionAction OwnerWrite(string row, Owner o, TableEntity? current)
+    {
+        var entity = new TableEntity("", row)
+        {
+            ["repository"] = o.Repository, ["pr"] = o.Pr, ["holder"] = o.Holder, ["generation"] = o.Generation, ["expiresAt"] = o.ExpiresAt,
+            ["history"] = string.Join('\n', o.History), ["readers"] = string.Join('\n', o.Readers),
+        };
+        return current is null ? new(TableTransactionActionType.Add, entity) : new(TableTransactionActionType.UpdateReplace, entity, current.ETag);
+    }
+
+    // An owner row this relay cannot read fails the operation, never reads as no owner.
+    static Owner ReadOwner(TableEntity e)
+    {
+        static string[] List(string? s) => (s ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var o = new Owner(e.GetString("repository") ?? "", e.GetInt32("pr") ?? 0, e.GetString("holder"), e.GetInt64("generation") ?? -1,
+            e.GetDateTimeOffset("expiresAt"), List(e.GetString("history")), List(e.GetString("readers")));
+        return Valid(new Key(o.Repository, o.Pr, new string('0', 40), "x")) && e.RowKey == OwnerRow(o.Repository, o.Pr) && o.Generation >= 0
+            && (o.Holder is null) == (o.ExpiresAt is null) && (o.Holder is null || o.History.Contains(o.Holder))
+            && o.History.Count <= MaxOwnerHistory && o.Readers.Count <= MaxReaders && !o.History.Intersect(o.Readers).Any()
+            ? o : throw new RequestFailedException("Unreadable owner row.");
     }
 
     // A lease seen expired for the first time is committed (F's SeenAt advances past it), even by a read or a refusal, so a later
