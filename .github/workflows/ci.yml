@@ -125,8 +125,11 @@ jobs:
           # A pull request's checkout is its merge commit, whose first parent is the base it merges
           # into, so the change is HEAD^1..HEAD: what merging adds, even when the branch is behind;
           # two commits are enough. Main diffs from its last passed commit, which may be any
-          # number of commits back, so it fetches the whole history.
+          # number of commits back, so it fetches the whole history: commits and trees, without old file contents
+          # (blob:none). Every plan step on a push reads names, trees and the checked-out files only (the selector's
+          # name diffs, the catalog check, PR-result reuse's ls-tree), so the self-hosted clone stops paying for every blob.
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+          filter: ${{ github.event_name == 'push' && 'blob:none' || '' }}
       - name: Use the PR head only when its files equal the merge checkout
         id: reuse-head
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
@@ -416,6 +419,7 @@ jobs:
           GH_TOKEN: ${{ steps.pool-token.outputs.token }}
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
+          PER_VM_CAP: ${{ vars.AB_CI_PER_VM_CAP }}
         run: |
           $shards = @()
           $ubuntu = @()
@@ -442,8 +446,24 @@ jobs:
             $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
             $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4, 5, 6, 7, 8, 9) } else { @(8, 9) }
             $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
-            $shards = @($eligible | Select-Object -First ([Math]::Max(0, $counts[$pool] - $kept)))
-            $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
+            # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
+            # most the cap minus the VM's busy runners (any pool, Linux included) of its idle ones (ab-ci-vmN-* or ab-ci-linux-vmN-*),
+            # and route the rest hosted. A runner whose name names no VM is not capped. GitHub picks which idle runner takes a job, so
+            # the cap per VM is approximate; the total admitted is exact.
+            $cap = if ($env:PER_VM_CAP -match '^\d{1,2}$' -and [int]$env:PER_VM_CAP -ge 1 -and [int]$env:PER_VM_CAP -le 16) { [int]$env:PER_VM_CAP } else { 3 }
+            $idle = @($pages.runners | Where-Object {
+              $labels = @($_.labels.name)
+              $_.status -eq 'online' -and $_.busy -eq $false -and
+                @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0
+            })
+            $admitted = @($idle | Where-Object { "$($_.name)" -notmatch '^ab-ci-(?:linux-)?vm\d+-' }).Count
+            foreach ($vm in @($idle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-(?:linux-)?(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
+              $busy = @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-(?:linux-)?$vm-" }).Count
+              $free = @($idle | Where-Object { "$($_.name)" -match "^ab-ci-(?:linux-)?$vm-" }).Count
+              $admitted += [Math]::Min($free, [Math]::Max(0, $cap - $busy))
+            }
+            $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
+            $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
           } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
           "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT
@@ -1087,7 +1107,9 @@ jobs:
     name: app-shard (${{ matrix.runtime }}, ${{ matrix.shard }}/3)
     timeout-minutes: 30
     needs: [plan, app-pack]
-    if: "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true'"
+    # Paused unless AB_CI_APP_SHARDS_SHADOW is 'true' (#6369): shard 3 fails its high-contrast message picture every run (it needs
+    # state an earlier stage makes), so no comparison has completed, and these four hosted Windows jobs only delayed the gates.
+    if: "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true'"
     # Shadow proof only: the unchanged whole app job still decides every release.
     continue-on-error: true
     # x64 only: Arm64 met the three-main-comparison parity criterion (quality/README.md) and its three

@@ -68,6 +68,12 @@ than that snapshot permits; the rest keep their hosted OS. A missing secret (Dep
 token/API errors, timed-out checks, overlapping pools and zero eligible runners all select hosted,
 with warnings for unavailable inventory.
 
+Each VM takes at most `AB_CI_PER_VM_CAP` (default 3, 1-16) CI jobs at once. The check admits, per VM named in a runner's
+name (`ab-ci-vmN-*`, `ab-ci-linux-vmN-*`), at most the cap minus that VM's busy runners of any pool. Above about 3 jobs on
+one VM, a shard took about twice as long as hosted (Dec 14, 683 shards: `Chief\builder-status\CI-SPEED-20261213.txt`).
+GitHub picks which idle runner takes a job, so the cap per VM is approximate; the total admitted is exact. The
+summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no VM is not capped.
+
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
 when every page reports the same `total_count` and the runners read add up to it. A failed,

@@ -565,6 +565,16 @@ Chain-only verification memoizes both streams independently within each of at mo
 proven byte prefix and checks the entering chain state. Warm-append chain-row
 counts exclude retention: an eligible old day held by an unsealed run can still
 make `ScanRuns` reparse both streams under the append lock on every append.
+
+Readers never hold the audit lock while they hash or parse (Eng audit-cost slice
+B). Under the shared lock they open each day file (sharing read, write and
+delete), note its length and copy the heads and markers; then they release the
+lock and read only that snapshot.
+Writers only append to a day, and retention, compaction and rotation delete or
+rename one, which an open handle outlives, so a reader returns exactly the state it
+started from and a writer waits for it only while the snapshot is taken.
+Compaction deletes today's day before moving its image into place, because Windows
+refuses a replacing move onto a file a reader holds.
 The sampled `fleet.list slow` line diagnoses slow calls, not live p50/p99:
 calls below 250 ms and durations suppressed by its 10-second limit are absent.
 

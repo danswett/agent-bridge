@@ -284,7 +284,12 @@ bodies can be collected without removed legacy bodies; terminal successors never
 Missing history holds queue scratch (`*.held.tmp`, collection off until every rename lands) and
 pending markers. Startup flushes a per-UUID `*.held` for every recognized body, even if unreadable.
 These holds exempt renewed UUIDs and survive journal recreation; only a gone body or authenticated
-matching route releases a hold. Uncertain history keeps payloads.
+matching route releases a hold. Uncertain history keeps payloads. A restart also collects a routed
+body the journal is done with: at once after an authenticated terminal of any outcome (Query and a
+re-offer answer from it), and once its last record is 7 days old and authenticates the body for an
+unsigned (pre-#6428) terminal state or a possible send with replay identity. A UUID with a possible
+send that is replay evidence keeps its body, the only thing that reconciles it at each restart;
+held, pending and mailbox-owned bodies stay too.
 Held scratch, including prior-build holds, lives in private `.transactions/held`, outside staging
 but charged to mailbox admission: 64 MiB including overhead, 1024 files. Exhaustion keeps staging
 charged and refuses a required upgrade boundary, not existing-history typed fallback. Pre-boundary

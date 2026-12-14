@@ -15,8 +15,9 @@ public sealed partial class RelayMessageQueue
         ? throw new ArgumentOutOfRangeException(nameof(messageTtl))
         : value;
 
-    static Receipt ReceiptFor(Entry entry) => entry.State == FailedExpired
-        ? new(entry.Request, "failed", "expired") : new(entry.Request, entry.State);
+    static Receipt ReceiptFor(Entry entry) => (entry.State.StartsWith(Failed, StringComparison.Ordinal)
+        ? new Receipt(entry.Request, "failed", entry.State[Failed.Length..]) : new Receipt(entry.Request, entry.State))
+        with { Uncertain = entry.Uncertain == true, Late = entry.Late };
 
     bool IsExpired(DateTimeOffset acceptedAt, DateTimeOffset now) =>
         ttl is { } duration && now - acceptedAt >= duration;
@@ -34,8 +35,12 @@ public sealed partial class RelayMessageQueue
                 var entry = snapshot.Document.Entries[i];
                 if (entry.State == Queued && IsExpired(entry.AcceptedAt, now))
                 { snapshot.Document.Entries[i] = entry with { Capsule = null, State = FailedExpired, TerminalAt = now }; }
-                else if (retention is { } keep && entry.TerminalAt is { } ended && now - ended >= keep)
-                { snapshot.Document.Entries[i] = entry with { State = ExpiredRetention, TerminalAt = null }; }
+                // Retention runs from the latest committed transition: the host ack or expiry, or a later session outcome (O3).
+                else if (retention is { } keep && entry.TerminalAt is { } ended && now - Max(ended, entry.OutcomeAt) >= keep)
+                {
+                    snapshot.Document.Entries[i] = entry with
+                    { State = ExpiredRetention, TerminalAt = null, Uncertain = null, OutcomeAt = null, Late = null };
+                }
                 else { continue; }
                 changed = true;
             }
