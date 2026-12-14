@@ -101,3 +101,53 @@ public sealed class TableReviewRecordStoreTests
         Assert.Equal("unavailable", (await store.ReadAsync(Account, Repo, 7278, Head)).Error);
     }
 }
+
+// gpt #7379 P1: the account kill lives on the seat fence, and review writes commit on their own table's fence. The kill is mirrored
+// onto the review fence before it completes, and the review fence refuses row writes while it says killed, in each attempt.
+public sealed class ReviewRecordKillFenceTests
+{
+    const string Account = "account-a", Reader = "device-a/reader-1";
+    static readonly Key Gpt = new("danswett/agent-bridge", 7278, new('a', 40), "gpt");
+    readonly RoleSeatTestTable seatTable = new(), reviewTable = new();
+    readonly TableRoleSeatStore seats;
+    readonly TableReviewRecordStore reviews;
+
+    public ReviewRecordKillFenceTests()
+    {
+        seats = new(new RoleSeatFence(seatTable, [.. Enumerable.Range(1, 32).Select(i => (byte)i)]));
+        reviews = new(new RoleSeatFence(reviewTable, [.. Enumerable.Range(2, 32).Select(i => (byte)i)]) { RefuseKilled = true });
+        seats.KillChanged = (account, ct) => RoleSeatBackend.MirrorAsync(seats, reviews, account, ct);
+    }
+
+    [Fact]
+    public async Task A_kill_completed_between_a_writes_authorization_and_its_commit_refuses_the_write()
+    {
+        Assert.Null((await reviews.ClaimAsync(Account, Gpt, Reader, "reader-session", "gpt-6.1-sol")).Error);
+        string? killed = "not run";
+        reviewTable.BeforeSubmit = async () => killed = (await seats.KillAsync(Account, "host-a", 1)).Error;
+
+        Assert.Equal("not-allowed", (await reviews.WriteVerdictAsync(Account, Gpt, Reader, "CLEAN", null)).Error);
+        Assert.Null(killed);
+        Assert.False((await reviews.ReadAsync(Account, Gpt.Repository, Gpt.Pr, Gpt.Head)).Records!.Single().Final);
+        Assert.Equal("not-allowed", (await reviews.ClaimAsync(Account, Gpt with { Family = "claude" }, "device-b/reader-2", "s", "m")).Error);
+
+        // A person's unkill is mirrored too, and review writes resume.
+        Assert.Null((await seats.UnkillAsync(Account)).Error);
+        Assert.Null((await reviews.WriteVerdictAsync(Account, Gpt, Reader, "CLEAN", null)).Error);
+    }
+
+    [Fact]
+    public async Task Mirrors_that_cross_settle_on_the_latest_kill_state_and_a_failed_mirror_fails_the_kill()
+    {
+        Assert.True(await reviews.MirrorKillAsync(Account, true, 2));
+        Assert.True(await reviews.MirrorKillAsync(Account, false, 1));                  // older: ignored
+        Assert.Equal("not-allowed", (await reviews.ClaimAsync(Account, Gpt, Reader, "reader-session", "gpt-6.1-sol")).Error);
+
+        var other = new ReviewRecordKillFenceTests();
+        other.seats.KillChanged = (_, _) => Task.FromResult(false);
+        Assert.Equal("unavailable", (await other.seats.KillAsync(Account, "host-a", 1)).Error);
+        other.seats.KillChanged = (account, ct) => RoleSeatBackend.MirrorAsync(other.seats, other.reviews, account, ct);
+        Assert.Null((await other.seats.KillAsync(Account, "host-a", 1)).Error);       // the retry is a no-op on seats and mirrors
+        Assert.Equal("not-allowed", (await other.reviews.ClaimAsync(Account, Gpt, Reader, "reader-session", "gpt-6.1-sol")).Error);
+    }
+}

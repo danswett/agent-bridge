@@ -22,8 +22,13 @@ Quality or the Chief watcher arms or merges.
   record is then final.
 - **Storage**: the relay's own table (not the seat table), one partition per account under its own fence row, as the seat
   store's; a record the relay cannot read fails the operation, never reads as absent. A head holds at most 8 families.
-- **Fencing**: the account kill and device revocation reach the store as the admission check made inside every fenced
-  attempt, so a killed account or a removed device writes nothing.
+- **Fencing**: device revocation reaches the store as the admission check made inside every fenced attempt. The account kill
+  lives on the seat fence, so it is also mirrored onto this table's fence row `F` (with the seat fence's `killVersion`, which
+  every kill and unkill advances; an older mirror never overwrites a newer one) before a kill or unkill completes, and this
+  fence refuses any decision that writes rows while its own `F` says killed, in that same attempt. A review write that read
+  `F` before the mirror loses its compare-and-swap, re-reads and is refused, so no record mutation commits after a kill has
+  completed (gpt #7379 P1). A mirror that fails answers the kill `unavailable`; the retry is a no-op on the seats and mirrors
+  again. Reads, and commits of `F` alone, are not refused.
 
 ## Slices
 

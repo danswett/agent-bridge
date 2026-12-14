@@ -21,6 +21,14 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
     // The account kill, for review-record writes (review-records.md); unreadable counts as killed.
     internal Task<bool> KilledAsync(string account, CancellationToken ct = default) => fence.KilledAsync(account, ct);
 
+    // Told after every kill or unkill this store answers (gpt #7379 P1): mirrors the account's kill state onto the review-record fence,
+    // whose own writes refuse a killed account in their own attempt. A kill completes only once mirrored; a failed mirror answers
+    // unavailable, and the retry (a no-op here) mirrors again.
+    internal Func<string, CancellationToken, Task<bool>>? KillChanged { get; set; }
+
+    // The kill state and its version, for that mirror; null when F cannot be read.
+    internal Task<(bool Killed, long Version)?> KillStateAsync(string account, CancellationToken ct = default) => fence.KillStateAsync(account, ct);
+
     internal const int MaxSeats = 64;
     // Expired bindings committed per transaction: bounded so a read stays one small write, whatever the account holds.
     internal const int MaxExpiriesPerWrite = 8;
@@ -127,25 +135,35 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
     public Task<Result> KillAsync(string account, string hostDevice, long killEpoch, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account) || string.IsNullOrEmpty(hostDevice) || killEpoch <= 0) { return Refused("bad-request"); }
-        return RunAsync(account, (s, rows, writes, setFence) =>
+        return Mirrored(account, ct, RunAsync(account, (s, rows, writes, setFence) =>
         {
             if (killEpoch <= s.Fence.KillEpochs.GetValueOrDefault(hostDevice)) { return new(null); }
             foreach (var row in rows.Values.Where(r => r.Seat.Holder is not null))
             { writes.Add(Update(Vacated(row.Seat), null, row.ETag)); }
-            setFence(s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpochs = s.Fence.KillEpochs.SetItem(hostDevice, killEpoch) });
+            setFence(s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpochs = s.Fence.KillEpochs.SetItem(hostDevice, killEpoch), KillVersion = s.Fence.KillVersion + 1 });
             return new(null);
-        }, ct, authorized);
+        }, ct, authorized));
     }
 
     // A person clears the kill; every host's watermark stays, so an old kill cannot apply again.
     public Task<Result> UnkillAsync(string account, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account)) { return Refused("bad-request"); }
-        return RunAsync(account, (s, rows, writes, setFence) =>
+        return Mirrored(account, ct, RunAsync(account, (s, rows, writes, setFence) =>
         {
-            if (s.Fence.Killed) { setFence(s.Fence with { Killed = false }); }
+            if (s.Fence.Killed) { setFence(s.Fence with { Killed = false, KillVersion = s.Fence.KillVersion + 1 }); }
             return new(null);
-        }, ct, authorized);
+        }, ct, authorized));
+    }
+
+    async Task<Result> Mirrored(string account, CancellationToken ct, Task<Result> change)
+    {
+        var result = await change;
+        if (result.Error is not null || KillChanged is not { } mirror) { return result; }
+        bool mirrored;
+        try { mirrored = await mirror(account, ct); }
+        catch (Exception e) when (e is RequestFailedException or TimeoutException) { mirrored = false; }
+        return mirrored ? result : result with { Error = "unavailable" };
     }
 
     // Open -> closing -> closed, never back. A closing or closed seat takes no claim and routes to no one.

@@ -17,7 +17,12 @@ public sealed class RoleSeatBackend
     {
         Store = Create(options);
         Reviews = CreateReviews(options);
+        // The account kill is the seat fence's; it is mirrored onto the review fence before a kill or unkill completes.
+        if (Store is { } seats && Reviews is { } reviews) { seats.KillChanged = (account, ct) => MirrorAsync(seats, reviews, account, ct); }
     }
+
+    internal static async Task<bool> MirrorAsync(TableRoleSeatStore seats, TableReviewRecordStore reviews, string account, CancellationToken ct) =>
+        await seats.KillStateAsync(account, ct) is { } state && await reviews.MirrorKillAsync(account, state.Killed, state.Version, ct);
 
     static TableReviewRecordStore? CreateReviews(RelayOptions o)
     {
@@ -31,7 +36,7 @@ public sealed class RoleSeatBackend
         var table = reviews.Table ?? new AzureSessionLogTable(
             new Uri(reviews.TableEndpoint ?? throw new InvalidOperationException("Relay:ReviewRecords:TableEndpoint is required when review records are enabled")),
             reviews.TableName, Credential(reviews.ManagedIdentityClientId));
-        return new TableReviewRecordStore(new RoleSeatFence(table, HMACSHA256.HashData(key, "agent-bridge review records partition v1"u8)));
+        return new TableReviewRecordStore(new RoleSeatFence(table, HMACSHA256.HashData(key, "agent-bridge review records partition v1"u8)) { RefuseKilled = true });
     }
 
     static TableRoleSeatStore? Create(RelayOptions o)
