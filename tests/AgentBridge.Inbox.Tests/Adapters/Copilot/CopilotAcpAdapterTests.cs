@@ -65,9 +65,9 @@ public sealed class CopilotAcpAdapterTests
         var caps = n.Capabilities.Declared;
         Assert.Equal((Support.Unsupported, "acp:one-prompt-per-turn"), (caps[Cap.Steer].Level, caps[Cap.Steer].Reason));
         Assert.Equal((Support.Qualified, "session", "cancel-unknown-only"), (caps[Cap.CancelScope].Level, caps[Cap.CancelScope].Reason, caps[Cap.CancelTurn].Reason));
-        // Questions and answers are qualified, but with no resolution evidence yet core routes no answer here.
-        Assert.Equal((Support.Qualified, Support.Qualified, Support.Unsupported, "unsupported:answer-resolution"), (caps[Cap.Questions].Level,
-            caps[Cap.Answer].Level, caps[Cap.AnswerResolution].Level, n.Capabilities.Missing(Answer(Guid.NewGuid(), "allow_once"))));
+        // Questions, answers and their resolution (the tool call progressing after the response) are qualified.
+        Assert.Equal((Support.Qualified, Support.Qualified, Support.Qualified, "acp:tool-call-update-after-response"), (caps[Cap.Questions].Level,
+            caps[Cap.Answer].Level, caps[Cap.AnswerResolution].Level, caps[Cap.AnswerResolution].Reason));
         Assert.Equal((true, false), (n.Capabilities.Allows(Cap.Append) && n.Capabilities.Allows(Cap.NextTurn),
             n.Capabilities.Allows(Cap.NextEligibleBoundary) || n.Capabilities.Allows(Cap.EffectTimeFencing)));
         Assert.Equal((256 * 1024, (string?)null, adapter.RuntimeEpoch), (n.Capabilities.MaxInputBytes, n.Snapshot.TurnId, n.RuntimeEpoch));
