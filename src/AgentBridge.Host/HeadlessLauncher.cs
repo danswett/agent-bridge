@@ -93,11 +93,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public async Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
     {
         if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
-        if (!Composed) { return new(LaunchOutcome.Refused, NotComposed); }
         if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
         // A replay of a launch whose keeper had already named its session (after a host restart, say) answers with it and hands nothing over
         // again. Read before anything is started, so a keeper of this attempt naming its session early is never taken for one.
         if (store()?.Launch(start.Key) is { Session: { } named }) { return new(LaunchOutcome.Started) { Session = named }; }
+        // A new launch's first prompt would be dropped while the inbox side is unbound: refused before anything is held or started.
+        if (!Composed) { return new(LaunchOutcome.Refused, NotComposed); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }

@@ -113,9 +113,10 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(SpinWait.SpinUntil(() => delivered.Count == 1, TimeSpan.FromSeconds(5)));
     }
 
-    // A replay of a committed launch, on a host started again over the same store, answers with its session and starts nothing.
-    [Fact]
-    public async Task A_replayed_committed_launch_answers_its_session_and_starts_no_keeper()
+    // A replay of a committed launch, on a host started again over the same store, answers with its session and starts nothing, also
+    // while that host cannot deliver a first prompt: the replay needs none.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_replayed_committed_launch_answers_its_session_and_starts_no_keeper(bool composed)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var first = Open();
@@ -126,7 +127,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(session, (await launching).Session);
 
         held.Clear();
-        var again = Watch(Open());
+        var again = Open(composed: composed);
         var replay = await again.LaunchAsync(Start(key), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Started, session), (replay.Outcome, replay.Session));
         Assert.Single(spawned);
