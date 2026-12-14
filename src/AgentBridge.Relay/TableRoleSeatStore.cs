@@ -16,7 +16,7 @@ namespace AgentBridge.Relay;
 // and a removal already committed is a no-op. Phase 1: no grants, permission or succession (#6381). Not registered: dark.
 // A mutation's `authorized` check runs after F is captured and before each decision, the retry after a lost race included, so
 // a caller's admission or hosting that a revocation committed first is seen before anything commits.
-internal sealed class TableRoleSeatStore(RoleSeatFence fence)
+internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
 {
     internal const int MaxSeats = 64;
     // Expired bindings committed per transaction: bounded so a read stays one small write, whatever the account holds.

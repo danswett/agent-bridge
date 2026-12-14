@@ -112,6 +112,11 @@ public sealed class FleetAutoLaunchTests
         var listed = off with { Restrictions = true, InboundLocal = new() { Launch = new(["repo"], ["claude"], [], true) } };
         Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll"), offered, true, listed));
         Assert.Equal((false, false), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null), offered, true, off));
+        // Phase 1 (owner, Dec 13 16:24): an ungranted launch may also use an approved plain workspace; a grant's may not.
+        var plain = offered with { Workspaces = [.. offered.Workspaces, new() { Label = "plain", Path = "unused" }] };
+        Assert.Equal((true, true), FleetAutoLaunch.Admits(new("plain", "claude", null, null, null, Ungranted: true), plain, true, off));
+        Assert.Equal((true, false), FleetAutoLaunch.Admits(new("plain", "claude", null, null, null, null, "allowAll"), plain, true,
+            listed with { InboundLocal = new() { Launch = new(["approved"], ["claude"], [], true) } }));
     }
 
     [Theory]

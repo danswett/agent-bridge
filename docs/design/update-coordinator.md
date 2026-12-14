@@ -99,6 +99,10 @@ an install.
 
 ## Binding rules (every slice, unchanged)
 
+- **The slot path keeps the host's own checks** (Engineering, Dec 13): an Update now press for a slot install calls
+  `host.update.depart` with `KeepRunning`, which runs a departure's halt-policy, consent, eligibility, quiet-lease and
+  restart-allowance checks with the same refusal codes, then answers `Cleared` and departs nothing. The one exception is
+  another profile's host: it refuses a departure so as not to stop a host that profile uses, and a slot install stops none.
 - **Halt policy still binds `slot-apply-v1`.** It is checked at acceptance and again at
   departure. D3c does not go through `UpdateService.DepartAsync`, so the slot path must call the
   same `PolicyCode` check wherever it bypasses it: known halts always refuse; automatic, batch
