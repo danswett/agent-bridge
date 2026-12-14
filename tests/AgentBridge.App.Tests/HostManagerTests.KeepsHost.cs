@@ -36,6 +36,21 @@ public sealed partial class HostManagerTests
     }
 
     [Fact]
+    public async Task While_a_slot_install_applies_it_is_under_way_and_a_second_one_is_refused()
+    {
+        using var release = new ManualResetEventSlim();
+        using var applying = new ManualResetEventSlim();
+        var first = Task.Run(() => manager.StopAndApplyAsync(() => { }, () => { applying.Set(); release.Wait(TimeSpan.FromSeconds(10)); }, keepsHostRunning: true));
+        Assert.True(applying.Wait(TimeSpan.FromSeconds(10)));
+
+        Assert.True(await Task.Run(() => manager.UpdateUnderWay).WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<UpdateUnderWayException>(() => manager.StopAndApplyAsync(() => { }, () => { }, keepsHostRunning: true).WaitAsync(TimeSpan.FromSeconds(5)));
+        release.Set();
+        await first.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(manager.UpdateUnderWay);
+    }
+
+    [Fact]
     public async Task A_slot_install_that_fails_leaves_no_install_under_way()
     {
         await Assert.ThrowsAsync<IOException>(() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("slot"), keepsHostRunning: true));

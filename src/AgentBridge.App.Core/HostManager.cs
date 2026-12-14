@@ -767,9 +767,10 @@ public sealed partial class HostManager
             if (installing) { throw new UpdateUnderWayException(); }
             WithStopMarkerLock(() => { if (File.Exists(InstallOwnershipPath)) { throw new UpdateUnderWayException(); } begin(); }, operation: "updated");
             installing = slotApplying = true;
-            try { apply(); }
-            finally { installing = slotApplying = false; }
         }
+        // Reserved above; applied outside the lock, so status reads, Quit and a competing install are answered meanwhile.
+        try { apply(); }
+        finally { lock (updating) { installing = slotApplying = false; } }
     }
 
     // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
