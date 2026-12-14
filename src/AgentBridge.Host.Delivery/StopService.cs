@@ -72,6 +72,13 @@ public sealed class StopOptions
     public TimeSpan RememberFor { get; init; } = TimeSpan.FromMinutes(15);
 
     public TimeProvider Time { get; init; } = TimeProvider.System;
+
+    // r-s staging (console-input-retirement.md): the shared sessions.inputOwner gate. An inbox-owned session's console is never read or typed:
+    // its graceful end is InboxEnd (the keeper ending the runtime by closing its input), and every other safeguard of a stop still applies.
+    public IInputOwnership? InputOwnership { get; init; }
+
+    // Asks the session's keeper to end its runtime gracefully; true when asked. Null (until r-t wires it) skips straight to termination.
+    public Func<string, CancellationToken, Task<bool>>? InboxEnd { get; init; }
 }
 
 // Ends a session the way agent-ha-bridge's End session does (hooks/daemon-launch.ps1,
@@ -341,7 +348,15 @@ public sealed class StopService : ISessionStopper
                 { log($"end of {Short(session.Id)} could not bind its tree: {capture.Diagnostic}"); return Failed("still-running"); }
                 if (!personConfirmation && CheckAgent() is { } agentRefusal) { return agentRefusal; }
                 var parked = fleetRecovery && now.QueueDeferral?.LaneError is not null;
-                if (ownsTyping && !asking && !parked)
+                if (options.InputOwnership?.InboxOwns(session.Id) == true)
+                {
+                    // r-s: no key and no screen read for an inbox-owned session. Its keeper ends the runtime; the held process is then
+                    // waited for and, past the grace, terminated, exactly as after /exit.
+                    try { typed = options.InboxEnd is { } end && await end(session.Id, deadline.Token); }
+                    catch (Exception e) when (e is not OutOfMemoryException) { log($"end of {Short(session.Id)} could not ask its keeper: {e.GetType().Name}"); }
+                    log($"{Short(session.Id)} (pid {pid}) is inbox-owned: {(typed ? "asked its keeper to end it" : "no keeper end, so it is terminated")}");
+                }
+                else if (ownsTyping && !asking && !parked)
                 {
                     InjectionResult typing;
                     StopResult? fenceRefusal = null;
