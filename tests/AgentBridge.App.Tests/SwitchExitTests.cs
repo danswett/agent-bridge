@@ -87,4 +87,14 @@ public sealed class SwitchExitTests : IDisposable
         Assert.False(ended);
         Assert.True(DateTimeOffset.UtcNow - started < TimeSpan.FromSeconds(10));
     }
+
+    [Fact]
+    public async Task A_cutoff_already_past_asks_nothing_and_counts_no_exit()
+    {
+        var asked = false;
+        var ended = await Exit().RunAsync(Record(legacy: false, DateTimeOffset.UtcNow.AddSeconds(30)), true, DateTimeOffset.UtcNow.AddSeconds(-1),
+            _ => { asked = true; return Task.CompletedTask; }, (_, _) => false, () => { });
+
+        Assert.Equal((false, false), (ended, asked));
+    }
 }

@@ -29,6 +29,8 @@ public sealed class SwitchExit(string profileFolder, TimeProvider time, Action<s
             return await new LegacySwitch(profileFolder, time, log) { Poll = Poll }
                 .RunAsync(record.Generation, askRestart, Running, startRootAlias, deadline, ct);
         }
+        // Past the cutoff the switch is recovery's: nothing is asked of the old host, and nothing counts as its exit.
+        if (time.GetUtcNow() >= deadline) { log("switch exit: past its cutoff before it began; recovery takes over"); return false; }
         var left = deadline - time.GetUtcNow();
         try { await askRestart(ct).WaitAsync(left > TimeSpan.Zero ? left : TimeSpan.Zero, time, ct); }
         // A host already going, or gone, still has to end; whether the pair ended is what counts.
@@ -38,6 +40,7 @@ public sealed class SwitchExit(string profileFolder, TimeProvider time, Action<s
             if (time.GetUtcNow() >= deadline) { log("switch exit: the old host or launcher has not ended by the deadline; recovery takes over"); return false; }
             await Task.Delay(Poll, time, ct);
         }
+        if (time.GetUtcNow() > deadline) { log("switch exit: the old pair ended only after the cutoff; recovery takes over"); return false; }
         return true;
     }
 }
