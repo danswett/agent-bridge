@@ -362,5 +362,25 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.True(Actions.StopFailedPair(Record));
         Assert.Equal(["end 1", "end 301", "end 300"], acts);
     }
+
+    // The real end: only the exact process (pid and start) is ended; another start under the pid is left alone.
+    [Fact]
+    public void The_real_end_ends_only_the_exact_process()
+    {
+        var info = OperatingSystem.IsWindows() ? new ProcessStartInfo("ping", "-n 60 127.0.0.1") : new ProcessStartInfo("sleep", "60");
+        info.UseShellExecute = false;
+        info.CreateNoWindow = true;
+        info.RedirectStandardOutput = true;
+        using var child = Process.Start(info)!;
+        try
+        {
+            var started = child.StartTime.ToUniversalTime().Ticks;
+            Assert.True(ObserverRecovery.End(child.Id, started + 1, () => TimeSpan.FromSeconds(5)));
+            Assert.False(child.HasExited);
+            Assert.True(ObserverRecovery.End(child.Id, started, () => TimeSpan.FromSeconds(5)));
+            Assert.True(child.WaitForExit(5000));
+        }
+        finally { if (!child.HasExited) { child.Kill(); } }
+    }
 }
 
