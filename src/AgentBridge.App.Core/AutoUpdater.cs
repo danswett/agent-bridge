@@ -1877,6 +1877,8 @@ public sealed class AutoUpdater
     // Only a host the package look could not place is asked over the pipes whose it is (#6497).
     async Task<string?> OthersInPackageAsync(int? pid)
     {
+        // D3c (C3): a slot install stops no host, so another profile's is no reason to wait.
+        if (updater.KeepsHostRunning) { return null; }
         if (await Task.Run(() => othersInPackage(pid)) is null) { return null; }
         await manager.ProveParticipantsAsync();
         return await Task.Run(() => othersInPackage(pid));
@@ -1936,15 +1938,19 @@ public sealed class AutoUpdater
             if (DeferInstallForTpm(request)) { Refused(HostGone); return; }
         }
         UpdateDepartResult left;
-        try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request), timeout: DepartWait); }
+        // D3c (#7234): a slot install asks the host for the same checks without leaving; only then is KeepRunning sent.
+        try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request, updater.KeepsHostRunning), timeout: DepartWait); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
             Finish(ref installRequest, request, UpdateOutcome.Refused, $"the host could not be asked to leave for the update: {e.Message}", code: ManageReason.Unavailable);
             return;
         }
+        // Cleared answers only KeepRunning; to a legacy request it is no answer to install on.
+        if (left.Outcome == UpdateDepartOutcome.Cleared && !updater.KeepsHostRunning) { left = left with { Outcome = UpdateDepartOutcome.Refused, Code = ManageReason.Unavailable }; }
         switch (left.Outcome)
         {
             case UpdateDepartOutcome.Committed:
+            case UpdateDepartOutcome.Cleared:
                 var accept = terms.Accept;
                 log($"update now: pressed on {by ?? "another device"}, going over {(accept is null ? "nothing busy" : $"{accept.Working} with a turn running and {accept.Waiting} with a question or approval waiting{(accept.Unknown == true ? ", with sessions not yet reported" : "")}")}");
                 // The host left for this press: it is the one installed and answered, even should
@@ -2008,6 +2014,8 @@ public sealed class AutoUpdater
     async Task<InstallationFiles.Budget> WaitForFilesAsync()
     {
         var fileBudget = new InstallationFiles.Budget(time);
+        // D3c (C3): a slot install replaces no file the hosts or app run from, so none is waited for.
+        if (updater.KeepsHostRunning) { return fileBudget; }
         try
         {
             await manager.WaitForInstallationFilesAsync(preflight,
@@ -2065,9 +2073,9 @@ public sealed class AutoUpdater
                     if (vetted.Why is { } since) { throw new InstallRefusedException(since, vetted.Code); }
                 }
                 fileBudget.ExcludeSince(nonFileWork);
-                await manager.CheckInstallationFilesAsync(preflight, fileBudget, fresh: true);
+                if (!updater.KeepsHostRunning) { await manager.CheckInstallationFilesAsync(preflight, fileBudget, fresh: true); }
             }
-            else { await manager.CheckInstallationFilesAsync(preflight, fileBudget ??= new InstallationFiles.Budget(time), fresh: true); }
+            else if (!updater.KeepsHostRunning) { await manager.CheckInstallationFilesAsync(preflight, fileBudget ??= new InstallationFiles.Budget(time), fresh: true); }
             Validate();
             updatingIn = open ? to : null;
             installingAt = null;
@@ -2094,7 +2102,7 @@ public sealed class AutoUpdater
                 beforeHandoff?.Invoke();
                 save(prefs() with { UpdateDeliveryRetry = null });
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
-            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: updater.KeepsHostRunning);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What
@@ -2218,7 +2226,7 @@ public sealed class AutoUpdater
             if (departed is not null) { return; }
             if (!local && (Asked(UpdateAskKind.Install) != request || NowPress)) { throw new InstallRefusedException(NotNow); }
             if (asked && DeferInstallForReconnect(request)) { throw new InstallRefusedException(NotNow, hold: true); }
-            if (othersInPackage(host.Status?.ProcessId) is { } other) { throw new InstallRefusedException(other, UpdateCode.OtherProfile); }
+            if (!updater.KeepsHostRunning && othersInPackage(host.Status?.ProcessId) is { } other) { throw new InstallRefusedException(other, UpdateCode.OtherProfile); }
             if (WhyNot(asked || local) is { } why && !(local && why == HostGone))
             {
                 if (asked && why == HostGone && DeferInstallForTpm())
