@@ -29,7 +29,9 @@ public sealed class ReviewRecordIngress
     static readonly string[] Record = ["t", "id", "repository", "pr", "head", "family", "readerSession"];
     static readonly Dictionary<string, string[]> Members = new(StringComparer.Ordinal)
     {
-        ["review-claim"] = [.. Record, "model"],
+        ["review-claim"] = [.. Record, "model", "handover"],
+        // S4a: the coordinator's claim to the reader session the same host launched for that family (readerSession is the coordinator).
+        ["review-handover"] = [.. Record, "toSession"],
         ["review-release"] = Record,
         ["review-verdict"] = [.. Record, "verdict", "summary"],
         ["review-read"] = ["t", "id", "repository", "pr", "head", "readerSession"],
@@ -55,9 +57,19 @@ public sealed class ReviewRecordIngress
         var holder = device + "/" + session;
         // Inside every fenced attempt: admitted now, publishing this reader session, and the account not killed.
         async Task<bool> Writer(CancellationToken t) => await admitted(account, device, t) && hosts(account, device, session) && !await killed(account, t);
+        if (op == "review-handover")
+        {
+            // The reader the same host launched for this family (its launch record is the host's word); it must be published too.
+            if (Text("toSession") is not { Length: > 0 and <= 128 } to || to.Contains('/')) { return Reply(id, "bad-request"); }
+            async Task<bool> Both(CancellationToken t) => await Writer(t) && hosts(account, device, to);
+            return Reply(id, await store.HandoverAsync(account, key, holder, device + "/" + to, to, Both, ct));
+        }
+        if (message.TryGetProperty("handover", out var h) && h.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) { return Reply(id, "bad-request"); }
         return Reply(id, op switch
         {
-            "review-claim" => Text("model") is { } model ? await store.ClaimAsync(account, key, holder, session, model, Writer, ct) : new("bad-request"),
+            "review-claim" => Text("model") is { } model
+                ? await store.ClaimAsync(account, key, holder, session, model, Writer, ct, coordinator: message.TryGetProperty("handover", out var c) && c.ValueKind == JsonValueKind.True)
+                : new("bad-request"),
             "review-release" => await store.ReleaseAsync(account, key, holder, Writer, ct),
             _ => Text("verdict") is { } verdict ? await store.WriteVerdictAsync(account, key, holder, verdict, Text("summary"), Writer, ct) : new("bad-request"),
         });
@@ -113,6 +125,6 @@ public sealed class ReviewRecordIngress
     static JsonElement Reply(long id, TableReviewRecordStore.ReviewResult r) => JsonSerializer.SerializeToElement(new
     {
         t = "review-result", id, error = r.Error,
-        record = r.Error is null && r.Record is { } c ? new { c.Key.Repository, c.Key.Pr, c.Key.Head, c.Key.Family, c.Revision, c.LeaseEnds, c.Verdict, c.WrittenAt } : null,
+        record = r.Error is null && r.Record is { } c ? new { c.Key.Repository, c.Key.Pr, c.Key.Head, c.Key.Family, c.Revision, c.LeaseEnds, c.Verdict, c.WrittenAt, c.PendingHandover } : null,
     }, Json);
 }

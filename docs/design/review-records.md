@@ -58,4 +58,10 @@ Quality or the Chief watcher arms or merges.
   `review-head` hint frame (repository, pr, head only) to that account's hosts advertising it; rate caps per repository
   and per source. The consuming host does one GraphQL read (current head, not draft) before any claim and drops a stale
   hint. The relay holds no GitHub token and calls nothing.
+- **S4a** (Eng ruling Dec 14, option A): the consuming host. **S4a-1** (relay handover): `review-claim` takes an optional
+  `handover: true`, a coordinator claim marked `pendingHandover` that can never write the verdict (`handover-pending`);
+  the holder's renewal keeps the mark and a release clears it. `review-handover {..., readerSession (the coordinator),
+  toSession}` moves a live pending claim, once and without extending its lease, to a reader session the same host
+  device publishes (the family comes from that host's launch record); a lapsed, released, handed or plain claim is
+  `stale`, and the S2b-1 `conflict` rule applies to the new holder. **S4a-2**: the host consumer (`review.consumer`).
 - Later: retention (pruning old heads).
