@@ -101,7 +101,11 @@ internal static class ObserverMode
             using (var self = Process.GetCurrentProcess()) { me = new(self.Id, self.StartTime.ToUniversalTime().Ticks); }
             string? refused;
             // Whatever the files did, it is said and the exit is a failure; the durable records are the observer's to reconcile.
-            try { refused = await new CommitHelper(commit.Root, InstallProcesses.ForThisMachine(commit.Root)).RunAsync(commit.Ask, me); }
+            var release = commit.Ask.Next.Slot.Version;
+            var commitProfile = Path.Combine(ProfileFolders.DefaultRoot, commit.Profile);
+            // The release's gates again at publication (U5): its halt and its lockout.
+            try { refused = await new CommitHelper(commit.Root, InstallProcesses.ForThisMachine(commit.Root)).RunAsync(commit.Ask, me,
+                gates: () => HaltOf(commitProfile, release) ?? AdmissionGates.Lockout(commit.Root, release)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
             {
                 refused = $"{e.GetType().Name}: {e.Message}";
