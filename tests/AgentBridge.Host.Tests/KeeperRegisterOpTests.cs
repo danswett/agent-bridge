@@ -2,11 +2,12 @@ using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
+using AgentBridge.Local;
 using AgentBridge.Transport;
 using Xunit;
 
 // L1a-2b (inbox-contract §6, §7.6, r-t): the keeper.register pipe op. The keeper is the pipe client; its pid and start time, read by the host
-// from the pipe, are its identity, never anything it says. Dark while agents.headless.copilot is off, and the refusal names that setting.
+// from the pipe, are its identity, never anything it says. The switch admits new launches only: an admitted keeper registers while it is off.
 public sealed class KeeperRegisterOpTests : IDisposable
 {
     readonly string root = Path.Combine(AppContext.BaseDirectory, "keeper-register-op-tests", Guid.NewGuid().ToString("N"));
@@ -60,18 +61,57 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Null(store!.Launch(request)!.Keeper);
     }
 
+    // session-adoption.md section 4: turning the switch off refuses new launches only. A keeper spawned before that registers, and the same
+    // keeper replaying its ack after a host restart (a fresh registration over the reopened store, which never spawned it) is acked again.
     [Fact]
-    public async Task While_headless_is_off_the_refusal_names_the_setting_and_nothing_registers()
+    public async Task With_headless_turned_off_an_admitted_keeper_still_registers_and_replays_its_ack_after_a_restart()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
         var off = await new KeeperRegisterOp(() => false, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
-        var uncomposed = await new KeeperRegisterOp(() => true, () => null, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal("registered", Of(off, "result"));
+
+        store!.Dispose();
+        store = InboxStore.Open(root, "acct", () => now);
+        var restarted = new KeeperSpawner((_, _, _) => Task.FromResult(Keeper));
+        var again = new KeeperRegistration(new HeadlessLaunch(store, restarted, () => now), restarted, store);
+        var replay = await new KeeperRegisterOp(() => false, () => again, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var other = await new KeeperRegisterOp(() => false, () => again, _ => Keeper with { StartedAt = Keeper.StartedAt.AddSeconds(1) }).HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal("registered", Of(replay, "result"));
+        Assert.Equal(("refused", KeeperRegistration.NotSpawned), (Of(other, "result"), Of(other, "reason")));
+    }
+
+    [Fact]
+    public async Task Before_the_path_is_composed_the_refusal_names_the_setting_while_it_is_off()
+    {
+        var off = await new KeeperRegisterOp(() => false, () => null, _ => Keeper).HandleAsync(new Chan(), Body(request, Guid.NewGuid()));
+        var uncomposed = await new KeeperRegisterOp(() => true, () => null, _ => Keeper).HandleAsync(new Chan(), Body(request, Guid.NewGuid()));
 
         Assert.Equal(("refused", KeeperRegisterOp.HeadlessOff), (Of(off, "result"), Of(off, "reason")));
         Assert.Contains("agents.headless.copilot", Of(off, "message"));
         Assert.Equal(("refused", "unavailable"), (Of(uncomposed, "result"), Of(uncomposed, "reason")));
-        Assert.Null(store!.Launch(request)!.Keeper);
+    }
+
+    // The keeper is the pipe client itself: the first in its ancestry and the pid the pipe reported, with a start time; never an ancestor.
+    [Theory]
+    [InlineData("self", true)]
+    [InlineData("ancestor-first", false)]
+    [InlineData("no-start", false)]
+    [InlineData("empty", false)]
+    [InlineData("no-pid", false)]
+    public void The_keeper_is_the_pipe_client_itself_never_an_ancestor(string chain, bool read)
+    {
+        var started = new DateTimeOffset(2026, 12, 13, 16, 59, 0, TimeSpan.Zero);
+        PeerProcess[] processes = chain switch
+        {
+            "self" or "no-pid" => [new(4242, started, "agent-bridge-host.exe"), new(100, started, "parent.exe")],
+            "ancestor-first" => [new(100, started, "parent.exe"), new(4242, started, "agent-bridge-host.exe")],
+            "no-start" => [new(4242, null, "agent-bridge-host.exe")],
+            _ => [],
+        };
+        var peer = new PipePeer(chain == "no-pid" ? 0 : 4242, "me", false, "agent-bridge-host.exe") { Ancestry = new(processes, true) };
+        Assert.Equal(read ? new KeeperProcess(4242, started) : null, KeeperRegisterOp.PipeClient(peer));
+        Assert.Null(KeeperRegisterOp.PipeClient((PipePeer?)null));
     }
 
     public static TheoryData<string> NotARegistration => new()
@@ -104,6 +144,20 @@ public sealed class KeeperRegisterOpTests : IDisposable
         var (policy, problem) = HostSettings.CurrentAgents(root);
         Assert.Null(problem);
         Assert.Equal(on, policy.HeadlessCopilot);
+    }
+
+    // A malformed headless section is a problem, so the host's gate (Problem: null and true) keeps headless off.
+    [Theory]
+    [InlineData("""{"agents":{"headless":{"copilot":"true"}}}""")]
+    [InlineData("""{"agents":{"headless":{"copilot":1}}}""")]
+    [InlineData("""{"agents":{"headless":true}}""")]
+    [InlineData("""{"agents":{"headless":{"copilot":true,"claude":true}}}""")]
+    public void A_malformed_headless_setting_is_a_problem_never_on(string config)
+    {
+        Directory.CreateDirectory(root);
+        File.WriteAllText(Path.Combine(root, HostSettings.FileName), config);
+        var current = HostSettings.CurrentAgents(root);
+        Assert.False(current is { Problem: null, Policy.HeadlessCopilot: true });
     }
 
     sealed class Chan : IProtocolChannel
