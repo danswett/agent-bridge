@@ -42,9 +42,14 @@ internal sealed class RelayMessageTargetResolver(string folder, Action<string> l
     }
 
     // Exact-session evidence only; the caller still needs proof that nothing was sent for the request (no journal record).
-    internal bool Ended(ISessionSource source, string session) =>
-        source.Held is null && source.StopSafetyGeneration is not null && source.ProcessOf(session) is null && source.Get(session) is null
-        && Recorded(session);
+    // Read against one completed pass: a pass that moves or is held while this is read (one holding a resumed incarnation) is no evidence.
+    internal bool Ended(ISessionSource source, string session)
+    {
+        if (source.Held is not null || source.StopSafetyGeneration is not { } generation) { return false; }
+        var revision = source.Revision;
+        var ended = source.ProcessOf(session) is null && source.Get(session) is null && Recorded(session);
+        return ended && source.Held is null && source.StopSafetyGeneration == generation && source.Revision == revision;
+    }
 
     internal bool Recorded(string session)
     {

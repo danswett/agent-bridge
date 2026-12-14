@@ -39,6 +39,19 @@ public sealed class RelayMessageTargetResolverTests : IDisposable
         Assert.False(restarted.Ended(source, "s"));
     }
 
+    // A discovery pass that moves while the evidence is read (one that may be holding a resumed incarnation) is not evidence.
+    [Fact]
+    public void A_pass_that_moves_while_it_is_read_is_not_ended()
+    {
+        var resolver = Resolver();
+        source.Up("s", Incarnation);
+        source.Down("s");
+        source.Reading = () => source.Generation = 8;
+        Assert.False(resolver.Ended(source, "s"));
+        source.Reading = null;
+        Assert.True(resolver.Ended(source, "s"));
+    }
+
     [Theory]
     [InlineData("held")]
     [InlineData("no-stable-pass")]
@@ -80,7 +93,8 @@ public sealed class RelayMessageTargetResolverTests : IDisposable
         public IReadOnlyList<Session> Snapshot() => Sessions.Values.ToArray();
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
         public Session? Get(string id) => Sessions.GetValueOrDefault(id);
-        public SessionProcess? ProcessOf(string id) => Processes.GetValueOrDefault(id);
+        public Action? Reading;
+        public SessionProcess? ProcessOf(string id) { Reading?.Invoke(); return Processes.GetValueOrDefault(id); }
         public SessionSubscription Subscribe() => throw new NotSupportedException();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;

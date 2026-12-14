@@ -625,6 +625,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(DeliveryOfferState.Pending, Offer(rig, id: id, keep: false).State);
         Assert.Equal(DeliveryOfferState.Refused, Offer(rig, "other words", id: id).State);
         Assert.Equal(DeliveryOfferState.Refused, rig.Lane.Query(id, S, new("other")).State);
+        // S13: a mailbox-owned UUID with no authentic acceptance here is still the mailbox's, never proof that nothing was sent.
+        Assert.True(rig.Lane.Query(id, S, new("other")).Mailbox);
         Assert.Equal(DeliveryOfferState.Refused, rig.Lane.Query(id, S, new("peer", Owner: true)).State);
         if (!damaged) { return; }
         var lines = rig.Lines.Count;

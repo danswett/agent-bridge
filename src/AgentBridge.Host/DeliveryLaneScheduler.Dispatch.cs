@@ -192,7 +192,11 @@ internal sealed partial class DeliveryLaneScheduler
                 if (journal.MailboxAccepted(request, target, sender)) { return new(DeliveryOfferState.Pending, "Mailbox outcome unavailable."); }
             }
             if (found is not { } record || !SameSender(record, target, sender))
-            { return new(DeliveryOfferState.Refused, $"Target {target}: unknown UUID or different sender/target.", found is null ? "unknownRequest" : "requestReused"); }
+            {
+                // A mailbox-owned UUID with no authentic acceptance here is still the mailbox's: a page may have been read (S13).
+                return new(DeliveryOfferState.Refused, $"Target {target}: unknown UUID or different sender/target.", found is null ? "unknownRequest" : "requestReused")
+                { Mailbox = found is null && journal.MailboxOwns(request) };
+            }
             // A migrated UUID's typed history is left behind; held or unproven mailbox state waits, never a restart drop.
             if (journal.MailboxOwns(request))
             {
