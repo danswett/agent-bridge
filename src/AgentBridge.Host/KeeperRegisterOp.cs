@@ -15,7 +15,7 @@ namespace AgentBridge.Host;
 public sealed record KeeperHostDetails(string Account, string Store, string Copilot);
 
 public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<IProtocolChannel, KeeperProcess?>? client = null,
-    Func<KeeperHostDetails?>? details = null)
+    Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel>? registered = null)
 {
     public const string Op = "keeper.register";
     public const string HeadlessOff = "headless-off";
@@ -39,8 +39,10 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         if (version != Version) { return Refused("version", $"this host serves keeper version {Version}"); }
         if (details?.Invoke() is not { } host) { return Refused("unavailable", "headless launch is not available on this host yet"); }
         var refused = await admit.RegisterAsync(request, nonce, this.client(channel), ct);
-        return refused is null ? new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot }
-            : Refused(refused, "the registration was refused");
+        if (refused is not null) { return Refused(refused, "the registration was refused"); }
+        // L4: the host reaches this keeper on this connection (KeeperChannels).
+        registered?.Invoke(request, channel);
+        return new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot };
     }
 
     // The client process itself, nearest first in the pipe peer's ancestry; null when the host could not read its pid or start time.

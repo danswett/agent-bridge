@@ -101,6 +101,21 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(Keeper.Identity, store!.Launch(request)!.Keeper);
     }
 
+    // L4: only an acked registration records the keeper's connection, so the host can end or wake that keeper on it.
+    [Fact]
+    public async Task Only_an_acked_registration_records_the_keepers_connection()
+    {
+        var (registration, nonce) = await Spawned();
+        var recorded = new List<Guid>();
+        var other = new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }, () => Details, (r, _) => recorded.Add(r));
+        await other.HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Empty(recorded);
+
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, (r, _) => recorded.Add(r));
+        await op.HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal([request], recorded);
+    }
+
     [Fact]
     public async Task Another_process_or_an_unreadable_client_is_refused()
     {
