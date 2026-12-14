@@ -37,6 +37,11 @@ public sealed class RelayMessageOutcomeOutboxTests : IDisposable
     public void The_journal_outcome_maps_to_the_report(string state, string? code, string? outcome, string? reason) =>
         Assert.Equal(outcome is null ? null : (outcome, reason), RelayMessageOutcomeOutbox.Map(new(Enum.Parse<DeliveryOfferState>(state), Code: code)));
 
+    // A mailbox page can be read before its commit and the read is not journaled, so a mailbox drop never proves no delivery.
+    [Theory, InlineData("Dropped", "targetEnded"), InlineData("Dropped", null), InlineData("Refused", "laneStopped")]
+    public void A_mailbox_drop_is_uncertain_never_failed(string state, string? code) =>
+        Assert.Equal(("uncertain", (string?)null), RelayMessageOutcomeOutbox.Map(new(Enum.Parse<DeliveryOfferState>(state), Code: code) { Mailbox = true }));
+
     [WindowsFact("The outcome outbox folder is private on Windows.")]
     public async Task Queued_reports_nothing_uncertain_is_kept_and_delivered_is_reported_once()
     {

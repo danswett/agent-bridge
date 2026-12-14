@@ -30,6 +30,8 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
         { State: DeliveryOfferState.Delivered } => ("delivered", null),
         { State: DeliveryOfferState.Unconfirmed } => ("uncertain", null),
         { State: DeliveryOfferState.Refused, Code: "unknownRequest" or "requestReused" or "mailbox-damaged" } => ("uncertain", null),
+        // A mailbox page can be read before its commit, and the read is not journaled: its drop never proves no delivery.
+        { State: DeliveryOfferState.Dropped or DeliveryOfferState.Refused, Mailbox: true } => ("uncertain", null),
         { State: DeliveryOfferState.Dropped, Code: "targetEnded" } => ("failed", "target-ended"),
         { State: DeliveryOfferState.Dropped or DeliveryOfferState.Refused } => ("failed", "refused"),
         _ => null,

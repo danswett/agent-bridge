@@ -332,7 +332,9 @@ public sealed class RelayMessageCompositionTests : IDisposable
     {
         Directory.CreateDirectory(folder);
         DeliveryOfferStatus? lane = new(DeliveryOfferState.Queued);
-        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts() with { Status = (_, _, _) => lane })!;
+        // A clock that never moves keeps the 5 s background pass from racing the explicit ones.
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => lane, Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow) })!;
         var socket = new Socket(Self);
         await composed.AttachAsync(socket, CancellationToken.None);
         var request = Guid.NewGuid();
