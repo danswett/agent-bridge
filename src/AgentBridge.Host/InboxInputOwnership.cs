@@ -3,12 +3,9 @@ using AgentBridge.Inbox.Store;
 
 namespace AgentBridge.Host;
 
-// L5 pilot (1): the host's IInputOwnership over the inbox store's sessions gate (inbox-contract §6, r-0). A session is inbox-owned from the moment
-// keeper.session persists its row, before it is published, and every legacy typing route (ReplyService, the doorbell) refuses it from then on.
-// Running gates only the keeper's dispatch (Chief and NATIVE, Dec 13 19:30). The host binds it over HostInbox.Owns (L5 activation).
-// - No store (the host never had one, so no session can be inbox-owned) is legacy for every session.
-// - A store that exists but cannot be read is not evidence of legacy: the session is treated as inbox-owned, so nothing is typed into a session
-//   the inbox may own. Logged once per failure run, not per call.
+// L5 pilot (1): IInputOwnership over the inbox sessions gate (inbox-contract §6), bound over HostInbox.Owns. A session is inbox-owned once keeper.session
+// persists its row, and every legacy typing route refuses it from then on (Running gates only the keeper's dispatch). No store: every session is legacy.
+// A store that cannot be read is not evidence of legacy, so the session reads as inbox-owned; logged once per failure run.
 internal sealed class InboxInputOwnership(Func<string, bool> owns, Action<string> log) : IInputOwnership
 {
     int failing;
