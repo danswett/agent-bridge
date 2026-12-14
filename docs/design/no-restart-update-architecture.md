@@ -228,6 +228,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
 
    The new host's **health result file** binds transaction generation/slot and its own pid/start.
    The root alias ignores any result that does not match all of these.
+   U4b's new host writes it once it serves (`SwitchHealthReport`): only a slot host with a baseline in
+   its root, after the relay accepts it and a complete discovery pass, or by its 20 s budget with what
+   holds; anything unsettled is named unresolved. U4 queues nothing, so replay is trivially done (U5).
    `SwitchHealth.Judge` (U4b) is that judgment: a result for another switch or host is ignored; a missing check, a
    baseline for another switch, or a live baseline session not listed once under its ids fails by name.
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.

@@ -1285,6 +1285,12 @@ async Task<int> ServeAsync(HostHandover handover)
     // Only now: a host stopped while starting, whose pipe the app could not reach, must start no
     // usage probe it would cut short on its way out, past the app's probe hold (#238 review).
     usageMonitor?.Start();
+    // U4b: a switch's new host reports its health for the observer's gate once it serves (SwitchHealthReport).
+    using (var self = System.Diagnostics.Process.GetCurrentProcess())
+    {
+        _ = SwitchHealthReport.RunAsync(AppContext.BaseDirectory, self.Id, self.StartTime.ToUniversalTime().Ticks, Wire.DeviceId(identity.Key.Public), source,
+            () => local is not null, () => control.RelayNow.State, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
+    }
     await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
         credentials: agentCredentials, profile: profile);
     reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
