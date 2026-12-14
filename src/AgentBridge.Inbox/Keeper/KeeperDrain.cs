@@ -42,7 +42,7 @@ public sealed class KeeperDrain : IDisposable
     // Test-only: runs at the start of each pass; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action? Fault { get; set; }
 
-    // §7.5 reattach for this session only, then a first drain.
+    // §7.5 reattach for this session only, then a first drain. The scoped host only reconciles at start; its first dispatch is this ordered pass.
     public async Task StartAsync(CancellationToken ct = default)
     {
         await host.StartAsync(ct);
