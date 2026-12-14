@@ -812,6 +812,22 @@ public sealed class LaunchPieceTests : IDisposable
         creation.Release();
     }
 
+    // S3 row 3: a proof that lapses while the console creates the agent (suspended): it is never resumed, nothing is registered.
+    [WindowsFact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task A_proof_that_lapses_while_the_console_creates_the_agent_never_lets_it_run()
+    {
+        using var pipe = SessionConsole.Server(out var name);
+        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root), name, false, out _)!;
+        var (looks, registered, resumed) = (0, false, false);
+        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => registered = true, CancellationToken.None, stillFresh: () => { looks++; return "unavailable"; });
+        var bootstrap = Task.Run(() => SessionConsole.Run(name, _ => new Started(4242, DateTimeOffset.UtcNow), () => resumed = true));
+
+        Assert.Equal("unavailable", (await Assert.ThrowsAsync<StartLapsedException>(() => exchange)).Message);
+        Assert.Equal(1, await bootstrap);
+        Assert.Equal((1, false, false), (looks, registered, resumed));
+    }
+
     [WindowsFact]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public async Task Control_events_preserve_the_console_and_dead_or_untrusted_pipes_cannot_start_a_client()

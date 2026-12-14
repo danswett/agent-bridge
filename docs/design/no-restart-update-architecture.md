@@ -23,8 +23,8 @@ hostw = `agent-bridge-hostw`; slot = immutable release folder (update-coordinato
 **Today one update restarts app, hostw, host and in-flight injectors under the install root.**
 `Platform.ApplyAndRestart` runs Velopack `Update.exe`, replaces `...\AgentBridgeApp\current`, then
 relaunches app/host (HostManager.cs:600; AutoUpdater.cs:1645). `UpdateWhenReady` (Stores.cs:133) waits
-for **Restart to update**, or applies automatically with **Install between turns** inside
-02:00-05:00 PT (#4468). Running turns and pending questions no longer hold automatic admission
+for **Restart to update**, or applies automatically with **Install between turns** at any time
+(owner, Dec 13 10:27 PT), or inside an update window a person chose (#4468). Running turns and pending questions no longer hold automatic admission
 (#6500, #6530); idle snapshots still settle for 5 s, while unread snapshots retain their hold.
 The target removes the remaining session waits, not the schedule.
 Locked files block `current` replacement (DiagTrack's `mscordaccore.dll`, #3343; Restart Manager's
@@ -37,8 +37,11 @@ and its machine `lastSeen` froze for 85 minutes (#6362, #6308; docs/protocol/ros
 `CoordinatorImage`, `CoordinatorHandoff`, `UpdateCoordinator`, `UpdateCoordinatorRequest` and
 `UpdateApplyRetry` (E, pre-commit only), all in src/AgentBridge.App.Core.
 `VersionSkewHeal` is live through `AutoUpdater.HealHostAsync` (AutoUpdater.cs:832-848).
-**Not on main:** `SlotPointer` (D1), stable-entry aliases (D2), `SlotMigration` (D3a), the slot
-locator/atomic migration (D3b/D3c), `SlotActivation`, or a headless updater (open #3810/#3938/#3948).
+**On main since U1-U3, mostly unwired:** `SlotPointer` (D1), the stable entries (`SlotEntry` and the root
+launcher's `StableEntryMode`, D2), `SlotMigration`'s bootstrap (D3a) and atomic publication,
+`SlotActivation`, and the U2 primitives `UpdateTransaction`, `UpdateCommitter`, `BaselineHandoff`,
+`UpdateObserver`, `UpdateWatchdog` and `UpdateReconciler`. **Not on main:** the slot locator
+`SlotVelopackLocator` (D3b), D3c's app and host cutover, or a headless updater (open #3810/#3938/#3948).
 
 **Host-only precedent:** `VersionSkewHeal` asks `host.restart`; exit 75 restarts from hostw's folder
 (docs/app-windows.md:832-848; HostLauncher/Program.cs:12, :43). Sessions survive while the roster
@@ -361,7 +364,7 @@ Updates never wait on sessions or questions. Every remaining skip or defer, with
   host start/adoption and successor replacement still need step 7's fenced successor admission.
 - **Two-failure update lockout** (§5 step 7). Blocks failed-update activation, never last-healthy recovery.
 - **App relaunch** (§4). Shown prompts or unsent work retain only the app, never defer the host update.
-- **Trigger: owner press, Update all, or the 02:00-05:00 PT window.** These choose when an update
+- **Trigger: owner press, Update all, or Install between turns (any time by default, or a chosen window).** These choose when an update
   starts, never when same-slot recovery runs (§5 step 7); schedule retention is open (§9).
 
 ## 6. (d) Component table
@@ -467,5 +470,5 @@ U10 needs every census failure class mapped to a fix slice; it does not defer S0
 3. **Engineering.** Where do the shared slot types go for U7: a new library, or Host.Core? The
    table check gives a new library a row automatically.
 4. **SRE.** Who owns the U10 acceptance VM, and which fleet VM is it?
-5. **Product.** Should the 02:00-05:00 PT window remain the default trigger (§5b), or should a
-   release activate as soon as it is staged?
+5. **Product.** Answered (owner, Dec 13 10:27 PT): Install between turns installs at any time; the
+   02:00-05:00 PT window is no longer the default, only a person's choice.

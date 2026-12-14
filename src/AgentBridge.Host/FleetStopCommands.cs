@@ -23,13 +23,16 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     internal Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? RemoteEnd { get; init; }
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
     internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session) => EndWhenIdleRequest(requests, session) is not null;
-    // The id of the session's latest launched request record when that record says end-when-idle; null otherwise or unreadable.
-    internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session)
+    // The id of the session's latest launched request record when that record says end-when-idle (or, below, display role reviewer);
+    // null otherwise or unreadable.
+    internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session) => Latest(requests, session) is { EndWhenIdle: true } r ? r.Id : null;
+    internal static string? ReviewerRequest(Core.Launch.LaunchRequestStore? requests, string session) => Latest(requests, session) is { DisplayRole: "reviewer" } r ? r.Id : null;
+    static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session)
     {
         try
         {
             return requests?.All().Where(r => r.State == Core.Launch.LaunchRequestState.Launched && string.Equals(r.Session, session, StringComparison.OrdinalIgnoreCase))
-                .MaxBy(r => r.ChangedAt) is { EndWhenIdle: true } record ? record.Id : null;
+                .MaxBy(r => r.ChangedAt);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return null; }
     }

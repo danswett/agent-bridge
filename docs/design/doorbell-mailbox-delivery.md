@@ -64,15 +64,16 @@ Exact format, one line, printable ASCII, no trailing space:
 [ab:inbox r=<ring> n=<count> seq=m<first>-m<last> run: agent-bridge-host inbox read --session-id <id> --through m<last>]
 ```
 
-Example (131 characters):
-`[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id 0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b --through m122]`.
+Example (111 characters):
+`[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f --through m122]`.
 `r` is the ring tag, 0-99 (below). `n` is 1-999 (999 means "999 or more"). `n` and the `seq`
 range count only unread messages a read would show under their own authority; held ones are left
 out (#6813). `m` is a new
 per-session mailbox sequence (section 2), at most 8 digits, separate from the typed lanes' `q`
-and `u`. `<id>` is the session's own full
-session id (8-4-4-4-12 lowercase hex), never a node id, so no lookup is needed. The worst case
-is 149 characters; the hard maximum is 150, and a formatter that would exceed it refuses and
+and `u`. `<id>` is the session's 16-hex short id (its full id's first 16 hex digits, which `inbox read` takes, #7078),
+never a node id, so no lookup is needed; a full 8-4-4-4-12 id still parses, for a ring an earlier host typed. The short id
+keeps the line inside a ~120-column composer row, which the full-id line (125 characters at the smallest) never fit, so a narrow
+window's mail never rang (Dec 13). The worst case is 129 characters; the hard maximum is 150, and a formatter that would exceed it refuses and
 types nothing. The doorbell carries no sender, sender class, body, path or token. The session
 id is not a secret (the roster already shows it) and grants nothing alone: the read also checks
 the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.
@@ -484,7 +485,10 @@ since #6344, so a release update alone turns the doorbell on; a person sets `off
 to keep typed delivery, and a section the host cannot read is `off`).
 It covers every sender class at once; there is no per-class switch.
 Copilot CLI sessions first: Claude sessions keep the typed route under any value until a later
-leaf qualifies Claude's reader and adds it.
+leaf qualifies Claude's reader and adds it. PR3 slice A (inert) adds the doorbell's keys for Claude
+Code and Codex to the one composer guard (`CopilotDoorbellComposer`, off unless built with `agents`),
+under their reply handoff's own rules: a positively empty box at idle with no question or dialog,
+words that fit one row, and Enter only on a fresh exact read; routing still covers Copilot CLI only.
 
 **Proven reader.** A session is mailbox-capable only with evidence from the actual reader in that
 session's incarnation: either a live attributed bridge MCP server that registered itself as a

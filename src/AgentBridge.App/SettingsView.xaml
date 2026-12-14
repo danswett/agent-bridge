@@ -500,16 +500,16 @@
                         <RadioButtons.Header>
                             <TextBlock Text="When updates install by themselves" FontFamily="{StaticResource ContentControlThemeFontFamily}" FontSize="{ThemeResource ControlContentThemeFontSize}" Foreground="{ThemeResource ToggleSwitchHeaderForeground}" />
                         </RadioButtons.Header>
-                        <RadioButton AutomationProperties.AutomationId="InstallInWindowMode" AutomationProperties.Name="Only in the update window" AutomationProperties.HelpText="The default">
+                        <RadioButton AutomationProperties.AutomationId="InstallInWindowMode" AutomationProperties.Name="Only in the update window" AutomationProperties.HelpText="Only between the hours set below">
                             <StackPanel>
                                 <TextBlock Text="Only in the update window" />
-                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="The default" />
+                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="Only between the hours set below" />
                             </StackPanel>
                         </RadioButton>
-                        <RadioButton AutomationProperties.AutomationId="InstallAnyTimeMode" AutomationProperties.Name="Any time" AutomationProperties.HelpText="At any hour">
+                        <RadioButton AutomationProperties.AutomationId="InstallAnyTimeMode" AutomationProperties.Name="Any time" AutomationProperties.HelpText="The default: at any hour">
                             <StackPanel>
                                 <TextBlock Text="Any time" />
-                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="At any hour" />
+                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="The default: at any hour" />
                             </StackPanel>
                         </RadioButton>
                         <RadioButton AutomationProperties.AutomationId="InstallHoldMode" AutomationProperties.Name="Hold" AutomationProperties.HelpText="Only when you choose Restart to update">

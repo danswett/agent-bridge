@@ -834,13 +834,14 @@ controls consume that same contract; this extraction does not disable or remove 
   non-PE or a missing/duplicate app entry, and exit 2 means arguments or input failed.
   It neither loads nor executes code nor validates signatures or release admission.
   Existing PowerShell packaging callers remain unchanged.
-* **When updates install by themselves** (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"):
-  what installs unasked, Install between turns and the host's version heal, goes only inside
-  the **update window**, 02:00-05:00 Pacific Time by default (`InstallWindow`, read at the instant
-  from the updater's clock, so daylight saving moves it). Settings' **When updates install by
-  themselves**, per machine and profile, chooses **Only in the update window** (with its start and
-  end, kept in `installWindowStart` and `installWindowEnd`), **Any time** (the old behaviour), or
-  **Hold** (`installHold`: nothing unasked at any hour until it is turned off; the hours are kept).
+* **When updates install by themselves** (#4468): what installs unasked, Install between turns and
+  the host's version heal, goes at **any time** by default (owner, Dec 13 10:27 PT: no 02:00-05:00
+  window; `installWindowStart` and `installWindowEnd` unset). Settings' **When updates install by
+  themselves**, per machine and profile, chooses **Any time** (the default), **Only in the update
+  window** (offered as 02:00-05:00 Pacific Time, with its start and end kept in `installWindowStart`
+  and `installWindowEnd`; `InstallWindow`, read at the instant from the updater's clock, so daylight
+  saving moves it), or **Hold** (`installHold`: nothing unasked at any hour until it is turned off;
+  the hours are kept).
   A person's own press (Restart to update, a device's Install) is never limited by any of them. A
   release ready and kept waiting says so in Settings, and when it installs.
   The hour pickers are hidden and disabled for Any time and Hold. Loading or refreshing their hours is not an edit:
@@ -889,11 +890,12 @@ controls consume that same contract; this extraction does not disable or remove 
     An Install pressed on another
     device goes at once in either mode, over turns and questions (#6504, #6496). Changing the setting takes
     effect at once (the app looks again). Setting it from the phone is #801's.
-    **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): automatic updates
-    install only between 02:00 and 05:00 Pacific Time by default (`AppPreferences.InstallWindowStart`/`End`/`Zone`, read
-    at the moment from the updater's clock, so daylight saving moves it). Outside it a ready release waits, phase `waiting`, and
-    `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A time unset or unreadable is the whole
-    default pair, never a window open all day; with no time zone known the window is closed and says why. A person's press,
+    **At any time, unless a window was chosen** (#4468; owner, Dec 13 10:27 PT: no 02:00-05:00 default): automatic
+    updates install at any hour when `AppPreferences.InstallWindowStart`/`End` are both unset. A person who chose the
+    update window (02:00-05:00 Pacific Time as offered, read at the moment from the updater's clock, so daylight saving moves
+    it) gets installs only inside it; outside it a ready release waits, phase `waiting`, and `waiting` reads "it waits for
+    the update window 02:00-05:00 Pacific Time". One time set and the other unset or unreadable is the whole offered pair,
+    never a window open all day; with no time zone known a chosen window is closed and says why (any time needs none). A person's press,
     Restart to update, a device's Install or Update now, is never held by the window. The per-machine setting is a later slice.
   * **The host restarted onto its installed files** (#2869; owner decision, 2026-11-23, "Yes, at a quiet
     moment": it changes G2's "banner only" for this one case): an update can leave the app on a new
@@ -1471,12 +1473,14 @@ connector's Install button on a machine the dashboard drives.
   S18): a green run publishes only if the newest published release, of any version or kind, is at least 15 minutes old,
   its age read from the API's `published_at` under the publish lock (the native Quality CLI's `release-spacing` command). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
-  `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
-  minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
+  `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle:
+  `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO` when each push run of CI on main finishes
+  (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
+  can delay that schedule by hours on a busy repository). It takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,
   its commit follows the latest release's and the window is open, re-runs its `publish` job, at most 4 times. So a release
-  at T and a green run at T+5 with no push after it publishes at about T+15 (the next tick).
+  at T and a green run at T+5 with no push after it publishes at about T+15 (the run that CI's completion woke waits for it).
   A read that fails there re-runs nothing and is tried on the next tick. A run that does pass later publishes them first
   (CI's release debt). Every publish, a re-run or a dispatch's too, is a `publish` job in the one `publish-prerelease`
   group, so two never run at once. Only the spacing is held: every other check above runs first. **Critical fix:**

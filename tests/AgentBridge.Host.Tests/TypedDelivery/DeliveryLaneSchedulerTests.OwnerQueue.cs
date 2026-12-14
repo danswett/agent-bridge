@@ -168,6 +168,37 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (failure == "draft") { Assert.Equal("person's draft", console.Text); }
     }
 
+    // A discovery hold (an unrecognised process of any kind) is no fence: the reply binds its own process, which typing proves live.
+    [Theory]
+    [InlineData(AgentKind.Claude, "claude.exe")]
+    [InlineData(AgentKind.Copilot, "copilot")]
+    public async Task An_owner_reply_is_queued_and_typed_while_discovery_is_held(AgentKind heldKind, string exe)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        fixture.Processes.RunUndated(heldKind, 701, exe);
+        if (heldKind == AgentKind.Claude) { fixture.ClaudeSessionFile(701, "99999999-9999-4999-8999-999999999999"); fixture.Processes.Unidentify(heldKind, 701); }
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        Assert.Equal([heldKind], source.Held?.Agents);
+        var console = new BatchConsole(events, "", "");
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false });
+        using var lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
+            LaneScreens.Create(source, console, fixture.Time), fixture.Root, _ => { }, fixture.Time);
+        var owner = new OwnerReplyQueue(lane, source, replier, console, () => "account", _ => true, () => null, _ => null);
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "reply", IntentSource = () => ReplyIntent.Steer };
+        var reply = await owner.OfferAsync(request, new("person", Local: true), () => true);
+        Assert.True(reply?.Outcome == AnswerOutcome.Queued, reply?.Reason);
+        Assert.True(lane.HasPending(id));
+        await lane.Screens.RefreshAsync(id);
+        await lane.Resolve().Scheduler!.DeliverNextAsync(id);
+        Assert.NotNull(source.Held);
+        Assert.Equal(1, console.Submits);
+    }
     [Fact]
     public async Task A_direct_person_reply_retried_after_a_restart_into_a_ready_lane_is_not_typed_again()
     {

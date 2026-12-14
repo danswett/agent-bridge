@@ -7,8 +7,10 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host.Delivery;
 
 // #5865: Copilot doorbell keys: paste only into an empty composer the reply path would type into; Enter only on a fresh exact read.
-internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Func<string, SessionProcess?> process, IConsoleInjector injector, Func<bool>? live = null,
-    Func<string, SessionProcess, bool, bool>? effect = null) : IDoorbellComposer
+// The one composer guard (InjectorArchitectureTests): with `agents`, Claude Code and Codex sessions are typed here too, under their own
+// rules (CopilotDoorbellComposer.Agents.cs), and through this same Inject.
+internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> target, Func<string, SessionProcess?> process, IConsoleInjector injector, Func<bool>? live = null,
+    Func<string, SessionProcess, bool, bool>? effect = null, bool agents = false) : IDoorbellComposer
 {
     static readonly InjectionResult Unheld = new(InjectionStatus.NothingTyped, "composer-unverified") { SubmitWritten = false };
     static readonly InjectionResult Lost = Unheld with { Detail = "composer-lost" }; // a complete read of the box without its text
@@ -28,14 +30,15 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
         Bound(session) is ({ } now, { } p) && Read(p.Id) is { Box: { } box, State: { } state } screen && SubmitGuard.Ready(now, state)
         && text.Length + 5 <= box.Rows[^1].Text.TrimEnd().Length && CopilotInputBoxReader.Fit(box)?.Invoke(text) == true ? (p, screen) : null;
 
-    public bool CanType(string session, string text) => Ready(session, text) is not null;
+    public bool CanType(string session, string text) => AgentBound(session) is not null ? AgentReady(session, text) is not null : Ready(session, text) is not null;
 
     // #6412: Ready's width rule alone, on a fresh read of the bound incarnation; unknown without one. Never types or relaxes Ready.
-    public bool? Fits(string session, string text) =>
+    public bool? Fits(string session, string text) => AgentBound(session) is not null ? AgentFits(session, text) :
         Bound(session) is (_, { } p) && Read(p.Id) is { Box: { } box } ? text.Length + 5 <= box.Rows[^1].Text.TrimEnd().Length : null;
 
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
     {
+        if (AgentBound(session) is not null) { return AgentType(session, text, paste, enter); }
         owned.TryRemove(session, out _);
         if (Ready(session, text) is not ({ } p, { Box: { } box, State: { } state }))
         { return DoorbellKeys.NotTyped; }
@@ -56,6 +59,7 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
     // A sure refusal keeps the evidence for a later try; a landed or unknown Enter, or a box not read back exactly, spends it.
     public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter)
     {
+        if (AgentBound(session) is not null) { return AgentSubmitOwnPrefix(session, text, enter); }
         if (Bound(session) is not (_, { } p) || !owned.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
         var sent = Submit(session, p, text, enter, recovery: true);
         if (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)) { owned.TryRemove(session, out _); }
