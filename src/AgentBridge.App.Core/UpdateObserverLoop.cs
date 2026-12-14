@@ -114,6 +114,13 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
             using var held = new WriterIntent(root, time).Recover(LockWait, adapters.Alive);
             if (held is null) { return "lock-held"; }
             found = new UpdateReconciler(root, time, adapters.HelperRunning).Reconcile(held);
+            // A committed switch whose handoff could not be cleared at its commit: cleared now, so it never blocks the next
+            // update (its intent follows on the next look, once nothing of the handoff stands).
+            if (found == "pointer-changed" && new BaselineHandoff(root, time).ClearCommitted(held) is null)
+            {
+                log("update observer: a committed switch's leftover baseline handoff was cleared");
+                return "handoff-cleared";
+            }
             if (found == "idle")
             {
                 // An admitted helper that has not handed off yet: while it runs it has its turn (a request waits); once it
