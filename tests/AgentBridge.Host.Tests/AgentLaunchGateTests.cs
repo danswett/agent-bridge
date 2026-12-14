@@ -17,6 +17,23 @@ public sealed class AgentLaunchGateTests : IDisposable
     static string Config(string limits, string launch = """{"enabled":true}""") =>
         """{"agents":{"enabled":true,"launch":""" + launch + ""","limits":""" + limits + "}}";
 
+    // Phase 1 (owner, Dec 13 16:24): with restrictions off the agents' launch options offer every approved workspace the person has not
+    // excluded, plain ones too, since an ungranted launch may use them; with restrictions on only isolated ones, as a grant needs.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Agents_are_offered_plain_workspaces_only_while_restrictions_are_off(bool restrictions)
+    {
+        Write("""{"agents":{"enabled":true,"restrictions":""" + (restrictions ? "\"on\"" : "\"off\"")
+            + ""","inbound":{"local":{"launch":{"workspaces":"approved","permissions":"ask","agents":["copilot"]}},"exclude":{"workspaces":["secret"]}}}}""");
+        var offered = new AgentBridge.Protocol.LaunchOptions { Defaults = new() { Permissions = "ask" },
+            Workspaces = [new() { Label = "repos", Path = "unused" }, new() { Label = "ab", Path = "unused", Isolate = true },
+                new() { Label = "secret", Path = "unused" }] };
+        var projected = JsonSerializer.SerializeToElement(new AgentLaunchGate(folder).ProjectOptions(offered));
+        var labels = projected.GetProperty("workspaces").EnumerateArray().Select(w => w.GetProperty("Label").GetString()).ToArray();
+        Assert.Equal(restrictions ? ["ab"] : ["repos", "ab"], labels);
+    }
+
     [Fact]
     public void A_launch_over_the_hourly_cap_returns_the_named_refusal_and_an_audit_line()
     {
@@ -167,23 +184,24 @@ public sealed class AgentLaunchGateTests : IDisposable
         Assert.True(gate.CheckLaunch("other", "r", "hash").Duplicate);
     }
 
+    // Phase 1 (owner, Dec 13): launch is on unless the person states it off, and the policy gate says why when it is.
     [Theory]
-    [InlineData("{}")]
-    [InlineData("""{"agents":{"enabled":true}}""")]
-    [InlineData("""{"agents":{"enabled":true,"launch":{"enabled":false}}}""")]
-    public void Launch_is_off_by_default_and_the_policy_gate_says_why(string text)
+    [InlineData("{}", true)]
+    [InlineData("""{"agents":{"enabled":true}}""", true)]
+    [InlineData("""{"agents":{"enabled":true,"launch":{"enabled":false}}}""", false)]
+    public void Launch_is_on_by_default_and_off_only_when_stated_and_the_policy_gate_says_why(string text, bool allowed)
     {
         Write(text);
         var result = new AgentLaunchGate(folder).CheckPolicy();
-        Assert.False(result.Allowed);
-        Assert.Contains("agents.launch.enabled", result.Reason);
-        Assert.Null(result.Limits);
+        Assert.Equal(allowed, result.Allowed);
+        if (!allowed) { Assert.Contains("agents.launch.enabled", result.Reason); Assert.Null(result.Limits); }
     }
 
     [Fact]
     public void Disabled_installations_keep_the_existing_hourly_defaults_and_explicit_lower_settings()
     {
-        Assert.False(new AgentLaunchGate(folder).CheckPolicy().Allowed);
+        // No config: Phase 1's default is on (owner, Dec 13), with the hourly defaults.
+        Assert.True(new AgentLaunchGate(folder).CheckPolicy().Allowed);
         var defaults = HostSettings.Load(folder).Settings.Agents.Limits;
         Assert.Equal((3, 10), (defaults.LaunchesPerOriginPerHour, defaults.LaunchesPerMachinePerHour));
         Write(Config("""{"launchesPerOriginPerHour":1,"launchesPerMachinePerHour":4}""", """{"enabled":false}"""));

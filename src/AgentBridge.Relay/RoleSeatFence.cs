@@ -48,7 +48,14 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
             catch (Exception e) when (e is RequestFailedException or TimeoutException) { return (Status.Unavailable, default); }
             if (admitted is not null && !await admitted(ct)) { return (Status.NotAllowed, default); }
             var decision = decide(snapshot);
-            if (decision.Writes.Count == 0 && decision.NextFence is null) { return (Status.ReadOnly, decision.Result); }
+            if (decision.Writes.Count == 0 && decision.NextFence is null)
+            {
+                // A read-only answer stands only as one view: F unchanged after every row (every page) was read, so no mutation
+                // committed in between. Absence in it is then evidence (a no-match); else decide again, once, then busy.
+                try { if ((await table.GetAsync(partition, FenceRow, ct)).Row?.ETag == snapshot.Fence.ETag) { return (Status.ReadOnly, decision.Result); } }
+                catch (Exception e) when (e is RequestFailedException or TimeoutException) { return (Status.Unavailable, default); }
+                continue;
+            }
             var fence = (decision.NextFence ?? snapshot.Fence) with { SeenAt = snapshot.Now };
             var row = FenceEntity(partition, fence);
             TableTransactionAction fenceWrite = snapshot.Fence.ETag is { } etag

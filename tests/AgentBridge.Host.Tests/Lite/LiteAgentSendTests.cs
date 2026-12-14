@@ -99,6 +99,19 @@ public sealed class LiteAgentSendTests : IDisposable
         Assert.Equal(new RoleSeatPut(roleId, 5, holder), Assert.Single(sender.Calls).Input.Seat);
     }
 
+    // #7151 review: the caller's checked full id for this node is the envelope's target, so a held agent's session still resolves at the
+    // receiver (its node id never does); one for another node, or a seat-fenced send (the relay admits the holder's node), keeps the node.
+    [Theory]
+    [InlineData(",\"sessionId\":\"01234567-89ab-cdef-0123-456789abcdef\"", "01234567-89ab-cdef-0123-456789abcdef")]
+    [InlineData(",\"sessionId\":\"fedcba98-7654-3210-fedc-ba9876543210\"", Sess)]
+    [InlineData("", Sess)]
+    [InlineData(",\"roleId\":\"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b\",\"epoch\":5,\"sessionId\":\"01234567-89ab-cdef-0123-456789abcdef\"", Sess)]
+    public async Task The_checked_full_session_id_is_the_target_unless_it_names_another_node_or_a_seat_fences_the_send(string extra, string target)
+    {
+        await Send(hello, Body[..^1] + extra + "}");
+        Assert.Equal(target, Assert.Single(sender.Calls).Input.Session);
+    }
+
     [Theory]
     [InlineData(",\"roleId\":\"0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b\"")]
     [InlineData(",\"epoch\":5")]

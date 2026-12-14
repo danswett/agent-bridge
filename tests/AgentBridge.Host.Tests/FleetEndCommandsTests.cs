@@ -96,14 +96,17 @@ public sealed class FleetEndCommandsTests
         Assert.Contains("bad-argument", result.Error);
     }
 
-    // Phase 1 (#6409): the all-zero grant reaches the host's record-backed end (host-launch.md, Stopping), single and batch.
+    // Phase 1 (#6409): the all-zero grant reaches the host's record-backed end (host-launch.md, Stopping), single and batch; no --grant is that grant.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task The_all_zero_grant_sends_a_record_backed_end_for_canonical_ids(bool batch)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task The_all_zero_grant_sends_a_record_backed_end_for_canonical_ids(bool batch, bool named)
     {
         using var output = new StringWriter();
-        var exit = await FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(), "--grant", Guid.Empty.ToString(),
+        string[] grant = named ? ["--grant", Guid.Empty.ToString()] : [];
+        var exit = await FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(), .. grant,
             batch ? "--session-id" : "--session", Ids[0], "--json"], "unused", output, new StringWriter(), "fixture-token", (op, data) =>
         {
             calls.Add((op, data));

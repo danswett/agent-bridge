@@ -43,7 +43,7 @@ public sealed class AgentSwitchesPipeTests : IAsyncLifetime
     [Fact]
     public async Task The_person_in_the_local_app_sets_the_switches_and_nobody_else_can()
     {
-        File.WriteAllText(Config, JsonSerializer.Serialize(new { version = HostSettings.Version, agents = new { limits = new { launchesPerOriginPerHour = 3, launchesPerMachinePerHour = 10, liveAgentLaunched = 6, agentLaunchedIdleHours = 2 } } }));
+        File.WriteAllText(Config, JsonSerializer.Serialize(new { version = HostSettings.Version, agents = new { enabled = false, limits = new { launchesPerOriginPerHour = 3, launchesPerMachinePerHour = 10, liveAgentLaunched = 6, agentLaunchedIdleHours = 2 } } }));
         var args = JsonDocument.Parse("""{"enabled":true,"launch":true,"allowAllLaunch":true,"endWhenIdle":false,"chiefRole":"chief"}""").RootElement;
         await using var ch = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
 

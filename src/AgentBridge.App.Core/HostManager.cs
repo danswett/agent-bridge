@@ -44,6 +44,8 @@ public interface ILogonTasks
     bool ObserveRunning(string name) => Exists(name) && IsRunning(name);
     // Ends the task's running instance, if any.
     void Stop(string name);
+    // Whether the task would run at sign-in: false when there is no such task or a person disabled it.
+    bool IsEnabled(string name) => Exists(name);
 }
 
 // Starting and ending processes, behind an interface for the same reason.
@@ -255,6 +257,9 @@ public sealed partial class HostManager
     }
     public bool HostInstalled => File.Exists(layout.HostExe) && File.Exists(LauncherPath);
     public bool StartsAtSignIn => tasks.Exists(TaskName);
+
+    // Registered and not disabled in Task Scheduler.
+    public bool TaskEnabled => tasks.IsEnabled(TaskName);
 
     // The unattended-start switch (#1624). Null where it is not offered, which refuses like a laptop.
     public IUnattendedStart? Unattended { get; init; }
@@ -717,14 +722,14 @@ public sealed partial class HostManager
         public string? Apps => AppsQuit.Count == 0 ? null : string.Join(',', AppsQuit);
     }
     UpdateRecovery? updateRecovery;
-    bool installing;
+    bool installing, slotApplying;
     bool restoreUpdateHost;
     bool quitting;
     // Quitting gives up an update's waits for usage probes (never the probes), so Quit can start
     // a host already stopped for the update within its own short wait.
     readonly CancellationTokenSource quit = new();
 
-    public bool UpdateUnderWay { get { lock (updating) { return updateStop is not null; } } }
+    public bool UpdateUnderWay { get { lock (updating) { return slotApplying || updateStop is not null; } } }
 
     // Stops the host, then applies an update, which ends this process into the new version, whose
     // start brings the host back. Should applying throw, or the app begin quitting meanwhile, the
@@ -752,9 +757,27 @@ public sealed partial class HostManager
             InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, pid, processes.StartedAt(pid), Log) is not null);
     }
 
-    // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
-    public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false)
+    // D3c (C3): a slot install replaces nothing the hosts run from, so none is stopped and no installation file is waited
+    // for; it is still one install at a time, never alongside a legacy one that owns the installation, nor while quitting.
+    void ApplyKeepingHosts(Action begin, Action apply)
     {
+        lock (updating)
+        {
+            if (quitting) { throw new OperationCanceledException("the app is quitting"); }
+            if (installing) { throw new UpdateUnderWayException(); }
+            WithStopMarkerLock(() => { if (File.Exists(InstallOwnershipPath)) { throw new UpdateUnderWayException(); } begin(); }, operation: "updated");
+            installing = slotApplying = true;
+        }
+        // Reserved above; applied outside the lock, so status reads, Quit and a competing install are answered meanwhile.
+        try { apply(); }
+        finally { lock (updating) { installing = slotApplying = false; } }
+    }
+
+    // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
+    public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false,
+        bool keepsHostRunning = false)
+    {
+        if (keepsHostRunning) { ApplyKeepingHosts(begin, apply); return; }
         fileBudget ??= new InstallationFiles.Budget(Time);
         if (waitForFiles) { await WaitForInstallationFilesAsync(preflight, fileBudget: fileBudget); }
         await CheckInstallationFilesAsync(preflight, fileBudget);
@@ -1512,6 +1535,16 @@ public sealed class WindowsLogonTasks : ILogonTasks
         try { Call(task!, "Stop", 0); }
         finally { Release(task); }
         return true;
+    });
+
+    // IRegisteredTask.Enabled: a person can disable the task in Task Scheduler. A task that is gone is not enabled.
+    public bool IsEnabled(string name) => Use(folder =>
+    {
+        object? task;
+        try { task = Call(folder, "GetTask", name); }
+        catch (Exception e) when (e is COMException or FileNotFoundException) { return false; }
+        try { return Convert.ToBoolean(Invoke(task!, "Enabled", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture); }
+        finally { Release(task); }
     });
 
     // IRegisteredTask.State: TASK_STATE_RUNNING while any instance of it runs.
