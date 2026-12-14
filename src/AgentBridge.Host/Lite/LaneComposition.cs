@@ -88,6 +88,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
     // The mailbox setting read without opening the lane, for a person route asked before the mailbox was ever opened.
     internal Func<bool>? MailboxOff { get; init; }
+    // A stuck mailbox hold's flag (stuck session, text), offered to this host's Chief session if it runs one (LiteComposition).
+    internal Action<string, string>? Flag { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
@@ -176,7 +178,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 queue?.CollectScratch(journal, log);
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
+                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled), Flag = Flag };
                 if (mailbox is not null) { mailbox.ReaderChanged += ReaderChanged; }
                 if (queue is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = item.Owner is not null ? OwnerRecovery?.Invoke(item) : recovery?.Invoke(item); return (() => Enabled() && fence?.Current() == true, () => fence?.Revoked() != false); }); }

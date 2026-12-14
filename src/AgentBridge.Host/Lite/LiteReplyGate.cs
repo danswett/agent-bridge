@@ -82,7 +82,18 @@ public static class LiteComposition
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
                 recovery: recovery) { RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
-                    id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers) };
+                    id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers),
+                // Owner (Dec 13): a stuck box is flagged to the Chief; until role send ships only this host's own Chief session is reached
+                // (Chief S53, plan A), as ordinary agent-class mail from the host, so it is filed or typed like any other.
+                Flag = (stuck, text) =>
+                {
+                    if (HostSettings.Load(folder).Settings.Agents.ChiefRole is not { } role ||
+                        source.Snapshot().FirstOrDefault(s => launcher.LaunchRole(s.Id) == role)?.Id is not { } chief || chief == stuck ||
+                        source.ProcessOf(chief) is not { } process) { log($"mailbox stuck: no Chief session on this host; logged only ({stuck})"); return; }
+                    var request = Guid.NewGuid();
+                    var item = new DeliveryQueueItem(request, chief, chief, new DeliverySender("agent-bridge-host"), text, account() ?? "", process, DateTimeOffset.UtcNow);
+                    lane!.Offer(request, chief, item.Sender, text, () => true, durable: item);
+                } };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }

@@ -20,6 +20,13 @@ internal sealed partial class DeliveryLaneScheduler
     // Each held session's current hold, for its once-only log lines.
     readonly Dictionary<string, (DoorbellTarget Target, string Reason, DateTimeOffset Since, bool Flagged)> holds = new(StringComparer.Ordinal);
     readonly Dictionary<string, DateTimeOffset> refile = new(StringComparer.Ordinal);
+    // Owner (Dec 13): a stuck box is flagged to the Chief. Until role send ships, only a host running the Chief's session sends it, one
+    // system message per stuck session per FlagEvery (Chief S53, plan A); other hosts log only.
+    internal static readonly TimeSpan FlagEvery = TimeSpan.FromHours(1);
+    // (stuck session, text): offered to this host's Chief, outside the scheduler lock, by the composition (LiteComposition).
+    internal Action<string, string>? Flag { get; init; }
+    readonly Dictionary<string, DateTimeOffset> flagged = new(StringComparer.Ordinal);
+    readonly List<(string Session, string Text)> flags = [];
     // Incarnations whose probe sits whole in the box without its Enter, to submit as the composer's own text.
     readonly HashSet<DoorbellTarget> leftover = [];
 
@@ -70,6 +77,28 @@ internal sealed partial class DeliveryLaneScheduler
         {
             holds[session] = hold with { Flagged = true };
             Mailbox?.Log?.Invoke($"mailbox stuck: session={session} reason={reason} held={count} since={hold.Since:O}");
+            FlagChief(session, reason, count, hold.Since, now);
+        }
+    }
+
+    // Under sync: queues one flag per stuck session per FlagEvery; the next dispatch pass hands it to Flag outside the lock.
+    void FlagChief(string session, string reason, int count, DateTimeOffset since, DateTimeOffset now)
+    {
+        if (Flag is null || flagged.TryGetValue(session, out var last) && now - last < FlagEvery) { return; }
+        flagged[session] = now;
+        flags.Add((session, $"agent-bridge-host: mailbox stuck: session {session} reason {reason}, {count} held since {since:O}. " +
+            $"Nothing is typed; it is probed again every {Reprobe.TotalMinutes:0} minutes."));
+    }
+
+    // Outside the scheduler lock, at the start of a dispatch pass. A flag that cannot be offered is logged, never thrown into the pass.
+    void SendFlags()
+    {
+        (string Session, string Text)[] due;
+        lock (sync) { due = [.. flags]; flags.Clear(); }
+        foreach (var (session, text) in due)
+        {
+            try { Flag!(session, text); }
+            catch (Exception e) when (e is not OutOfMemoryException) { Mailbox?.Log?.Invoke($"mailbox stuck: flag to the Chief not offered ({e.GetType().Name})"); }
         }
     }
 

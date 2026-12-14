@@ -81,6 +81,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
 
     public async Task<LaneResult> DeliverNextAsync(string session, CancellationToken cancellation = default)
     {
+        if (Flag is not null) { SendFlags(); }
         if (Dispatch is not null) { return await DispatchNextAsync(session, cancellation); }
         using var admission = gate.TryEnterDelivery();
         var claim = Guid.NewGuid();

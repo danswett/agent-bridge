@@ -90,6 +90,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     sealed class Fence(Action end) : IDisposable { public void Dispose() => end(); }
 
     readonly List<string> logged = [];
+    readonly List<(string Session, string Text)> flags = [];
 
     Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null)
     {
@@ -112,6 +113,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             Adapter = _ => { onAdapter?.Invoke(); return agent; },
             TargetFailure = _ => failure,
             Mailbox = mail,
+            Flag = (session, text) => flags.Add((session, text)),
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
                 var text = request.HandoffText!();
                 request.KeysGoing?.Invoke();
@@ -241,6 +243,10 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Empty(typed); Assert.Empty(rig.Journal.Rings(S));
         Assert.Single(logged, l => l.StartsWith("mailbox stuck:", StringComparison.Ordinal)); // flagged once per hold
+        // ...and handed once to the Chief flag, outside the lane's lock, at the next pass; not again within the hour.
+        var (flaggedSession, flagText) = Assert.Single(flags);
+        Assert.Equal(S, flaggedSession);
+        Assert.Contains("reason reader-unproven, 1 held", flagText);
         live = target with { Pid = 43 }; // a restarted process is probed at once
         Offer(rig, "words for the new process", pid: 43);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));

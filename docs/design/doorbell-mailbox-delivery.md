@@ -582,7 +582,9 @@ too, and migration tries again every minute (`Refile`). The setting turned off i
 of the typed route, not a fallback, so it releases the hold. A hold still standing after 10 minutes
 (`StuckAfter`) is flagged once in the host log, and owner words going first do not restart its clock:
 `mailbox stuck: session=<id> reason=reader-unproven|probe-unfit|mailbox-unfiled held=<count> since=<time>`,
-beside the `mailbox hold:` line logged when it starts. A restarted process gets its own probe at once. Owner
+beside the `mailbox hold:` line logged when it starts. The stuck box is also flagged to the Chief: a host
+running the Chief's session (`agents.chiefRole`) offers it one message from `agent-bridge-host` (session,
+reason, held count), at most once per stuck session per hour; other hosts log only until role send ships. A restarted process gets its own probe at once. Owner
 words never wait, and a granted urgent agent item, which stays typed even for a proven reader, does
 not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
 `--profile` is named: only the `default` profile activates the mailbox.
