@@ -1020,6 +1020,9 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     // Owner (A), Dec 12: the host took its own never-submitted text back out of the box and nothing was recorded since, so the
     // parked sends may be offered again under fresh request ids; the originals stay unconfirmed.
     public const string ResumeCleared = "cleared";
+    // #7261: a whole paste's withheld Enter waits for the same box on a second look a settle window later; the lane stays parked (its wire
+    // error unchanged) and a laneless caller looks once more after the window.
+    public const string ResumeSettling = "composer-settling";
     // The mode actually used; absent from an older host means Steer.
     public ReplyMode? Mode { get; init; }
     public ReplyStage? Stage { get; init; }

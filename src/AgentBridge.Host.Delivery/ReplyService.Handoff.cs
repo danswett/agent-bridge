@@ -359,7 +359,8 @@ public sealed partial class ReplyService
                     if (mustSettle && (settled is not { } first || first.Content != box.Content || options.Time.GetElapsedTime(first.At) < options.RecoverySettle))
                     {
                         if (settled?.Content != box.Content) { settled = (box.Content, options.Time.GetTimestamp()); }
-                        return Refuse("settling", keep: true);
+                        Refuse("settling", keep: true);
+                        return ReplyResult.ResumeSettling;
                     }
                     // Asked before the worker starts and again by the attached worker just before the Enter (#5993).
                     string? Fence() => !Current(true, workingReady) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null;
@@ -387,7 +388,8 @@ public sealed partial class ReplyService
             { await Task.Delay(options.PollInterval, options.Time); }
             // Not recorded: the Enter may have been absorbed by a paste still arriving. Ours stays owned for one fenced clear at idle (the
             // clear branch above), never a second Enter; an unrecorded handoff, whose whole Enter already went, keeps its no-clear rule.
-            if (taken != true && unrecorded is null) { (owned, absorbed) = (sentWords, true); }
+            // An owner's mid-turn steer Copilot accepted is recorded only at its next model round, which can outlast ConfirmTimeout: not absorbed.
+            if (taken != true && unrecorded is null && !workingSubmit) { (owned, absorbed) = (sentWords, true); }
             return taken == true ? ReplyResult.ResumeDelivered : reason;
         }
     }

@@ -1,3 +1,4 @@
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
@@ -89,5 +90,36 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(("\u001b[1;5F\u0015", 2), (console.Cleared, console.Submits));
         Assert.Single(logs, l => l.Contains("lane recovered", StringComparison.Ordinal));
         Assert.Single(logs, l => l.Contains("removed", StringComparison.Ordinal) && l.Contains("owned characters", StringComparison.Ordinal));
+    }
+
+    // #7261 reads (P1): without a lane, Lite makes the one recovery's two looks itself, so a whole paste whose Enter was withheld is
+    // still entered once, after it settles, instead of staying in the box.
+    [Fact]
+    public async Task Without_a_lane_a_whole_paste_whose_Enter_was_withheld_is_entered_once_after_it_settles()
+    {
+        using var fixture = new Fixture();
+        const string id = "99999999-9999-4999-8999-999999999993";
+        var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "") { InterruptSubmit = true };
+        var logs = new List<string>();
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero }, log: logs.Add);
+        var deliver = new LiteDeliver([], source, replier, console, _ => { });
+        var request = Guid.NewGuid().ToString("D");
+        const string body = "body";
+        var sender = new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher");
+        var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "acct", "g", [], sender, new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
+            EnvelopeBody.HashOf(System.Text.Encoding.UTF8.GetBytes(body)), 0, 0), []);
+
+        var result = await deliver.ReplyAsAgentAsync(new ReplyRequest { Id = id, Request = request, Text = body, HandoffText = () => body,
+            StillCurrent = () => true, RequireIdle = true }, envelope, default, resume: true);
+
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(1, console.Submits);
+        Assert.Contains(logs, l => l.EndsWith(" refused=settling", StringComparison.Ordinal));
+        Assert.Single(logs, l => l.Contains("lane recovered", StringComparison.Ordinal));
     }
 }
