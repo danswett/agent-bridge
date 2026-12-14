@@ -1477,7 +1477,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // The one exception (#4318): a fleet worker resumed in place keeps its own worktree. FleetResume is the only caller
             // that sets restoring and fleet together, and it has checked the session is one the host's record shows a fleet launch.
             var fleetResume = fleet && restoring && plan.Resume is not null && plan.Transfer is null;
-            if (agentPrincipal is not null && !fleetResume && (plan.Isolated is null || plan.Resume is not null || plan.Transfer is not null))
+            // Owner, Dec 13 16:24 (Phase 1): an ungranted fleet worker may start new in an approved plain workspace, as a person's launch does.
+            // No worktree is made there, so none is checked; a grant's and every other agent launch still needs a fresh isolated worktree.
+            var plainWorker = worker && plan.Isolated is null && plan.Resume is null && plan.Transfer is null;
+            if (agentPrincipal is not null && !fleetResume && !plainWorker && (plan.Isolated is null || plan.Resume is not null || plan.Transfer is not null))
             {
                 return RefuseAgentWorktree(key, agentPrincipal, "Agent launches require a fresh isolated worktree; existing sessions and trees cannot be reused.");
             }
