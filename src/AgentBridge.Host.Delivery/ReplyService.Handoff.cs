@@ -213,6 +213,9 @@ public sealed partial class ReplyService
         (string Content, long At)? settled = null;
         var mustSettle = unrecorded is null && owned == words; // the whole paste went, its Enter withheld when the read-back gave up
         var absorbed = false;
+        // An absorbed Enter that was let go under a turn (an owner's steer): Copilot may have taken it, recorded only at its next model round,
+        // so ours is taken back out only once no turn runs (by then a taken steer is recorded), never by an owner's preemption under the turn.
+        var absorbedSteer = false;
         string? sentWords = null;
         string Refuse(string why, bool keep = false, string? shape = null)
         {
@@ -321,7 +324,8 @@ public sealed partial class ReplyService
                     // A partial paste is never a complete message, and a Queue attempt never falls back to Enter.
                     if (clearOnly || absorbed || text.Length < words.Length || box.Working && !workingReady || !Current(true, workingReady))
                     {
-                        var preempt = box.Working && request.OwnerWaiting?.Invoke() == true;
+                        // Words an Enter may have put in under a turn are never preempted: only an idle box (or a background wait) clears them.
+                        var preempt = box.Working && !absorbedSteer && request.OwnerWaiting?.Invoke() == true;
                         // #6199: an interrupted paste left waiting for idle merged with a person's later words. While no turn
                         // generates, or a current owner needs the box, only ours is taken out: one row or soft-wrapped, no Enter,
                         // never ESC. Ctrl+End then Ctrl+U deletes the whole unbroken line, however it wraps (ClearAsync), so a
@@ -374,6 +378,8 @@ public sealed partial class ReplyService
                     ])]) { Proceed = Fence, Final = Fence };
                     var unsent = owned; owned = null;
                     sentWords = unsent;
+                    // Only a workingReady Enter goes without the idle footer check, so only it may have gone in under a turn.
+                    absorbedSteer = workingReady;
                     var sent = await injector.InjectAsync(session.ProcessId!.Value, plan);
                     if (sent.Status == InjectionStatus.NothingTyped && workingSubmit) { owned = unsent; return Refuse("fence", keep: true); }
                     if (sent.Status != InjectionStatus.Typed) { return Refuse("fence"); }
@@ -388,8 +394,8 @@ public sealed partial class ReplyService
             { await Task.Delay(options.PollInterval, options.Time); }
             // Not recorded: the Enter may have been absorbed by a paste still arriving. Ours stays owned for one fenced clear at idle (the
             // clear branch above), never a second Enter; an unrecorded handoff, whose whole Enter already went, keeps its no-clear rule.
-            // An owner's mid-turn steer Copilot accepted is recorded only at its next model round, which can outlast ConfirmTimeout: not absorbed.
-            if (taken != true && unrecorded is null && !workingSubmit) { (owned, absorbed) = (sentWords, true); }
+            // An owner's Enter let go under a turn keeps ours too, but only for a clear once no turn runs (absorbedSteer).
+            if (taken != true && unrecorded is null) { (owned, absorbed) = (sentWords, true); }
             return taken == true ? ReplyResult.ResumeDelivered : reason;
         }
     }
