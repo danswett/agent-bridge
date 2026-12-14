@@ -42,7 +42,7 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
         var verified = new System.Runtime.CompilerServices.StrongBox<bool>();
         var receipt = await ReceiveCoreAsync(channel, data, closed, verified);
         if (Log is null || !verified.Value && !unverifiedLogs.Allow(channel.PeerId, Op)) { return receipt; }
-        Log.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        AgentPipeLaunch.Write(Log, string.Create(System.Globalization.CultureInfo.InvariantCulture,
             $"fleet remote launch received: request={(receipt.Request == Guid.Empty ? "none" : receipt.Request.ToString("D"))} peer={(channel.PeerId is { Length: >= 8 } p ? p[..8] : "other")} outcome={receipt.Result.Outcome.ToString().ToLowerInvariant()} reason={receipt.Reason ?? "none"} ms={(long)time.GetElapsedTime(started).TotalMilliseconds}"));
         return receipt;
     }

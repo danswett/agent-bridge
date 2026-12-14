@@ -123,7 +123,7 @@ public sealed class AgentPipeLaunch
         {
             if (context?.Starting == true) { return fleetGrants!.Finish(context, new(LaunchOutcome.Unconfirmed)); }
             var reason = e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "policy";
-            Log?.Invoke($"fleet launch refused: request={input?.Request.ToString("D") ?? "none"} principal={Clean(caller.Principal)} reason={reason} cause={Cause(e)}");
+            Write(Log, $"fleet launch refused: request={input?.Request.ToString("D") ?? "none"} principal={Clean(caller.Principal)} reason={reason} cause={Cause(e)}");
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
             catch (InvalidOperationException) { reason = "audit-unavailable"; }
             return context?.Admitted == true ? fleetGrants!.Finish(context, new(LaunchOutcome.Refused, reason))
@@ -136,10 +136,16 @@ public sealed class AgentPipeLaunch
         var text = e is FleetLaunchDenied denied ? denied.Detail ?? e.Message : e is InvalidOperationException ? e.Message : e.GetType().Name;
         return Clean(text.StartsWith("refused: ", StringComparison.Ordinal) ? text[9..] : text);
     }
-    // A remote principal carries the sender's stated session text: one line, at most 200 characters.
-    static string Clean(string text)
+    // A diagnostic line is best-effort: a failed log write never changes the audit, the receipt or the launch.
+    internal static void Write(Action<string>? log, string line)
     {
-        text = new string([.. text.Select(c => char.IsControl(c) ? ' ' : c)]);
+        try { log?.Invoke(line); }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or UnauthorizedAccessException) { }
+    }
+    // A remote principal carries the sender's stated session text: one line, at most 200 characters.
+    internal static string Clean(string text)
+    {
+        text = new string([.. text.Select(c => char.IsControl(c) || c is '\u2028' or '\u2029' ? ' ' : c)]);
         return text.Length > 200 ? text[..200] : text;
     }
     async Task<FleetLaunchReceipt> WatchUngrantedAsync(LaunchCaller caller, FleetLaunchContext context, Task? closed)

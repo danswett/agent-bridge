@@ -1662,6 +1662,23 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Fact]
+    public async Task A_failing_host_log_leaves_a_remote_refusal_and_its_receipt_unchanged()
+    {
+        using var key = P256KeyPair.Generate();
+        var r = OpenRemote(key, source: new FleetPublisherTests.Source(), log: _ => throw new IOException("console gone"));
+        var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", "Nowhere", "claude", Permissions: "ask", Prompt: "hello");
+        var refused = await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject));
+        Assert.Equal((LaunchOutcome.Refused, "policy", 0), (refused.Result.Outcome, refused.Reason, launcher.Launches));
+    }
+
+    [Fact]
+    public void A_logged_principal_is_one_line_even_with_unicode_line_separators()
+    {
+        Assert.Equal("agent:h/a b c d", AgentPipeLaunch.Clean("agent:h/a\u2028b\u2029c\nd"));
+        Assert.Equal(200, AgentPipeLaunch.Clean(new string('x', 300)).Length);
+    }
+
+    [Fact]
     public async Task Requests_refused_before_their_envelope_verifies_are_logged_at_most_at_the_rate_cap_pace()
     {
         using var key = P256KeyPair.Generate();
