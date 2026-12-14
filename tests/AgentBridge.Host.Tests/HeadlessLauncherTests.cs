@@ -275,10 +275,14 @@ public sealed class HeadlessLauncherTests : IDisposable
         store = null;
 
         var now = DateTimeOffset.UtcNow;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var restarted = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now) { SweepAfter = TimeSpan.FromMilliseconds(300) };
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now) { SweepDelay = () => release.Task };
         restarted.Recover();
+        // A survivor that never registered is refused during the grace too: it was not spawned by this incarnation.
+        Assert.Equal(KeeperRegistration.NotSpawned, await restarted.Registration()!.RegisterAsync(key, nonce, Keeper));
         now += AgentBridge.Inbox.Launch.HeadlessLaunch.RegistrationGrace;
+        release.SetResult();
 
         Assert.True(SpinWait.SpinUntil(() => Store()!.Launch(key) is { GivenUp: true }, TimeSpan.FromSeconds(10)));
         Assert.Equal((AgentBridge.Inbox.Launch.LaunchStatus.Refused, "host-restarted"), (restarted.Launch()!.Status(key).Status, restarted.Launch()!.Status(key).Refused));
