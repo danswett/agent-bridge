@@ -291,7 +291,20 @@ public sealed class LifecycleCoordinator
                     }
                 }
                 finally { evaluatingConditions = false; }
-                return reentryFault ? DepartureBlocker.ConditionFault : blocked;
+                if (reentryFault) { return DepartureBlocker.ConditionFault; }
+                // Again after the conditions, as the commit's TryCommit looks last: an expiry, typing, delivery or uncertainty
+                // that came while they were read still refuses.
+                if (!Current(lease) || !lease.Fence.StillHeld(out var after))
+                {
+                    return blocked ?? (Expired(lease) ? DepartureBlocker.LeaseExpired : DepartureBlocker.ConditionFault);
+                }
+                return blocked ?? after switch
+                {
+                    DeliveryGate.Blocker.JournalUncertain => DepartureBlocker.JournalUncertain,
+                    DeliveryGate.Blocker.Typing => DepartureBlocker.Typing,
+                    DeliveryGate.Blocker.DeliveryInFlight => DepartureBlocker.DeliveryInFlight,
+                    _ => null,
+                };
             }
             catch { return DepartureBlocker.ConditionFault; }
         }
