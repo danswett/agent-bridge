@@ -21,7 +21,7 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
     // `copilot --acp`, optionally with the launch's model. The working directory is the session's.
     public static ProcessStartInfo Copilot(string executable, string workingDirectory, string? model = null)
     {
-        var info = new ProcessStartInfo(executable) { WorkingDirectory = workingDirectory };
+        var info = new ProcessStartInfo(executable) { WorkingDirectory = workingDirectory, UseShellExecute = false, CreateNoWindow = true };
         info.ArgumentList.Add("--acp");
         if (model is not null) { info.ArgumentList.Add("--model"); info.ArgumentList.Add(model); }
         return info;
