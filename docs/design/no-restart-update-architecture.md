@@ -277,6 +277,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    and the installation is always the image's own. The switch's trigger is `--update-switch-v1` (U4): from the root
    image, it prepares a slot from a package checked against its SHA-256 and asks `SwitchRequester` for one host-only
    switch to it, which starts the watchdog when none is ready; the app is left running.
+   Its trigger says who started it (U7a): `--trigger explicit` (a person, the default) or `window` (held by the
+   install window and hold at admission); with slot activation off it stages nothing and exits 3, so the host's
+   or app's install keeps the legacy path.
    Rollback health (U5, first slice): recovery's previous pair counts as started only once its host answers on the
    profile's pipe (`ObserverRecovery.PipeAnswers`; a refusal is an answer); until then the step stays undone and
    recovery ends in terminal failed recovery at its deadline. Strict rollback health (sessions, registrations) follows.

@@ -13,11 +13,16 @@ namespace AgentBridge.HostLauncher;
 // adapters. Each takes only --profile; the installation is the one this image belongs to, never an argument.
 // --update-switch-v1 is the switch's trigger (N5b): it prepares a slot from a package checked against its SHA-256, then
 // asks for one host-only switch to it (SwitchRequester, which starts the watchdog when none is ready). The app is left
-// running.
+// running. U7a: its trigger says whether a person asked (explicit, the default) or the install window started it (window,
+// held by the window and the person's hold at admission); with slot activation off it stages nothing and exits Off, so its
+// caller (the host's or the app's install) keeps the legacy path.
 internal static class ObserverMode
 {
     internal const string Watchdog = "--update-watchdog-v1", Observer = "--update-observer-v1", Commit = "--update-commit-v1",
         Switch = "--update-switch-v1";
+
+    // The trigger's exit when slot activation is off: nothing staged or asked; the caller installs the legacy way.
+    internal const int Off = 3;
 
     internal static bool Requested(string[] args) => args is [Watchdog or Observer or Commit or Switch, ..];
 
@@ -42,18 +47,34 @@ internal static class ObserverMode
             && CommitHelper.Decode(encoded) is { } ask ? (where.Root, where.Profile, ask) : null;
 
     // The trigger's arguments: [--update-switch-v1, --profile, name, --package, full path, --version, release, --sha256, hex],
-    // from the root image only.
-    internal static (string Root, string Profile, string Package, string Version, PackageDigest Digest)? ParseSwitch(string[] args, string imageFolder) =>
-        args is [Switch, "--profile", var profile, "--package", var package, "--version", var version, "--sha256", var hex]
+    // then optionally [--trigger, explicit or window] (explicit when absent), from the root image only.
+    internal static (string Root, string Profile, string Package, string Version, PackageDigest Digest, string Trigger)? ParseSwitch(string[] args, string imageFolder) =>
+        args is [Switch, "--profile", var profile, "--package", var package, "--version", var version, "--sha256", var hex, .. var rest]
+            && TriggerOf(rest) is { } trigger
             && Path.IsPathFullyQualified(package) && UpdateVersions.Identity(version) is not null
             && hex.Length == 64 && hex.All(Uri.IsHexDigit)
             && Parse([Observer, "--profile", profile], imageFolder) is { } where
-            ? (where.Root, where.Profile, package, version, new(PackageDigest.Sha256, hex)) : null;
+            ? (where.Root, where.Profile, package, version, new(PackageDigest.Sha256, hex), trigger) : null;
+
+    static string? TriggerOf(string[] rest) => rest switch
+    {
+        [] => UpdateRequest.Explicit,
+        ["--trigger", UpdateRequest.Explicit or UpdateRequest.Window] => rest[1],
+        _ => null,
+    };
 
     // The trigger: the slot staged, then the switch asked for; 0 once the pointer moved (the observer completes the switch
     // from there), 1 when either refused or failed, each said in the profile's log.
-    internal static async Task<int> SwitchAsync(Func<SlotPointer.Target> stage, Func<SlotPointer.Target, Task<string?>> request, Action<string> log)
+    internal static async Task<int> SwitchAsync(Func<bool> activated, Func<SlotPointer.Target> stage, Func<SlotPointer.Target, Task<string?>> request, Action<string> log)
     {
+        bool on;
+        try { on = activated(); }
+        catch (Exception e) when (Operational(e)) { on = false; }
+        if (!on)
+        {
+            log("update switch: slot activation is off; nothing staged");
+            return Off;
+        }
         SlotPointer.Target next;
         try { next = stage(); }
         catch (Exception e) when (Operational(e))
@@ -89,8 +110,9 @@ internal static class ObserverMode
         {
             if (ParseSwitch(args, AppContext.BaseDirectory) is not { } trigger) { Console.Error.WriteLine("update-mode-arguments-refused"); return 2; }
             return await SwitchAsync(
+                () => SlotActivation.IsOn(trigger.Root),
                 () => new SlotMigration(trigger.Root, CoordinatorHandoff.RuntimeTarget).Stage(trigger.Package, trigger.Version, trigger.Digest, TimeSpan.FromSeconds(5)),
-                next => new SwitchRequester(trigger.Root, trigger.Profile, SwitchRequester.Launch).RequestAsync(next),
+                next => new SwitchRequester(trigger.Root, trigger.Profile, SwitchRequester.Launch).RequestAsync(next, trigger: trigger.Trigger),
                 LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, trigger.Profile)));
         }
         if (args is [Commit, ..])
