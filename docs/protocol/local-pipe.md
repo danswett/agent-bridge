@@ -792,6 +792,22 @@ Reasons: `headless-off` (`agents.headless.copilot` is off on this host; the mess
 is not composed on this host yet), `bad-argument` (anything but exactly a `request` and a `nonce`, each a UUID), `keeper-not-spawned`, and the
 launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
 
+### `keeper.session` (headless launch, L3)
+
+After ACP `session/new`, and before any prompt, the keeper names the session it started (agreed with MESSAGING, Dec 13):
+
+```json
+{ "id": 2, "op": "keeper.session", "data": { "request": "<launch request id>", "session": "<lowercase session UUID>" } }
+```
+
+The host takes it only from the keeper registered for that request, identified by the pipe exactly as for `keeper.register`, and persists the
+session's input as inbox-owned before it acks; the first prompt is then an ordinary inbox append, never typed. The reply is
+`{ "result": "committed" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `headless-off`, `unavailable`, `bad-argument`,
+`keeper-not-spawned` (the client process could not be read), `unknown-request`, `not-registered`, `wrong-keeper`, `bad-session`,
+`session-named` (this launch already named another session), `session-owned` (the session is already inbox-owned and this host incarnation
+did not commit it for this launch, including a retry after a host restart), and the sessions gate's `backpressure: sessions`. On a refusal
+the keeper ends its runtime. Windows only.
+
 ### `inbox.register` (#6156)
 
 How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).
