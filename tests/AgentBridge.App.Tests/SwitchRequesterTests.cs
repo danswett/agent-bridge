@@ -99,4 +99,18 @@ public sealed class SwitchRequesterTests : IDisposable
 
         Assert.Equal(why, await Requester.RequestAsync(Next));
     }
+
+    // A request that cannot be written leaves the helper unasked (it is never admitted and leaves by itself): its handle
+    // is let go once, and the failure is the caller's.
+    [Fact]
+    public async Task A_request_that_cannot_be_written_lets_the_helper_go()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, UpdateRequest.FileName));
+
+        await Assert.ThrowsAnyAsync<UnauthorizedAccessException>(() => Requester.RequestAsync(Next));
+
+        Assert.Equal(["--update-commit-v1"], released);
+    }
 }
+
