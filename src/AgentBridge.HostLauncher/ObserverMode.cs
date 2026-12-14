@@ -166,7 +166,8 @@ internal static class ObserverMode
         // This observer and its watchdog run the root image too; recovery counts neither as a root alias.
         UpdateObserver.Identity self;
         using (var me = Process.GetCurrentProcess()) { self = new(me.Id, me.StartTime.ToUniversalTime().Ticks); }
-        var recovery = new ObserverRecovery(root, profileFolder, profile, install, control: ControlOf(self, new UpdateObserver(root).Read)) { Log = log };
+        var recovery = new ObserverRecovery(root, profileFolder, profile, install, control: ControlOf(self, new UpdateObserver(root).Read))
+        { Log = log, RollbackAnswers = ObserverRecovery.PipeAnswers(profileFolder, TimeSpan.FromSeconds(3)) };
         try
         {
             new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log) { Self = self, Halt = release => HaltOf(profileFolder, release),
