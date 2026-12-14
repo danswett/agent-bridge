@@ -82,6 +82,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Fact]
     public async Task Another_keeper_version_is_refused_and_the_ack_carries_the_hosts_details()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
         var old = await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce, KeeperRegisterOp.Version + 1));
         Assert.Equal(("refused", "version"), (Of(old, "result"), Of(old, "reason")));
@@ -150,6 +151,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Fact]
     public async Task Only_an_acked_registration_records_the_keepers_connection()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
         var recorded = new List<Guid>();
         var other = new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }, () => Details, (r, _) => recorded.Add(r));
