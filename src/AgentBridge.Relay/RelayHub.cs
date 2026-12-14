@@ -97,6 +97,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     {
         public string? Start => start;
         public bool ReleaseHint => releaseHint;
+        // A host that asked for review-head hints in hello ("reviewHead": true; review-records.md S3).
+        public bool ReviewHead { get; init; }
         // The largest registry frame this device said it takes in hello (RosterFields.ReaderFrameMax).
         public int RegistryFrameMax => registryFrameMax;
         public bool RegistryStaleAware => registryStaleAware;
@@ -366,7 +368,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             await RefuseAsync(ws, CloseCodes.ProofFailed, "proof-failed");
             return null;
         }
-        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello));
+        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello))
+        { ReviewHead = kind == "host" && hello.ValueKind == JsonValueKind.Object && hello.TryGetProperty("reviewHead", out var rh) && rh.ValueKind == JsonValueKind.True };
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, RelayMessageSocket messageSocket, CancellationToken aborted)
@@ -889,6 +892,17 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // A seat's active holder (open, unexpired, account not killed), for the review read-all check; null on any refusal.
     async Task<(string Session, int Epoch, string HostDevice)?> SeatHolderAsync(string account, string seat, CancellationToken ct) =>
         seatBackend.Store is { } seats ? await seats.ActiveHolderHostAsync(account, seat, ct) : null;
+
+    // S3: a verified, mapped webhook hint to the account's hosts that asked for it (and are not pending): repository, pr and head only.
+    internal async Task PushReviewHeadAsync(string account, GitHubWebhook.Hint hint)
+    {
+        if (!accounts.TryGetValue(account, out var devices)) { return; }
+        var frame = new { t = "review-head", repository = hint.Repository, pr = hint.Pr, head = hint.Head };
+        foreach (var c in devices.Values.Where(c => c.ReviewHead && !c.Pending))
+        {
+            try { await c.SendJsonAsync(frame); } catch (Exception) { }
+        }
+    }
 
     // Review-record messages, with their own in-flight cap so they never crowd out seat renewals.
     void ReviewMessage(Connection c, TableReviewRecordStore store, JsonElement message)

@@ -107,6 +107,25 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         return status switch { Status.Committed or Status.ReadOnly => result, Status.Busy => "busy", Status.Unknown => "unknown", _ => "unavailable" };
     }
 
+    // S3b: a review-needed marker for one head, from a verified webhook hint. Not a claim: it never satisfies S1 or the merge rule.
+    // It expires after NeededFor; a repeat for the same head only renews it. Null: written.
+    internal static readonly TimeSpan NeededFor = TimeSpan.FromHours(24);
+    const string NeededPrefix = "N~";
+
+    public async Task<string?> MarkNeededAsync(string account, string repository, int pr, string head, CancellationToken ct = default)
+    {
+        if (Bad(account) || !Valid(new Key(repository, pr, head, "x"))) { return "bad-request"; }
+        var row = NeededPrefix + HeadPrefix(repository, pr, head)[Prefix.Length..];
+        var (status, result) = await fence.RunAsync(account, [row], s =>
+        {
+            var entity = new TableEntity("", row) { ["repository"] = repository, ["pr"] = pr, ["head"] = head, ["expiresAt"] = s.Now + NeededFor };
+            TableTransactionAction write = s.Rows.TryGetValue(row, out var current)
+                ? new(TableTransactionActionType.UpdateReplace, entity, current.ETag) : new(TableTransactionActionType.Add, entity);
+            return new Decision<string?>(null, [write]);
+        }, ct);
+        return status switch { Status.Committed => result, Status.Busy => "busy", Status.Unknown => "unknown", _ => "unavailable" };
+    }
+
     delegate ReviewResult Decide(DateTimeOffset now, ReviewRecord? current, IReadOnlyCollection<ReviewRecord> head);
 
     async Task<ReviewResult> Change(string account, Key key, Func<CancellationToken, Task<bool>>? authorized, CancellationToken ct, Decide decide)
