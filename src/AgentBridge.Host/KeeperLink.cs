@@ -24,6 +24,9 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
     IClientChannel? current;
     Func<IClientChannel, CancellationToken, Task<string?>>? rename;
     volatile bool stopped;
+    // Recording the session's name and installing a connection are one step under this, so no connection is installed unnamed once the
+    // session is named, and no naming returns without the current connection named.
+    readonly Lock gate = new();
 
     public ChannelReader<string> Events => events.Reader;
     // Wakes the keeper raises itself (its runtime's progress, #7218 F1), beside the host's.
@@ -35,7 +38,7 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
     public async Task<IClientChannel> ConnectAsync(CancellationToken ct)
     {
         var channel = await connect(ct);
-        Volatile.Write(ref current, channel);
+        lock (gate) { current = channel; }
         return channel;
     }
 
@@ -49,10 +52,13 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
             try
             {
                 if (await name(channel, ct) is { } refused) { return refused; }
-                Volatile.Write(ref rename, name);
                 // A reconnect that installed another connection before the name was recorded did not name it there: name it there too (the
                 // host acks the same keeper naming the same session again).
-                if (ReferenceEquals(Volatile.Read(ref current), channel)) { return null; }
+                lock (gate)
+                {
+                    rename = name;
+                    if (ReferenceEquals(current, channel)) { return null; }
+                }
                 continue;
             }
             catch (Exception e) when (e is IOException or ObjectDisposedException && !ct.IsCancellationRequested)
@@ -112,13 +118,23 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                     log($"keeper: the host refused the keeper's registration again ({refused}); the keeper ends");
                     return false;
                 }
-                if (Volatile.Read(ref rename) is { } again && await again(channel, ct) is { } unnamed)
+                Func<IClientChannel, CancellationToken, Task<string?>>? applied = null;
+                IClientChannel? old;
+                while (true)
                 {
-                    log($"keeper: the host refused the keeper's session again ({unnamed}); the keeper ends");
-                    return false;
+                    // Installed only with the name it was given (none before the session is named): a name recorded meanwhile is applied first.
+                    lock (gate)
+                    {
+                        if (rename == applied) { old = current; current = channel; installed = true; break; }
+                        applied = rename;
+                    }
+                    if (await applied!(channel, ct) is { } unnamed)
+                    {
+                        log($"keeper: the host refused the keeper's session again ({unnamed}); the keeper ends");
+                        return false;
+                    }
                 }
-                installed = true;
-                if (Interlocked.Exchange(ref current, channel) is { } old) { await Quietly(old); }
+                if (old is not null) { await Quietly(old); }
                 log("keeper: reconnected to the host");
                 return true;
             }

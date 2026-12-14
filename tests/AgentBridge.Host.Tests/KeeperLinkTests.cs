@@ -199,4 +199,37 @@ public sealed class KeeperLinkTests
         stop.Cancel();
         await running.WaitAsync(TimeSpan.FromSeconds(10));
     }
+
+    // The opposite order: the old connection's naming is recorded while a reconnect registers its new connection; that connection is named
+    // before it is installed.
+    [Fact]
+    public async Task A_naming_recorded_while_a_reconnect_registers_is_applied_before_the_new_connection_is_installed()
+    {
+        var first = new Conn();
+        var second = new Conn();
+        connections.Enqueue(() => first);
+        connections.Enqueue(() => second);
+        var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var named = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        registering = async _ => { registered.TrySetResult(); await named.Task; };
+        var link = Link();
+        await link.ConnectAsync(default);
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+        var tried = new List<string>();
+
+        var naming = link.NameAsync(async (channel, _) =>
+        {
+            lock (tried) { tried.Add(ReferenceEquals(channel, first) ? "first" : "second"); }
+            if (ReferenceEquals(channel, first)) { first.Drop(); await registered.Task; }
+            return null;
+        }, default);
+        Assert.Null(await naming.WaitAsync(TimeSpan.FromSeconds(10)));
+        named.SetResult();
+
+        await WaitFor(() => ReferenceEquals(link.Current, second));
+        Assert.Equal(["first", "second"], tried);
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+    }
 }
