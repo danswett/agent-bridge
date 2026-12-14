@@ -53,6 +53,11 @@ Quality or the Chief watcher arms or merges.
 - **S1b** (CI): the host's local `review.read` op and `agent-bridge-host review read` send `review-read` as the calling
   session (its own credential, never a named one) and pass the answer on; CI's `review-need --source relay|auto` reads it, with
   the verdict folder kept as the fallback until cutover.
+- **S2c** (ROSTER): the reader's write path. The host's `review.claim`, `review.release` and `review.verdict` ops and
+  `agent-bridge-host review claim|release|verdict` send `review-claim`, `review-release` and `review-verdict` as the calling
+  session. The family is the host's, never the reader's: the model it launched that session with (`gpt-*` is gpt,
+  `claude-*` is claude, read from the launch kept in its restore record across host restarts); a session it did not launch
+  with such a model is refused before the relay. A verdict's summary is at most 4 KB of text, from a file on the command line.
 - **S3**: the GitHub App webhook (pull_request opened, synchronize, ready_for_review) to the relay, HMAC-checked, delivery-id
   deduplicated and replay-windowed; the payload is a hint only, confirmed by one GraphQL head read before any claim. No polling.
 - Later: retention (pruning old heads).

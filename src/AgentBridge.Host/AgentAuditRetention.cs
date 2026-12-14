@@ -51,7 +51,8 @@ public sealed partial class AgentAuditLog
                         "push" or "audit_write_failed" or "fleet.resume" or "fleet.limit.raise" or "fleet.launch.cap" or
                         "scripts.admit" or "scripts.finished" or "scripts.add" or "scripts.revoke" or
                         "scripts.grant-fleet" or "scripts.revoke-fleet" or
-                        "grant.issue" or "grant.revoke" or "grant.reserve" or "grant.update"));
+                        "grant.issue" or "grant.revoke" or "grant.reserve" or "grant.update" or
+                        "review.claim" or "review.release" or "review.verdict"));
         }
         catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException) { classified = false; }
         if (!classified) { unclassifiedDays[file] = stamp; }

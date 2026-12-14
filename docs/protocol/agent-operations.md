@@ -185,3 +185,19 @@ credentials below `read` scope and callers without `agent.hello` are refused bef
 audit row cannot be written. Read-only: it never claims, releases or writes.
 `agent-bridge-host review read --repo <owner/name> --pr <n> --head <sha>` prints that answer as one JSON line and exits 1 on an
 error; CI's `review-need --source relay` is its caller.
+
+## `review.claim`, `review.release`, `review.verdict`
+
+A live session credential claims (or renews), releases, or writes the verdict of its own review record for one pull
+request's exact head ([review-records.md](../design/review-records.md) S2c): `{repository, pr, head}`, plus `verdict`
+(`CLEAN` or `NOT CLEAN`) and an optional `summary` (text, at most 4 KB) for `review.verdict`, nothing else. The family is
+never the caller's: the host uses the model it launched that session with (`gpt-*` is gpt, `claude-*` is claude), and
+refuses a session it did not launch with such a model before anything reaches the relay. The host sends the relay's
+`review-claim`, `review-release` or `review-verdict` with the caller's own credential session as `readerSession`, and answers
+`{family, record}` (the caller's own record) or only `{error}`: `unavailable` without a relay offering `reviewRecordsV1`,
+else the relay's code (`held`, `stale`, `final`, `conflict`, `handover-pending` and so on). Script credentials, credentials
+below `read` scope and callers without `agent.hello` are refused before any relay request; so is a write whose audit row
+(`review.claim`, `review.release` or `review.verdict`, kept as control evidence by audit retention) cannot be written.
+`agent-bridge-host review claim|release|verdict --repo <owner/name> --pr <n> --head <sha> [--verdict CLEAN|"NOT CLEAN"]
+[--summary-file <path>]` prints that answer as one JSON line and exits 1 on an error. The summary file is strict UTF-8; a
+leading byte order mark is dropped and not counted.
