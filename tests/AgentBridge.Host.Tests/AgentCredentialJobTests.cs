@@ -65,6 +65,42 @@ public sealed class AgentCredentialJobTests : IDisposable
         return (token, key);
     }
 
+    // H2: a headless launch's token is issued under its launch's provisional session and answers nobody until the keeper names the session;
+    // then, in one step, it takes that session (another credential of it is revoked, as a relaunch's is) and is bound to its process.
+    [Fact]
+    public void A_headless_token_answers_nobody_until_named_then_takes_the_session_and_its_process()
+    {
+        var jobs = new FakeJobs();
+        var store = Store(jobs);
+        var provisional = Guid.NewGuid().ToString("D");
+        var token = store.Prepare(provisional, "launch-h")!;
+        Assert.Null(store.Check(token, Inside()).Accepted);
+        var (older, _) = Launched(store, jobs, session: "sess-h", launch: "launch-old", rootPid: 150);
+
+        Assert.True(store.NameLaunched(provisional, "sess-h", 100, Started));
+        Assert.Equal("sess-h", store.Check(token, Inside()).Accepted?.Session);
+        Assert.Null(store.Check(older, new([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(150, Started, "agent.exe")], true)).Accepted);
+        Assert.False(store.NameLaunched(provisional, "sess-h", 100, Started));
+    }
+
+    // A headless launch that named no session leaves no live token; a named one is never given up as unnamed.
+    [Fact]
+    public void An_unnamed_headless_token_is_given_up_and_a_named_one_is_kept()
+    {
+        var store = Store(null);
+        var provisional = Guid.NewGuid().ToString("D");
+        var token = store.Prepare(provisional, "launch-h")!;
+        store.AbandonUnnamed(provisional);
+        Assert.False(store.NameLaunched(provisional, "sess-h", 100, Started));
+        Assert.Null(store.Check(token, Inside()).Accepted);
+
+        var named = Guid.NewGuid().ToString("D");
+        var kept = store.Prepare(named, "launch-k")!;
+        Assert.True(store.NameLaunched(named, "sess-k", 100, Started));
+        store.AbandonUnnamed(named);
+        Assert.Equal("sess-k", store.Check(kept, Inside()).Accepted?.Session);
+    }
+
     [Fact]
     public void A_caller_whose_chain_does_not_reach_the_root_but_who_is_in_the_sessions_job_is_accepted()
     {

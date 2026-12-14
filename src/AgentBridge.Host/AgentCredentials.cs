@@ -408,6 +408,37 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.LaunchId == launchId && r.Credential.RootPid == 0, "its launch did not start"); }
     }
 
+    // H2: a headless launch's unbound token, issued under its provisional session, takes the session the keeper named and is bound to that
+    // session's process, in one step under the gate (one credential per session: any other of it is revoked, as a relaunch's is).
+    public bool NameLaunched(string provisional, string session, int processId, DateTimeOffset startedAt)
+    {
+        if (!ValidSession(session) || processId <= 0) { return false; }
+        string launchId;
+        lock (gate)
+        {
+            if (problem is not null) { return false; }
+            bool Unnamed(Record r) => r.Credential.Kind == "session" && r.Credential.Session == provisional && r.Credential.RootPid == 0;
+            if (records.FindIndex(Unnamed) < 0) { return false; }
+            var replaced = records.Where(r => r.Credential.Session == session).ToList();
+            foreach (var r in replaced) { LetGo(r.Hash); log($"agent credentials: revoked {r.Credential.Id} for {PrincipalOf(r.Credential)}: {EndedCredentials.Replaced}"); }
+            records.RemoveAll(r => r.Credential.Session == session);
+            var i = records.FindIndex(Unnamed);
+            records[i] = records[i] with { Credential = records[i].Credential with { Session = session } };
+            launchId = records[i].Credential.LaunchId;
+            try { Save(); }
+            catch (IOException e) { Fault($"could not save: {e.Message}"); return false; }
+            catch (UnauthorizedAccessException e) { Fault($"could not save: {e.Message}"); return false; }
+            if (replaced.Count > 0) { Remember(replaced, EndedCredentials.Replaced); }
+        }
+        Bind(launchId, processId, startedAt);
+        return true;
+    }
+
+    public void AbandonUnnamed(string provisional)
+    {
+        lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.Session == provisional && r.Credential.RootPid == 0, "its headless launch named no session"); }
+    }
+
     // Whether this script credential may be used from this ancestry: not inside an agent session, and, for a task-bound one, only from a running instance of its
     // unchanged admin-locked task. The one rule agent.hello and scripts.admit (the scheduled-task launcher, #3305 S1a) both apply.
     AgentHelloDecision ScriptDecision(AgentCredential match, ProcessAncestry ancestry, bool agentCaller)

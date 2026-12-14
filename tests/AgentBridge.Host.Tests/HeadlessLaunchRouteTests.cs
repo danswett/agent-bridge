@@ -158,6 +158,32 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.True(reread.Unfinished(console));
     }
 
+    // H2: the session's agent credential is issued before the keeper starts (in its environment, under the launch's key), named and bound
+    // once the session is bound, or given up with the launch.
+    sealed class Issued : ILaunchCredentials
+    {
+        public readonly List<string> Calls = [];
+        public string? Prepare(string session, string launchId, int depth = 1) { Calls.Add($"prepare {session} {depth}"); return "issued-token"; }
+        public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {processId}");
+        public void Abandon(string launchId) => Calls.Add("abandon");
+        public bool NameLaunched(string provisional, string session, int processId, DateTimeOffset startedAt) { Calls.Add($"name {provisional} {session} {processId}"); return true; }
+        public void AbandonUnnamed(string provisional) => Calls.Add($"unnamed {provisional}");
+    }
+
+    [Theory]
+    [InlineData("started")]
+    [InlineData("refused")]
+    public async Task A_headless_launchs_credential_is_issued_before_the_keeper_then_named_or_given_up(string how)
+    {
+        var playing = how == "started" ? new Playing(f) : new Playing(f) { Answer = LaunchOutcome.Refused };
+        var issued = new Issued();
+        var request = Request();
+        var key = request.Request;
+        await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal("issued-token", Assert.Single(playing.Seen).Environment[Launchers.TokenVariable]);
+        Assert.Equal(how == "started" ? [$"prepare {key} 1", $"name {key} {Session} 7100"] : [$"prepare {key} 1", $"unnamed {key}"], issued.Calls);
+    }
+
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher
     {
         public bool Composed => true;
