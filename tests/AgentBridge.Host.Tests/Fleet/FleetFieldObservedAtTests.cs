@@ -21,6 +21,36 @@ public sealed class FleetFieldObservedAtTests
 
     JsonElement Row => sent[^1].GetProperty("sessions")[0];
 
+    // Owner P0 (Dec 13 19:05): with no fleet name, a session is published under the title a person gave it, following a rename;
+    // a fleet name wins, and a title that is not a valid name is never published.
+    [Fact]
+    public async Task A_session_without_a_fleet_name_is_published_under_the_title_a_person_gave_it()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1) with { Title = "SG Builder Opus LANE-CI", NamedTitle = "SG Builder Opus LANE-CI" }];
+        string? fleetName = null;
+        var publisher = new FleetPublisher(source, "machine", _ => fleetName, time);
+        Assert.True(await publisher.PublishAsync(Put));
+        Assert.Equal("SG Builder Opus LANE-CI", Row.GetProperty("name").GetString());
+
+        source.Sessions[0] = source.Sessions[0] with { NamedTitle = "SG Builder Opus LANE-ROSTER" };
+        Assert.True(await publisher.PublishAsync(Put));
+        Assert.Equal("SG Builder Opus LANE-ROSTER", Row.GetProperty("name").GetString());
+        fleetName = "SG Builder 7";
+        Assert.True(await publisher.PublishAsync(Put));
+        Assert.Equal("SG Builder 7", Row.GetProperty("name").GetString());
+
+        fleetName = null;
+        foreach (var title in new[] { "Fix: the flaky test", "bad/name", new string('n', 65) })
+        {
+            source.Sessions[0] = source.Sessions[0] with { NamedTitle = title };
+            await publisher.PublishAsync(Put); // nothing new to send after the first: the row stays nameless
+            Assert.False(Row.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String, title);
+        }
+        source.Sessions[0] = source.Sessions[0] with { Title = "Made from the prompt", NamedTitle = null };
+        await publisher.PublishAsync(Put);
+        Assert.False(Row.TryGetProperty("name", out var none) && none.ValueKind == JsonValueKind.String);
+    }
+
     [Fact]
     public async Task Each_field_keeps_its_own_observation_across_heartbeat_and_unrelated_changes()
     {
