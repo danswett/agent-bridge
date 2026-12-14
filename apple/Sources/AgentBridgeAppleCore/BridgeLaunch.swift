@@ -8,11 +8,22 @@ public struct BridgeLauncher: Identifiable, Sendable, Equatable {
     public let efforts: [String]
     public let contexts: [String]
     public let profiles: [String]
+    /// Copilot and Agency: `login`, then the machine's named tokens, by name only (docs/design/agent-accounts.md).
+    public let accounts: [String]
     public let defaults: JSONValue?
     public let attachments: Bool
     public let needsPrompt: Bool
     public var supported: Bool {
         ["agency", "copilot", "claude", "codex"].contains(id)
+    }
+
+    /// The host's shape for an account: `login` or a token name, 1-64 of A-Za-z0-9 . _ -, starting with a letter or digit.
+    static func isAccountName(_ value: String) -> Bool {
+        let scalars = Array(value.unicodeScalars)
+        let alnum = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        let rest = alnum.union(CharacterSet(charactersIn: "._-"))
+        guard let first = scalars.first, scalars.count <= 64, alnum.contains(first) else { return false }
+        return scalars.allSatisfy { rest.contains($0) }
     }
 
     public init?(json: JSONValue) {
@@ -24,6 +35,7 @@ public struct BridgeLauncher: Identifiable, Sendable, Equatable {
         efforts = json["efforts"]?.array?.compactMap(\.string) ?? []
         contexts = json["contexts"]?.array?.compactMap(\.string) ?? []
         profiles = json["profiles"]?.array?.compactMap(\.string) ?? []
+        accounts = (json["accounts"]?.array?.compactMap(\.string) ?? []).filter(BridgeLauncher.isAccountName)
         defaults = json["defaults"]
         attachments = json["attachments"]?.bool == true
         needsPrompt = json["needsPrompt"]?.bool == true
@@ -94,6 +106,8 @@ public struct BridgeLaunchDraft: Sendable, Equatable {
     public var workspace: String?
     public var resume: String?
     public var profile: String?
+    /// Absent: the agent's configured source.
+    public var account: String?
     public var model: String?
     public var effort: String?
     public var context: String?
@@ -137,6 +151,9 @@ public struct BridgeLaunchDraft: Sendable, Equatable {
         if let profile, launcher.id != "agency" || !launcher.profiles.contains(profile) {
             throw BridgeOperationError("Choose an Agency profile offered by this machine.")
         }
+        if let account, !launcher.accounts.contains(account) {
+            throw BridgeOperationError("Choose an account offered by this launcher.")
+        }
         if let permissions, !["ask", "allowAll"].contains(permissions) {
             throw BridgeOperationError("Choose Ask or Allow all permissions.")
         }
@@ -146,7 +163,7 @@ public struct BridgeLaunchDraft: Sendable, Equatable {
             throw BridgeOperationError("This launcher cannot take opening attachments.")
         }
         var data: [String: JSONValue] = ["request": .string(requestID.uuidString.lowercased())]
-        for (name, value) in [("agent", agent), ("workspace", workspace), ("resume", resume), ("profile", profile), ("model", model), ("effort", effort), ("context", context), ("permissions", permissions)] {
+        for (name, value) in [("agent", agent), ("workspace", workspace), ("resume", resume), ("profile", profile), ("account", account), ("model", model), ("effort", effort), ("context", context), ("permissions", permissions)] {
             if let value {
                 guard value.utf8.count <= 256, !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
                     throw BridgeOperationError("A launch option is too long or contains control characters.")

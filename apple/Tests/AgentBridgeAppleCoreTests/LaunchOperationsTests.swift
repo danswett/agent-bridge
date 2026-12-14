@@ -29,6 +29,24 @@ private func launchOptionsFixture() throws -> BridgeLaunchOptions {
     #expect(throws: BridgeOperationError.self) { try draft.operation(options: options, capabilities: ["sessions.launch"]) }
 }
 
+@Test func anAccountGoesOnlyWhenOfferedAndNamesOnlyAreRead() throws {
+    let fixture = #"{"agents":[{"id":"copilot","label":"Copilot","kind":"copilot","accounts":["login","work","bad name","-x"]},{"id":"codex","label":"Codex","kind":"codex"}],"workspaces":[{"label":"Bridge","path":"/workspace/bridge"}],"defaults":{"agent":"copilot","workspace":"Bridge"}}"#
+    let options = try BridgeLaunchOptions(json: JSONDecoder().decode(JSONValue.self, from: Data(fixture.utf8)))
+    #expect(options.agents[0].accounts == ["login", "work"])
+    #expect(options.agents[1].accounts.isEmpty)
+    var draft = BridgeLaunchDraft()
+    draft.agent = "copilot"
+    #expect(try draft.operation(options: options, capabilities: ["sessions.launch"]).data["account"] == nil)
+    draft.account = "work"
+    #expect(try draft.operation(options: options, capabilities: ["sessions.launch"]).data["account"] == .string("work"))
+    draft.account = "other"
+    #expect(throws: BridgeOperationError.self) { try draft.operation(options: options, capabilities: ["sessions.launch"]) }
+    draft.agent = "codex"
+    draft.account = "login"
+    draft.prompt = "go"
+    #expect(throws: BridgeOperationError.self) { try draft.operation(options: options, capabilities: ["sessions.launch"]) }
+}
+
 @Test func codexNeedsAnOpeningPromptButAResumeDoesNot() throws {
     let options = try launchOptionsFixture()
     var draft = BridgeLaunchDraft()

@@ -123,6 +123,12 @@ struct LaunchView: View {
                         }
                         if let launcher {
                             choices("Profile", values: launcher.profiles, keyPath: \.profile)
+                            if !launcher.accounts.isEmpty {
+                                Picker("Account", selection: optionalBinding(\.account)) {
+                                    Text("Default").tag("")
+                                    ForEach(launcher.accounts, id: \.self) { Text($0 == "login" ? "Own sign-in" : "Token: \($0)").tag($0) }
+                                }
+                            }
                             choices("Model", values: launcher.models, keyPath: \.model)
                             choices("Effort", values: launcher.efforts, keyPath: \.effort)
                             choices("Context", values: launcher.contexts, keyPath: \.context)
@@ -220,7 +226,11 @@ struct LaunchView: View {
                     draft.workspace = options?.defaults?["workspace"]?.string ?? options?.workspaces.first?.label
                 }
             }
-            .onChange(of: launcher?.id) { clearUnsupportedAttachments() }
+            .onChange(of: launcher?.id) {
+                clearUnsupportedAttachments()
+                // However the agent changed (picker, resume or transfer), an account the new launcher does not offer is dropped.
+                if let account = draft.account, launcher?.accounts.contains(account) != true { draft.account = nil }
+            }
         }
         #if os(macOS)
         .frame(minWidth: 520, idealWidth: 640, minHeight: 520, idealHeight: 720)
@@ -230,7 +240,7 @@ struct LaunchView: View {
     private func optionalBinding(_ keyPath: WritableKeyPath<BridgeLaunchDraft, String?>) -> Binding<String> {
         Binding(get: { draft[keyPath: keyPath] ?? "" }, set: {
             if keyPath == \.agent, draft.agent != $0 {
-                draft.profile = nil; draft.model = nil; draft.effort = nil; draft.context = nil
+                draft.profile = nil; draft.account = nil; draft.model = nil; draft.effort = nil; draft.context = nil
             }
             draft[keyPath: keyPath] = $0.isEmpty ? nil : $0
         })
