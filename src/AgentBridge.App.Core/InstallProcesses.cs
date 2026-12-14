@@ -92,9 +92,17 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         return found;
     }
 
-    // The root alias that started this launcher (its parent, by exact start), or null.
-    public PeerProcess? RootAliasAbove(int launcher) =>
-        chain(launcher) is [{ } self, { StartedAt: not null } parent, ..] && self.Id == launcher && Is(parent.Image, root, Launcher) ? parent : null;
+    // The root alias that started this launcher (its parent, by exact start), or none; not Known when that cannot be told
+    // (the launcher's own entry, its parent's image, or a root alias parent's start unreadable).
+    public (bool Known, PeerProcess? Alias) RootAliasAbove(int launcher) => chain(launcher) switch
+    {
+        [{ } self, ..] when self.Id != launcher => (false, null),
+        [_] => (true, null),
+        [_, { } parent, ..] when !Full(parent.Image) => (false, null),
+        [_, { } parent, ..] when Is(parent.Image, root, Launcher) => parent.StartedAt is null ? (false, null) : (true, parent),
+        [_, _, ..] => (true, null),
+        _ => (false, null),
+    };
 
     // Whether the root alias (root\agent-bridge-hostw) runs, or might: a process that cannot be told counts. control names
     // the update's own processes that run the root image too (the watchdog, the observer), by pid and exact start: no alias.

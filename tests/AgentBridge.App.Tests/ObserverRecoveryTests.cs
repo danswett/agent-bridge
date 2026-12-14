@@ -96,7 +96,8 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.False(actions.StopFailedPair(Record));
         table[300] = [table[300][0]];
         Assert.True(actions.StopFailedPair(Record));
-        Assert.Equal(["end 1", "end 301", "end 300", "end 1", "end 301", "end 300"], acts);
+        // The retry's census cannot tell the orphaned host's parent: the launcher, already gone, is not ended again.
+        Assert.Equal(["end 1", "end 301", "end 300", "end 1", "end 300"], acts);
         Assert.Empty(table);
     }
 
@@ -251,10 +252,87 @@ public sealed class ObserverRecoveryTests : IDisposable
         table[7] = [new(7, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
         table[8] = [new(8, T.AddMinutes(1), Path.Combine(root, Exe("agent-bridge-hostw")))];
         var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
-            (_, _) => true, starts.Add, control: (pid, started) => (pid, started) == (7, T.UtcTicks) || (pid, started) == (8, T.AddMinutes(1).UtcTicks)).Actions;
+            (_, _) => true, starts.Add, control: (pid, started) => (pid, started) == (7, T.UtcTicks) || (pid, started) == (8, T.AddMinutes(1).UtcTicks))
+        { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
 
         Assert.False(actions.StartPreviousPair(Record));
         Assert.Single(starts);
+    }
+
+    // A launcher under a root-image parent whose start cannot be read, or under a parent whose image cannot be told, may
+    // sit under an alias still running: the stop is not proven, and the launcher is not orphaned behind it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_launcher_whose_alias_cannot_be_told_keeps_the_stop_unproven(bool rootImage)
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[301] = [table[301][0], new(1, null, rootImage ? Path.Combine(root, Exe("agent-bridge-hostw")) : "agent-bridge-hostw")];
+
+        Assert.False(Actions.StopFailedPair(Record));
+        Assert.DoesNotContain("end 301", acts);
+        Assert.DoesNotContain("end 300", acts);
+    }
+
+    // A loss set aside stays recorded: a main record without the member, or one saying nothing was lost, never clears it.
+    [Theory]
+    [InlineData("""{"Generation":3,"Processes":[]}""")]
+    [InlineData("""{"Generation":3,"Processes":[],"EvidenceLost":false}""")]
+    public void A_recorded_loss_is_never_cleared_by_the_main_record(string main)
+    {
+        File.WriteAllText(Path.Combine(root, "switch-failed-pair.damaged-g3-1.json"), "{damaged");
+        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailedPairFile), main);
+
+        Assert.False(Actions.StopFailedPair(Record));
+        Assert.False(Actions.StopFailedPair(Record));
+    }
+
+    // Recovery's start never outlives the transaction's deadline: one passed while the census ran starts nothing and
+    // leaves this switch's marker standing.
+    [Fact]
+    public void Past_the_deadline_nothing_is_cleared_or_started()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T.AddSeconds(59));
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (_, _) => true, starts.Add, control: (_, _) => { time.Advance(TimeSpan.FromSeconds(2)); return true; }) { Time = time }.Actions;
+        table[7] = [new(7, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+        Assert.True(File.Exists(marker));
+    }
+
+    // A legacy pair that outlived the switch's deadline is the previous pair still running: this switch's marker is
+    // cleared all the same (left standing it would stop its restarts and refuse the next switch); a person's stays.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_switchs_own_marker_is_cleared_when_the_previous_pair_already_runs(bool ours)
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, ours ? LegacySwitch.MarkerText(3) : "stopped by a person");
+        Pair(100, 101, "current");
+
+        Assert.True(Actions.StartPreviousPair(Record));
+        Assert.Equal(!ours, File.Exists(marker));
+        Assert.Empty(starts);
+    }
+
+    // The doubt is not forgotten by a retry whose census cannot be read: the kept launcher is still not ended.
+    [Fact]
+    public void A_retry_with_an_unreadable_census_still_ends_no_launcher()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[301] = [table[301][0], new(1, null, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        var actions = Actions;
+        Assert.False(actions.StopFailedPair(Record));
+        table[999] = [new(999, T, null)];
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.DoesNotContain("end 301", acts);
+        Assert.DoesNotContain("end 300", acts);
     }
 }
 
