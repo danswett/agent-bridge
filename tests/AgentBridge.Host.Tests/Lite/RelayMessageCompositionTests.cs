@@ -45,6 +45,7 @@ public sealed class RelayMessageCompositionTests : IDisposable
     {
         public readonly List<JsonElement> Sent = [];
         public bool Disposed;
+        public Func<Guid, string, object>? PutAnswer;
         public string AccountId => Account;
         public string DeviceId => device;
         public Task Completion { get; } = new TaskCompletionSource().Task;
@@ -55,7 +56,8 @@ public sealed class RelayMessageCompositionTests : IDisposable
             lock (Sent) { Sent.Add(frame); }
             var type = frame.GetProperty("t").GetString();
             object answer = type == "message-subscribe" ? new { t = "message-result", state = "subscribed" }
-                : new { t = "message-result", request = frame.GetProperty("request").GetGuid(), host = frame.GetProperty("host").GetString(), state = "queued" };
+                : PutAnswer?.Invoke(frame.GetProperty("request").GetGuid(), frame.GetProperty("host").GetString()!)
+                ?? new { t = "message-result", request = frame.GetProperty("request").GetGuid(), host = frame.GetProperty("host").GetString(), state = "queued" };
             _ = Task.Run(() => Raise(answer));
             return Task.CompletedTask;
         }
@@ -292,5 +294,35 @@ public sealed class RelayMessageCompositionTests : IDisposable
         again.Raise(Frame(request));
         await Until(() => again.Types().Contains("message-ack"));
         Assert.Equal(request, Assert.Single(handoff.Offers).Request);
+    }
+
+    // S9 (O3): the relay's uncertain and late reach the sender through the real connection and adapter, never read as safe to resend.
+    [Theory]
+    [InlineData("delivered-to-host", null, null, true, LiteKind.Unconfirmed, RelayMessageSender.HandoffUnconfirmed)]
+    [InlineData("failed", "expired", "delivered", false, LiteKind.Unconfirmed, RelayMessageSender.HandoffUnconfirmed)]
+    [InlineData("delivered-to-session", null, null, true, LiteKind.Delivered, null)]
+    [InlineData("failed", "expired", null, false, LiteKind.Refused, "expired")]
+    public async Task The_relays_uncertain_and_late_reach_the_sender(string state, string? reason, string? late, bool uncertain, LiteKind kind, string? code)
+    {
+        // The relay sender outbox requires Windows DPAPI.
+        if (!OperatingSystem.IsWindows()) { return; }
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts())!;
+        var socket = new Socket(Self)
+        {
+            PutAnswer = (request, host) =>
+            {
+                var answer = new Dictionary<string, object?> { ["t"] = "message-result", ["request"] = request, ["host"] = host, ["state"] = state };
+                if (reason is not null) { answer["reason"] = reason; }
+                if (late is not null) { answer["late"] = late; }
+                if (uncertain) { answer["uncertain"] = true; }
+                return answer;
+            },
+        };
+        await composed.AttachAsync(socket, CancellationToken.None);
+        var put = Guid.NewGuid().ToString("D");
+        var sent = await composed.Sender.SendAsync(Account, Self, SenderSession, new LiteSendInput(Wire.DeviceId(target.Public), TargetSession, "out", Request: put),
+            put, (_, _) => [1], () => true, () => true, CancellationToken.None);
+        Assert.Equal((kind, code), (sent.Kind, sent.Code));
     }
 }
