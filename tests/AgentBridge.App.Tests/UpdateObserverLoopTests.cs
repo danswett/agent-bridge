@@ -345,7 +345,6 @@ public sealed class UpdateObserverLoopTests : IDisposable
     [InlineData("not-newer", "generation-not-newer")]
     [InlineData("slot-missing", "slot-missing")]
     [InlineData("no-watchdog", "watchdog-not-ready")]
-    [InlineData("intent-exists", "writer-intent-exists")]
     public async Task A_request_whose_gates_fail_is_refused_and_consumed(string gap, string why)
     {
         if (gap != "no-watchdog") { new UpdateObserver(root).Ready(Me(), Me()); }
@@ -356,12 +355,6 @@ public sealed class UpdateObserverLoopTests : IDisposable
             "pointer-moved" => Asked(oldGeneration: 2),
             _ => Asked(),
         });
-        if (gap == "intent-exists")
-        {
-            // Admitted before and not yet handed off: neither a handoff nor a transaction, so reconciliation is idle.
-            using (var held = Lock()) { new WriterIntent(root, time).Register(held, Me().Pid, Me().Started, "0123456789abcdef0123456789abcdef", 2, () => null); }
-            new UpdateRequest(root).Write(Asked());
-        }
         if (gap == "not-newer")
         {
             File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":1}""");
@@ -371,7 +364,7 @@ public sealed class UpdateObserverLoopTests : IDisposable
         var outcome = await Step();
 
         Assert.Equal("request-refused: " + why, outcome);
-        Assert.Equal(gap == "intent-exists" ? 2 : null, new WriterIntent(root, time).Read()?.Generation);
+        Assert.Null(new WriterIntent(root, time).Read());
         Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
     }
 
@@ -424,6 +417,26 @@ public sealed class UpdateObserverLoopTests : IDisposable
         new UpdateRequest(root).Write(Asked(generation: 3));
 
         Assert.Equal("request-refused: generation-not-newer", await Step());
+    }
+
+    // An admitted helper that has not handed off yet keeps its turn while it runs (a request waits); once it has provably
+    // ended, its intent goes and the next request is admitted.
+    [Fact]
+    public async Task An_admitted_helper_keeps_its_turn_until_it_has_ended()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        using (var held = Lock()) { new WriterIntent(root, time).Register(held, 500, 600, "0123456789abcdef0123456789abcdef", 2, () => null); }
+        running.Add((500, 600));
+        new UpdateRequest(root).Write(Asked());
+
+        Assert.Equal("helper-admitted", await Step());
+        Assert.True(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+
+        running.Remove((500, 600));
+        Assert.Equal("intent-cleared", await Step());
+        Assert.Equal("admitted", await Step());
+        Assert.Equal(3, new WriterIntent(root, time).Read()!.Generation);
     }
 }
 

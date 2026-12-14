@@ -32,6 +32,22 @@ public sealed class ObserverModeTests : IDisposable
     [InlineData("--update-observer-v1")]
     public void Anything_else_is_refused(params string[] args) => Assert.Null(ObserverMode.Parse(args, root));
 
+    // The committer helper's run: its ask on the command line, from the root image only.
+    [Fact]
+    public void The_committer_helper_takes_its_ask_from_the_root_image_only()
+    {
+        var next = new SlotPointer.Target(new SlotPreparation.Prepared($"slots/0.2.0-{new string('a', 64)}", "0.2.0",
+            new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
+        var ask = new CommitHelper.Ask("fedcba9876543210fedcba9876543210", 2, 1, next);
+        string[] args = [ObserverMode.Commit, "--profile", "work", "--ask", CommitHelper.Encode(ask)];
+
+        Assert.Equal((root, "work", ask), ObserverMode.ParseCommit(args, root));
+        Assert.Null(ObserverMode.ParseCommit(args, Directory.CreateDirectory(Path.Combine(root, "current")).FullName));
+        Assert.Null(ObserverMode.ParseCommit([ObserverMode.Commit, "--profile", "work", "--ask", "damaged"], root));
+        Assert.Null(ObserverMode.ParseCommit([ObserverMode.Commit, "--profile", "work"], root));
+        Assert.True(ObserverMode.Requested(args));
+    }
+
     [Fact]
     public void An_image_outside_an_installation_is_refused() =>
         Assert.Null(ObserverMode.Parse([ObserverMode.Observer, "--profile", "work"], Directory.CreateTempSubdirectory("not-installed-").FullName));

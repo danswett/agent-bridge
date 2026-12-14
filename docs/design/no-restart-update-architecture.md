@@ -175,6 +175,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
      before pointer publication. Observation acknowledgment must not wait on the writer's held lock.
      `UpdateAcknowledgment` (U4) carries it: the observer writes `update-ack.json` naming the record and itself,
      without the lock; the committer's acknowledgment waits for the one that names its record.
+     The committer helper (U4, `CommitHelper`, the launcher's `--update-commit-v1`) waits to be named by the
+     intent the observer registered for it (`UpdateRequest`), persists its handoff with the pair serving now under
+     the lock, then commits; an admitted helper that ends before handing off has its intent cleared by the observer.
      Without it, do not commit. Startup reconciliation, under the same lock, sends an abandoned,
      expired or aborted unpublished transaction through Abort handoff before discard (old pair runs);
    - publish `active-slot.json` using that first-publication/replacement protocol: the single
