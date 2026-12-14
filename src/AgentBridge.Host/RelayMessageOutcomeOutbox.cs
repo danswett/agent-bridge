@@ -1,0 +1,89 @@
+using System.Text.Json;
+using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host;
+
+// S9b (#5578, O3 items 4-5, as Engineering ruled): the target host's session outcomes for the relay messages it acknowledged.
+// A file per request, written before any report, holds what the host owes the relay and the level the relay last committed.
+// Each pass derives the report from the durable delivery journal, so a lost report or a restart repeats it safely, and a
+// damaged or forged file can only skip or repeat a report, never invent one. Reporting never re-types or reoffers anything.
+internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> log)
+{
+    internal delegate Task<(string? State, string? Error)> Report(Guid request, string session, string outcome, string? reason, CancellationToken ct);
+    sealed record Tracked(Guid Request, string Session, string Principal, string? Committed);
+    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    readonly string root = PrivateFolder.Ensure(Path.Combine(folder, "relay-message-outcomes"),
+        "the relay outcome outbox", "no relay message session outcome is reported");
+    readonly SemaphoreSlim pass = new(1, 1);
+
+    // Called once the relay has committed the host's acknowledgement; an existing record (a reoffer's) is kept as it is.
+    internal void Track(Guid request, string session, string principal)
+    {
+        if (!File.Exists(FileOf(request))) { Save(new(request, session, principal, null)); }
+    }
+
+    // The journal refuses a drop or refusal after any handoff, so only those prove that nothing could have been sent. Typing it
+    // could not confirm, and a record it no longer has or cannot trust, are uncertain: never offered as safe to resend.
+    internal static (string Outcome, string? Reason)? Map(DeliveryOfferStatus? status) => status switch
+    {
+        { State: DeliveryOfferState.Delivered } => ("delivered", null),
+        { State: DeliveryOfferState.Unconfirmed } => ("uncertain", null),
+        { State: DeliveryOfferState.Refused, Code: "unknownRequest" or "requestReused" or "mailbox-damaged" } => ("uncertain", null),
+        { State: DeliveryOfferState.Dropped, Code: "targetEnded" } => ("failed", "target-ended"),
+        { State: DeliveryOfferState.Dropped or DeliveryOfferState.Refused } => ("failed", "refused"),
+        _ => null,
+    };
+
+    // One pass over every owed report; returns how many were sent. Errors leave the record for the next pass.
+    internal async Task<int> TickAsync(Func<Guid, string, DeliverySender, DeliveryOfferStatus?> status, Report report, CancellationToken ct)
+    {
+        await pass.WaitAsync(ct);
+        try
+        {
+            var sent = 0;
+            foreach (var path in Directory.EnumerateFiles(root, "*.json"))
+            {
+                if (Read(path) is not { } owed || Map(status(owed.Request, owed.Session, new DeliverySender(owed.Principal))) is not { } next) { continue; }
+                if (next.Outcome == "uncertain" && owed.Committed == "uncertain") { continue; }
+                // The relay refuses a failure after uncertainty, and nothing later can be learned: stop.
+                if (next.Outcome == "failed" && owed.Committed == "uncertain") { Forget(owed, "a failure after uncertainty"); continue; }
+                (string? State, string? Error) answer;
+                try { answer = await report(owed.Request, owed.Session, next.Outcome, next.Reason, ct); }
+                catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+                { log($"relay message {owed.Request:D}: outcome report failed ({e.GetType().Name}); sent again next pass"); continue; }
+                sent++;
+                if (answer.Error is "state-regression" or "not-found" or "request-conflict" or "not-target" or "bad-request")
+                { Forget(owed, answer.Error); }
+                else if (answer.Error is not null || answer.State is null) { }
+                // Uncertainty is kept as the committed level, so a later confirmation (or a late one after expiry) is still sent.
+                else if (next.Outcome == "uncertain" && answer.State != "expired-retention") { Save(owed with { Committed = "uncertain" }); }
+                else { Forget(owed, null); }
+            }
+            return sent;
+        }
+        finally { pass.Release(); }
+    }
+
+    Tracked? Read(string path)
+    {
+        try
+        {
+            var owed = JsonSerializer.Deserialize<Tracked>(File.ReadAllBytes(path), Json);
+            if (owed is { Session.Length: > 0, Principal.Length: > 0 } && owed.Request != Guid.Empty && path == FileOf(owed.Request)) { return owed; }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
+        log($"relay message outcome record {Path.GetFileName(path)} is unreadable; skipped");
+        return null;
+    }
+
+    void Save(Tracked owed) => DeviceMacFile.Write(FileOf(owed.Request), JsonSerializer.SerializeToUtf8Bytes(owed, Json), log, writeThrough: true);
+
+    void Forget(Tracked owed, string? why)
+    {
+        if (why is not null) { log($"relay message {owed.Request:D}: outcome no longer reported ({why})"); }
+        File.Delete(FileOf(owed.Request));
+    }
+
+    string FileOf(Guid request) => Path.Combine(root, request.ToString("N") + ".json");
+}

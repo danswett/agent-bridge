@@ -1,0 +1,107 @@
+using AgentBridge.Host;
+using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
+using Xunit;
+
+// S9b (#5578, O3 items 4-5): the target host reports each acknowledged relay message's session outcome from its durable journal,
+// keeps every request it owes a report across a restart, resends a lost one, and never re-types to obtain one.
+public sealed class RelayMessageOutcomeOutboxTests : IDisposable
+{
+    readonly string folder = Path.Combine(Path.GetTempPath(), "ab-relay-outcomes-" + Guid.NewGuid().ToString("N"));
+    readonly List<(Guid Request, string Session, string Outcome, string? Reason)> reports = [];
+    DeliveryOfferStatus? status = new(DeliveryOfferState.Queued);
+    Func<string, (string?, string?)> answer = outcome => (outcome == "uncertain" ? "delivered-to-host" : outcome == "delivered" ? "delivered-to-session" : "failed", null);
+
+    RelayMessageOutcomeOutbox Outbox() { Directory.CreateDirectory(folder); return new(folder, _ => { }); }
+
+    Task<int> Tick(RelayMessageOutcomeOutbox outbox) => outbox.TickAsync((_, _, _) => status, (request, session, outcome, reason, _) =>
+    {
+        reports.Add((request, session, outcome, reason));
+        return Task.FromResult(answer(outcome));
+    }, CancellationToken.None);
+
+    public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); } }
+
+    // The journal refuses a drop or refusal after any handoff, so only those prove no possible send; unproven typing is uncertain.
+    [Theory]
+    [InlineData("Delivered", null, "delivered", null)]
+    [InlineData("Unconfirmed", null, "uncertain", null)]
+    [InlineData("Dropped", "targetEnded", "failed", "target-ended")]
+    [InlineData("Dropped", "pendingPayloadUnavailable", "failed", "refused")]
+    [InlineData("Refused", "laneStopped", "failed", "refused")]
+    [InlineData("Refused", "unknownRequest", "uncertain", null)]
+    [InlineData("Refused", "requestReused", "uncertain", null)]
+    [InlineData("Refused", "mailbox-damaged", "uncertain", null)]
+    [InlineData("Queued", null, null, null)]
+    [InlineData("Pending", null, null, null)]
+    public void The_journal_outcome_maps_to_the_report(string state, string? code, string? outcome, string? reason) =>
+        Assert.Equal(outcome is null ? null : (outcome, reason), RelayMessageOutcomeOutbox.Map(new(Enum.Parse<DeliveryOfferState>(state), Code: code)));
+
+    [WindowsFact("The outcome outbox folder is private on Windows.")]
+    public async Task Queued_reports_nothing_uncertain_is_kept_and_delivered_is_reported_once()
+    {
+        var outbox = Outbox(); var request = Guid.NewGuid();
+        outbox.Track(request, "s", "agent:h/s");
+        Assert.Equal(0, await Tick(outbox));
+        status = new(DeliveryOfferState.Unconfirmed);
+        Assert.Equal(1, await Tick(outbox));
+        Assert.Equal(0, await Tick(outbox));
+        status = new(DeliveryOfferState.Delivered);
+        Assert.Equal(1, await Tick(outbox));
+        Assert.Equal(0, await Tick(outbox));
+        Assert.Equal([(request, "s", "uncertain", (string?)null), (request, "s", "delivered", null)], reports);
+        Assert.Empty(Directory.GetFiles(Path.Combine(folder, "relay-message-outcomes"), "*.json"));
+    }
+
+    // Tracking is written before any report, so a report lost to a failed connection or a restart is sent again.
+    [WindowsFact("The outcome outbox folder is private on Windows.")]
+    public async Task A_lost_report_is_sent_again_after_a_restart()
+    {
+        var request = Guid.NewGuid();
+        Outbox().Track(request, "s", "agent:h/s");
+        status = new(DeliveryOfferState.Dropped, Code: "targetEnded");
+        answer = _ => throw new IOException("socket lost");
+        Assert.Equal(0, await Tick(Outbox()));
+        answer = _ => (null, "unavailable");
+        await Tick(Outbox());
+        answer = _ => ("failed", null);
+        await Tick(Outbox());
+        Assert.Equal(0, await Tick(Outbox()));
+        Assert.Equal(3, reports.Count);
+        Assert.All(reports, r => Assert.Equal((request, "failed", "target-ended"), (r.Request, r.Outcome, r.Reason)));
+    }
+
+    // A refusal that no retry can change ends the report; a failure is never sent once uncertainty was reported.
+    [WindowsTheory("The outcome outbox folder is private on Windows.")]
+    [InlineData("state-regression")]
+    [InlineData("not-found")]
+    [InlineData("request-conflict")]
+    public async Task A_final_refusal_stops_reporting(string error)
+    {
+        var outbox = Outbox();
+        outbox.Track(Guid.NewGuid(), "s", "agent:h/s");
+        status = new(DeliveryOfferState.Delivered);
+        answer = _ => (null, error);
+        await Tick(outbox);
+        await Tick(outbox);
+        Assert.Single(reports);
+    }
+
+    [WindowsFact("The outcome outbox folder is private on Windows.")]
+    public async Task No_failure_follows_a_reported_uncertainty()
+    {
+        var outbox = Outbox();
+        outbox.Track(Guid.NewGuid(), "s", "agent:h/s");
+        status = new(DeliveryOfferState.Unconfirmed);
+        await Tick(outbox);
+        status = new(DeliveryOfferState.Dropped, Code: "targetEnded");
+        await Tick(outbox);
+        await Tick(outbox);
+        Assert.Equal(["uncertain"], reports.Select(r => r.Outcome));
+    }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute
+    {
+        public WindowsTheoryAttribute(string reason) { if (!OperatingSystem.IsWindows()) { Skip = reason; } }
+    }
+}

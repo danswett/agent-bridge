@@ -325,4 +325,25 @@ public sealed class RelayMessageCompositionTests : IDisposable
             put, (_, _) => [1], () => true, () => true, CancellationToken.None);
         Assert.Equal((kind, code), (sent.Kind, sent.Code));
     }
+
+    // S9b: once the relay holds the host's ack, the host owes it the session outcome; a pass sends the lane's settled outcome.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task An_acknowledged_delivery_reports_its_session_outcome()
+    {
+        Directory.CreateDirectory(folder);
+        DeliveryOfferStatus? lane = new(DeliveryOfferState.Queued);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts() with { Status = (_, _, _) => lane })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        var request = Guid.NewGuid();
+        socket.Raise(Frame(request));
+        await Until(() => socket.Types().Contains("message-ack"));
+        Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
+        lane = new(DeliveryOfferState.Delivered);
+        Assert.Equal(1, await composed.ReportOutcomesAsync(CancellationToken.None));
+        var report = socket.Sent.Single(f => f.GetProperty("t").GetString() == "message-outcome");
+        Assert.Equal((request, Self, TargetSession, "delivered"), (report.GetProperty("request").GetGuid(), report.GetProperty("host").GetString(),
+            report.GetProperty("session").GetString(), report.GetProperty("outcome").GetString()));
+        Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
+    }
 }

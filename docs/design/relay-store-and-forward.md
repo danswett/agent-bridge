@@ -255,7 +255,11 @@ sticky `Uncertain`, `Late` on expiry and `OutcomeAt`, in a version 4 document (f
 first S9 admission, which reserves outcome room) fenced like version 3. Answers and
 lookups carry `uncertain` and `late` through the connection to the sender, which reads
 either (unless delivered-to-session) as Unconfirmed `handoff unconfirmed`, never safe to
-resend. Other failures (`queue-bound`, `revoked`, `key-unavailable`)
+resend. The host notes each request once the relay holds its ack (`relay-message-outcomes`)
+and, every 5 seconds, reports what its delivery journal has settled: delivered, uncertain
+(typing it could not confirm, or a record it no longer trusts) or failed (a drop or refusal,
+which the journal allows only before any handoff). It never re-types to obtain a report.
+Other failures (`queue-bound`, `revoked`, `key-unavailable`)
 remain deferred; seeded records with those states return storage `unavailable`. The schema has no
 stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the
 configured retention duration. Admission refusals are not stored failure receipts.
