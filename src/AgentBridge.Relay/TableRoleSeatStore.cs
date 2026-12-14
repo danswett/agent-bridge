@@ -21,13 +21,14 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
     // The account kill, for review-record writes (review-records.md); unreadable counts as killed.
     internal Task<bool> KilledAsync(string account, CancellationToken ct = default) => fence.KilledAsync(account, ct);
 
-    // Told after every kill or unkill this store answers (gpt #7379 P1): mirrors the account's kill state onto the review-record fence,
-    // whose own writes refuse a killed account in their own attempt. A kill completes only once mirrored; a failed mirror answers
-    // unavailable, and the retry (a no-op here) mirrors again.
-    internal Func<string, CancellationToken, Task<bool>>? KillChanged { get; set; }
+    // Told after every kill, unkill and host revocation this store answers (gpt #7379 and #7288 P1s): mirrors the account's kill state
+    // and authority version onto the review-record fence. Its own writes refuse a killed account, and a revocation's new version makes
+    // any write in flight lose its CAS and re-check admission. Each completes only once mirrored; a failed mirror answers unavailable,
+    // and the retry (a no-op here) mirrors again.
+    internal Func<string, CancellationToken, Task<bool>>? AuthorityChanged { get; set; }
 
-    // The kill state and its version, for that mirror; null when F cannot be read.
-    internal Task<(bool Killed, long Version)?> KillStateAsync(string account, CancellationToken ct = default) => fence.KillStateAsync(account, ct);
+    // The kill state and the authority version, for that mirror; null when F cannot be read.
+    internal Task<(bool Killed, long Version)?> AuthorityStateAsync(string account, CancellationToken ct = default) => fence.AuthorityStateAsync(account, ct);
 
     internal const int MaxSeats = 64;
     // Expired bindings committed per transaction: bounded so a read stays one small write, whatever the account holds.
@@ -118,13 +119,13 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
     public Task<Result> RevokeHostAsync(string account, string hostDevice, CancellationToken ct = default)
     {
         if (Bad(account) || string.IsNullOrEmpty(hostDevice)) { return Refused("bad-request"); }
-        return RunAsync(account, (s, rows, writes, setFence) =>
+        return Mirrored(account, ct, RunAsync(account, (s, rows, writes, setFence) =>
         {
             foreach (var row in rows.Values.Where(r => r.Seat.Holder is not null && r.HostDevice == hostDevice))
             { writes.Add(Update(Vacated(row.Seat), null, row.ETag)); }
-            setFence(s.Fence with { Generation = s.Fence.Generation + 1 });
+            setFence(s.Fence with { Generation = s.Fence.Generation + 1, AuthorityVersion = s.Fence.AuthorityVersion + 1 });
             return new(null);
-        }, ct);
+        }, ct));
     }
 
     // The account kill issued by one host (hostDevice, the sending socket's device) with that host's kill epoch. Kill epochs are
@@ -140,7 +141,7 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
             if (killEpoch <= s.Fence.KillEpochs.GetValueOrDefault(hostDevice)) { return new(null); }
             foreach (var row in rows.Values.Where(r => r.Seat.Holder is not null))
             { writes.Add(Update(Vacated(row.Seat), null, row.ETag)); }
-            setFence(s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpochs = s.Fence.KillEpochs.SetItem(hostDevice, killEpoch), KillVersion = s.Fence.KillVersion + 1 });
+            setFence(s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpochs = s.Fence.KillEpochs.SetItem(hostDevice, killEpoch), AuthorityVersion = s.Fence.AuthorityVersion + 1 });
             return new(null);
         }, ct, authorized));
     }
@@ -151,7 +152,7 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
         if (Bad(account)) { return Refused("bad-request"); }
         return Mirrored(account, ct, RunAsync(account, (s, rows, writes, setFence) =>
         {
-            if (s.Fence.Killed) { setFence(s.Fence with { Killed = false, KillVersion = s.Fence.KillVersion + 1 }); }
+            if (s.Fence.Killed) { setFence(s.Fence with { Killed = false, AuthorityVersion = s.Fence.AuthorityVersion + 1 }); }
             return new(null);
         }, ct, authorized));
     }
@@ -159,7 +160,7 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
     async Task<Result> Mirrored(string account, CancellationToken ct, Task<Result> change)
     {
         var result = await change;
-        if (result.Error is not null || KillChanged is not { } mirror) { return result; }
+        if (result.Error is not null || AuthorityChanged is not { } mirror) { return result; }
         bool mirrored;
         try { mirrored = await mirror(account, ct); }
         catch (Exception e) when (e is RequestFailedException or TimeoutException) { mirrored = false; }

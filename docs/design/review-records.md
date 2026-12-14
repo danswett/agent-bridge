@@ -14,21 +14,23 @@ Quality or the Chief watcher arms or merges.
   is a new record; an old head's records are stale for it by construction.
 - **Claim**: compare-and-swap with a 15-minute lease on the relay's store time. Another reader's live claim is `held`; the
   holder renews or releases; a lapsed lease may be claimed by another reader. The holder is the relay-derived reader principal
-  (the socket's authenticated device and the reader's session), never a name a caller supplies. The family comes from the
-  reader host's own launch-status row for that session (model to family: `gpt` or `claude`; the sonnet read is `claude`), not
-  from the reader, and the relay checks that the writing session holds the claim for that family.
+  (the socket's authenticated device and the reader's session), never a name a caller supplies. The family is stated by the
+  reader's host; S2b-1 does not verify it against the host's launch-status model (a later slice binds it), so a record is not
+  yet evidence of a model family. The relay checks that the writing session holds the claim for that family, and one holder
+  never holds or writes two families at one head.
 - **Verdict**: `CLEAN` or `NOT CLEAN`, exactly as the verdict files carry it, written once by the live claim's holder at that
   exact head, with the reader session, the model id and at most 4 KB of findings summary (no source text, no secrets). The
   record is then final.
 - **Storage**: the relay's own table (not the seat table), one partition per account under its own fence row, as the seat
   store's; a record the relay cannot read fails the operation, never reads as absent. A head holds at most 8 families.
-- **Fencing**: device revocation reaches the store as the admission check made inside every fenced attempt. The account kill
-  lives on the seat fence, so it is also mirrored onto this table's fence row `F` (with the seat fence's `killVersion`, which
-  every kill and unkill advances; an older mirror never overwrites a newer one) before a kill or unkill completes, and this
-  fence refuses any decision that writes rows while its own `F` says killed, in that same attempt. A review write that read
-  `F` before the mirror loses its compare-and-swap, re-reads and is refused, so no record mutation commits after a kill has
-  completed (gpt #7379 P1). A mirror that fails answers the kill `unavailable`; the retry is a no-op on the seats and mirrors
-  again. Reads, and commits of `F` alone, are not refused.
+- **Fencing**: device revocation and the account kill are both ordered against this table's own fence row `F`. The seat
+  fence's kill state and its `authorityVersion` (advanced by every kill, unkill and host revocation; an older mirror never
+  overwrites a newer one) are mirrored onto `F` before a kill, unkill or revocation completes. This fence refuses any decision
+  that writes rows while its own `F` says killed, and a write that read `F` before a mirror loses its compare-and-swap, re-reads
+  and re-runs the admission check (admitted device, published session, not killed) in that attempt, so no record mutation
+  commits after a kill or revocation has completed (gpt #7379 and #7288 P1s). A mirror that fails answers `unavailable`; the
+  retry is a no-op on the seats and mirrors again; for a revocation the relay retries with its next roster change, and until then
+  every new attempt still re-checks admission. Reads, and commits of `F` alone, are not refused.
 
 ## Slices
 

@@ -41,7 +41,9 @@ public sealed class ReviewRecordIngress
         string? Text(string name) => RoleSeatIngress.Text(message, name);
         if (Text("repository") is not { } repository || RoleSeatIngress.Long(message, "pr") is not { } pr || pr is < 1 or > int.MaxValue || Text("head") is not { } head
             || Text("family") is not ("gpt" or "claude") || Text("readerSession") is not { Length: > 0 and <= 128 } session || session.Contains('/')
-            || message.TryGetProperty("summary", out var s) && s.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+            || message.TryGetProperty("summary", out var s) && (s.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)
+                // A summary that cannot be decoded (a lone surrogate) is refused, never stored as absent on a final verdict (gpt #7288 P2).
+                || s.ValueKind == JsonValueKind.String && Text("summary") is null))
         { return Reply(id, "bad-request"); }
         var key = new TableReviewRecordStore.Key(repository, (int)pr, head, Text("family")!);
         var holder = device + "/" + session;

@@ -33,6 +33,16 @@ public sealed class ReviewRecordIngressTests
 
     static string? Error(JsonElement r) => r.GetProperty("error").GetString();
 
+    // gpt #7288 P2: a summary that cannot be decoded is refused, never stored as absent on a final verdict.
+    [Fact]
+    public async Task An_undecodable_summary_is_refused_and_the_record_stays_open()
+    {
+        Assert.Null(Error(await Send(HostA, "review-claim", extra: new { model = "gpt-6.1-sol" })));
+        var raw = JsonDocument.Parse($$"""{"t":"review-verdict","id":3,"repository":"danswett/agent-bridge","pr":7286,"head":"{{Head}}","family":"gpt","readerSession":"{{Session}}","verdict":"NOT CLEAN","summary":"\uD800"}""").RootElement;
+        Assert.Equal("bad-request", Error(await ingress.HandleAsync(Account, HostA, "host", false, raw)));
+        Assert.Null(Error(await Send(HostA, "review-verdict", extra: new { verdict = "NOT CLEAN", summary = "P1: decodable" })));
+    }
+
     Task<JsonElement> Claim(string device, string session = Session, string family = "gpt") => Send(device, "review-claim", session, family, new { model = "gpt-6.1-sol" });
 
     [Fact]
