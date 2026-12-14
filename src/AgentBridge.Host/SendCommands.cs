@@ -164,6 +164,8 @@ public static class SendCommands
                 // By role, the seat the target was resolved through (R2b): sent with the message so the relay admits it only for that seat.
                 string? seatId = null;
                 int? seatEpoch = null;
+                // The checked row's full id for the routed node (#7151), sent beside it so a held agent's session still resolves.
+                string? checkedFull = null;
                 if (byId)
                 {
                     var pin = machine;
@@ -201,6 +203,8 @@ public static class SendCommands
                     recheckTarget = RecheckAsync;
                     machine = target.Machine;
                     session = target.Node;
+                    checkedFull = FleetSessionId.ForNode(FleetSessionId.IsCanonical(sessionId) ? sessionId
+                        : found.GetProperty("session").TryGetProperty("sessionId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null, session);
                     if (expects)
                     {
                         // The host's reply marker names the addressee by full session id: take it from the checked row when a
@@ -304,7 +308,7 @@ public static class SendCommands
                 for (var attempt = 0; ; attempt++)
                 {
                     var sentAt = attempt == 0 ? (long?)null : firstSent;
-                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo, roleId = seatId, epoch = seatEpoch } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId, replyTo, roleId = seatId, epoch = seatEpoch, sessionId = seatId is null ? null : sessionId };
+                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo, roleId = seatId, epoch = seatEpoch } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId, replyTo, roleId = seatId, epoch = seatEpoch, sessionId = seatId is null ? checkedFull : sessionId };
                     sent = true;
                     var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
                         ?? throw new JsonException();

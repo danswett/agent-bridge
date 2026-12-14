@@ -81,6 +81,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         public string Source { get; set; } = "";
         public Action? OnDownload;
         public bool ReportsDownloadFacts { get; set; }
+        public bool KeepsHostRunning { get; set; }
         public Action<Action<int>, Action<long, long?>>? DownloadWithBytes;
         public TaskCompletionSource? DownloadGate;
         // As Velopack's: a download completes the release it began with, whatever a check finds while it runs.
@@ -5621,6 +5622,65 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     static readonly UpdateBusy OneTurn = new() { Working = 1, Sessions = [new UpdateBusySession("s1", UpdateBusyState.Working)] };
 
+    // An older host ignores KeepRunning and departs: it is stopped for the install as ever, never left fenced.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_slot_install_whose_host_departed_anyway_stops_it_as_a_legacy_install_does()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = true;
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(Committed);
+
+        await NowAsync(accept: OneTurn);
+
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    // A Cleared press is spent on the host: an install interrupted after it ends interrupted, never departing again on it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_interrupted_cleared_slot_install_ends_its_press_interrupted()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = true;
+        updater.ApplyFails = new OperationCanceledException("interrupted inside the updater");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(new UpdateDepartResult(UpdateDepartOutcome.Cleared));
+
+        await NowAsync(accept: OneTurn);
+
+        var last = auto.State.Last!;
+        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.InterruptionCode, Press), (last.Outcome, last.Code, last.Request));
+        Assert.Single(Departed());
+    }
+
+    List<bool> KeptRunning() => [.. host.Sent(HostOps.UpdateDepart).Select(d => d.Deserialize<UpdateDepartRequest>(ProtocolJson.Options)!.KeepRunning)];
+
+    // D3c (#7234): a slot install asks the host for the departure's checks without leaving, and installs on Cleared without
+    // stopping the host; a legacy install never sends KeepRunning, and a Cleared it was not asking for installs nothing.
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_Update_now_slot_install_is_cleared_by_the_host_and_installs_without_stopping_it(bool slot)
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = slot;
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(new UpdateDepartResult(UpdateDepartOutcome.Cleared));
+
+        await NowAsync(accept: OneTurn);
+
+        Assert.Equal(slot, updater.Applied);
+        Assert.Equal([Press], Departed());
+        Assert.Equal([slot], KeptRunning());
+        Assert.Empty(host.Sent(HostOps.Stop));
+        // The legacy request is unchanged: no keepRunning member at all.
+        Assert.Equal(slot, host.Sent(HostOps.UpdateDepart).Single().GetRawText().Contains("keepRunning", StringComparison.OrdinalIgnoreCase));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_Update_now_ask_installs_without_waiting_for_the_machine_to_be_idle()
@@ -5653,16 +5713,28 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(Press, prefs.UpdateRequest);
     }
 
-    [Fact]
+    // D3c (C3): a slot install stops no host, so another profile's running host does not hold it back.
+    [Theory]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_ask_with_another_profile_running_is_refused_before_anything_is_downloaded()
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_Update_now_ask_with_another_profile_running_is_refused_before_anything_is_downloaded(bool slot)
     {
         prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = slot;
         await StartAsync();
-        Departs(Committed);
+        Departs(slot ? new UpdateDepartResult(UpdateDepartOutcome.Cleared) : Committed);
         others = "another profile's host (pid 77) runs from this installation";
 
         await NowAsync();
+
+        if (slot)
+        {
+            Assert.True(updater.Applied);
+            Assert.Equal([Press], Departed());
+            Assert.Empty(host.Sent(HostOps.Stop));
+            return;
+        }
 
         Assert.Equal((0, 0), (updater.Checks, updater.Downloads));
         var last = auto.State.Last!;

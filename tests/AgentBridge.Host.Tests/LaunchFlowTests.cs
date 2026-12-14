@@ -438,6 +438,28 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.DoesNotContain("COPILOT_GITHUB_TOKEN", Assert.Single(starter.Specs).Environment!.Keys);
     }
 
+    // Owner P0, Dec 13 19:33: a profile is not an account. Agency wraps the Copilot CLI, so it is checked against and handed the
+    // same configured account as copilot, whatever profile is chosen, and a wrong account refuses it too.
+    [Fact]
+    public async Task An_Agency_launch_gets_the_configured_Copilot_account_whatever_its_profile()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        agency.Profiles = "Profiles:\n  fleet-base\n    MCPs: none\n";
+        var account = new FakeAccount(LaunchAccount.Allowed("fake-pat-1518"));
+
+        var result = await Launcher(Config(c => c with { CopilotAccount = "octo-pat" }), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "agency", Workspace = "App", Profile = "fleet-base" }, "phone");
+
+        Assert.NotEqual(LaunchOutcome.Refused, result.Outcome);
+
+        Assert.Equal(["octo-pat"], account.Asked);
+        Assert.Equal("fake-pat-1518", Assert.Single(starter.Specs).Environment!["COPILOT_GITHUB_TOKEN"]);
+
+        var wrong = new FakeAccount(LaunchAccount.Refuse("COPILOT_GITHUB_TOKEN belongs to someone-else"));
+        var refused = await Launcher(Config(), account: wrong).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "agency", Workspace = "App" }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        Assert.Single(starter.Specs);
+    }
+
     [Fact]
     public async Task A_launch_keeps_matching_profile_homes_inherited_without_relocating_Claude_s_account_file()
     {
@@ -2086,7 +2108,7 @@ public abstract partial class LaunchFlowFixture
         {
             Connecting?.Invoke(spec);
             creation?.Wait();
-            try { var started = Start(spec); register(started); return Task.FromResult(started); }
+            try { if (spec.StillFresh?.Invoke() is { } lapsed) { throw new StartLapsedException(lapsed); } var started = Start(spec); register(started); return Task.FromResult(started); }
             finally { creation?.Release(); }
         }
 

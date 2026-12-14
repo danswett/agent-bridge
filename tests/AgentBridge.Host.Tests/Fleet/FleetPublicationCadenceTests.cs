@@ -251,7 +251,7 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         var partial = await Read();
         await heartbeat;
         Assert.True(partial.GetProperty("truncated").GetBoolean());
-        Assert.Empty(partial.GetProperty("sessions").EnumerateArray());
+        Assert.Equal(source.Sessions.Count, partial.GetProperty("sessions").GetArrayLength());
         var coalescing = clock.Expect(75);
         source.BeforeSnapshot = () => source.Held = new DiscoveryHeld("raced", [AgentKind.Copilot]);
         source.Held = null;

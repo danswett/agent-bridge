@@ -792,7 +792,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    its app change waits for main's next run: delayed, not lost (#938's trade). Releases are
    spaced 15 minutes apart (owner decision; docs/app-windows.md, "Spacing"): a run inside that
    publishes nothing and says `deferred=true`; `publish-pending.yml` re-runs that publish job
-   once the window opens, even with main idle, unless a later run publishes first. Quality, on
+   once the window opens (woken when each push run of CI on main finishes, and on a schedule), even with main idle, unless a later run publishes first. Quality, on
    an owner or Chief call, may dispatch `critical-release` with a reason. One reaching
    `publish` after a newer release publishes nothing. `publish` runs exactly when
    `publish-gate` succeeded (`!cancelled()`, pinned by the catalog check), since the implicit
@@ -871,9 +871,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      landing pull requests on a broken main, which makes the breakage hard to untangle. Each run
      walks main's `ci.yml` push runs newest first, across up to 100 runs. It does not demand
      a separate finished run for every merged commit: the newest finished usable product
-     evidence decides, subject to the finished-run holds and reliance checks below. An
-     unfinished or cancelled whole run proves nothing and is passed over before its jobs
-     are read, even when it has partial product evidence; cumulative
+     evidence decides, subject to the finished-run holds and reliance checks below. A cancelled
+     whole run proves nothing and is passed over before its jobs are read. A run still going
+     counts only once its own jobs alone make it green, relying on no parent and on no older run's result: its plan and every required job (below, by
+     the run's own `main_green`) finished and passed, so a slow job that doesn't hold main, such
+     as an Arm64 installer or `app (win-arm64)`, no longer leaves main judged by an older finished
+     run (owner P0, Dec 13 2026). Any other verdict on it, a required job still running, not yet
+     created or failed included, passes it over, as does a jobless tip's pending plan fallback,
+     even when it has partial product evidence; cumulative
      planning carries its untested changes and unpublished app changes into a later run.
      **A completed `startup_failure` or `success` tip run with no jobs uses the newest earlier
      run with a plan within ten commits, including the tip.** Discovery reads the
@@ -926,7 +931,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
-     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
+     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **This hold is on a finished run only** (a run still going counts only when green, above). While that run is re-run,
      whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
      until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
      re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`

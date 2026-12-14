@@ -98,14 +98,17 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     public static readonly TimeSpan ReplacementCall = ReplacementFence + TimeSpan.FromSeconds(25);
 }
 
-// host.update.depart's request: the press (an Update now's request) the app is carrying.
-public sealed record UpdateDepartRequest(string Request);
+// host.update.depart's request: the press (an Update now's request) the app is carrying. KeepRunning (D3c, a slot install,
+// sent only while the activation setting is on): the same checks and lease as a departure, but nothing is announced,
+// committed or stopped; omitted when false, so the legacy request is unchanged.
+public sealed record UpdateDepartRequest(string Request, [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] bool KeepRunning = false);
 
 // host.update.depart's answer: Committed (the host is fenced until it exits; Transition names the
 // departure), Waiting (Code is the waiting code: turn-running, question-waiting or unknown) or
-// Refused (Code says why, as UpdateCommandResult.Code). An unknown outcome reads as Refused.
+// Refused (Code says why, as UpdateCommandResult.Code), or Cleared (KeepRunning only: every check passed, the lease is let
+// go, nothing departed; the app installs without stopping the host). An unknown outcome reads as Refused.
 [UnknownAs(Refused)]
-public enum UpdateDepartOutcome { Committed, Waiting, Refused }
+public enum UpdateDepartOutcome { Committed, Waiting, Refused, Cleared }
 
 public sealed record UpdateDepartResult(UpdateDepartOutcome Outcome, string? Code = null, string? Transition = null);
 
