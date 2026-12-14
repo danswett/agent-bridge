@@ -1070,11 +1070,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 return Refused("Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo");
             }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
-            if (request.Headless == true)
-            {
-                return options.Headless is { } headless ? await headless.LaunchAsync(request, key, peer, CancellationToken.None)
-                    : Refused("headless launch is not available on this host");
-            }
+            if (request.Headless == true && options.Headless is null) { return Refused("headless launch is not available on this host"); }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
             if (request.CoordinatorRole is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))
             { return Refused("a coordinator role is for a person's launch, not an agent's or a script's"); }
@@ -1113,6 +1109,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             var (plan, problem) = Settle(request, resolved);
             if (plan is null) { return Refused(problem!); }
+            if (request.Headless == true) { return await HeadlessAsync(plan, request, key, peer, ct); }
 
             Claim? claim = null;
             if (request.Attachments is { Count: > 0 } refs)
@@ -1170,6 +1167,25 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     const string Withdrawn = "the restore was withdrawn (the host is stopping, or its caller cancelled it) before anything started";
+
+    // L3 (inbox-contract §6): a settled headless request goes to the host's keeper path with the session's environment, the launch's checked
+    // Copilot account in it as for a console launch (#1518). The pilot is a new Copilot session in a plain approved workspace.
+    async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct)
+    {
+        if (options.Headless is not { } headless) { return Refused("headless launch is not available on this host"); }
+        if (plan.Launcher.Id != "copilot" || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
+        { return Refused("a headless launch is a new Copilot session in a plain approved workspace"); }
+        var account = await CheckAccount(key, ct);
+        if (account.Refusal is { } why) { return Refused(why); }
+        var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
+            locator.ChildPath(), options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
+        environment[Launchers.SessionVariable] = "launched";
+        environment[Launchers.TokenVariable] = null;
+        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
+        log($"launch {Short(key)}: headless Copilot in {plan.Where}");
+        return await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
+            plan.AllowAll, environment), ct);
+    }
 
     string NotOffered(string cause, string? value, IReadOnlyList<string> offered, string? agent = null)
     {

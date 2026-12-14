@@ -1,14 +1,123 @@
+using System.Collections.Concurrent;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Inbox.Keeper;
+using AgentBridge.Inbox.Launch;
+using AgentBridge.Inbox.Store;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-// L3 of headless launch (inbox-contract §6, docs/design/session-adoption.md section 4): the host's headless path. Admitted only while the
-// person's agents.headless.copilot is on, and the refusal names it. The keeper launch (HeadlessLaunch, the keeper spawn, keeper.session and
-// the first prompt through the inbox) is composed here next; until then an admitted request is refused "not available yet". DARK.
-public sealed class HeadlessLauncher(Func<bool> enabled) : IHeadlessLauncher
+// L3c-2 of headless launch (inbox-contract §6 and §7.6; Eng's L5 ruling, Dec 13): the host's headless path, composed. A settled launch
+// (LaunchService.HeadlessAsync) starts one keeper, `agent-bridge-host keeper`, with nothing inherited and the session's environment, the
+// launch's account in it. The keeper registers (KeeperRegistration admits only the process spawned here for that request and nonce), starts
+// Copilot over ACP, and names its session (keeper.session); the session is inbox-owned before the launch answers started with it. Admitted
+// only while the person's agents.headless.copilot is on, and the refusal names it. The store is the signed-in account's (HostInbox.OrCreate,
+// MESSAGING's L5 seam); input ownership is HostInbox's, read whatever this switch says.
+public sealed class HeadlessLauncher : IHeadlessLauncher
 {
-    public Task<LaunchResult> LaunchAsync(LaunchRequest request, Guid key, string peer, CancellationToken ct) =>
-        Task.FromResult(new LaunchResult(LaunchOutcome.Refused,
-            enabled() ? "headless launch is not available on this host yet" : "agents.headless.copilot is off on this host"));
+    public const string Off = "agents.headless.copilot is off on this host";
+
+    readonly Func<bool> enabled;
+    readonly Func<InboxStore?> store;
+    readonly Func<string?> account;
+    readonly string root;
+    readonly Func<string?> copilot;
+    readonly Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper;
+    readonly Func<DateTimeOffset> clock;
+    readonly Action<string> log;
+    readonly Lock gate = new();
+    // Until its keeper names a session, however long that takes: a commit after the launch stopped waiting still hands over the first prompt.
+    readonly ConcurrentDictionary<Guid, Pending> pending = new();
+    (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? composed;
+
+    sealed record Pending(HeadlessStart Start, TaskCompletionSource<string> Session);
+
+    // The keeper starts Copilot and ACP negotiates before it can name a session; past this the launch answers unconfirmed.
+    public TimeSpan CommitWait { get; init; } = TimeSpan.FromSeconds(90);
+
+    // A session's keeper channel (L4): StopOptions.InboxEnd and the inbox's wake reach the keeper through it.
+    public KeeperChannels Channels { get; }
+
+    // A headless session is inbox-owned and named: its launch request and its first prompt, for the inbox side to deliver (MESSAGING).
+    public event Action<Guid, string, string?>? SessionCommitted;
+
+    // store: the signed-in account's store, opened on demand; copilot: the Copilot CLI this host launches; startKeeper: starts
+    // `agent-bridge-host keeper <arguments>` for a launch and returns the process it started (KeeperProcesses.Start).
+    public HeadlessLauncher(Func<bool> enabled, Func<InboxStore?> store, Func<string?> account, string root, Func<string?> copilot,
+        Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper, Func<DateTimeOffset>? clock = null, Action<string>? log = null)
+    {
+        this.enabled = enabled;
+        this.store = store;
+        this.account = account;
+        this.root = root;
+        this.copilot = copilot;
+        this.startKeeper = startKeeper;
+        this.clock = clock ?? (() => DateTimeOffset.UtcNow);
+        this.log = log ?? (_ => { });
+        Channels = new(session => store()?.LaunchOf(session));
+    }
+
+    // The launch path over the current store; a sign-in to another account composes it again over that account's store.
+    (HeadlessLaunch Launch, KeeperRegistration Registration)? Compose()
+    {
+        if (store() is not { } current) { return null; }
+        lock (gate)
+        {
+            if (composed is not { } held || !ReferenceEquals(held.Store, current))
+            {
+                var spawner = new KeeperSpawner((request, nonce, _) => Task.FromResult(Spawn(request, nonce)));
+                var launch = new HeadlessLaunch(current, spawner, clock);
+                composed = held = (current, launch, new KeeperRegistration(launch, spawner, current));
+            }
+            return (held.Launch, held.Registration);
+        }
+    }
+
+    public HeadlessLaunch? Launch() => Compose()?.Launch;
+    public KeeperRegistration? Registration() => Compose()?.Registration;
+
+    // What a registered keeper is told: the account, the store and the Copilot CLI it runs (none of it secret). Known after a host restart,
+    // so a keeper that outlived it registers again.
+    public KeeperHostDetails? Details() =>
+        account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
+
+    public async Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
+    {
+        if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
+        if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
+        // A replay of a launch whose keeper had already named its session (after a host restart, say) answers with it and hands nothing over
+        // again. Read before anything is started, so a keeper of this attempt naming its session early is never taken for one.
+        if (store()?.Launch(start.Key) is { Session: { } named }) { return new(LaunchOutcome.Started) { Session = named }; }
+        var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
+        var reply = await headless.LaunchAsync(start.Key, ct);
+        if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
+        {
+            pending.TryRemove(new(start.Key, waiting));
+            return new(LaunchOutcome.Refused, $"the headless launch was refused ({reply.Refused})");
+        }
+        try { return new(LaunchOutcome.Started) { Session = await waiting.Session.Task.WaitAsync(CommitWait, ct) }; }
+        catch (TimeoutException)
+        {
+            log($"launch {start.Key.ToString("D")[..8]}: headless keeper named no session within {CommitWait.TotalSeconds:0} s");
+            return new(LaunchOutcome.Unconfirmed, "the headless keeper started, but its session was not seen in time; check the host log");
+        }
+    }
+
+    // keeper.session acked: the session is inbox-owned now.
+    public void Committed(Guid request, string session)
+    {
+        if (!pending.TryRemove(request, out var waiting)) { return; }
+        waiting.Session.TrySetResult(session);
+        try { SessionCommitted?.Invoke(request, session, waiting.Start.Request.Prompt); }
+        catch (Exception e) { log($"headless session {session[..Math.Min(8, session.Length)]}: first prompt hand-off failed: {e.GetType().Name}"); }
+    }
+
+    KeeperProcess Spawn(Guid request, Guid nonce)
+    {
+        if (!pending.TryGetValue(request, out var waiting)) { throw new InvalidOperationException("no launch is waiting for this keeper"); }
+        var start = waiting.Start;
+        var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model);
+        return startKeeper(start, arguments.ToArguments());
+    }
 }

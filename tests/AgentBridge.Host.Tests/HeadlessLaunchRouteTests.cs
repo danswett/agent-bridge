@@ -1,10 +1,11 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using Xunit;
 
-// L3 of headless launch (inbox-contract §6): a headless request never reaches the console launcher. The host's headless path takes it, or
-// it is refused; until that path is composed, the host's own refusal names agents.headless.copilot while it is off.
+// L3 of headless launch (inbox-contract §6): a headless request never reaches the console launcher. It is settled as a console launch is
+// (workspace, model, permissions, the launch's Copilot account) and the host's headless path takes the result, or it is refused.
 public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 {
     private protected override bool UsesRelay => false;
@@ -13,22 +14,57 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
     sealed class Taken : IHeadlessLauncher
     {
-        public readonly List<(LaunchRequest Request, string Peer)> Seen = [];
-        public Task<LaunchResult> LaunchAsync(LaunchRequest request, Guid key, string peer, CancellationToken ct)
+        public readonly List<HeadlessStart> Seen = [];
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
-            Seen.Add((request, peer));
+            Seen.Add(start);
             return Task.FromResult(new LaunchResult(LaunchOutcome.Unconfirmed, "keeper starting"));
         }
     }
 
+    sealed class Account(LaunchAccount answer) : ILaunchAccount
+    {
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken) => Task.FromResult(answer);
+    }
+
     [Fact]
-    public async Task A_headless_request_goes_to_the_headless_path_and_never_starts_a_console()
+    public async Task A_headless_request_is_settled_with_its_account_then_goes_to_the_headless_path_and_never_starts_a_console()
     {
         var taken = new Taken();
-        var result = await Launcher(Config(), headless: taken).LaunchAsync(Request(), "phone");
+        var request = Request() with { Model = "auto", Permissions = LaunchProtocol.AllowAll };
+        var result = await Launcher(Config(), headless: taken, account: new Account(LaunchAccount.Allowed("fake-pat-headless")))
+            .LaunchAsync(request, "phone");
 
         Assert.Equal((LaunchOutcome.Unconfirmed, "keeper starting"), (result.Outcome, result.Reason));
-        Assert.Equal("phone", Assert.Single(taken.Seen).Peer);
+        var start = Assert.Single(taken.Seen);
+        Assert.Equal(("phone", Guid.Parse(request.Request), Config().Workspaces[0].Path, @"C:\fake\copilot.exe", "auto", true),
+            (start.Peer, start.Key, start.Directory, start.Copilot, start.Model, start.AllowAll));
+        Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
+        Assert.Null(start.Environment[Launchers.TokenVariable]);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task A_headless_request_the_account_check_refuses_reaches_nothing()
+    {
+        var taken = new Taken();
+        var result = await Launcher(Config(), headless: taken, account: new Account(LaunchAccount.Refuse("no premium interactions left"))).LaunchAsync(Request(), "phone");
+        Assert.Equal((LaunchOutcome.Refused, "no premium interactions left"), (result.Outcome, result.Reason));
+        Assert.Empty(taken.Seen);
+        Assert.Empty(starter.Specs);
+    }
+
+    // The pilot runs a new Copilot session in a plain approved workspace; an isolated workspace, a resume or another agent is refused.
+    [Theory]
+    [InlineData("isolated")]
+    [InlineData("agency")]
+    public async Task The_pilot_takes_only_a_new_copilot_session_in_a_plain_workspace(string which)
+    {
+        var taken = new Taken();
+        var config = which == "isolated" ? Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }) : Config();
+        var result = await Launcher(config, headless: taken).LaunchAsync(Request() with { Agent = which == "agency" ? "agency" : "copilot" }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Empty(taken.Seen);
         Assert.Empty(starter.Specs);
     }
 
@@ -40,14 +76,5 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Contains("headless", result.Reason);
         Assert.Empty(starter.Specs);
-    }
-
-    [Theory]
-    [InlineData(false, "agents.headless.copilot is off on this host")]
-    [InlineData(true, "headless launch is not available on this host yet")]
-    public async Task The_hosts_headless_path_refuses_naming_the_setting_while_it_is_off(bool on, string reason)
-    {
-        var result = await new HeadlessLauncher(() => on).LaunchAsync(Request(), Guid.NewGuid(), "phone", CancellationToken.None);
-        Assert.Equal((LaunchOutcome.Refused, reason), (result.Outcome, result.Reason));
     }
 }
