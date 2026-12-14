@@ -2103,7 +2103,7 @@ public abstract partial class LaunchFlowFixture
         {
             Connecting?.Invoke(spec);
             creation?.Wait();
-            try { var started = Start(spec); register(started); return Task.FromResult(started); }
+            try { if (spec.StillFresh?.Invoke() is { } lapsed) { throw new StartLapsedException(lapsed); } var started = Start(spec); register(started); return Task.FromResult(started); }
             finally { creation?.Release(); }
         }
 

@@ -174,7 +174,8 @@ public sealed class SessionService
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
     internal Fleet.Grants.StopTarget? GrantTarget(string session) => source.Get(session) is not null
         && source.ProcessOf(session) is { Id: > 0, StartedAt: { } started } process ? new(session, new(process.Id, started)) : null;
-    internal async Task<LaunchResult> LaunchAgentAsync(LaunchRequest request, string principal, AgentAuditLog audit, Func<string?> authorized, string? grant = null, Action<string>? confirmed = null, string[]? chain = null)
+    internal async Task<LaunchResult> LaunchAgentAsync(LaunchRequest request, string principal, AgentAuditLog audit, Func<string?> authorized, string? grant = null, Action<string>? confirmed = null, string[]? chain = null,
+        Func<Func<string?>, CancellationToken, Task<SlotProof>>? slotProof = null)
     {
         if (launcher is null) { return new(LaunchOutcome.Refused, "the launch service is unavailable"); }
         if (ReadOnly?.Invoke() is { } readOnly) { return new(LaunchOutcome.Refused, readOnly); }
@@ -184,9 +185,18 @@ public sealed class SessionService
             : running.Agent(request.Agent ?? "").ExtraArgs.Count > 0 ? "extraArgs: this agent starts with extra arguments on this machine; agents may not launch it"
             : running.Workspaces.Any(w => w.Isolate && w.Label == request.Workspace) ? null : "the workspace is not an isolated launch workspace on this machine");
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
-        var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant),
-            refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget, dispatch: Dispatch, chain: chain);
-        return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
+        // S3 row 3b: a remote launch's signed source revalidation, run once just before the process starts; on `live` the target's
+        // own dispatch checks run again right there. A launcher that cannot run a slot proof refuses rather than launching without it.
+        var slot = slotProof is null || !Guid.TryParseExact(request.Request, "D", out var proofKey) ? (Guid?)null : proofKey;
+        if (slotProof is not null && (slot is not { } key || !launcher.RequireSlotProof(key, ct => slotProof(Dispatch, ct))))
+        { return new(LaunchOutcome.Refused, "unavailable"); }
+        try
+        {
+            var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant),
+                refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget, dispatch: Dispatch, chain: chain);
+            return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
+        }
+        finally { if (slot is { } registered) { launcher.ForgetSlotProof(registered); } }
     }
 
     // hello's machine.restore (#780): what went with the machine or the host when it last stopped, or
