@@ -63,8 +63,14 @@ public sealed class UpdateObserverLoopTests : IDisposable
     void Healthy(bool restored = true) => SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile,
         new SwitchHealthFiles.Result(Txn, 3, Next.Slot.RelativePath, NewPair.HostPid, NewPair.HostStarted, true, true, restored, true, [], []));
 
+    // Set to make the old host's ask a real bounded one that never answers (its cutoff passes while it waits).
+    bool askHangs;
+
     UpdateObserverLoop.Adapters Adapters() => new(
-        _ => new(_ => { acts.Add("ask"); running.Remove((OldPair.HostPid, OldPair.HostStarted)); running.Remove((OldPair.LauncherPid, OldPair.LauncherStarted)); return Task.CompletedTask; },
+        record => askHangs
+            ? new(ct => ObserverHosts.AskAsync(_ => Task.FromResult(new NoChannel()), (_, _, c) => Task.Delay(Timeout.InfiniteTimeSpan, c), record,
+                record.UpdateDeadline - Reserve, time, ct), (pid, started) => running.Contains((pid, started)), () => acts.Add("root-alias"), () => NewPair)
+            : new(_ => { acts.Add("ask"); running.Remove((OldPair.HostPid, OldPair.HostStarted)); running.Remove((OldPair.LauncherPid, OldPair.LauncherStarted)); return Task.CompletedTask; },
             (pid, started) => running.Contains((pid, started)), () => acts.Add("root-alias"), () => NewPair),
         (pid, started) => running.Contains((pid, started)),
         new(_ => { acts.Add("stop"); return true; }, _ => { acts.Add("start"); return true; }, _ => acts.Add("account")),
@@ -74,11 +80,13 @@ public sealed class UpdateObserverLoopTests : IDisposable
     {
         var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked }
             .StepAsync(Adapters(), CancellationToken.None));
-        var (stepped, watchdog) = (0, System.Diagnostics.Stopwatch.StartNew());
+        var (stepped, watchdog, idle) = (0, System.Diagnostics.Stopwatch.StartNew(), System.Diagnostics.Stopwatch.StartNew());
         while (!run.IsCompleted && watchdog.Elapsed < TimeSpan.FromSeconds(60))
         {
             var timers = Volatile.Read(ref time.Timers);
-            if (timers > stepped) { stepped = timers; time.Advance(Poll); }
+            // One poll per wait the worker registers; one long wait (an ask that is never answered) is moved on once the
+            // worker has been idle a while.
+            if (timers > stepped || idle.Elapsed > TimeSpan.FromMilliseconds(100)) { stepped = timers; time.Advance(Poll); idle.Restart(); }
             await Task.Delay(1);
         }
         return await run.WaitAsync(TimeSpan.FromSeconds(10));
@@ -214,4 +222,20 @@ public sealed class UpdateObserverLoopTests : IDisposable
             holder.Join(TimeSpan.FromSeconds(10));
         }
     }
+
+    sealed class NoChannel : IAsyncDisposable { public ValueTask DisposeAsync() => ValueTask.CompletedTask; }
+
+    // The ask's own cutoff passing is the exit step's failed ask: the switch is recovered by this same look, inside its
+    // deadline, never left pending for a relaunch.
+    [Fact]
+    public async Task An_ask_cut_off_at_the_cutoff_leads_to_recovery_not_an_escape()
+    {
+        Pending();
+        askHangs = true;
+
+        Assert.Equal("recovered", await Step());
+        Assert.Equal(["stop", "start", "account"], acts.Where(a => a is "stop" or "start" or "account"));
+        Assert.Null(TransactionNow);
+    }
 }
+

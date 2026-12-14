@@ -82,4 +82,51 @@ public sealed class ObserverHostsTests : IDisposable
         await Task.Delay(200);
         Assert.False(asked);
     }
+
+    sealed class Channel : IAsyncDisposable { public ValueTask DisposeAsync() => ValueTask.CompletedTask; }
+
+    // A connect that takes the clock past the cutoff: nothing is sent, and it is a timeout.
+    [Fact]
+    public async Task A_connect_that_ends_past_the_cutoff_sends_nothing()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T);
+        var sent = false;
+
+        await Assert.ThrowsAsync<TimeoutException>(() => ObserverHosts.AskAsync(
+            _ => { time.Advance(TimeSpan.FromSeconds(30)); return Task.FromResult(new Channel()); },
+            (_, _, _) => { sent = true; return Task.CompletedTask; }, Record, T.AddSeconds(20), time, CancellationToken.None));
+        Assert.False(sent);
+    }
+
+    // An answer still awaited when the cutoff passes: a timeout (the exit step's failed ask), never a cancellation that
+    // would escape it.
+    [Fact]
+    public async Task An_answer_outstanding_at_the_cutoff_is_a_timeout()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ask = ObserverHosts.AskAsync(_ => Task.FromResult(new Channel()),
+            async (_, _, c) => { waiting.TrySetResult(); await Task.Delay(Timeout.InfiniteTimeSpan, c); }, Record, T.AddSeconds(20), time, CancellationToken.None);
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        time.Advance(TimeSpan.FromSeconds(21));
+
+        await Assert.ThrowsAsync<TimeoutException>(() => ask.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task The_callers_own_cancellation_still_cancels()
+    {
+        using var caller = new CancellationTokenSource();
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ask = ObserverHosts.AskAsync(_ => Task.FromResult(new Channel()),
+            async (_, _, c) => { waiting.TrySetResult(); await Task.Delay(Timeout.InfiniteTimeSpan, c); }, Record, T.AddSeconds(20),
+            new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T), caller.Token);
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        caller.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ask.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
 }
+
