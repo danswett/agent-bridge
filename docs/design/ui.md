@@ -1207,27 +1207,28 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   | 5 | Last activity | Age of the last transcript event, e.g. "3m ago" | For an error, when sent, not away |
   | 6 | Not responding since | Clock time it went silent (§6.13) | When not responding, not away |
   | 7 | Driven by | The driver's principal, else "an agent" | When agent-driven, not away |
-  | 8 | Agent | The agent's name, e.g. "Copilot", "Claude", "Codex" | Always |
-  | 9 | Model | As the host reports it | When sent |
-  | 10 | Machine | The machine's name | When known |
-  | 11 | Repository | owner/name | When sent |
-  | 12 | Branch | Mono | When sent |
-  | 13 | Folder | Mono; a long path gives up its middle, never a word | When sent |
-  | 14 | Started | Local clock time; another day adds the date; the full timestamp on hover | When sent |
-  | 15 | Updated | "2m ago" | Always |
-  | 16 | Background | "2 background agents · 1 background command" | When any |
-  | 17 | Turns | "12 turns", "1 turn" | When sent |
-  | 18 | Compactions | "compacted once" / "compacted 3 times", as in the session header | When more than 0 |
-  | 19 | Process | "pid 4312", mono | When sent |
-  | 20 | ID | The full session id, mono, then a Copy button | Always |
+  | 8 | Input | "Inbox": the inbox owns the session's input (a headless session; its replies and lane mail are inbox appends, never typed) | When the host sends `inputOwner` `inbox`, away or not |
+  | 9 | Agent | The agent's name, e.g. "Copilot", "Claude", "Codex" | Always |
+  | 10 | Model | As the host reports it | When sent |
+  | 11 | Machine | The machine's name | When known |
+  | 12 | Repository | owner/name | When sent |
+  | 13 | Branch | Mono | When sent |
+  | 14 | Folder | Mono; a long path gives up its middle, never a word | When sent |
+  | 15 | Started | Local clock time; another day adds the date; the full timestamp on hover | When sent |
+  | 16 | Updated | "2m ago" | Always |
+  | 17 | Background | "2 background agents · 1 background command" | When any |
+  | 18 | Turns | "12 turns", "1 turn" | When sent |
+  | 19 | Compactions | "compacted once" / "compacted 3 times", as in the session header | When more than 0 |
+  | 20 | Process | "pid 4312", mono | When sent |
+  | 21 | ID | The full session id, mono, then a Copy button | Always |
 
   The ID row's Copy button (#1279) is named "Copy session ID", a tap-sized square that keeps its
   size at every width and is reached by keyboard with the usual focus ring. Pressing it puts
   the id alone on the clipboard and says "Copied" beside it, or "Couldn't copy" if both routes
   refuse, in one polite status line for the standard linger (5 s), then nothing.
 
-  The groups run state (1-7), who (8-9), where (10-13), when (14-15), activity (16-18), then
-  identifiers (19-20). Agent and Model sit together because the model is part of who is
+  The groups run state (1-8), who (9-10), where (11-14), when (15-16), activity (17-19), then
+  identifiers (20-21). Agent and Model sit together because the model is part of who is
   working. A value carries its unit ("12 turns", "pid 4312"), so it still reads right when it
   is copied or read alone. A value wraps rather than being cut off; only Folder shortens, and
   only by its middle. A label may wrap too. While the session's machine is away (§2.2), Status

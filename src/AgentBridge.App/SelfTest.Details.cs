@@ -34,6 +34,7 @@ static partial class SelfTest
         ProcessId = 4312,
         Driver = DriverKind.Agent,
         DriverPrincipal = "homeassistant:demo",
+        InputOwner = Session.InboxInput,
         Question = null,
         WaitingOn = null,
         Activity = new Activity { Response = s.Activity.Response, TurnCount = 12, Compactions = 3, Background = new Background { Agents = 2, Shells = 1 } },

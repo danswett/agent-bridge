@@ -50,4 +50,15 @@ public sealed class SessionInputOwnerTests : IAsyncLifetime
         var json = JsonSerializer.Serialize(source.Get(Id)!, ProtocolJson.Options).TrimEnd('}') + ",\"inputOwner\":\"console\"}";
         Assert.Null(JsonSerializer.Deserialize<Session>(json, ProtocolJson.Options)!.InputOwner);
     }
+
+    // Production binds the card to the very ownership delivery acts on, and the keeper's commit recommits the session.
+    [Fact]
+    public void The_host_binds_the_ownership_and_recommits_on_the_keepers_commit()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        Assert.Matches(@"(?m)^\s*source\.InboxOwned = inputOwnership\.InboxOwns;", program);
+        Assert.Matches(@"committed: \(request, session\) => \{ headless\.Committed\(request, session\); _ = source\.InputOwnerChangedAsync\(session\); \}", program);
+    }
 }
