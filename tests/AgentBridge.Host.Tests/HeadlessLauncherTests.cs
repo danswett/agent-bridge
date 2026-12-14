@@ -216,6 +216,33 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(1, ended);
     }
 
+    // The followers of one headless launch never undo each other: its record is bound or given up once, never both, each only while unbound;
+    // only records marked headless are recovered.
+    [Fact]
+    public void A_headless_launch_record_is_bound_or_given_up_once_and_never_both()
+    {
+        var file = new LaunchProvenance(Path.Combine(root, "launch-provenance.json"), _ => { });
+        var process = new SessionProcess(7100, DateTimeOffset.UtcNow);
+        const string session = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        var (bound, gone, console) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        file.Preparing(bound, "", "fleet", headless: true);
+        file.Preparing(gone, "", "fleet", headless: true);
+        file.Preparing(console, "", "fleet");
+        Assert.Equal(new[] { bound, gone }.Order(), file.UnfinishedHeadless().Order());
+
+        Assert.True(file.BindUnfinished(bound, session, process));
+        Assert.False(file.AbandonUnbound(bound));
+        Assert.False(file.BindUnfinished(bound, session, process with { Id = 7101 }));
+        Assert.True(file.Matches(bound, session, process));
+        Assert.True(file.BoundTo(bound, session));
+
+        Assert.True(file.AbandonUnbound(gone));
+        Assert.False(file.BindUnfinished(gone, session, process));
+        Assert.False(file.Unfinished(gone) || file.BoundTo(gone, session));
+        Assert.Empty(file.UnfinishedHeadless());
+        Assert.True(file.Unfinished(console));
+    }
+
     // After a host restart no launch has run yet, but a keeper that outlived it is told the same details when it registers again.
     [Fact]
     public void A_keeper_after_a_host_restart_is_told_the_hosts_details_with_no_new_launch()

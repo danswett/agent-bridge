@@ -146,29 +146,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.True(reread.Unfinished(console));
     }
 
-    // The followers of one headless launch never undo each other: its record is bound or given up once, never both, each only while unbound.
-    [Fact]
-    public void A_headless_record_is_bound_or_given_up_once_and_never_both()
-    {
-        var file = new LaunchProvenance(Path.Combine(f.Root, "profile", "once.json"), _ => { });
-        var process = new SessionProcess(7100, DateTimeOffset.UtcNow);
-        var (bound, gone, console) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
-        file.Preparing(bound, "", "fleet", headless: true);
-        file.Preparing(gone, "", "fleet", headless: true);
-        file.Preparing(console, "", "fleet");
-        Assert.Equal(new[] { bound, gone }.Order(), file.UnfinishedHeadless().Order());
-
-        Assert.True(file.BindUnfinished(bound, Session, process));
-        Assert.False(file.AbandonUnbound(bound));
-        Assert.False(file.BindUnfinished(bound, Session, process with { Id = 7101 }));
-        Assert.True(file.Matches(bound, Session, process));
-
-        Assert.True(file.AbandonUnbound(gone));
-        Assert.False(file.BindUnfinished(gone, Session, process));
-        Assert.False(file.Unfinished(gone));
-        Assert.Empty(file.UnfinishedHeadless());
-    }
-
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher
     {
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => inner.LaunchAsync(start, ct);
