@@ -213,6 +213,17 @@ public sealed partial class DeliveryJournal
     internal string PageHash(string text) { lock (gate) { return Convert.ToHexStringLower(hmac.ComputeHash(
         StrictUtf8.GetBytes(JsonSerializer.Serialize(new[] { "mailbox-page", text }))))[..16]; } }
 
+    // A host system notice's UUID, keyed and domain-separated as PageHash is: stable for this host, unguessable to an agent,
+    // so no agent offer can take a notice's UUID first and block it.
+    internal Guid NoticeId(string session, string key)
+    {
+        byte[] bytes;
+        lock (gate) { bytes = hmac.ComputeHash(StrictUtf8.GetBytes(JsonSerializer.Serialize(new[] { "system-notice-v1", session, key })))[..16]; }
+        bytes[6] = (byte)(bytes[6] & 0x0F | 0x80);
+        bytes[8] = (byte)(bytes[8] & 0x3F | 0x80);
+        return new Guid(bytes, bigEndian: true);
+    }
+
     bool Mailed(string id, string session, bool owner) => Refused(id, session, owner) || mailbox.ContainsKey(Canon(id));
 
     bool Refused(string id, string session, bool owner) => !owner && Damaged(session) || held.Contains(Canon(id));

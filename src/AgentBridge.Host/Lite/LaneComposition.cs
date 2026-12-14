@@ -401,6 +401,23 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         };
     }
 
+    // A host system notice (SystemNotices) files under the restart fence, so live and recovered reads judge it the same way.
+    internal SystemNotice Notify(DeliveryQueueItem item, string key)
+    {
+        var resolved = Resolve();
+        if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
+        { return SystemNotice.Unavailable(resolved.Status == LaneStatus.Stopped ? LiteCodes.LaneStopped : "laneUnavailable"); }
+        if (recovery?.Invoke(item) is not { } fence) { return SystemNotice.Unavailable("noAuthority"); }
+        using var admission = gate.TryEnterDelivery();
+        if (admission is null) { return SystemNotice.Unavailable("deliveryHeld"); }
+        if (!Accepting) { return SystemNotice.Unavailable(LiteCodes.LaneStopped); }
+        SystemNotice filed;
+        try { filed = lane.FileNotice(item, key, () => Enabled() && fence.Current(), fence.Revoked); }
+        finally { NoteStop(); }
+        if (filed.Outcome == SystemNoticeOutcome.Filed) { Raise(Offered, item.Target); }
+        return filed;
+    }
+
     DeliveryJournal? Known() { lock (sync) { return journal; } }
 
     // Loads this run's lane journal even with lane delivery off, so a person reply's history outlives a restart into an off lane.

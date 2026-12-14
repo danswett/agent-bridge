@@ -53,6 +53,8 @@ public sealed class LiteDeliver(
     internal LaneNoticeSink? Notices { get; init; }
     // #5865: the lane's mailbox reads (LocalApi inbox.read); null without a lane.
     internal InboxReadOps? Inbox { get; init; }
+    // Design Q1: files the host's own system notice for one session in its mailbox; null without a lane.
+    internal SystemNotices? SystemNotices { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
     // r-l staging (console-input-retirement.md): the shared sessions.inputOwner gate and where an inbox-owned session's mail goes
