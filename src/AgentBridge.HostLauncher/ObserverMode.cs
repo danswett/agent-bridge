@@ -23,9 +23,25 @@ internal static class ObserverMode
     internal static (string Root, string Profile)? Parse(string[] args, string imageFolder)
     {
         if (args is not [Watchdog or Observer, "--profile", var profile] || !ProfileFolders.IsValidProfile(profile)) { return null; }
-        var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(imageFolder));
-        return File.Exists(Path.Combine(folder, "Update.exe")) && SlotEntry.RootForPayload(folder) is null ? (folder, profile) : null;
+        try
+        {
+            var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(imageFolder));
+            return File.Exists(Path.Combine(folder, "Update.exe")) && SlotEntry.RootForPayload(folder) is null ? (folder, profile) : null;
+        }
+        // A folder that cannot be told (a link where none may be, an unreadable one) is no installation's.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { return null; }
     }
+
+    // The update's own processes on the root image, by pid and exact start: this observer, and the watchdog its readiness
+    // names. Readiness that cannot be read names none (the process then counts as a root alias, and recovery waits).
+    internal static Func<int, long, bool> ControlOf(UpdateObserver.Identity self, Func<UpdateObserver.Readiness?> readiness) => (pid, started) =>
+    {
+        if (pid == self.Pid && started == self.Started) { return true; }
+        UpdateObserver.Readiness? ready;
+        try { ready = readiness(); }
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return false; }
+        return ready is { Watchdog: { } watchdog } && watchdog.Pid == pid && watchdog.Started == started;
+    };
 
     internal static async Task<int> RunAsync(string[] args)
     {
@@ -68,10 +84,7 @@ internal static class ObserverMode
         // This observer and its watchdog run the root image too; recovery counts neither as a root alias.
         UpdateObserver.Identity self;
         using (var me = Process.GetCurrentProcess()) { self = new(me.Id, me.StartTime.ToUniversalTime().Ticks); }
-        var readiness = new UpdateObserver(root);
-        bool Control(int pid, long started) => (pid == self.Pid && started == self.Started)
-            || (readiness.Read() is { Watchdog: { } watchdog } && watchdog.Pid == pid && watchdog.Started == started);
-        var recovery = new ObserverRecovery(root, profileFolder, profile, install, control: Control) { Log = log };
+        var recovery = new ObserverRecovery(root, profileFolder, profile, install, control: ControlOf(self, new UpdateObserver(root).Read)) { Log = log };
         try
         {
             new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log)
