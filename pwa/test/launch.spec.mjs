@@ -119,6 +119,25 @@ test.describe('on a phone', () => {
     await expect(field(page, 'fleetName')).toBeHidden();
   });
 
+  test('an account goes only when one is picked, and only for an agent that lists some', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'account').locator('option')).toHaveText(['Default account', 'Own sign-in', 'Token: work']);
+    await expect(field(page, 'account')).toHaveValue('');
+    await field(page, 'account').selectOption('work');
+    await field(page, 'agent').selectOption('codex');
+    await expect(field(page, 'account')).toBeHidden();
+    await field(page, 'agent').selectOption('copilot');
+    // Another agent picked in between: back to the default, never the token picked before.
+    await expect(field(page, 'account')).toHaveValue('');
+    await field(page, 'account').selectOption('login');
+    await launchButton(page).tap();
+
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent.account).toBe('login');
+  });
+
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);

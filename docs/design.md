@@ -1269,7 +1269,7 @@ an HA constraint, 🔁 = reimplemented differently.
 | Reply after the turn, Ctrl+Enter, keep text until consumed | ✅ | ✅ | |
 | Paste image, attach file | ➕ | ✅ | Blobs (§4.6): no HA image store; images and files up to 100 MB in either direction, delivered even if the receiver is offline |
 | End session (two-press when not idle) | ✅ | ✅ | Host-enforced |
-| Launch: machine, resume, agent, workspace, profile, model, effort, context, permissions, prompt | ➕ | ✅ | No 255-character prompt limit. Typed result |
+| Launch: machine, resume, agent, workspace, profile, account, model, effort, context, permissions, prompt | ➕ | ✅ | No 255-character prompt limit. Typed result |
 | Agent usage (pace, thresholds, resets-in) | ✅ | ✅ | |
 | Fleet status: online, sessions, version, dev marker | ✅ | ✅ | |
 | Update install, progress, fleet check | ✅ | 🔁 | Windows through the app (Velopack). Mac through host self-update. PWA can trigger |

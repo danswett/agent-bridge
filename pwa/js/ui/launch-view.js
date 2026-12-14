@@ -225,6 +225,7 @@ export class LaunchPanel {
     e.agent = h('select', { name: 'agent', onchange: () => this.#draw() });
     e.workspace = h('select', { name: 'workspace', onchange: () => this.#drawHeadless() });
     e.profile = h('select', { name: 'profile' });
+    e.account = h('select', { name: 'account' });
     e.model = h('select', { name: 'model' });
     e.effort = h('select', { name: 'effort' });
     e.context = h('select', { name: 'context' });
@@ -240,12 +241,13 @@ export class LaunchPanel {
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
     // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
     e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by' });
-    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
+    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.account, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
     e.fields = {
       resume: field('Resume', e.resume),
       agent: field('Agent', e.agent),
       workspace: field('Workspace', e.workspace),
       profile: field('Profile', e.profile),
+      account: field('Account', e.account),
       model: field('Model', e.model),
       effort: field('Effort', e.effort),
       context: field('Context', e.context),
@@ -614,6 +616,14 @@ export class LaunchPanel {
     LaunchPanel.#fill(e.agent, agents.map((a) => [a.id, a.label]), resume?.launcher ?? o.defaults.agent);
     const agent = this.#agent(e.agent.value);
     LaunchPanel.#fill(e.workspace, o.workspaces.map((w) => [w.label, w.isolate ? `${w.label} (new worktree)` : w.label]), o.defaults.workspace);
+    if (agent?.accounts) {
+      const label = (a) => (a === 'login' ? 'Own sign-in' : `Token: ${a}`);
+      const named = agent.defaults.account ? `Default account (${label(agent.defaults.account)})` : 'Default account';
+      LaunchPanel.#fill(e.account, [[AGENT_DEFAULT, named], ...agent.accounts.map((a) => [a, label(a)])], AGENT_DEFAULT, agent.id);
+    } else {
+      // Emptied, so coming back to an agent with accounts starts again from its default, never a token picked before.
+      LaunchPanel.#fill(e.account, [], AGENT_DEFAULT, '');
+    }
     if (agent?.profiles) { LaunchPanel.#fill(e.profile, [[AGENT_DEFAULT, 'Default profile'], ...agent.profiles.map((p) => [p, p])], agent.defaults.profile ?? AGENT_DEFAULT, agent.id); }
     for (const axis of ['model', 'effort', 'context']) {
       const values = tuning(agent?.[`${axis}s`] ?? [], agent?.defaults[axis]);
@@ -628,6 +638,7 @@ export class LaunchPanel {
     // A session from another machine has no folder here: it opens in the workspace picked.
     e.fields.workspace.hidden = (!!resume && !resume.remote) || o.workspaces.length === 0;
     e.fields.profile.hidden = !agent?.profiles;
+    e.fields.account.hidden = !agent?.accounts;
     e.fields.permissions.hidden = false;
     this.#drawHeadless();
     e.fields.prompt.hidden = false;
@@ -688,6 +699,8 @@ export class LaunchPanel {
       launch.transfer = { from: resume.remote.hostId, session: resume.id };
     } else if (resume) { launch.resume = resume.id; } else if (e.workspace.value) { launch.workspace = e.workspace.value; }
     if (agent?.profiles) { launch.profile = e.profile.value; }
+    // The default sends none: the agent's configured source.
+    if (agent?.accounts && e.account.value) { launch.account = e.account.value; }
     for (const axis of ['model', 'effort', 'context']) {
       if (!e.fields[axis].hidden) { launch[axis] = e[axis].value; }
     }

@@ -617,6 +617,7 @@ export class DemoHost {
     const workspace = resume ? null : o.workspaces.find((w) => w.label === (data.workspace ?? o.defaults.workspace));
     if (!resume && !workspace) { return { outcome: 'refused', reason: o.workspaces.length ? `Unknown workspace '${data.workspace}'; this machine has ${o.workspaces.map((w) => w.label).join(', ')}` : 'no workspace is approved on this machine yet; approve one at the machine (agent-bridge-host workspace add <folder>)' }; }
     if (!resume && agent.needsPrompt && !flattenPrompt(data.prompt)) { return { outcome: 'refused', reason: `${agent.label} starts its session only on a first message; give it a prompt` }; }
+    if (data.account != null && !(agent.accounts ?? []).includes(data.account)) { return { outcome: 'refused', reason: `account not offered by Demo machine: '${data.account}' for ${agent.label}; it offers ${(agent.accounts ?? []).join(', ') || 'only its own default'}` }; }
     for (const axis of ['model', 'effort', 'context']) {
       const v = data[axis];
       if (v && !agent[`${axis}s`].includes(v)) { return { outcome: 'refused', reason: `Unknown ${axis} '${v}' for ${agent.label}; it offers ${agent[`${axis}s`].join(', ') || 'only its own default'}` }; }
@@ -1259,7 +1260,7 @@ function demoLaunchOptions() {
   const tuning = { efforts: ['low', 'medium', 'high'], contexts: [] };
   return {
     agents: [
-      { id: 'copilot', label: 'Copilot', kind: 'copilot', models: ['claude-opus-5.5', 'claude-sonnet-5', 'gpt-6-sol'], ...tuning, contexts: ['default', '1m'], profiles: null, defaults: { model: 'claude-opus-5.5' }, attachments: true, needsPrompt: false },
+      { id: 'copilot', label: 'Copilot', kind: 'copilot', models: ['claude-opus-5.5', 'claude-sonnet-5', 'gpt-6-sol'], ...tuning, contexts: ['default', '1m'], profiles: null, accounts: ['login', 'work'], defaults: { model: 'claude-opus-5.5' }, attachments: true, needsPrompt: false },
       { id: 'codex', label: 'Codex', kind: 'codex', models: ['gpt-6-sol'], ...tuning, profiles: null, defaults: {}, attachments: false, needsPrompt: true },
     ],
     workspaces: [
