@@ -65,5 +65,6 @@ Quality or the Chief watcher arms or merges.
   the holder's renewal keeps the mark and a release clears it. `review-handover {..., readerSession (the coordinator),
   toSession}` moves a live pending claim, once and without extending its lease, to a reader session the same host
   device publishes (the family comes from that host's launch record); a lapsed, released, handed or plain claim is
-  `stale`, and the S2b-1 `conflict` rule applies to the new holder. **S4a-2**: the host consumer (`review.consumer`).
+  `stale`, and the S2b-1 `conflict` rule applies to the new holder. A pending claim is not a read: it neither counts toward
+  nor is refused by that rule, so one coordinator claims every family at a head. **S4a-2**: the host consumer (`review.consumer`).
 - Later: retention (pruning old heads).
