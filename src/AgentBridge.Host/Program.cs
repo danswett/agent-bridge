@@ -615,6 +615,14 @@ async Task<int> ServeAsync(HostHandover handover)
     await using var source = new SessionSource(options, processes, drivers: drivers, answerAttempted: attempts.IsClaimed, hostId: machine.Id);
     source.DisplayTitle = sessionTitles.Get;
     attempts.Changed += source.AnswerAttemptsChanged;
+    // L5 activation (session-adoption.md §4 and §9): each session's input owner is read from the account's inbox store, and every console
+    // typist goes through one fence, so nothing typed or read acts on an inbox-owned session. A session is inbox-owned only once keeper.session
+    // persists it (agents.headless.copilot on); until then no store exists and nothing changes.
+    using var hostInbox = new HostInbox(Path.Combine(identity.Folder, "inbox"), () => identity.Account?.AccountId, () => DateTimeOffset.UtcNow);
+    var inputOwnership = new InboxInputOwnership(hostInbox.Owns, Log);
+    // A process is held by every session discovery binds to it, by recorded pid or tracked process, so either binding refuses.
+    IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
+    IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
     // Five-second samples for sessions or feeds; otherwise only the minute host-log cadence.
     await using var load = HostLoadSampling.Create(settings, source, new AgentBridge.Host.Core.Load.SystemProcessTable(), relay: !localOnly);
     var lastLoadLog = DateTimeOffset.MinValue;
@@ -644,7 +652,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // types, stops or launches still looks afresh, immediately before it acts.
     var haProbe = OperatingSystem.IsWindows() ? new AgentHaBridgeProbe() : null;
     var g5 = new SharedAgentHaBridgeProbe((IAgentHaBridgeProbe?)haProbe ?? new NoAgentHaBridge());
-    var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate);
+    var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership);
     using var attachmentsLifetime = attachments;
     // Notifications: the account's phones hear of questions and finished turns even with the
     // app closed. Subscriptions live in the profile's own folder, for this account only. None at
@@ -733,7 +741,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var diagnosticsJournal = new DiagnosticsJournal(TimeProvider.System, Path.Combine(identity.Folder, "diagnostics-journal.jsonl"));
     // Bound to the readiness scan once that exists: a launch asks the cached scan and never reads an agent's files.
     Func<string, bool> hooksNotSetUp = static _ => false;
-    var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id));
+    var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id), Fenced, inputOwnership);
     launcher.SessionStarted += restore.Launched;
     // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
     source.PendingCodexLaunches = launcher.PendingCodexLaunches;
@@ -749,8 +757,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var fleetFlags = new AgentBridge.Host.Lite.FleetFlags(identity.Folder, machine.Id) { Log = Log };
     var liteMode = new AgentBridge.Host.Lite.FleetMode(liteKill, fleetFlags);
     using var replyMarkers = new AgentBridge.Host.Lite.ReplyMarkers(identity.Folder, () => identity.Account?.AccountId);
-    var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteMode.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
-        options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes);
+    var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, Fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens()), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteMode.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
+        options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes, inputOwnership);
     // S6: the lane pump stops draining once a stop holds the delivery fence (or a restart commits), never before: a refused stop
     // leaves the host running and the pump must go on. It and its composition end with the host run, the pump first.
     plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();
@@ -779,7 +787,7 @@ async Task<int> ServeAsync(HostHandover handover)
         if (OperatingSystem.IsWindows()) { typist.Residues = new PasteResidueStore(folder, Log); }
     }
     var ownerReplies = laneComposition is null ? null : new OwnerReplyQueue(laneComposition, source, replies,
-        OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => identity.Account?.AccountId,
+        Fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens()), () => identity.Account?.AccountId,
         proof => proof.Current(trustedPeers, identity.Account?.AccountId), ServeReadOnly, launcher.HeldForReply, Log);
     // Nor /exit, whose Enter would answer it the same way: such a session is terminated untyped (#855).
     if (stops is StopService stopper)
@@ -791,7 +799,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // costs nothing (docs/host-launch.md); never when anything is running or typed.
     if (OperatingSystem.IsWindows() && replies is ReplyService deafReplies)
     {
-        var deaf = new DeafSessionWatch(source, new WorkerInjector(log: Log), stops, launcher, log: Log);
+        var deaf = new DeafSessionWatch(source, Fenced(new WorkerInjector(log: Log)), stops, launcher, log: Log);
         deafReplies.Measured = deaf.NoteReplyAsync;
         source.Changed += (_, change) => { if (change.Session is { } changed) { _ = deaf.NoteSessionAsync(changed); } };
     }
@@ -1513,14 +1521,14 @@ async Task<int> ServeAsync(HostHandover handover)
 // Launching and resuming sessions from other devices (docs/host-launch.md): only in the folders
 // the profile's config.json approves, and on Windows only for now. The agent starts in a console
 // of its own on this desktop, so the host must run here, as the user, unelevated.
-LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, AttachmentStore? attachments, SessionTransfers transfers, DeliveryGate deliveryGate, IRestorePending restore, ILaunchCredentials? credentials, IDiagnosticsJournal journal, string machineName, AgentAuditLog audit, Func<string, bool> hooksNotSetUp)
+LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, AttachmentStore? attachments, SessionTransfers transfers, DeliveryGate deliveryGate, IRestorePending restore, ILaunchCredentials? credentials, IDiagnosticsJournal journal, string machineName, AgentAuditLog audit, Func<string, bool> hooksNotSetUp, Func<IConsoleInjector, IConsoleInjector> fenced, IInputOwnership owners)
 {
     foreach (var problem in settings.LaunchProblems) { Log($"config.json: {problem}"); }
     IAgentStarter starter = OperatingSystem.IsWindows()
         ? new WindowsAgentStarter(settings.Launch.HiddenConsole, settings.Launch.SessionCaps)
         : new UnsupportedPlatformStarter();
     IAgentHaBridgeProbe probe = new ReadOnlyGate(g5, ReadOnlyReason());
-    IConsoleInjector injector = OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens();
+    IConsoleInjector injector = fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens());
     // Lives as long as the launcher; the 15 s is the HTTP client's last-resort timeout for the account check.
     var launchHttp = new UsageHttp(TimeSpan.FromSeconds(15));
     var launcher = new LaunchService(deliveryGate, source, probe, injector, starter, agentLocator, new AgencyCatalog(new BatchFileRunner(new CommandRunner()), log: Log), new LaunchServiceOptions
@@ -1528,6 +1536,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         MachineName = machineName,
         CoordinatorRoles = () => HostSettings.CurrentAgents(serveFolder!).Policy.ResumeRoles,
         AgentLaunchOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy: { Enabled: true, LaunchEnabled: true } },
+        InputOwnership = owners,
         CopilotHome = options.CopilotHome,
         ClaudeHome = options.ClaudeHome,
         ClaudeConfigDirExplicit = options.ClaudeConfigDirExplicit,
@@ -1677,7 +1686,7 @@ static string OsName() =>
 // session at once. Files sent with replies are staged in the profile's own folder, private
 // to this user (docs/host-replies.md), and the prompts already
 // answered are recorded there too, so none is typed into twice.
-(ISessionAnswerer, ISessionReplier, AttachmentStore?, ISessionStopper) Typists(ISessionSource source, IAgentHaBridgeProbe g5, IProcessInspector processes, TranscriptWrites writes, string staging, AttemptLedger attempts, ReplyClaimLedger replyClaims, IBlobSource blobs, Func<string, string?>? codexUnsettled, DeliveryGate gate)
+(ISessionAnswerer, ISessionReplier, AttachmentStore?, ISessionStopper) Typists(ISessionSource source, IAgentHaBridgeProbe g5, IProcessInspector processes, TranscriptWrites writes, string staging, AttemptLedger attempts, ReplyClaimLedger replyClaims, IBlobSource blobs, Func<string, string?>? codexUnsettled, DeliveryGate gate, Func<IConsoleInjector, IConsoleInjector> fenced, IInputOwnership owners)
 {
     if (!OperatingSystem.IsWindows())
     {
@@ -1685,7 +1694,7 @@ static string OsName() =>
         return (new UnsupportedPlatformAnswerer(), new UnsupportedPlatformReplier(), null, new UnsupportedPlatformStopper());
     }
     var probe = new ReadOnlyGate(g5, ReadOnlyReason());
-    var injector = new WorkerInjector(log: Log);
+    var injector = fenced(new WorkerInjector(log: Log));
     var guard = new TargetGuard();
     if (!File.Exists(Path.Combine(AppContext.BaseDirectory, WorkerInjector.FileName))) { Log($"{WorkerInjector.FileName} is missing beside the host; answers and replies will be refused"); }
     Log(probe.Active() is { } active ? $"answering, replying and ending sessions are off for now: {active}" : "answering, replying and ending sessions are on");
@@ -1694,7 +1703,7 @@ static string OsName() =>
     var attachments = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, Log, blobs: blobs);
     return (
         new AnswerService(gate, source, processes, probe, guard, injector, new AnswerOptions { CopilotHome = options.CopilotHome, AttemptLedger = attempts, CopilotRemoteApproval = settings.RemoteApproval, CodexApprovalsUnsettled = codexUnsettled, Writes = writes, HostVersion = HostVersion() }, Log),
-        new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5), History = new PersonReplyHistory(replyClaims) }, Log, attachments),
+        new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5), History = new PersonReplyHistory(replyClaims), InputOwnership = owners }, Log, attachments),
         attachments,
         new StopService(gate, source, processes, probe, injector, new WindowsProcessControl(), new StopOptions { CopilotHome = options.CopilotHome }, Log));
 }

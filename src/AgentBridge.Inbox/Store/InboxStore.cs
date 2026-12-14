@@ -45,12 +45,17 @@ public sealed partial class InboxStore : IDisposable
     public static InboxStore Open(string root, string account, Func<DateTimeOffset> clock, StoreLimits? limits = null) => OperatingSystem.IsWindows()
         ? Open(root, account, clock, Dpapi, limits) : throw new PlatformNotSupportedException("The inbox store requires DPAPI.");
 
+    // Where an account's store lives under root, whether or not it exists yet.
+    public static string FileOf(string root, string account) =>
+        Path.Combine(Path.GetFullPath(root), Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(account)))[..32], "inbox.db");
+
     // Test seam for the key wrap so the store logic also runs off Windows; internal, visible only to AgentBridge.Inbox.Tests.
     // §4: a new store's bootstrap DB, WAL and SHM growth is reserved under the host-wide gate before anything is created.
     internal static InboxStore Open(string root, string account, Func<DateTimeOffset> clock, Func<byte[], bool, byte[]> protect, StoreLimits? limits = null)
     {
-        var dir = Path.Combine(Path.GetFullPath(root), Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(account)))[..32]);
-        var store = new InboxStore(Path.GetFullPath(root), Path.Combine(dir, "inbox.db"), account, clock, limits ?? StoreLimits.Default);
+        var file = FileOf(root, account);
+        var dir = Path.GetDirectoryName(file)!;
+        var store = new InboxStore(Path.GetFullPath(root), file, account, clock, limits ?? StoreLimits.Default);
         try
         {
             using (new HostGate(store.host)) { store.Bootstrap(); Directory.CreateDirectory(dir); store.db.Open(); store.Init(protect); }
