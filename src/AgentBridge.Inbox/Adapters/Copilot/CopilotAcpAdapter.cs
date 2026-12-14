@@ -47,7 +47,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Reserved before the response is written, so a retry shares the one attempt and a conflicting fingerprint never claims a question.
     readonly Dictionary<Guid, (string Fingerprint, Task<AdapterResult> Result)> answers = [];
     readonly SemaphoreSlim responding = new(1, 1); // orders each answer's claim and write against a cancel's responses and session/cancel
-    int holdPrompts; // responses that must reach the agent before any next prompt (a cancel's, a finished turn's) are being written
+    int holdPrompts; // responses that must reach the agent before any next prompt (a claimed answer's, a cancel's, a finished turn's) are being written
     string? cancelling; // the turn being cancelled: permission requests for it are answered "cancelled", never opened
     readonly Dictionary<Guid, Op> ops = [];
     readonly List<Op> held = [];
@@ -138,6 +138,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                     {
                         if (answers.Count >= capacity) { answers.Remove(answers.First(a => a.Value.Result.IsCompleted).Key); }
                         questions.Remove(questionId); // claimed: no second answer or cancel can respond to the same request
+                        holdPrompts++; // and no next prompt (which may reuse its native id) is written before its response
                         attempt = new(TaskCreationOptions.RunContinuationsAsynchronously);
                         answers[op] = (envelope.Fingerprint, attempt.Task);
                     }
@@ -150,7 +151,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                     result = new(Outcome.Answered, choice, State: ProviderAdmitted);
                 }
                 catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, choice, "outcome-unknown:" + e.GetType().Name); }
-                lock (gate) { Emit(result.Outcome == Outcome.Answered ? "question-answered" : "question-unknown", null, result.State, questionId, op); }
+                lock (gate) { holdPrompts--; Emit(result.Outcome == Outcome.Answered ? "question-answered" : "question-unknown", null, result.State, questionId, op); }
+                _ = PumpAsync();
                 attempt.TrySetResult(result);
                 return result;
             }
