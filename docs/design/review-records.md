@@ -69,3 +69,41 @@ Quality or the Chief watcher arms or merges.
   nor is refused by that rule, so one coordinator claims every family at a head. **S4a-2**: the host consumer (`review.consumer`, docs/host-config.md): for a current head, as this host's
   `chief` seat holder, one `review-read` and a coordinator claim for each family with no verdict and no live claim.
 - Later: retention (pruning old heads).
+
+## S5 (proposed, for an Engineering ruling): a NOT CLEAN record reaches the PR owner's session
+
+The gap row (#7274) says a `NOT CLEAN` record must reach the PR owner's session. Today nothing knows which session owns
+a pull request: every PR is authored by the one stored login, and branch names are convention, not proof.
+
+**Proposal A (recommended): the owner binds, the relay delivers.**
+- *Binding.* `review-owner {repository, pr, readerSession}` from an admitted host, for a session it publishes, binds the
+  pull request (every head) to `<device>/<session>` with a generation number. Admission, publication and the kill are
+  checked inside the fenced attempt, as for a claim. **Who may bind:** the first bind wins; replacing a live binding needs
+  the holder's `review-owner-release`, or a read-all seat holder (S2b-2) rebinding it. **Independence:** a session that
+  holds or wrote any claim on that PR cannot bind it, and a session that is or ever was bound to it (the PR's owner history
+    is kept with the binding row, and outlives release and expiry) is `conflict` for any claim or handover on it, so an owner
+    is never one of its own readers and owner notices never open another family's findings to a reader. The binding expires
+  14 days after its last bind; a `pull_request closed` delivery (S3, a new handled action) clears it. The host verb is
+  `agent-bridge-host review own --pr <n>`, run as the owning session's own credential session; nothing infers an owner.
+- *Notices.* A notice is outstanding for each final `NOT CLEAN` record of a bound PR not yet acknowledged under the
+  current generation: when the verdict is written, when a binding is made or replaced (every such record of the PR is
+  re-queued for the new generation, including ones that were `none` or `ended`), and while it is pending. Each carries an
+  opaque `notice` id (record key, record revision and binding generation).
+- *Delivery.* The relay pushes `review-notice {notice, repository, pr, head, family, model, summary, session}` to the
+  bound device when it is connected and advertises `reviewNotice`: at the write, at the bind, and on that host's hello
+  while outstanding. **Every push, first or replay, re-checks** inside the fence that the device is admitted, the account
+  is not killed, the binding is current and unexpired, and the device still publishes `session`; connection flags are
+  never authority. The host hands it to that session through its inbox or mailbox lane as a system notice, never typed.
+- *Acknowledgement.* `review-notice-ack {notice, outcome: delivered | ended}` counts only from the bound device and only
+  for the outstanding `notice` of the current generation; anything else is a no-op. Head freshness is not judged: a
+  notice is for its own record, and a newer head's records are new records with their own notices.
+- *Edges.* No binding: nothing is sent and review-read says `ownerNotice: none`. `CLEAN` records send nothing. A notice
+  never claims, arms, merges or posts; Quality still reads every record through review-read.
+
+**Alternative B: no new relay path.** Quality (or the Chief watcher) reads `NOT CLEAN` records through review-read and sends
+the builder a role or ID message as today. Nothing is built, but the product does not close the gap.
+
+**Questions for Engineering.** (1) A or B. (2) Who may establish, replace and release a binding (first-bind-wins with
+holder release or a read-all rebind, as above, or a launch-record binding, which needs a push hook). (3) The 14-day
+expiry and close-clears rule. (4) Whether the notice carries the summary (an owner is never a reader of its own PR, so
+this opens nothing to a reader) or only the record's identity, with a new owner read scope in review-read.
