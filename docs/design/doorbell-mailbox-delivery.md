@@ -151,7 +151,8 @@ Rules:
 - An uncertain doorbell paste or Enter is handled like any uncertain handoff today: the composer
   may hold text, so the lane parks and nothing more is typed into that session until the #5527
   rules resolve it. There is no time-based retry: a pending ring is never re-typed, its keys are
-  never replayed, and no Enter is pressed for it except under #5527's own-prefix proof.
+  never replayed, and no Enter is pressed for it except under #5527's own-prefix proof (or, for a pointer
+  whose Enter went but stayed in an idle box, the bounded re-entry below).
 - **Retirement** (the exit that stops a pending ring latching notifications off). A pending ring
   is retired only on positive evidence, re-checked at every safe point. After a restart a pending
   ring is recovered as pending, never re-typed, and retires only by these rules:
@@ -171,6 +172,13 @@ Rules:
     recorded as `lane-clear`, so an older host still replays the journal. A repeated pointer is
     harmless; a mailbox stranded behind an unknown ring is not. The first bound stays above the
     120 s window, so unknown evidence never retires a ring inside it.
+  - Re-entered pointer (owner P0, Dec 14, 2026): a ring whose Enter went (typed, or an own-prefix
+    recovery Enter) but whose words still sit in the box of a positively idle session never settles,
+    and the bounded park needs an empty box. Past the same bound from its last key the host tries
+    one more Enter, at most twice per ring (a refused try counts). The composer presses it only for
+    words it wrote whole into that incarnation's box and entered, on a fresh exact one-row read of
+    them under the same fences as the recovery Enter; any other box spends that evidence, so a
+    person's words, a longer line or a partial prefix get no Enter.
   - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
     changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
     as `doorbell-parked` with the #5527 reason (an unknown transcript alone only until the bounded park above). A person clears the draft at the machine or runs
@@ -284,7 +292,12 @@ bodies can be collected without removed legacy bodies; terminal successors never
 Missing history holds queue scratch (`*.held.tmp`, collection off until every rename lands) and
 pending markers. Startup flushes a per-UUID `*.held` for every recognized body, even if unreadable.
 These holds exempt renewed UUIDs and survive journal recreation; only a gone body or authenticated
-matching route releases a hold. Uncertain history keeps payloads.
+matching route releases a hold. Uncertain history keeps payloads. A restart also collects a routed
+body the journal is done with: at once after an authenticated terminal of any outcome (Query and a
+re-offer answer from it), and once its last record is 7 days old and authenticates the body for an
+unsigned (pre-#6428) terminal state or a possible send with replay identity. A UUID with a possible
+send that is replay evidence keeps its body, the only thing that reconciles it at each restart;
+held, pending and mailbox-owned bodies stay too.
 Held scratch, including prior-build holds, lives in private `.transactions/held`, outside staging
 but charged to mailbox admission: 64 MiB including overhead, 1024 files. Exhaustion keeps staging
 charged and refuses a required upgrade boundary, not existing-history typed fallback. Pre-boundary

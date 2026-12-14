@@ -46,6 +46,11 @@ param staging = {
   rosterStorageName: 'abrosterstgwus2'
   // Role seats (roleSeatsV1, docs/relay-deploy.md): staging first; production after staging's what-if, deploy and smoke.
   roleSeats: true
+  // Review records (reviewRecordsV1, docs/design/review-records.md; needs roleSeats): the reviewrecords table, its table-scoped
+  // data role and Relay__ReviewRecords__*. Staging first; production after #7306. Provisioning only: the relay on main does not read
+  // these settings until S2b-1 (#7288) ships, and hosts send no review messages until their review settings are on. The GitHub
+  // webhook (githubWebhook) is a later step, once its Key Vault secret exists.
+  reviewRecords: true
   feedbackReaderIdentityName: 'id-agent-bridge-feedback-reader-staging'
   minReplicas: 0
   maxReplicas: 1

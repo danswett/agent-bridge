@@ -37,8 +37,13 @@ public sealed class RelayMessageReceiptHandler(RelayMessageQueue queue, IRelayMe
         catch (RelayQueueException e) { error = e.Code; }
         catch (ArgumentException) { error = "bad-request"; }
         if (error is not null) { log.LogWarning("Relay receipt lookup refused: {Code}", error); }
-        await peer.SendAsync(new { t = "message-receipt-result", host, request,
-            state = receipt?.State, reason = receipt?.Reason, error }, lifetime.Token);
+        var result = new Dictionary<string, object?>
+        {
+            ["t"] = "message-receipt-result", ["host"] = host, ["request"] = request,
+            ["state"] = receipt?.State, ["reason"] = receipt?.Reason, ["error"] = error
+        };
+        RelayMessageQueue.AddOutcome(result, receipt);
+        await peer.SendAsync(result, lifetime.Token);
     }
 
     static string? Text(JsonElement message, string name) =>

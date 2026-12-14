@@ -39,7 +39,7 @@ public sealed record LaunchConfig
     public bool RemoteFolderTrust { get; init; }
     // The devices, by id, a person approved at the machine to answer from: none until they do.
     public IReadOnlyList<string> RemoteFolderTrustDevices { get; init; } = [];
-    // The GitHub login a direct Copilot launch must be made as (launch.copilotAccount). Unset asks only
+    // The GitHub login a Copilot or Agency launch must be made as (launch.copilotAccount). Unset asks only
     // that COPILOT_GITHUB_TOKEN be valid (#1518); quota never refuses (owner, Dec 13).
     public string? CopilotAccount { get; init; }
     public SessionJobCaps SessionCaps { get; init; } = new();

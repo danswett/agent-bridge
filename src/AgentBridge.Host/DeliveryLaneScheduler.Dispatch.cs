@@ -297,6 +297,9 @@ internal sealed partial class DeliveryLaneScheduler
     {
         await ObserveAsync(session);
         if (MigrateMailbox(session, cancellation)) { return LaneResult.Waiting; }
+        // The doorbell below may take every pass while the mail it filed waits for its reminder: a held head's hold still ages toward
+        // its stuck flag (#7243 review).
+        lock (sync) { using var held = BeginFence?.Invoke(); if (HeldUnfiled(session)) { Unfiled(session); } }
         // Before the parked and doorbell paths, so a held lane's stale backlog still expires.
         List<LaneNotice> expired = [];
         try { lock (sync) { using var fence = BeginFence?.Invoke(); if (!uncertain) { DropRefused(session); Expire(session, expired); } } }
