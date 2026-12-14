@@ -190,6 +190,27 @@ public class RelayMessageOutcomesTests
         Assert.True((await store.ReadAsync(Assert.Single(store.Names), default))!.Body.Length <= RelayMessageQueue.MaxDocumentBytes);
     }
 
+    // A near-full document from before S9 reserved nothing for outcomes: its acks still commit, as only admission enforces the reserve.
+    [Fact]
+    public async Task A_near_full_earlier_document_still_takes_its_acks()
+    {
+        var queued = new RelayMessageQueue.Offer(Guid.NewGuid(), Sender, "principal", "session-q", [1, 2, 3]);
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(queued.Capsule));
+        object Entry(Guid request, string principal, byte[]? capsule, string state, DateTimeOffset? at) => new
+        {
+            Request = request, TargetHost = Host, SenderHost = Sender, Principal = principal, Session = "session-q",
+            Digest = capsule is null ? new string('0', 64) : digest, Capsule = capsule, AcceptedAt = clock.GetUtcNow(), State = state, TerminalAt = at,
+        };
+        var entries = new List<object> { Entry(queued.Request, "principal", queued.Capsule, "queued", null) };
+        while (JsonSerializer.SerializeToUtf8Bytes(new { Version = 2, Entries = entries }).Length < RelayMessageQueue.MaxDocumentBytes - 900)
+        { entries.Add(Entry(Guid.NewGuid(), new string('p', 256), null, "delivered-to-host", clock.GetUtcNow())); }
+        await Queue().AcceptAsync(Account, Host, new(Guid.NewGuid(), Sender, "principal", "session-x", [1]));
+        var name = Assert.Single(store.Names);
+        Assert.NotNull(await store.WriteAsync(name, JsonSerializer.SerializeToUtf8Bytes(new { Version = 2, Entries = entries }),
+            (await store.ReadAsync(name, default))!.ETag, default));
+        Assert.Equal("delivered-to-host", (await Queue().AcknowledgeAsync(Account, Host, queued.Request)).State);
+    }
+
     // The wire: only the target host's socket reports, and its result carries uncertain.
     [Fact]
     public async Task The_target_hosts_message_outcome_is_answered_with_uncertain_and_late()
