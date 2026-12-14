@@ -266,12 +266,12 @@ public sealed class McpServerTests
     [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"urgent"}""")]
     [InlineData("send_to_agent_session", """{"session_id":"agent_bridge_0123456789abcdef","text":"x","priority":"normal","reason":"unused"}""")]
     [InlineData("send_to_agent_session", """{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":""}""")]
-    [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","machine":"DSWETT-DEV-VM5"}""")]
+    [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","machine":"EXAMPLE-HOST-2"}""")]
     [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","machine":"0123456789ABCDEF0123456789ABCDEF"}""")]
     [InlineData("read_launch_result", """{"request":"k1","machine":"agent_bridge_0123456789abcdef"}""")]
     [InlineData("find_fleet_session", """{"name":"SG Lead","sessionId":"0123456789abcdef"}""")]
     [InlineData("find_fleet_session", """{"name":"SG Lead","fresh":true}""")]
-    [InlineData("find_fleet_session", """{"name":"SG Lead","machine":"VM5"}""")]
+    [InlineData("find_fleet_session", """{"name":"SG Lead","machine":"HOST2"}""")]
     [InlineData("find_fleet_session", """{"name":""}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
