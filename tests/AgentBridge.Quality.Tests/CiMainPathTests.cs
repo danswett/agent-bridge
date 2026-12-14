@@ -75,7 +75,7 @@ public sealed class CiMainPathTests
         var jobs = Jobs(Workflow);
         var shards = (YamlMappingNode)jobs["app-shards"];
         Assert.Equal(["app-pack", "plan"], Needs(shards));
-        Assert.Equal("!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true'", shards["if"].ToString());
+        Assert.Equal("!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true'", shards["if"].ToString());
         Assert.Equal("true", shards["continue-on-error"].ToString());
         var matrix = (YamlMappingNode)shards["strategy"]["matrix"];
         Assert.Equal(["1", "2", "3"], ((YamlSequenceNode)matrix["shard"]).Children.Select(s => s.ToString()));
