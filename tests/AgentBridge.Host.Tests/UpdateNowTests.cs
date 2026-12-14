@@ -378,9 +378,8 @@ public sealed class UpdateNowTests : IAsyncLifetime
         args["batch"] = true;
         var press = Sign(phone.Key, args);
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        // Expires during the late look both take, after the lease.
         composedOtherHosts = () => { time.Advance(TimeSpan.FromSeconds(2)); return null; };
-        // A slot install reads eligibility, not the other hosts, at its late look; the clock moves either way.
-        if (keepRunning) { time.Advance(TimeSpan.FromSeconds(2)); }
 
         Assert.Equal("policy-unreadable", (await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning)).Code);
         Assert.False(restarted.Task.IsCompleted);

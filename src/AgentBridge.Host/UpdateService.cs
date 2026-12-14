@@ -728,6 +728,7 @@ public sealed class UpdateService
             {
                 protection = await RefreshPolicyAsync(cancellationToken);
                 parts.Eligibility.Refresh();
+                parts.OtherHosts.Refresh();
                 if (Ineligible(parts) is { } ineligible) { return UpdateDeparture.Refused(ineligible); }
                 if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var stillBusy and not UpdateBusyView.Cover.Covered) { return UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(stillBusy)); }
                 cancellationToken.ThrowIfCancellationRequested();
