@@ -64,32 +64,42 @@ public sealed class SwitchBaselineTests : IDisposable
             new("s2", SessionInstance.Id(Machine, "s2", 4343, Now.AddMinutes(1).UtcTicks), 4343, Now.AddMinutes(1).UtcTicks)]), Written, strict: true);
     }
 
+    // No live session is a complete account too.
+    [Fact]
+    public void A_host_with_no_sessions_writes_an_empty_baseline()
+    {
+        Assert.Null(SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+        Assert.Equivalent(new SwitchHealthFiles.Baseline(Txn, 7, []), Written, strict: true);
+    }
+
     [Theory]
     [InlineData("no-process")]
     [InlineData("no-start")]
     [InlineData("held")]
     [InlineData("in-progress")]
     [InlineData("bad-transaction")]
+    [InlineData("no-generation")]
+    [InlineData("no-pid")]
     [InlineData("no-root")]
     public void Anything_unaccounted_for_writes_nothing(string gap)
     {
         sessions.Live["s1"] = new(4242, Now);
-        sessions.Live["s2"] = gap switch { "no-process" => null, "no-start" => new(4343, null), _ => new(4343, Now) };
+        sessions.Live["s2"] = gap switch { "no-process" => null, "no-start" => new(4343, null), "no-pid" => new(0, Now), _ => new(4343, Now) };
         if (gap == "held") { sessions.HeldNow = new("a discovery pass failed", [AgentKind.Copilot]); }
         sessions.InProgress = gap == "in-progress";
 
-        Assert.NotNull(SwitchBaseline.Write(gap == "no-root" ? null : root, gap == "bad-transaction" ? "not-a-txn" : Txn, 7, Machine, sessions));
+        Assert.NotNull(SwitchBaseline.Write(gap == "no-root" ? null : root, gap == "bad-transaction" ? "not-a-txn" : Txn, gap == "no-generation" ? 0 : 7, Machine, sessions));
         Assert.Null(Written);
     }
 
     [Theory]
-    [InlineData("current", true)]
-    [InlineData("slots\\0.2.0-abc", true)]
-    [InlineData("elsewhere", false)]
-    public void The_install_root_is_found_from_a_legacy_or_slot_payload(string payload, bool found)
+    [InlineData(new[] { "current" }, true)]
+    [InlineData(new[] { "slots", "0.2.0-abc" }, true)]
+    [InlineData(new[] { "elsewhere" }, false)]
+    public void The_install_root_is_found_from_a_legacy_or_slot_payload(string[] payload, bool found)
     {
         File.WriteAllText(Path.Combine(root, "Update.exe"), "");
-        Assert.Equal(found ? root : null, SwitchBaseline.InstallRoot(Path.Combine(root, payload)));
+        Assert.Equal(found ? root : null, SwitchBaseline.InstallRoot(Path.Combine([root, .. payload])));
     }
 
     // host.restart for a switch: the baseline first, then the restart; refused or malformed, the host stays.
@@ -99,6 +109,7 @@ public sealed class SwitchBaselineTests : IDisposable
     [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""", "a session's process is unknown", false)]
     [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""", "io", false)]
     [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210"}}""", null, false)]
+    [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":"7"}}""", null, false)]
     [InlineData("""{"switch":true}""", null, false)]
     public async Task A_switch_restart_leaves_only_once_its_baseline_is_written(string data, string? refusal, bool leaves)
     {
@@ -122,12 +133,12 @@ public sealed class SwitchBaselineTests : IDisposable
         else
         {
             var refused = await Assert.ThrowsAsync<HostErrorException>(() => call);
-            Assert.Contains(data.Contains("generation") ? "switch-baseline-refused" : "needs its transaction and generation", refused.Message);
+            Assert.Contains(refusal is null ? "needs its transaction and generation" : "switch-baseline-refused", refused.Message);
         }
         await Task.Delay(200);
 
         Assert.Equal(leaves, restarted);
-        if (data.Contains("generation")) { Assert.Equal((Txn, 7L), asked); } else { Assert.Null(asked); }
+        if (refusal is not null || leaves) { Assert.Equal((Txn, 7L), asked); } else { Assert.Null(asked); }
     }
 
     [Fact]

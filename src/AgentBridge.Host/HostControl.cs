@@ -369,7 +369,7 @@ public sealed class HostControl
                 {
                     // Nothing for a switch is left to a default: without its baseline the host stays.
                     if (switching.ValueKind != JsonValueKind.Object || !switching.TryGetProperty("transaction", out var txn) || txn.ValueKind != JsonValueKind.String
-                        || !switching.TryGetProperty("generation", out var gen) || !gen.TryGetInt64(out var generation))
+                        || !switching.TryGetProperty("generation", out var gen) || gen.ValueKind != JsonValueKind.Number || !gen.TryGetInt64(out var generation))
                     {
                         throw new ArgumentException($"{HostOps.Restart} for a switch needs its transaction and generation");
                     }
