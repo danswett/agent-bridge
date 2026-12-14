@@ -18,15 +18,20 @@ internal static class StopAudit
         // Owner decisions (b, HA) and (A, Dec 12, a person's End): the stop is still performed when its audit cannot be read or
         // written; the failure is recorded and counted.
         void Unaudited() { if (path == "legacy-ha") { audit.RecordUnauditedHa("stop", request.Id); } else { audit.RecordUnauditedPerson("stop", request.Id); } }
+        // The retention window is the stop idempotency window: a replay of a request whose day was retired is never performed again.
+        StopResult Expired() => Refused($"stop request {key} has expired; its record is no longer kept and it is not performed again");
         // Request ownership is in memory, so it still binds the caller; only HA's legacy fallback was ever unowned.
         if (!complete)
         {
+            if (audit.StopRetired(key)) { return Expired(); }
             Unaudited();
             return path == "legacy-ha" ? await stops.StopAsync(request, ct) : await stops.StopAuditedAsync(request, null, ct, principal: principal);
         }
         var prior = rows.Where(r => r.Action == Ops.SessionStop && r.Request == key.ToString()).ToArray();
         if (prior.Any(r => r.Target != target.ToString() || r.Principal != principal || r.Gate is null))
         { return Refused("the stop request belongs to another operation"); }
+        // Live rows decide first: after a crash between the index write and the head move, a listed request is still live.
+        if (prior.Length == 0 && audit.StopRetired(key)) { return Expired(); }
         // An intent voided with no key sent (a "cancelled" terminal) binds nothing, so its retry starts clean.
         prior = prior.Where(r => !rows.Any(c => c.Request == r.Request && c.Gate is { Phase: "terminal", ReasonCode: "cancelled" } t && t.Operation == r.Gate!.Operation)).ToArray();
         var process = source.ProcessOf(request.Id);
