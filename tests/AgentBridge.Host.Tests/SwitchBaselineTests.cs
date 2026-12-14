@@ -82,10 +82,12 @@ public sealed class SwitchBaselineTests : IDisposable
     [InlineData("no-pid")]
     [InlineData("no-root")]
     [InlineData("no-machine")]
+    [InlineData("zero-start")]
+    [InlineData("no-session-id")]
     public void Anything_unaccounted_for_writes_nothing(string gap)
     {
         sessions.Live["s1"] = new(4242, Now);
-        sessions.Live["s2"] = gap switch { "no-process" => null, "no-start" => new(4343, null), "no-pid" => new(0, Now), _ => new(4343, Now) };
+        sessions.Live[gap == "no-session-id" ? "" : "s2"] = gap switch { "no-process" => null, "no-start" => new(4343, null), "no-pid" => new(0, Now), "zero-start" => new(4343, DateTimeOffset.MinValue), _ => new(4343, Now) };
         if (gap == "held") { sessions.HeldNow = new("a discovery pass failed", [AgentKind.Copilot]); }
         sessions.InProgress = gap == "in-progress";
 
