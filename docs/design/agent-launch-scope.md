@@ -565,6 +565,28 @@ Chain-only verification memoizes both streams independently within each of at mo
 proven byte prefix and checks the entering chain state. Warm-append chain-row
 counts exclude retention: an eligible old day held by an unsealed run can still
 make `ScanRuns` reparse both streams under the append lock on every append.
+
+Full verification (each stream from its first byte, with the device key's coverage
+and rotation-genesis checks, its head and markers) runs at host start, every 10
+minutes (1 minute after a failure) and after a retention, compaction or rotation,
+on a pool thread (Eng audit-cost slice B). Its verdict is kept per stream and device
+key. A launch, role accounting, grant-store read or reaper scan never runs it: it
+needs that verdict intact and then the same full verify again from a key-bound memo,
+which re-hashes every day's proven prefix and parses and key-checks only the bytes
+after it, so a changed earlier byte, a forged coverage proof in the new tail or a
+changed retired stream behind a remembered genesis still refuses, with the same
+texts as before. With no verdict yet the action runs the full verify once and keeps
+the result; a failed verdict refuses every such action until a later full verify
+passes.
+
+Readers never hold the audit lock while they hash or parse. Under the shared lock
+they open each day file (sharing read, write and delete), note its length and copy
+the heads and markers; then they release the lock and read only that snapshot.
+Writers only append to a day, and retention, compaction and rotation delete or
+rename one, which an open handle outlives, so a reader returns exactly the state it
+started from and a writer waits for it only while the snapshot is taken.
+Compaction deletes today's day before moving its image into place, because Windows
+refuses a replacing move onto a file a reader holds.
 The sampled `fleet.list slow` line diagnoses slow calls, not live p50/p99:
 calls below 250 ms and durations suppressed by its 10-second limit are absent.
 

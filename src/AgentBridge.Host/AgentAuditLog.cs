@@ -323,14 +323,17 @@ public sealed partial class AgentAuditLog
     // proved at the file's last LF, bound to the SHA-256 of those bytes and to the state entering the file. A later check
     // hashes that prefix and parses only the rows after it; changed bytes, a different entering state or a shorter file
     // parse the file from its first byte as before. Only proven states are kept, so the verdict is unchanged.
-    readonly record struct ChainState(string? Previous, bool Chained, bool Legacy, bool Gated, int Index, bool Fragment);
+    // A full verify keeps its own memo, bound also to the device key: its coverage proofs were checked with that key against
+    // the root in the state, and a rotation genesis, which also vouches for a retired file outside these bytes, is checked
+    // again whenever it is taken from the memo (Eng audit-cost slice B).
+    readonly record struct ChainState(string? Previous, bool Chained, bool Legacy, bool Gated, int Index, bool Fragment, string? Root, bool Genesis);
     sealed record ChainMemo(ChainState Entry, long Boundary, byte[] Sha256, ChainState State);
     static readonly Dictionary<string, Dictionary<bool, ImmutableDictionary<string, ChainMemo>>> Proven = new(StringComparer.Ordinal);
     static readonly Queue<string> ProvenOrder = new();
 
     // The same lines File.ReadLines gives for bytes [from, to): a BOM is detected only at the file's start, and every
     // window after the first starts just past an LF, so no line or UTF-8 sequence is split differently.
-    static IEnumerable<string> Lines(FileStream stream, long from, long to, IncrementalHash? sha)
+    static IEnumerable<string> Lines(Stream stream, long from, long to, IncrementalHash? sha)
     {
         if (from == to) { yield break; }
         stream.Position = from;
@@ -365,7 +368,7 @@ public sealed partial class AgentAuditLog
     }
 
     static (bool Intact, bool LegacyPrefix) VerifyProfile(string profile, bool launch, Action<string> log,
-        bool synchronize = false, bool chainOnly = false, P256KeyPair? key = null)
+        bool synchronize = false, bool chainOnly = false, P256KeyPair? key = null, bool memo = false)
     {
         var legacy = false;
         try
@@ -374,16 +377,17 @@ public sealed partial class AgentAuditLog
                 : Path.Combine(profile, FolderName);
             using (var folderLock = synchronize ? Lock(folder) : null)
             {
-                if (File.Exists(CompactionFile(folder))) { return (false, legacy); }
+                if (Exists(CompactionFile(folder))) { return (false, legacy); }
                 var gated = false;
                 string? previous = null;
                 var chained = false;
                 var index = 0;
                 var fragment = false;
                 string? rootHash = null;
-                var memoKey = Path.GetFullPath(folder);
+                bool genesis = false, genesisChecked = false;
+                var memoKey = Path.GetFullPath(folder) + (chainOnly ? "" : "\n" + KeyId(key));
                 var known = ImmutableDictionary<string, ChainMemo>.Empty;
-                if (chainOnly)
+                if (chainOnly || memo)
                 {
                     lock (Proven)
                     {
@@ -391,7 +395,7 @@ public sealed partial class AgentAuditLog
                     }
                 }
                 var proven = ImmutableDictionary.CreateBuilder<string, ChainMemo>(StringComparer.Ordinal);
-                ChainState State() => new(previous, chained, legacy, gated, index, fragment);
+                ChainState State() => new(previous, chained, legacy, gated, index, fragment, rootHash, genesis);
                 bool Row(string raw)
                 {
                     ChainRowsRead++;
@@ -408,8 +412,11 @@ public sealed partial class AgentAuditLog
                             !chainOnly && (key is null || !CoverageValid(proof, previous, rootHash, key))) { return false; }
                     }
                     // A genesis is only ever the stream's first record, and a full verify needs its signature.
-                    if (root.TryGetProperty("rotation", out _) && (previous is not null
-                        || !chainOnly && (key is null || GenesisOf(folder, launch, key, retired: true) is null))) { return false; }
+                    if (root.TryGetProperty("rotation", out _))
+                    {
+                        if (previous is not null || !chainOnly && (key is null || GenesisOf(folder, launch, key, retired: true) is null)) { return false; }
+                        (genesis, genesisChecked) = (true, !chainOnly);
+                    }
                     if (root.TryGetProperty("gate", out var metadata) && metadata.ValueKind != JsonValueKind.Null) { gated = true; }
                     if (!root.TryGetProperty("v", out var version))
                     {
@@ -432,13 +439,13 @@ public sealed partial class AgentAuditLog
                 }
                 bool Whole(string file)
                 {
-                    foreach (var raw in File.ReadLines(file).SkipLast(new FileInfo(file).Length > 0 && EndsWithoutNewline(file) ? 1 : 0))
+                    foreach (var raw in ReadLines(file).SkipLast(LengthOf(file) > 0 && EndsWithoutNewline(file) ? 1 : 0))
                     { if (!Row(raw)) { return false; } }
                     return true;
                 }
                 bool Incremental(string file)
                 {
-                    using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    using var stream = OpenRead(file);
                     // An LF byte is a line end only in UTF-8: a UTF-16 or UTF-32 byte-order mark keeps the whole-file read.
                     if (stream.Length == 0 || stream.ReadByte() is 0x00 or 0xFE or 0xFF) { stream.Dispose(); return Whole(file); }
                     var name = Path.GetFileName(file);
@@ -447,12 +454,12 @@ public sealed partial class AgentAuditLog
                     var entry = State();
                     using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                     var from = 0L;
-                    if (known.TryGetValue(name, out var memo) && memo.Entry == entry && memo.Boundary <= boundary)
+                    if (known.TryGetValue(name, out var held) && held.Entry == entry && held.Boundary <= boundary)
                     {
                         stream.Position = 0;
-                        new Window(stream, memo.Boundary, sha).CopyTo(Stream.Null);
-                        if (sha.GetCurrentHash().AsSpan().SequenceEqual(memo.Sha256))
-                        { (previous, chained, legacy, gated, index, fragment) = memo.State; from = memo.Boundary; }
+                        new Window(stream, held.Boundary, sha).CopyTo(Stream.Null);
+                        if (sha.GetCurrentHash().AsSpan().SequenceEqual(held.Sha256))
+                        { (previous, chained, legacy, gated, index, fragment, rootHash, genesis) = held.State; from = held.Boundary; }
                         else { sha.GetHashAndReset(); }
                     }
                     foreach (var raw in Lines(stream, from, boundary, sha)) { if (!Row(raw)) { return false; } }
@@ -465,26 +472,25 @@ public sealed partial class AgentAuditLog
                 {
                     index = 0;
                     fragment = false;
-                    rootHash ??= Hash(Encoding.UTF8.GetBytes(File.ReadLines(file).First()));
-                    if (!(chainOnly ? Incremental(file) : Whole(file)) || index == 0 || fragment) { return (false, legacy); }
+                    rootHash ??= Hash(Encoding.UTF8.GetBytes(ReadLines(file).First()));
+                    if (!Incremental(file) || index == 0 || fragment) { return (false, legacy); }
                 }
-                if (chainOnly)
+                if (!chainOnly && genesis && !genesisChecked && (key is null || GenesisOf(folder, launch, key, retired: true) is null)) { return (false, legacy); }
+                lock (Proven)
                 {
-                    lock (Proven)
+                    if (!Proven.TryGetValue(memoKey, out var streams))
                     {
-                        if (!Proven.TryGetValue(memoKey, out var streams))
-                        {
-                            if (Proven.Count >= 64) { Proven.Remove(ProvenOrder.Dequeue()); }
-                            Proven[memoKey] = streams = [];
-                            ProvenOrder.Enqueue(memoKey);
-                        }
-                        streams[launch] = proven.ToImmutable();
+                        if (Proven.Count >= 64) { Proven.Remove(ProvenOrder.Dequeue()); }
+                        Proven[memoKey] = streams = [];
+                        ProvenOrder.Enqueue(memoKey);
                     }
+                    streams[launch] = proven.ToImmutable();
                 }
                 return ((chainOnly || !gated || ReadHead(folder, launch) is { Sequence: > 0 }) && (chainOnly || HeadFault(folder, launch) == "none"), legacy);
             }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        // A device-key failure is a failed verification, never an escape from a pool callback.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or CryptographicException)
         { log($"agent audit chain could not be verified: {e.GetType().Name}"); return (false, legacy); }
     }
 
@@ -496,10 +502,10 @@ public sealed partial class AgentAuditLog
         long? AdoptedGatedRows = null, AdoptionPrefix? AdoptedPrefix = null);
     sealed record AdoptionPrefix(string Root, string RootSha256, string Tail, string TailSha256, long Length, long Sequence, bool Empty = false);
     static string HeadFile(string folder, bool launch) => Path.Combine(folder, launch ? "launches.head" : "agents.head");
-    internal static bool HasHeads(string folder) => File.Exists(HeadFile(folder, false)) || File.Exists(HeadFile(folder, true));
+    internal static bool HasHeads(string folder) => Exists(HeadFile(folder, false)) || Exists(HeadFile(folder, true));
     static Head? ReadHead(string folder, bool launch)
     {
-        try { return JsonSerializer.Deserialize<Head>(File.ReadAllText(HeadFile(folder, launch)), Json) is
+        try { return JsonSerializer.Deserialize<Head>(ReadAllText(HeadFile(folder, launch)), Json) is
                 { V: 1, Root: not null, RootSha256: not null, Tail: not null, TailSha256: not null,
                     Length: > 0, Sequence: >= 0, RetainedThrough: >= 0, Fault: "none" or "audit-incomplete" or "coverage-break" } head
                 && head.RetainedThrough <= head.Sequence && (head.RetiringRoot is null
@@ -564,21 +570,21 @@ public sealed partial class AgentAuditLog
     static Head CaptureHead(string folder, bool launch, string? retiringRoot = null)
     {
         var files = Files(folder, launch).Where(f => Path.GetFileName(f) != retiringRoot).ToArray();
-        return new(1, Path.GetFileName(files.First()), Hash(Encoding.UTF8.GetBytes(File.ReadLines(files.First()).First())),
-            Path.GetFileName(files.Last()), TailHash(files.Last(), promoteTail: true).Hash, new FileInfo(files.Last()).Length);
+        return new(1, Path.GetFileName(files.First()), Hash(Encoding.UTF8.GetBytes(ReadLines(files.First()).First())),
+            Path.GetFileName(files.Last()), TailHash(files.Last(), promoteTail: true).Hash, LengthOf(files.Last()));
     }
     static string HeadFault(string folder, bool launch)
     {
         var expected = ReadHead(folder, launch);
         if (expected is null) { return "none"; }
-        if (expected.Fault == "coverage-break" || !File.Exists(Path.Combine(folder, expected.Root))
-            || !File.Exists(Path.Combine(folder, expected.Tail)) || !Files(folder, launch).Any()
-            || Files(folder, launch).Any(f => new FileInfo(f).Length == 0)) { return "coverage-break"; }
+        if (expected.Fault == "coverage-break" || !Exists(Path.Combine(folder, expected.Root))
+            || !Exists(Path.Combine(folder, expected.Tail)) || !Files(folder, launch).Any()
+            || Files(folder, launch).Any(f => LengthOf(f) == 0)) { return "coverage-break"; }
         var actual = CaptureHead(folder, launch, expected.RetiringRoot);
         if (actual.Root != expected.Root || actual.RootSha256 != expected.RootSha256) { return "coverage-break"; }
         var oldTail = Path.Combine(folder, expected.Tail);
         if ((actual.Tail != expected.Tail || actual.Length > expected.Length)
-            && File.Exists(oldTail) && PrefixIntact(oldTail, expected)) { return "audit-incomplete"; }
+            && Exists(oldTail) && PrefixIntact(oldTail, expected)) { return "audit-incomplete"; }
         if (actual.Tail != expected.Tail) { return "coverage-break"; }
         if (actual.TailSha256 != expected.TailSha256) { return "coverage-break"; }
         if (actual.Length == expected.Length) { return expected.Fault; }
@@ -588,7 +594,7 @@ public sealed partial class AgentAuditLog
     }
     static bool PrefixIntact(string file, Head expected)
     {
-        using var stream = File.OpenRead(file);
+        using var stream = OpenRead(file);
         if (stream.Length < expected.Length) { return false; }
         var end = expected.Length - 1;
         stream.Position = end;
@@ -605,7 +611,7 @@ public sealed partial class AgentAuditLog
         {
             var folder = Path.Combine(profile, FolderName);
             var fault = HeadFault(folder, launch);
-            if (ReadHead(folder, launch) is null && Files(folder, launch).SelectMany(File.ReadLines).Any(raw =>
+            if (ReadHead(folder, launch) is null && Files(folder, launch).SelectMany(ReadLines).Any(raw =>
                 JsonSerializer.Deserialize<JsonElement>(raw, Json) is var row && (row.TryGetProperty("gate", out var gate) && gate.ValueKind != JsonValueKind.Null || BatchRow(row))))
             { return "audit-incomplete"; }
             return VerifyProfile(profile, launch, log, chainOnly: true).Intact ? fault
@@ -658,9 +664,46 @@ public sealed partial class AgentAuditLog
     }
 
     static IEnumerable<string> Files(string folder, bool launch) =>
-        Directory.EnumerateFiles(folder, $"{(launch ? "launches" : "agents")}-*.jsonl")
+        (Seen(Path.Combine(folder, "agents.head"), out _) is { } snapshot
+            ? snapshot.Days.Where(n => n.StartsWith(launch ? "launches-" : "agents-", AuditSnapshot.Names)).Select(n => Path.Combine(folder, n))
+            : Directory.EnumerateFiles(folder, $"{(launch ? "launches" : "agents")}-*.jsonl"))
             .Select(f => TryDay(Path.GetFileName(f).Replace("launches-", "agents-", StringComparison.Ordinal), out _)
                 ? f : throw new IOException("the agent audit folder contains an invalid day name")).Order(StringComparer.Ordinal);
+
+    // While a reader works on a snapshot, every read of a file directly in its folder on this thread reads the snapshot
+    // instead of the disk; writers never enter one. Synchronous code only: the view is per thread.
+    [ThreadStatic] static AuditSnapshot? view;
+    internal static T Within<T>(AuditSnapshot snapshot, Func<T> read)
+    {
+        var outer = view;
+        view = snapshot;
+        try { return read(); }
+        finally { view = outer; }
+    }
+    static AuditSnapshot? Seen(string path, out string name)
+    {
+        name = view?.NameOf(path) ?? "";
+        return name.Length > 0 ? view : null;
+    }
+    static Stream OpenRead(string file) => Seen(file, out var name) is { } snapshot ? snapshot.Open(name) : File.OpenRead(file);
+    static bool Exists(string file) => Seen(file, out var name) is { } snapshot ? snapshot.Exists(name) : File.Exists(file);
+    static long LengthOf(string file) => Seen(file, out var name) is { } snapshot ? snapshot.Length(name) : new FileInfo(file).Length;
+    static string ReadAllText(string file)
+    {
+        if (Seen(file, out var name) is not { } snapshot) { return File.ReadAllText(file); }
+        using var reader = new StreamReader(snapshot.Open(name), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        return reader.ReadToEnd();
+    }
+    static IEnumerable<string> ReadLines(string file)
+    {
+        if (Seen(file, out var name) is not { } snapshot) { return File.ReadLines(file); }
+        return Text(snapshot.Open(name));
+        static IEnumerable<string> Text(Stream stream)
+        {
+            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            while (reader.ReadLine() is { } line) { yield return line; }
+        }
+    }
 
     long LastGateSequence(string folder, bool launch, string? onlyFile = null)
     {
@@ -704,7 +747,7 @@ public sealed partial class AgentAuditLog
     static (string Hash, bool HasLine) TailHash(string? file, bool promoteTail = false)
     {
         if (file is null) { return (Genesis, false); }
-        using var stream = File.OpenRead(file);
+        using var stream = OpenRead(file);
         var end = PreviousNewline(stream, stream.Length);
         stream.Position = end + 1;
         if (promoteTail && (stream.ReadByte() is '{' or ' ' or '\t' or '\r'))
@@ -723,7 +766,7 @@ public sealed partial class AgentAuditLog
         return (Hash(bytes), true);
     }
 
-    static long PreviousNewline(FileStream stream, long position)
+    static long PreviousNewline(Stream stream, long position)
     {
         Span<byte> buffer = stackalloc byte[4096];
         while (position > 0)
@@ -758,7 +801,7 @@ public sealed partial class AgentAuditLog
 
     static bool EndsWithoutNewline(string file)
     {
-        using var peek = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var peek = Seen(file, out var name) is { } snapshot ? snapshot.Open(name) : new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         peek.Seek(-1, SeekOrigin.End);
         return peek.ReadByte() != '\n';
     }
@@ -918,6 +961,7 @@ public sealed partial class AgentAuditLog
             total -= size;
             count++;
         }
+        if (count > 0) { Rewritten(); }
         return count;
     }
 }

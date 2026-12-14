@@ -132,6 +132,7 @@ public sealed partial class AgentAuditLog
             RotationStep?.Invoke(launch ? 6 : 3);
         }
         File.Delete(JournalFile(folder));
+        Rewritten();
     }
     // The request of the rotation both streams start with, when each genesis verifies and any retired file matches.
     internal static string? Rotation(string profile, P256KeyPair key) => GenesisOf(Path.Combine(profile, FolderName), false, key, retired: true) is { } agents
@@ -158,7 +159,7 @@ public sealed partial class AgentAuditLog
     }
     static string? FirstLine(string file)
     {
-        using var input = File.OpenRead(file);
+        using var input = OpenRead(file);
         var buffer = new byte[16384];
         var n = input.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
         var end = Array.IndexOf(buffer, (byte)'\n', 0, n);

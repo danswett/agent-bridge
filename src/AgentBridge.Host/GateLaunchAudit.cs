@@ -32,7 +32,7 @@ internal static class GateLaunchAudit
         var report = GateAuditProjection.Project(rows, complete, first?.Gate?.Run ?? ingress.Run?.Run ?? Guid.Empty, first?.Gate?.Operation,
             retainedThrough: retained);
         if (!complete || (first is not null && report.Invalidated) || report.IncompleteReasons.Contains("sequence-break")
-            || !audit.Verify().Intact || !audit.Verify(launch: true).Intact)
+            || !audit.ActionVerified())
         {
             if (ingress.Path == "legacy-ha" && first is null) { audit.RecordUnauditedHa("launch", id.ToString()); return await Unaudited(); }
             return Refused("the launch audit is incomplete; check for an existing launch at the machine");

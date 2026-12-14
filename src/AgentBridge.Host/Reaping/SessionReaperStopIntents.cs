@@ -33,27 +33,25 @@ internal static class SessionReaperStopIntents
     static SessionReaperStopHistory Load(AgentAuditLog audit)
     {
         var folder = Path.Combine(audit.Profile, AgentAuditLog.FolderName);
-        // Keep this optional background scan small: audit-gated writers have a two-second lock deadline.
+        // Keep this optional background scan small.
         if (!WithinReadBudget(folder)) { return new([], false, null, false); }
-        using var held = AgentAuditLog.Lock(folder, read: true);
-        // A writer may have grown the history between the preflight and lock acquisition.
+        // One snapshot, taken under the shared lock and read once it is released: the rows, their verification and the
+        // markers are one state, as they were under the lock, and this scan never delays a writer (Eng audit-cost slice B).
+        using var snapshot = AuditSnapshot.Capture(folder, shared: true);
+        // A writer may have grown the history between the preflight and the snapshot.
         if (!WithinReadBudget(folder)) { return new([], false, null, false); }
         // Missing heads, rotation and retention cannot prove that an earlier stop never happened.
-        _ = File.GetAttributes(Path.Combine(folder, "agents.head"));
-        try
-        {
-            _ = File.GetAttributes(Path.Combine(folder, "rotation.pending"));
-            return new([], false, null, false);
-        }
-        catch (FileNotFoundException) { }
-        var agents = audit.Verify(readOnly: true);
-        var launches = audit.Verify(launch: true, readOnly: true);
+        if (!snapshot.Exists("agents.head")) { throw new FileNotFoundException("missing audit head", Path.Combine(folder, "agents.head")); }
+        if (snapshot.Exists("rotation.pending")) { return new([], false, null, false); }
+        // The full verify is the host's verified state plus this snapshot's tail, never a full verify here.
+        var agents = audit.VerifyForAction(false, snapshot: snapshot);
+        var launches = audit.VerifyForAction(true, snapshot: snapshot);
         var verified = agents.Intact && !agents.LegacyPrefix && launches.Intact && !launches.LegacyPrefix
-            && audit.DeviceKey is { } key && AgentAuditLog.Rotation(audit.Profile, key) is null
-            && StartsAtGenesis(folder);
+            && audit.DeviceKey is { } key && AgentAuditLog.Within(snapshot, () => AgentAuditLog.Rotation(audit.Profile, key)) is null
+            && StartsAtGenesis(snapshot);
         long? retained = null;
         var adopted = true;
-        var (rows, complete) = GateAuditProjection.Load(audit.Profile, alreadyLocked: true,
+        var (rows, complete) = GateAuditProjection.Load(audit.Profile, snapshot: snapshot,
             boundary: (floor, unproven) => { retained = floor; adopted = unproven; });
         // Per-stream verification cannot detect one stream and its head being rolled back together.
         var continuous = !rows.Where(row => row.Gate is not null).Select(row => row.Gate!.Sequence)
@@ -75,11 +73,12 @@ internal static class SessionReaperStopIntents
         return true;
     }
 
-    static bool StartsAtGenesis(string folder)
+    static bool StartsAtGenesis(AuditSnapshot snapshot)
     {
-        var first = Directory.EnumerateFiles(folder, "agents-*.jsonl").Order(StringComparer.Ordinal).FirstOrDefault();
+        var first = snapshot.Days.Where(name => name.StartsWith("agents-", AuditSnapshot.Names)).Order(StringComparer.Ordinal).FirstOrDefault();
         if (first is null) { return false; }
-        using var header = JsonDocument.Parse(File.ReadLines(first).First());
+        using var reader = new StreamReader(snapshot.Open(first), System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        using var header = JsonDocument.Parse(reader.ReadLine() ?? throw new InvalidOperationException("Sequence contains no elements"));
         // The gate sequence floor stays zero when retention removes only ungated records.
         return header.RootElement.GetProperty("previousSha256").GetString() == new string('0', 64);
     }
