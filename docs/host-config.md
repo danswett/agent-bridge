@@ -1001,6 +1001,24 @@ commands rewrite the file without its comments.
 Then restart `serve`. It logs `launching sessions is on: 1 workspace(s) approved (Bridge
 [worktrees])`, or why launching is off.
 
+## Review-head consumer (dark)
+
+`review` (review-records.md S4a-2, Eng ruling Dec 14) is off unless `review.consumer` is `true`:
+
+* `review.consumer`: the host asks the relay for review-head hints. For each one it reads the pull request
+  once on GitHub (current head, not a draft) and drops a stale or unreadable hint. For a current head it reads
+  that head's review records (`review-read`) as the session this host holds the `chief` seat for, and claims
+  every family with no verdict and no live claim as a coordinator claim (`handover: true`), which only the
+  reader this host launches for that family can turn into a verdict. It launches nothing. A host holding no
+  chief seat claims nothing.
+* `review.families`: the families a head needs, `["gpt","claude"]` by default, each at most once.
+* `review.models`: the model named in each family's claim, for example
+  `{"gpt":"gpt-6.1-sol","claude":"claude-sonnet-5.5"}`; required for every family while the consumer is on.
+
+The GitHub read token is the agent-accounts vault's `review.readToken`, read at use. This build has no
+store for it yet, so every hint is dropped as unreadable and nothing is claimed. Any value the host cannot
+read with confidence turns the consumer off, and the host logs why.
+
 ## Dev Box keep-awake
 
 A Microsoft Dev Box pool commonly has **stop-on-disconnect** on: the Dev Box agent hibernates

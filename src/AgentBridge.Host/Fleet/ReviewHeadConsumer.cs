@@ -72,3 +72,45 @@ public sealed class GitHubHeadReader(HttpMessageHandler handler, Func<string?> t
             ? new(head.ToLowerInvariant(), draft.GetBoolean()) : null;
     }
 }
+
+// What acting on a current head is (review-records.md S4a-2): as this host's chief seat holder (the coordinator), read the head's
+// records once (review-read) and, for each configured family with no verdict and no live claim, take a coordinator claim
+// (handover: true), which only review-handover to the reader this host launches for that family can turn into a verdict. The
+// claim's compare-and-swap is the dedupe across hosts. It launches nothing. Returns the families claimed, and whether the head is
+// settled: read, and every needed family claimed here or refused for good (held, final, conflict), so retrying would change nothing.
+public sealed class ReviewNeedClaimer(Func<Func<long, object>, CancellationToken, Task<JsonElement?>> send, Func<string?> coordinator,
+    IReadOnlyList<string> families, IReadOnlyDictionary<string, string> models, Action<string>? log = null)
+{
+    public sealed record Outcome(IReadOnlyList<string> Claimed, bool Settled);
+
+    public async Task<Outcome> ClaimAsync(string repository, int pr, string head, CancellationToken ct = default)
+    {
+        if (coordinator() is not { } session) { log?.Invoke("review hint: this host holds no chief seat, so it claims nothing"); return new([], false); }
+        var read = await send(id => new { t = "review-read", id, repository, pr, head, readerSession = session }, ct);
+        if (Error(read) is { } refused || !read!.Value.TryGetProperty("records", out var records) || records.ValueKind != JsonValueKind.Array)
+        {
+            log?.Invoke($"review hint: the records could not be read ({Error(read) ?? "malformed"})");
+            return new([], false);
+        }
+        // Needed: no record, or one neither final nor live-claimed.
+        var taken = records.EnumerateArray().Where(r => r.ValueKind == JsonValueKind.Object && r.TryGetProperty("state", out var s) && s.ValueKind == JsonValueKind.String && s.GetString() is "final" or "claimed")
+            .Select(r => r.TryGetProperty("family", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString() : null).ToHashSet(StringComparer.Ordinal);
+        var claimed = new List<string>();
+        var settled = true;
+        foreach (var family in families.Where(f => !taken.Contains(f)))
+        {
+            var reply = await send(id => new { t = "review-claim", id, repository, pr, head, family, readerSession = session, model = models[family], handover = true }, ct);
+            if (Error(reply) is { } error)
+            {
+                log?.Invoke($"review hint: {family} not claimed ({error})");
+                settled &= error is "held" or "final" or "conflict";
+            }
+            else { claimed.Add(family); }
+        }
+        if (claimed.Count > 0) { log?.Invoke($"review hint: claimed {string.Join(", ", claimed)} for {repository}#{pr} as coordinator"); }
+        return new(claimed, settled);
+    }
+
+    static string? Error(JsonElement? reply) => reply is not { ValueKind: JsonValueKind.Object } r || !r.TryGetProperty("error", out var e) ? "unavailable"
+        : e.ValueKind switch { JsonValueKind.Null => null, JsonValueKind.String => e.GetString() is { Length: <= 40 } code ? code : "unavailable", _ => "unavailable" };
+}
