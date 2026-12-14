@@ -49,6 +49,10 @@ public sealed partial class InboxStore : IDisposable
     public static string FileOf(string root, string account) =>
         Path.Combine(Path.GetFullPath(root), Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(account)))[..32], "inbox.db");
 
+    // Whether a folder under root has the shape FileOf gives an account's store. Any case counts, so a look-alike is still read as a
+    // store; control folders beside the stores (the keeper's drain-locks) do not have it.
+    public static bool IsStoreFolder(string name) => name.Length == 32 && name.All(char.IsAsciiHexDigit);
+
     // Test seam for the key wrap so the store logic also runs off Windows; internal, visible only to AgentBridge.Inbox.Tests.
     // §4: a new store's bootstrap DB, WAL and SHM growth is reserved under the host-wide gate before anything is created.
     internal static InboxStore Open(string root, string account, Func<DateTimeOffset> clock, Func<byte[], bool, byte[]> protect, StoreLimits? limits = null)
