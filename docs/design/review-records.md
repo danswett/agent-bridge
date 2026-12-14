@@ -66,4 +66,18 @@ Quality or the Chief watcher arms or merges.
   `stale`, and the S2b-1 `conflict` rule applies to the new holder. A pending claim is not a read: it neither counts toward
   nor is refused by that rule, so one coordinator claims every family at a head. **S4a-2**: the host consumer (`review.consumer`, docs/host-config.md): for a current head, as this host's
   `chief` seat holder, one `review-read` and a coordinator claim for each family with no verdict and no live claim.
+- **S4b** (gap 1, reader launch; dark behind `review.consumer`). **S4b-1** (`ReviewReaders`): for each family the coordinator
+  claimed, the host starts one reader with that family's model and a fixed brief built only from the validated owner/name,
+  number and head. Once the reader registers, the host sends `review-handover` from the coordinator to it. Until the host's
+  next registry publication the target is unpublished and the relay answers `not-allowed`, so the host retries every 15
+  seconds for up to 10 minutes. A claim never handed over (no reader started, a refusal other than `not-allowed` or
+  `unavailable`, the window passed, or the host stopping first) is released as the coordinator. A handover keeps the lease, so
+  the host renews the claim as the reader (`review-claim` with the reader's session and model) at once and then every 5
+  minutes, for at most 3 hours, while the reader runs here and its record is not final. A handover is taken once, so `stale`
+  after an unanswered attempt is settled by that first renewal, retried within the window while it goes unanswered: it
+  succeeds only if the reader holds the claim. Once the reader is gone, its lease lapses within 15 minutes; the relay takes
+  no release from a session the host no longer publishes.
+  At most 8 readers run per host, each counted until it stops, handed over or not; past that, a claim is released and
+  nothing is launched. The host keeps which head and family each handed-over reader holds, for S4b-2. **S4b-2**: `agent-bridge-host
+  review verdict`, the reader's own verdict, written as its host-verified session. **S4b-3**: the host's launch path and wiring.
 - Later: retention (pruning old heads).

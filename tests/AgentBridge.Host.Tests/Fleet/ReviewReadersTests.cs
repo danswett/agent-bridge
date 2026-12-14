@@ -1,0 +1,200 @@
+using System.Text.Json;
+using AgentBridge.Host.Fleet;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// S4b-1: one reader per claimed family, the coordinator's claim handed to it once it is published, renewed as the reader until final.
+public sealed class ReviewReadersTests
+{
+    static readonly string Head = new('b', 40);
+    readonly FakeTimeProvider time = new();
+    readonly List<JsonElement> sent = [];
+    readonly List<ReviewReaders.Launch> launched = [];
+    readonly HashSet<string> alive = ["reader-gpt"];
+    Func<JsonElement, string?> reply = _ => null;
+    Func<ReviewReaders.Launch, string?> started = l => "reader-" + l.Family;
+
+    ReviewReaders Readers() => new((message, _) =>
+    {
+        JsonElement m;
+        lock (sent) { m = JsonSerializer.SerializeToElement(message(sent.Count + 1)); sent.Add(m); }
+        return Task.FromResult<JsonElement?>(JsonSerializer.SerializeToElement(new { t = "review-result", id = 1, error = reply(m) }));
+    }, (l, _) => { launched.Add(l); return Task.FromResult(started(l)); }, alive.Contains,
+        new Dictionary<string, string> { ["gpt"] = "gpt-6.1-sol", ["claude"] = "claude-sonnet-5.5" }, time);
+
+    string[] Ops() { lock (sent) { return [.. sent.Select(m => $"{m.GetProperty("t").GetString()}:{m.GetProperty("readerSession").GetString()}")]; } }
+
+    async Task Until(Func<bool> done)
+    {
+        for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(10); }
+        Assert.True(done());
+    }
+
+    // The loop arms its next delay after a step's sends, so advance in steps until the expected effect shows.
+    async Task AdvanceUntil(TimeSpan step, Func<bool> done)
+    {
+        for (var i = 0; i < 500 && !done(); i++) { time.Advance(step); await Task.Delay(10); }
+        Assert.True(done());
+    }
+
+    [Fact]
+    public async Task A_reader_is_handed_the_claim_once_published_and_renewed_as_itself_until_its_record_is_final()
+    {
+        var published = false;
+        reply = m => m.GetProperty("t").GetString() switch
+        {
+            "review-handover" => published ? null : "not-allowed",
+            "review-claim" => Ops().Count(o => o == "review-claim:reader-gpt") >= 2 ? "final" : null,
+            _ => "unexpected",
+        };
+        var readers = Readers();
+        var run = readers.RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"]);
+        await Until(() => Ops().Length == 1);
+        var launch = Assert.Single(launched);
+        Assert.Equal(("gpt", "gpt-6.1-sol"), (launch.Family, launch.Model));
+        Assert.Contains($"--repository danswett/agent-bridge --pr 7304 --head {Head}", launch.Prompt);
+        Assert.Equal("reader-gpt", sent[0].GetProperty("toSession").GetString());
+        Assert.Null(readers.Of("reader-gpt"));
+        published = true;
+        await AdvanceUntil(ReviewReaders.Retry, () => readers.Of("reader-gpt") is not null);
+        Assert.Equal(new ReviewReaders.Reading("danswett/agent-bridge", 7304, Head, "gpt"), readers.Of("reader-gpt"));
+        Assert.Equal(3, Ops().Length);                                  // renewed at once: the handover kept the coordinator's lease
+        Assert.Equal("gpt-6.1-sol", sent[2].GetProperty("model").GetString());
+        Assert.False(sent[2].TryGetProperty("handover", out _));
+        await AdvanceUntil(ReviewReaders.Renewal, () => run.IsCompleted);
+        await run;
+        Assert.Equal(["review-handover:chief-1", "review-handover:chief-1", "review-claim:reader-gpt", "review-claim:reader-gpt"], Ops());
+        Assert.Null(readers.Of("reader-gpt"));
+    }
+
+    [Fact]
+    public async Task A_claim_never_handed_over_is_released_as_the_coordinator()
+    {
+        started = l => l.Family == "gpt" ? null : "reader-claude";      // gpt never started; claude's handover is refused for good
+        reply = m => m.GetProperty("t").GetString() == "review-handover" ? "stale" : null;
+        await Readers().RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt", "claude"]);
+        Assert.Equal(2, launched.Count);
+        Assert.Equal(["review-handover:chief-1", "review-release:chief-1", "review-release:chief-1"], Ops().Order(StringComparer.Ordinal));
+
+        sent.Clear();
+        started = l => "reader-" + l.Family;
+        reply = _ => "not-allowed";                                     // never published within the window
+        var run = Readers().RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"]);
+        await AdvanceUntil(ReviewReaders.Retry, () => run.IsCompleted);
+        await run;
+        Assert.Equal("review-release:chief-1", Ops()[^1]);
+        Assert.Equal(ReviewReaders.HandoverWindow / ReviewReaders.Retry, Ops().Count(o => o.StartsWith("review-handover", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task A_malformed_head_or_a_full_host_launches_nothing_and_releases()
+    {
+        await Readers().RunAsync("danswett/agent bridge", 7304, Head, "chief-1", ["gpt"]);
+        await Readers().RunAsync("danswett/agent-bridge", 7304, "B" + Head[1..], "chief-1", ["gpt"]);
+        Assert.Empty(launched);
+        Assert.Equal(["review-release:chief-1", "review-release:chief-1"], Ops());
+
+        sent.Clear();
+        alive.Clear();
+        var hold = new TaskCompletionSource<string?>();
+        var launches = 0;
+        var full = new ReviewReaders((message, _) => Task.FromResult<JsonElement?>(JsonSerializer.SerializeToElement(new { t = "review-result", id = 1, error = (string?)null })),
+            (_, _) => { launches++; return hold.Task; }, alive.Contains, new Dictionary<string, string> { ["gpt"] = "g" }, time);
+        var waiting = Enumerable.Range(1, ReviewReaders.MaxReaders).Select(pr => full.RunAsync("danswett/agent-bridge", pr, Head, "chief-1", ["gpt"])).ToList();
+        Assert.True(full.RunAsync("danswett/agent-bridge", 99, Head, "chief-1", ["gpt"]).IsCompleted);   // the ninth: no launch to wait on
+        Assert.Equal(ReviewReaders.MaxReaders, launches);
+        hold.SetResult(null);
+        await Task.WhenAll(waiting);
+    }
+
+    [Fact]
+    public async Task Renewal_stops_once_the_reader_is_gone_and_nothing_is_released()
+    {
+        var readers = Readers();
+        var run = readers.RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"]);
+        await Until(() => readers.Of("reader-gpt") is not null);
+        alive.Clear();
+        time.Advance(ReviewReaders.Renewal);
+        await run;
+        Assert.Equal(["review-handover:chief-1", "review-claim:reader-gpt"], Ops());
+        Assert.Null(readers.Of("reader-gpt"));
+    }
+
+    [Fact]
+    public async Task Stopping_before_the_handover_still_releases_the_coordinator_claim()
+    {
+        reply = _ => "not-allowed";
+        using var stop = new CancellationTokenSource();
+        var run = Readers().RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"], stop.Token);
+        await Until(() => Ops().Length == 1);
+        stop.Cancel();
+        await run;
+        Assert.Equal(["review-handover:chief-1", "review-release:chief-1"], Ops());
+    }
+
+    [Fact]
+    public async Task A_stale_handover_after_an_unanswered_one_is_settled_by_the_reader_renewal()
+    {
+        // The first reply is lost after the relay moved the claim, so the retry finds it already handed (stale).
+        reply = m => m.GetProperty("t").GetString() switch
+        {
+            "review-handover" => Ops().Length == 1 ? "unavailable" : "stale",
+            _ => null,
+        };
+        var readers = Readers();
+        var run = readers.RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"]);
+        await Until(() => Ops().Length == 1);
+        await AdvanceUntil(ReviewReaders.Retry, () => readers.Of("reader-gpt") is not null);
+        Assert.Equal(["review-handover:chief-1", "review-handover:chief-1", "review-claim:reader-gpt"], Ops());
+        alive.Clear();
+        await AdvanceUntil(ReviewReaders.Renewal, () => run.IsCompleted);
+        Assert.DoesNotContain("review-release:chief-1", Ops());
+
+        sent.Clear();
+        alive.Add("reader-gpt");
+        reply = m => m.GetProperty("t").GetString() switch
+        {
+            "review-handover" => Ops().Length == 1 ? "unavailable" : "stale",
+            "review-claim" => "held",                                   // it did not land: the coordinator's claim is let go
+            _ => null,
+        };
+        run = readers.RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"]);
+        await Until(() => Ops().Length == 1);
+        await AdvanceUntil(ReviewReaders.Retry, () => run.IsCompleted);
+        Assert.Equal("review-release:chief-1", Ops()[^1]);
+        Assert.Null(readers.Of("reader-gpt"));
+
+        sent.Clear();
+        reply = m => m.GetProperty("t").GetString() switch
+        {
+            "review-handover" => Ops().Length == 1 ? "unavailable" : "stale",
+            "review-claim" => Ops().Length == 3 ? "unavailable" : null,  // the settling renewal is itself unanswered once
+            _ => null,
+        };
+        run = readers.RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"]);
+        await Until(() => Ops().Length == 1);
+        await AdvanceUntil(ReviewReaders.Retry, () => readers.Of("reader-gpt") is not null);
+        Assert.Equal(["review-handover:chief-1", "review-handover:chief-1", "review-claim:reader-gpt", "review-claim:reader-gpt"], Ops());
+        alive.Clear();
+        await AdvanceUntil(ReviewReaders.Renewal, () => run.IsCompleted);
+        Assert.DoesNotContain("review-release:chief-1", Ops());
+    }
+
+    [Fact]
+    public async Task A_reader_left_running_after_a_failed_handover_still_counts_against_the_cap()
+    {
+        started = _ => $"reader-{launched.Count}";
+        reply = m => m.GetProperty("t").GetString() == "review-handover" ? "stale" : null;
+        var readers = Readers();
+        for (var pr = 1; pr <= ReviewReaders.MaxReaders; pr++)
+        {
+            alive.Add($"reader-{pr}");
+            await readers.RunAsync("danswett/agent-bridge", pr, Head, "chief-1", ["gpt"]);
+        }
+        await readers.RunAsync("danswett/agent-bridge", 99, Head, "chief-1", ["gpt"]);
+        Assert.Equal(ReviewReaders.MaxReaders, launched.Count);
+        alive.Remove("reader-3");
+        await readers.RunAsync("danswett/agent-bridge", 100, Head, "chief-1", ["gpt"]);
+        Assert.Equal(ReviewReaders.MaxReaders + 1, launched.Count);
+    }
+}
