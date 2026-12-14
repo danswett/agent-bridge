@@ -86,6 +86,27 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         return Map(status, result);
     }
 
+    // S3: GitHub webhook deliveries seen, in one partition of their own, so a replay (GitHub signs no time) is refused for
+    // DeliveryWindow even across a relay restart. Null: new (and now recorded); "duplicate"; or a store error.
+    internal static readonly TimeSpan DeliveryWindow = TimeSpan.FromHours(24);
+    const string DeliveryPartition = "github-webhook-deliveries", DeliveryPrefix = "D~";
+
+    public async Task<string?> SeenDeliveryAsync(string delivery, CancellationToken ct = default)
+    {
+        if (!Guid.TryParseExact(delivery, "D", out _)) { return "bad-request"; }
+        var row = DeliveryPrefix + delivery;
+        var (status, result) = await fence.RunAsync(DeliveryPartition, [DeliveryPrefix], s =>
+        {
+            if (s.Rows.ContainsKey(row)) { return new Decision<string?>("duplicate", []); }
+            var writes = new List<TableTransactionAction> { new(TableTransactionActionType.Add, new TableEntity("", row) { ["seenAt"] = s.Now }) };
+            // Deliveries past the window are deleted a few at a time; until then each one is a replay.
+            writes.AddRange(s.Rows.Values.Where(e => e.GetDateTimeOffset("seenAt") is not { } at || at + DeliveryWindow <= s.Now).Take(16)
+                .Select(e => new TableTransactionAction(TableTransactionActionType.Delete, new TableEntity("", e.RowKey), e.ETag)));
+            return new Decision<string?>(null, writes);
+        }, ct);
+        return status switch { Status.Committed or Status.ReadOnly => result, Status.Busy => "busy", Status.Unknown => "unknown", _ => "unavailable" };
+    }
+
     delegate ReviewResult Decide(DateTimeOffset now, ReviewRecord? current, IReadOnlyCollection<ReviewRecord> head);
 
     async Task<ReviewResult> Change(string account, Key key, Func<CancellationToken, Task<bool>>? authorized, CancellationToken ct, Decide decide)
