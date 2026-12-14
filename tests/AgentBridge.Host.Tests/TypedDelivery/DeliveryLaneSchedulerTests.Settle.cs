@@ -1,0 +1,93 @@
+using AgentBridge.Host;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using Xunit;
+
+// P0 (Dec 13, VM5 20:11, NATIVE's root cause): a long paste whose read-back timed out was submitted by the lane's recovery on its first
+// look at the whole words, while Copilot was still taking the paste in; the Enter landed inside it and, ownership spent, nothing could
+// clear the box. The recovery Enter now needs the same whole box on two looks RecoverySettle apart, and an Enter that is absorbed
+// (not recorded, ours still in the box) keeps ours for one fenced clear at idle, never a second Enter.
+public sealed partial class DeliveryLaneSchedulerTests
+{
+    (BatchConsole Console, DeliveryLaneScheduler Scheduler, List<string> Logs, Fixture Fixture, LaneScreens Screens) WholePasteWithheld(
+        string id, TimeSpan settle)
+    {
+        var fixture = new Fixture();
+        var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        var source = fixture.Source(); source.RefreshAsync().GetAwaiter().GetResult();
+        var console = new BatchConsole(events, "", "") { InterruptSubmit = true };
+        var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
+        screens.RefreshAsync(id).GetAwaiter().GetResult();
+        var gate = new DeliveryGate(); var logs = new List<string>();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero, RecoverySettle = settle }, log: logs.Add);
+        var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
+            _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
+        scheduler.Offer(Guid.NewGuid(), id, new DeliverySender("agent"), "body", () => true);
+        return (console, scheduler, logs, fixture, screens);
+    }
+
+    [Fact]
+    public async Task A_whole_paste_whose_read_back_gave_up_gets_its_recovery_Enter_only_once_the_same_whole_box_shows_a_second_later()
+    {
+        const string id = "99999999-9999-4999-8999-999999999990";
+        var (console, scheduler, logs, fixture, screens) = WholePasteWithheld(id, TimeSpan.FromHours(1));
+        using var owned = fixture;
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id)); // the whole paste went; its Enter was withheld
+        var whole = console.Text;
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); // the whole words, seen once: no Enter yet
+        Assert.Equal(0, console.Submits);
+        Assert.Contains(logs, l => l.EndsWith(" refused=settling", StringComparison.Ordinal));
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); // the same box, but not a settle window later
+        Assert.Equal((0, whole), (console.Submits, console.Text));
+    }
+
+    // A frame still drawing between two whole looks starts the settle window over: the whole words must hold again from there.
+    [Fact]
+    public async Task A_redraw_between_whole_looks_starts_the_settle_window_over()
+    {
+        const string id = "99999999-9999-4999-8999-999999999992";
+        var (console, scheduler, logs, fixture, screens) = WholePasteWithheld(id, TimeSpan.Zero);
+        using var owned = fixture;
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+        var whole = console.Text;
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); // whole, seen once: settling
+        console.Text = whole[..4]; // the paste is still drawing
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        console.Text = whole;
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); // whole again: a new window, still no Enter
+        Assert.Equal(0, console.Submits);
+        await screens.RefreshAsync(id);
+        await scheduler.DeliverNextAsync(id);
+        Assert.Equal(1, console.Submits);
+    }
+
+    [Fact]
+    public async Task An_absorbed_recovery_Enter_keeps_ours_for_one_fenced_clear_at_idle_never_a_second_Enter()
+    {
+        const string id = "99999999-9999-4999-8999-999999999991";
+        var (console, scheduler, logs, fixture, screens) = WholePasteWithheld(id, TimeSpan.Zero);
+        using var owned = fixture;
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id));
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); // seen once: settling
+        console.SwallowEnter = true; // the Enter lands inside a paste still arriving: Copilot keeps the text and records nothing
+        await screens.RefreshAsync(id);
+        await scheduler.DeliverNextAsync(id);
+        Assert.Equal((1, null), (console.Submits, console.Cleared));
+        Assert.Single(logs, l => l.Contains("lane recovered", StringComparison.Ordinal));
+        for (var look = 0; look < 3; look++) { await screens.RefreshAsync(id); await scheduler.DeliverNextAsync(id); }
+        // Taken back out once, never a second recovery Enter; the send whose text was taken out is then offered again (owner A) and typed.
+        Assert.Equal(("\u001b[1;5F\u0015", 2), (console.Cleared, console.Submits));
+        Assert.Single(logs, l => l.Contains("lane recovered", StringComparison.Ordinal));
+        Assert.Single(logs, l => l.Contains("removed", StringComparison.Ordinal) && l.Contains("owned characters", StringComparison.Ordinal));
+    }
+}

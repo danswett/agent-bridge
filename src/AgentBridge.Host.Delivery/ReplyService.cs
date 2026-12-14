@@ -40,6 +40,8 @@ public sealed class ReplyOptions
     // while it is idle is recorded at once, so this is only ever waited out in full when
     // the reply did not land.
     public TimeSpan ConfirmTimeout { get; init; } = TimeSpan.FromSeconds(60);
+    // P0 (Dec 13): a lane recovery Enter after a whole paste whose read-back timed out needs the same whole box on two looks this far apart.
+    public TimeSpan RecoverySettle { get; init; } = ReplyService.SettleTime;
 
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(250);
 
