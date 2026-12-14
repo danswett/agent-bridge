@@ -949,9 +949,13 @@ public sealed partial class AgentAuditLog
                 if (next is null) { break; }
                 var removed = LastGateSequence(folder, false, info.FullName);
                 var nextHash = Hash(Encoding.UTF8.GetBytes(File.ReadLines(next.FullName).First()));
+                var floor = Math.Max(expected.RetainedThrough, removed);
+                // The day's stop evidence goes into the stop index before the head lets the day go.
+                if (!CarryStops(folder, expected, info.FullName, next.Name, nextHash, floor, now))
+                { SayOnce($"agent audit retention kept {info.Name}: its stop evidence needs the device key"); break; }
                 expected = expected with { Root = next.Name, RootSha256 = nextHash,
                     AdoptedPrefix = RetireAdoptedPrefix(folder, expected, info.Name, next.Name, nextHash),
-                    RetiringRoot = info.Name, RetainedThrough = Math.Max(expected.RetainedThrough, removed), Sequence = Math.Max(expected.Sequence, removed) };
+                    RetiringRoot = info.Name, RetainedThrough = floor, Sequence = Math.Max(expected.Sequence, removed) };
                 // Commit the exact authorized retirement before removing evidence; a crash may leave this one file present.
                 SaveHead(folder, false, expected);
             }

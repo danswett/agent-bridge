@@ -163,6 +163,7 @@ public sealed partial class AgentAuditLog
         else if (!File.Exists(target) || Hash(File.ReadAllBytes(target)) != plan.Sha256)
         { throw new IOException("audit compaction image is missing"); }
         CompactionStep?.Invoke(2);
+        RebindStops(folder, plan.From, plan.Head);
         SaveHead(folder, false, plan.Head);
         foreach (var file in Files(folder, false).Where(f => f != target &&
             StringComparer.Ordinal.Compare(Path.GetFileName(f), plan.File) < 0).ToArray()) { File.Delete(file); }

@@ -232,6 +232,37 @@ public sealed partial class AuditStorageBoundTests : IDisposable
         Assert.Contains(messages, m => m.Contains("quota", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void A_keyless_writer_in_a_keyed_profile_leaves_stop_days_for_the_host()
+    {
+        Identity.Load("profile", KeyStorage.File, root).Key.Dispose();
+        var keyless = new AgentAuditLog(Profile, clock, messages.Add, 16000);
+        var stop = Intent();
+        Assert.True(keyless.Append(stop with { Gate = stop.Gate! with { Run = Guid.Empty } }));
+        var day = Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"));
+        for (var i = 0; i < 2; i++) { clock.Advance(TimeSpan.FromDays(31)); Assert.True(keyless.Append(Optional())); }
+        Assert.True(File.Exists(day));
+        Assert.Contains(messages, m => m.Contains("needs the device key", StringComparison.Ordinal));
+        Assert.False(File.Exists(Path.Combine(Audit, AgentAuditLog.StopIndexName)));
+    }
+
+    [Fact]
+    public void Compaction_carries_a_bound_stop_index_to_the_new_root()
+    {
+        const long budget = 16000;
+        var stop = Intent();
+        stop = stop with { Gate = stop.Gate! with { Run = Guid.Empty } };
+        Assert.True(Writer(budget).Append(stop));
+        for (var day = 0; day < 2; day++) { clock.Advance(TimeSpan.FromDays(31)); Assert.True(Writer(budget).Append(Optional())); }
+        Assert.Equal(stop.Target, Assert.Single(AgentAuditLog.RetiredStops(Audit, key)!.Stops).Target);
+        var root = AgentAuditLog.RetiredStops(Audit, key)!.Root;
+        for (var i = 0; i < 3; i++) { Assert.True(Writer(budget).Append(Optional())); }
+        Assert.Contains("\"compacted\"", File.ReadAllText(Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"))));
+        var carried = AgentAuditLog.RetiredStops(Audit, key);
+        Assert.NotEqual(root, carried!.Root);
+        Assert.Equal(stop.Target, Assert.Single(carried.Stops).Target);
+    }
+
     [Theory]
     [InlineData(0, 0), InlineData(1, 0), InlineData(2, 0), InlineData(3, 0), InlineData(1, 1), InlineData(1, 2)]
     public void Compaction_recovers_each_commit_boundary_but_refuses_tampering_or_replay(int step, int damage)
