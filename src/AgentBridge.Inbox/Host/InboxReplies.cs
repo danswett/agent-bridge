@@ -15,7 +15,8 @@ namespace AgentBridge.Inbox.Host;
 //   its receipt instead of admitting again; ordering across replies is the store's admission order, which the keeper drains in;
 // - the destination is the logical session, successor allowed, so a relaunched or adopted incarnation still receives it;
 // - ACP has no steer, so every reply is a next-turn append; a console box clear and attachments are unsupported here;
-// - delivered means the runtime took it (provider-admitted or later); custody not yet delivered is queued; reconciling is unconfirmed.
+// - delivered means the runtime ingested it (runtime-ingested or later); custody not yet ingested, provider-admitted included, is queued;
+//   reconciling is unconfirmed.
 public sealed class InboxReplies(string account, Func<InboxStore?> store, Action<string> wake, Func<DateTimeOffset> clock)
 {
     public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct) => Task.FromResult(Reply(request, peer));
@@ -53,7 +54,9 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     static ReplyResult Map(Receipt receipt) => receipt switch
     {
         { Reconciling: true } r => new(AnswerOutcome.Unconfirmed, r.Reason),
-        { State: ProviderAdmitted or RuntimeIngested or Applied or Processed } => new(AnswerOutcome.Delivered),
+        { State: RuntimeIngested or Applied or Processed } => new(AnswerOutcome.Delivered),
+        // Provider acceptance is not consumption (docs/protocol/inbox-contract.md): the runtime has not yet shown it took the reply.
+        { State: ProviderAdmitted } => new(AnswerOutcome.Queued, "provider-admitted"),
         { State: Queued } r => new(AnswerOutcome.Queued, r.Reason),
         { State: TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
         var r => Refused(r.Reason ?? r.State.ToString()),
