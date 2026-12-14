@@ -91,16 +91,31 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // At host start: composes over a store a launch already made (never making one), so a restart's starting rows are swept even if nothing
     // launches or registers afterwards.
-    public void Recover() => Compose();
+    // A store that cannot be opened (corrupt, locked, a newer schema) never stops the host starting: only this pass is lost, and the launch
+    // and keeper ops that need the store refuse as before.
+    public void Recover()
+    {
+        try { Compose(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: the inbox store could not be opened at host start ({e.GetType().Name}); restart recovery waits for the next composition"); }
+    }
 
     async Task SweepAsync(HeadlessLaunch launch)
     {
-        try
+        // A failed pass resumes where it stopped (HeadlessLaunch keeps its candidates): tried three times, a grace apart.
+        for (var attempt = 1; attempt <= 3; attempt++)
         {
-            await (SweepDelay?.Invoke() ?? Task.Delay(SweepAfter));
-            if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
+            try
+            {
+                await (SweepDelay?.Invoke() ?? Task.Delay(SweepAfter));
+                if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
+                return;
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                log(attempt < 3 ? $"headless: the restart sweep failed ({e.GetType().Name}); retrying"
+                    : $"headless: the restart sweep failed ({e.GetType().Name}); it runs again at the next host start or sign-in");
+            }
         }
-        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: the restart sweep failed ({e.GetType().Name}); it runs again at the next composition"); }
     }
 
     public HeadlessLaunch? Launch() => Compose()?.Launch;

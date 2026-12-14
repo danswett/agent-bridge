@@ -158,6 +158,20 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Single(spawned);
     }
 
+    // A store that cannot be opened at host start (here corrupt) never stops the host: Recover logs and returns.
+    [Fact]
+    public void A_store_that_cannot_be_opened_at_host_start_does_not_stop_the_host()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var file = AgentBridge.Inbox.Store.InboxStore.FileOf(root, "acct");
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, "not a database");
+        var lines = new List<string>();
+        var headless = new HeadlessLauncher(() => false, Store, () => account, root, () => @"C:\fake\copilot.exe", (_, _) => Keeper, log: lines.Add);
+        headless.Recover();
+        Assert.Contains(lines, l => l.Contains("could not be opened at host start"));
+    }
+
     // After a host restart no launch has run yet, but a keeper that outlived it is told the same details when it registers again.
     [Fact]
     public void A_keeper_after_a_host_restart_is_told_the_hosts_details_with_no_new_launch()
