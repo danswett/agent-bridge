@@ -1676,6 +1676,9 @@ public sealed class AgentPipeLaunchTests : IDisposable
     {
         Assert.Equal("agent:h/a b c d", AgentPipeLaunch.Clean("agent:h/a\u2028b\u2029c\nd"));
         Assert.Equal(200, AgentPipeLaunch.Clean(new string('x', 300)).Length);
+        var cut = AgentPipeLaunch.Clean(new string('x', 199) + "\U0001F600" + "\uD800");
+        Assert.DoesNotContain(cut, char.IsSurrogate);
+        Assert.Equal(new string('x', 199) + " ", cut);
     }
 
     [Fact]

@@ -140,12 +140,12 @@ public sealed class AgentPipeLaunch
     internal static void Write(Action<string>? log, string line)
     {
         try { log?.Invoke(line); }
-        catch (Exception e) when (e is IOException or ObjectDisposedException or UnauthorizedAccessException) { }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or UnauthorizedAccessException or System.Text.EncoderFallbackException) { }
     }
-    // A remote principal carries the sender's stated session text: one line, at most 200 characters.
+    // A remote principal carries the sender's stated session text: one line, at most 200 characters, no surrogates (a lone one fails UTF-8).
     internal static string Clean(string text)
     {
-        text = new string([.. text.Select(c => char.IsControl(c) || c is '\u2028' or '\u2029' ? ' ' : c)]);
+        text = new string([.. text.Select(c => char.IsControl(c) || char.IsSurrogate(c) || c is '\u2028' or '\u2029' ? ' ' : c)]);
         return text.Length > 200 ? text[..200] : text;
     }
     async Task<FleetLaunchReceipt> WatchUngrantedAsync(LaunchCaller caller, FleetLaunchContext context, Task? closed)
