@@ -393,7 +393,12 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
             catch (IOException e) { Fault($"could not save: {e.Message}"); }
             catch (UnauthorizedAccessException e) { Fault($"could not save: {e.Message}"); }
         }
-        // The session job (§3.4): best effort and outside the gate. A launch that gets none is still bound, and the ancestor rule alone applies.
+        EnrollJob(key, processId, startedAt);
+    }
+
+    // The session job (§3.4): best effort and outside the gate. A launch that gets none is still bound, and the ancestor rule alone applies.
+    void EnrollJob(string key, int processId, DateTimeOffset startedAt)
+    {
         if (jobs is null) { return; }
         try { jobs.Enroll(key, processId, startedAt); }
         catch (Exception e) { log($"agent credentials: no session job was made ({e.GetType().Name}); the ancestor rule alone applies to this session"); return; }
@@ -413,24 +418,26 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     public bool NameLaunched(string provisional, string session, int processId, DateTimeOffset startedAt)
     {
         if (!ValidSession(session) || processId <= 0) { return false; }
-        string launchId;
+        string key;
         lock (gate)
         {
-            if (problem is not null) { return false; }
+            // Thrown, not false: the caller retries a store that cannot be written, and false means only that there is no token to name.
+            if (problem is not null) { throw new InvalidOperationException($"agent credentials are unavailable: {problem}"); }
             bool Unnamed(Record r) => r.Credential.Kind == "session" && r.Credential.Session == provisional && r.Credential.RootPid == 0;
             if (records.FindIndex(Unnamed) < 0) { return false; }
             var replaced = records.Where(r => r.Credential.Session == session).ToList();
             foreach (var r in replaced) { LetGo(r.Hash); log($"agent credentials: revoked {r.Credential.Id} for {PrincipalOf(r.Credential)}: {EndedCredentials.Replaced}"); }
             records.RemoveAll(r => r.Credential.Session == session);
             var i = records.FindIndex(Unnamed);
-            records[i] = records[i] with { Credential = records[i].Credential with { Session = session } };
-            launchId = records[i].Credential.LaunchId;
+            // The session and its process in one save: a crash can leave the token unnamed (recovery names it) or named and bound, never
+            // named but bound to nothing.
+            records[i] = records[i] with { Credential = records[i].Credential with { Session = session, RootPid = processId, RootStartUtc = startedAt } };
+            key = records[i].Hash;
             try { Save(); }
-            catch (IOException e) { Fault($"could not save: {e.Message}"); return false; }
-            catch (UnauthorizedAccessException e) { Fault($"could not save: {e.Message}"); return false; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Fault($"could not save: {e.Message}"); throw; }
             if (replaced.Count > 0) { Remember(replaced, EndedCredentials.Replaced); }
         }
-        Bind(launchId, processId, startedAt);
+        EnrollJob(key, processId, startedAt);
         return true;
     }
 

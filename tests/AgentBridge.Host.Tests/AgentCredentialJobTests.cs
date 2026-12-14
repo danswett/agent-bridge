@@ -79,6 +79,8 @@ public sealed class AgentCredentialJobTests : IDisposable
 
         Assert.True(store.NameLaunched(provisional, "sess-h", 100, Started));
         Assert.Equal("sess-h", store.Check(token, Inside()).Accepted?.Session);
+        // Named and bound in one save: a store read again from disk (a host restart) already has both.
+        Assert.Equal("sess-h", Store(new FakeJobs()).Check(token, Inside()).Accepted?.Session);
         Assert.Null(store.Check(older, new([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(150, Started, "agent.exe")], true)).Accepted);
         Assert.False(store.NameLaunched(provisional, "sess-h", 100, Started));
     }
