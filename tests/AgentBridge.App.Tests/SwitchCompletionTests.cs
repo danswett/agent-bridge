@@ -202,19 +202,26 @@ public sealed class SwitchCompletionTests : IDisposable
         {
             using var held = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5));
             holding.Set();
-            release.Wait();
-        });
+            release.Wait(TimeSpan.FromSeconds(60));
+        }) { IsBackground = true };
         holder.Start();
-        holding.Wait();
-
-        // Released just before the step that crosses the cutoff: the next attempt gets the lock past it.
-        var outcome = await Drive(Run(record, Hosts()), next =>
+        Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+        try
         {
-            if (next >= record.UpdateDeadline - Reserve && !release.IsSet) { release.Set(); holder.Join(); }
-        });
+            // Released just before the step that crosses the cutoff: the next attempt gets the lock past it.
+            var outcome = await Drive(Run(record, Hosts()), next =>
+            {
+                if (next >= record.UpdateDeadline - Reserve && !release.IsSet) { release.Set(); holder.Join(TimeSpan.FromSeconds(10)); }
+            });
 
-        Assert.Equal("recovered", outcome);
-        Assert.Equal(["stop", "start", "account"], recovered);
+            Assert.Equal("recovered", outcome);
+            Assert.Equal(["stop", "start", "account"], recovered);
+        }
+        finally
+        {
+            release.Set();
+            holder.Join(TimeSpan.FromSeconds(10));
+        }
     }
 
     [Fact]
@@ -244,11 +251,20 @@ public sealed class SwitchCompletionTests : IDisposable
     {
         var record = Published();
         Healthy(restored: false);
-        var dying = new Thread(() => new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)));
+        // The lock object is kept, so its mutex handle stays open and the mutex is abandoned, not destroyed.
+        WriterIntent.PackageLock? abandoned = null;
+        var dying = new Thread(() => abandoned = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)));
         dying.Start();
         dying.Join();
+        Assert.NotNull(abandoned);
+        var probed = new System.Collections.Concurrent.ConcurrentBag<(int, long)>();
+        var plain = Hosts();
+        var hosts = plain with { Alive = (pid, started) => { probed.Add((pid, started)); return plain.Alive(pid, started); } };
 
-        Assert.Equal("recovered", await Drive(Run(record, Hosts())));
+        Assert.Equal("recovered", await Drive(Run(record, hosts)));
         Assert.Equal(["stop", "start", "account"], recovered);
+        // Taken by proving the registered helper (writer intent pid 10, start 20) exited.
+        Assert.Contains((10, 20L), probed);
+        GC.KeepAlive(abandoned);
     }
 }
