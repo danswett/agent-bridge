@@ -20,8 +20,12 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => DateTimeOffset.UtcNow);
 
-    HeadlessLauncher Open(TimeSpan? wait = null) => new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }) { CommitWait = wait ?? TimeSpan.FromSeconds(30) };
+    HeadlessLauncher Open(TimeSpan? wait = null, bool composed = true)
+    {
+        var headless = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }) { CommitWait = wait ?? TimeSpan.FromSeconds(30) };
+        return composed ? Watch(headless) : headless;
+    }
 
     static HeadlessStart Start(Guid key) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
         key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat" });
@@ -162,11 +166,15 @@ public sealed class HeadlessLauncherTests : IDisposable
     [Theory]
     [InlineData("off", HeadlessLauncher.Off)]
     [InlineData("signed-out", "this host is not signed in to an account, so no headless session was started")]
-    public async Task Off_or_signed_out_it_is_refused_and_starts_nothing(string why, string reason)
+    // Its first prompt would be dropped while the inbox side is not bound, so it is refused, never answered Started.
+    [InlineData("unbound", HeadlessLauncher.NotComposed)]
+    public async Task Off_signed_out_or_unbound_it_is_refused_and_starts_nothing(string why, string reason)
     {
         on = why != "off";
         if (why == "signed-out") { account = null; }
-        var result = await Open().LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
+        var headless = Open(composed: why != "unbound");
+        Assert.Equal(why != "unbound", headless.Composed);
+        var result = await headless.LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Refused, reason), (result.Outcome, result.Reason));
         Assert.Empty(spawned);
         if (why == "off") { Assert.False(Directory.Exists(root)); }
