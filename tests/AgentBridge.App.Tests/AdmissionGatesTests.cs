@@ -50,4 +50,33 @@ public sealed class AdmissionGatesTests
         Assert.Contains("Halt = release => HaltOf(profileFolder, release)", mode);
         Assert.Contains("new AgentBridge.Host.Core.Updates.ReleaseDiscovery(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(profileFolder))!, \"app\"))", mode);
     }
+
+    // The trigger's eligibility against the profile's settings, at 03:00 Pacific (11:00 UTC in December).
+    static readonly DateTimeOffset Night = new(2026, 12, 14, 11, 0, 0, TimeSpan.Zero), Noon = new(2026, 12, 14, 20, 0, 0, TimeSpan.Zero);
+
+    [Theory]
+    [InlineData(UpdateRequest.Explicit, """{"installHold":true}""", false, null)]
+    [InlineData(UpdateRequest.Explicit, "{damaged", false, null)]
+    [InlineData(UpdateRequest.Window, null, false, null)]
+    [InlineData(UpdateRequest.Window, """{"installWindowStart":"02:00","installWindowEnd":"05:00"}""", false, null)]
+    [InlineData(UpdateRequest.Window, """{"installWindowStart":"02:00","installWindowEnd":"05:00"}""", true, "outside-install-window")]
+    [InlineData(UpdateRequest.Window, """{"installHold":true}""", false, "updates-held")]
+    [InlineData(UpdateRequest.Window, "{damaged", false, "settings-unreadable")]
+    [InlineData("later", null, false, "trigger-unknown")]
+    public void A_trigger_is_held_by_the_window_only_when_the_window_started_it(string trigger, string? settings, bool noon, string? refused)
+    {
+        var folder = Directory.CreateTempSubdirectory("admission-window-").FullName;
+        try
+        {
+            var file = Path.Combine(folder, "work-settings.json");
+            if (settings is not null) { File.WriteAllText(file, settings); }
+            Assert.Equal(refused, AdmissionGates.Window(trigger, file, noon ? Noon : Night));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public void The_observer_reads_the_profiles_app_settings() =>
+        Assert.Equal(Path.Combine(Path.GetTempPath(), "app", "work-settings.json"), AgentBridge.HostLauncher.ObserverMode.SettingsOf(Path.Combine(Path.GetTempPath(), "work"), "work"));
 }
+

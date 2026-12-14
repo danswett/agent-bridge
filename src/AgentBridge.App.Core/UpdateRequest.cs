@@ -9,12 +9,15 @@ namespace AgentBridge.App.Core;
 // helper's writer intent (WriterIntent.Register), and only then is the helper admitted: it finds itself named there.
 // The request is consumed either way: claimed by a rename before it is read, so one written meanwhile waits for the
 // next look rather than being lost. update-request.json, written whole and read strictly (its slot reference too).
-// The halt policy is among the gates (U5, AdmissionGates.Halt). Not yet among them: the kill switch and the trigger's
-// eligibility (an install window).
+// Among the gates (U5): the halt policy (AdmissionGates.Halt) and the trigger's eligibility (AdmissionGates.Window): an
+// explicit trigger is never held by the install window or the person's hold, one the window started is, at admission.
 public sealed class UpdateRequest(string root, Action? claimed = null)
 {
     public const string FileName = "update-request.json";
-    public sealed record Request(string Transaction, long Generation, long? OldGeneration, SlotPointer.Target Next, int HelperPid, long HelperStarted);
+    // Trigger: Explicit (a person's press, Update all, the launcher's trigger) or Window (an unasked install the window started).
+    public sealed record Request(string Transaction, long Generation, long? OldGeneration, SlotPointer.Target Next, int HelperPid, long HelperStarted,
+        string Trigger);
+    public const string Explicit = "explicit", Window = "window";
 
     readonly string root = Path.GetFullPath(root);
     string RequestFile => Path.Combine(root, FileName);
@@ -45,7 +48,7 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
         claimed?.Invoke();
         try
         {
-            if (JsonSerializer.Deserialize<Request>(File.ReadAllBytes(claim), Json) is not { Transaction.Length: > 0, Generation: > 0, Next: { } next, HelperPid: > 0, HelperStarted: > 0 } read)
+            if (JsonSerializer.Deserialize<Request>(File.ReadAllBytes(claim), Json) is not { Transaction.Length: > 0, Generation: > 0, Next: { } next, HelperPid: > 0, HelperStarted: > 0, Trigger.Length: > 0 } read)
             {
                 return null;
             }
@@ -58,7 +61,7 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
 
     // Under the package lock: the request's gates, then the helper's durable intent. Null when admitted; otherwise why not.
     public static string? Admit(string root, WriterIntent.PackageLock held, Request request, Func<int, long, bool> running,
-        Func<string, string?> halt, TimeProvider? time = null)
+        Func<string, string?> halt, Func<string, string?> trigger, TimeProvider? time = null)
     {
         string? Gates()
         {
@@ -70,8 +73,9 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
             // Newer than every generation used, a legacy restoration's durable mark included.
             if (request.Generation <= Math.Max(pointer ?? 0, mark ?? 0)) { return "generation-not-newer"; }
             if (!Directory.Exists(Path.Combine(root, request.Next.Slot.RelativePath))) { return "slot-missing"; }
-            // The release itself, as late as possible: a halt published while the request waited still refuses it.
-            return halt(request.Next.Slot.Version);
+            // The trigger and the release, as late as possible: a window that closed, a hold set or a halt published while
+            // the request waited still refuses it.
+            return trigger(request.Trigger) ?? halt(request.Next.Slot.Version);
         }
         try
         {

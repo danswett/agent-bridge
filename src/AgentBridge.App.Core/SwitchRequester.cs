@@ -25,7 +25,7 @@ public sealed class SwitchRequester(string root, string profile, Func<ProcessSta
 
     string Image => Path.Combine(root, OperatingSystem.IsWindows() ? "agent-bridge-hostw.exe" : "agent-bridge-hostw");
 
-    public async Task<string?> RequestAsync(SlotPointer.Target next, CancellationToken ct = default)
+    public async Task<string?> RequestAsync(SlotPointer.Target next, CancellationToken ct = default, string trigger = UpdateRequest.Explicit)
     {
         long? pointer, mark;
         try { (pointer, mark) = (new SlotPointer(root).Generation(), new SlotPointer(root).HighWater()); }
@@ -47,7 +47,7 @@ public sealed class SwitchRequester(string root, string profile, Func<ProcessSta
 
         var helper = start(Start("--update-commit-v1", "--ask", CommitHelper.Encode(new(transaction, generation, pointer, next))));
         // Unasked, the helper is never admitted and leaves by itself.
-        try { new UpdateRequest(root).Write(new(transaction, generation, pointer, next, helper.Pid, helper.StartedTicks)); }
+        try { new UpdateRequest(root).Write(new(transaction, generation, pointer, next, helper.Pid, helper.StartedTicks, trigger)); }
         catch { helper.Release(); throw; }
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct);
         bounded.CancelAfter(HelperWait);
