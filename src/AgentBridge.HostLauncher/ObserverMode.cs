@@ -50,15 +50,33 @@ internal static class ObserverMode
         var log = LauncherLog.For(profileFolder);
         if (args[0] == Watchdog)
         {
-            UpdateObserver.Identity self;
-            using (var me = Process.GetCurrentProcess()) { self = new(me.Id, me.StartTime.ToUniversalTime().Ticks); }
             var image = Environment.ProcessPath ?? throw new InvalidOperationException("Missing launcher image path.");
-            await UpdateWatchdog.WatchAsync(new UpdateObserver(where.Root), self,
-                () => new Observed(ProcessLaunch.Start(ObserverStart(image, where.Profile)) ?? throw new InvalidOperationException("the update observer did not start")),
-                CancellationToken.None);
-            return 0;
+            return await WatchAsync(where.Root, log, CancellationToken.None,
+                () => new Observed(ProcessLaunch.Start(ObserverStart(image, where.Profile)) ?? throw new InvalidOperationException("the update observer did not start")));
         }
         return await ObserveAsync(where.Root, profileFolder, where.Profile, log, CancellationToken.None);
+    }
+
+    // The watchdog: its own singleton (one watchdog per user root; a second leaves at once, 0), then it keeps the observer
+    // running until cancelled (or the process ends). On a thread of its own, which takes the singleton and lets it go.
+    internal static Task<int> WatchAsync(string root, Action<string> log, CancellationToken ct, Func<IObservedProcess> start)
+    {
+        var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        new Thread(() =>
+        {
+            try
+            {
+                using var singleton = new UpdateObserver(root).TakeWatchdog(TimeSpan.FromSeconds(2));
+                if (singleton is null) { log("update watchdog: another watchdog runs"); done.SetResult(0); return; }
+                UpdateObserver.Identity self;
+                using (var me = Process.GetCurrentProcess()) { self = new(me.Id, me.StartTime.ToUniversalTime().Ticks); }
+                try { UpdateWatchdog.WatchAsync(new UpdateObserver(root), self, start, ct).GetAwaiter().GetResult(); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                done.SetResult(0);
+            }
+            catch (Exception e) { done.SetException(e); }
+        }) { Name = "update watchdog" }.Start();
+        return done.Task;
     }
 
     // The root observer: the singleton, then the loop until cancelled (or the process ends). 0 when another holds it. On a
