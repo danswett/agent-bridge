@@ -7,8 +7,9 @@ namespace AgentBridge.Host;
 // machine lets agents do, in both directions. It is changed at the machine, or by a person's signed manage.agents.set press while
 // restrictions are off (ManageAgents); nothing here is ever read from a wire request. Not every key is read yet: docs/host-config.md says which.
 //
-// Fail closed: an absent section is Off (agents are off, every grant off, the design's default
-// limits). A section, or a nested object, that is not what it should be is Off too, and said.
+// Phase 1 (owner, Dec 13): with agents.restrictions off, agents.enabled and agents.launch.enabled are on unless the person
+// states them false, and an absent section is Default (both on, every grant off, the design's default limits). Fail closed:
+// a section, or a nested object, that is not what it should be is Off, and said.
 // A single bad key falls back to that key's own default; docs/host-config.md says which cases are
 // not reported and which do not narrow. Limits can only be lowered: the design's number is
 // both the default and the ceiling. Invalid launch limits refuse launch rather than silently
@@ -19,6 +20,7 @@ public sealed record AgentPolicy
     public const string ScopeNone = "none", ScopeRead = "read", ScopeReadReply = "read+reply", ScopeReadReplyLaunch = "read+reply+launch";
 
     public static readonly AgentPolicy Off = new();
+    public static readonly AgentPolicy Default = new() { Enabled = true, LaunchEnabled = true };
 
     public bool Enabled { get; init; }
     public bool LaunchEnabled { get; init; }
@@ -57,7 +59,9 @@ public sealed record AgentPolicy
     public static (AgentPolicy Policy, IReadOnlyList<string> Problems) Read(JsonElement? section)
     {
         var problems = new List<string>();
-        if (section is not { } s || s.ValueKind == JsonValueKind.Null) { return (Off, problems); }
+        if (section is not { } s) { return (Default, problems); }
+        // A stated null is not an absent section: it reads as off, as it always has.
+        if (s.ValueKind == JsonValueKind.Null) { return (Off, problems); }
         if (s.ValueKind != JsonValueKind.Object) { return Denied(problems, "agents is not an object"); }
         var policy = Off;
         JsonElement? launchLimits = null;
@@ -181,6 +185,13 @@ public sealed record AgentPolicy
                     break;
                 default: Unknown($"agents.{p.Name}", problems); break;
             }
+        }
+        // Phase 1: unstated switches are on while restrictions are off, and off when they are on; a stated value always stands.
+        var stated = s.TryGetProperty("launch", out var launchSection) && launchSection.ValueKind == JsonValueKind.Object && launchSection.TryGetProperty("enabled", out _);
+        if (!policy.Restrictions)
+        {
+            if (!s.TryGetProperty("enabled", out _)) { policy = policy with { Enabled = true }; }
+            if (!stated) { policy = policy with { LaunchEnabled = true }; }
         }
         // Phase 1 (#6382): with restrictions off a missing limit is its built-in default; a stated bad value is still a problem.
         var parsedLimits = AgentLaunchLimits.Read(launchLimits, policy.LaunchEnabled && policy.Restrictions, problems);
