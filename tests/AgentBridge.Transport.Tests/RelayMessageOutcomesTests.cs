@@ -41,6 +41,8 @@ public class RelayMessageOutcomesTests
     public async Task A_delivered_report_is_terminal_survives_a_restart_and_repeats_idempotently()
     {
         var offer = await Accepted();
+        // Admission alone fences version 4, so a version 2 or 3 replica cannot admit into the room reserved for outcomes.
+        Assert.Equal(4, (await Stored()).GetProperty("Version").GetInt32());
         Assert.Equal(("delivered-to-session", false), Shape(await Report(offer.Request, "delivered")));
         Assert.Equal(4, (await Stored()).GetProperty("Version").GetInt32());
         // A lost report is sent again; a reopened queue answers from the stored entry and writes nothing.
@@ -144,7 +146,7 @@ public class RelayMessageOutcomesTests
         var offer = await Accepted();
         var name = Assert.Single(store.Names);
         var stored = await store.ReadAsync(name, default);
-        var text = Encoding.UTF8.GetString(stored!.Body).Replace("\"Version\":2", $"\"Version\":{version}")
+        var text = Encoding.UTF8.GetString(stored!.Body).Replace("\"Version\":4", $"\"Version\":{version}")
             .Replace("\"delivered-to-host\"", state).Replace(",\"TerminalAt\"", $",{fields},\"TerminalAt\"");
         Assert.NotNull(await store.WriteAsync(name, Encoding.UTF8.GetBytes(text), stored.ETag, default));
         await Refused("unavailable", () => Queue().LookupAsync(Account, Host, Sender, "principal", offer.Request));

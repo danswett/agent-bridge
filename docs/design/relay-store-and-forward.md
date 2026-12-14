@@ -251,10 +251,11 @@ Responses include target host/request correlation; non-owners see only unknown.
 The reader accepts `queued`, `delivered-to-host`, `failed:expired`, `expired-retention`
 and, with S9 (#5578, O3 as ruled in [slices](relay-store-and-forward-slices.md)), the
 target host's `message-outcome`: `delivered-to-session`, `failed:target-ended|refused`,
-sticky `Uncertain`, `Late` on expiry and `OutcomeAt`, in a version 4 document fenced
-like version 3. Answers and lookups carry `uncertain` and `late` through the connection
-to the sender, which reads either (unless delivered-to-session) as Unconfirmed `handoff
-unconfirmed`, never safe to resend. Other failures (`queue-bound`, `revoked`, `key-unavailable`)
+sticky `Uncertain`, `Late` on expiry and `OutcomeAt`, in a version 4 document (from its
+first S9 admission, which reserves outcome room) fenced like version 3. Answers and
+lookups carry `uncertain` and `late` through the connection to the sender, which reads
+either (unless delivered-to-session) as Unconfirmed `handoff unconfirmed`, never safe to
+resend. Other failures (`queue-bound`, `revoked`, `key-unavailable`)
 remain deferred; seeded records with those states return storage `unavailable`. The schema has no
 stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the
 configured retention duration. Admission refusals are not stored failure receipts.
