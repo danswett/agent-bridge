@@ -687,9 +687,11 @@ only** for the app's identity, and the app gets `Relay__ReviewRecords__Enabled=t
 
 `githubWebhook: true` (needs `reviewRecords`) wires the vault secret `github-webhook-secret` to
 `Relay__GitHubWebhook__Secret` by Key Vault reference, so `POST /v1/github/webhook` verifies
-deliveries. Put the secret in the vault **before** setting the flag, or the revision cannot start.
-The GitHub App's webhook secret must be the same value: the owner copies it between the vault and
-the App settings himself, never into chat, a repository, a log or a command-line argument.
+deliveries. The SRE generates `github-webhook-secret` in the app's vault with its existing
+provisioning tools, the value never printed, logged, written to a file or put on a command line.
+Set the flag only after the secret exists (it stays unset until then, as a missing reference
+stops the revision from starting). The owner enters the same value in the GitHub App's webhook
+secret once, when admitting the App; nobody else handles it.
 `githubWebhookInstallations` sets `Relay__GitHubWebhook__Installations`
 (`installationId:owner/name=accountId` entries separated by `;`, ids only); unset, every delivery
 is acknowledged and dropped. Staging first, then production with a person's approval, as for the

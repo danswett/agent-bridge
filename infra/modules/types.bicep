@@ -35,7 +35,7 @@ type appConfig = {
   roleSeats: bool?
   @description('Keep durable review records (reviewRecordsV1, docs/design/review-records.md) in a reviewrecords table in the roster storage account (needs roleSeats: the account kill is the seat fence). Unset or false: no table, and the relay neither advertises nor answers review messages.')
   reviewRecords: bool?
-  @description('The vault holds github-webhook-secret: the relay verifies GitHub App webhook deliveries with it (POST /v1/github/webhook; needs reviewRecords). Set only after the secret is in the vault, or the revision cannot start.')
+  @description('The vault holds github-webhook-secret (generated there by the SRE): the relay verifies GitHub App webhook deliveries with it (POST /v1/github/webhook; needs reviewRecords). Set only after the secret exists, or the revision cannot start.')
   githubWebhook: bool?
   @description('Relay:GitHubWebhook:Installations, "installationId:owner/name=accountId" entries separated by ";" (ids, no secret). Unset: every delivery is acknowledged and dropped.')
   githubWebhookInstallations: string?
