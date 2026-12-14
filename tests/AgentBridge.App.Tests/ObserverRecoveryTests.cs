@@ -174,6 +174,30 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Single(starts);
     }
 
+    // The pair seen before the marker's lock is proven again once it is held: one that ended while the lock was awaited
+    // is no previous pair started, so the step stays pending (for the start path's next look) whether or not a person's
+    // Stop stands.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_previous_pair_that_ends_while_the_lock_is_awaited_is_not_done(bool personsStop)
+    {
+        Pair(100, 101, "current", alias: 2);
+        if (personsStop) { File.WriteAllText(Path.Combine(profile, HostLauncherContract.StopMarker), "stopped by a person"); }
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid))
+        { Time = new Ending(() => { table.Remove(100); table.Remove(101); }) }.Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+    }
+
+    // The clock's first read comes after the pair is first seen: the pair ends there.
+    sealed class Ending(Action end) : TimeProvider
+    {
+        Action? pending = end;
+        public override DateTimeOffset GetUtcNow() { Interlocked.Exchange(ref pending, null)?.Invoke(); return T; }
+    }
     [Fact]
     public void A_persons_stop_is_honoured_and_nothing_is_started()
     {
