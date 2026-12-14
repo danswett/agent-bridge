@@ -102,17 +102,21 @@ public sealed class ReviewRecordIngress
         var at = read.At ?? DateTimeOffset.MinValue;
         var mine = read.Records!.Where(r => r.Holder == holder || r.Writer == holder).ToList();
         var wrote = mine.Any(r => r.Final);
+        // S5b-2, the owner view (Engineering's S5 ruling): the PR's bound owner session, judged in the read's own attempt, reads each
+        // final record's verdict and summary at this head; never a reader's model, session or an open claim's state beyond claimed.
+        var owner = holder is not null && read.Owner is { } o && o.Bound(at) && o.Holder == holder;
         return JsonSerializer.SerializeToElement(new
         {
             t = "review-result", id, error = (string?)null, head, at,
             records = read.Records!.Select(r => all || wrote || mine.Contains(r)
                 ? (object)new { family = r.Key.Family, state = State(r, at), r.Verdict, r.Summary, r.WrittenAt, r.Model, r.ReaderSession, r.Revision }
+                : owner && r.Final ? (object)new { family = r.Key.Family, state = "final", r.Verdict, r.Summary, r.WrittenAt }
                 : new { family = r.Key.Family, state = r.Final || r.Claimed(at) ? "claimed" : "needed" }),
         }, Json);
     }
 
     // S5a: bound, renewed or released by the owning session's own host, for a session it publishes, under the same per-attempt checks as a
-    // claim; a read-all seat holder (as for review-read) may release a binding it does not hold. The answer is the caller's own view: the
+    // claim; a read-all seat holder (as for review-read) may release a binding it does not hold while its holder is gone. The answer is the caller's own view: the
     // generation, the expiry and whether the caller is the holder, never another holder, the history or the readers.
     async Task<JsonElement> OwnerAsync(string account, string device, long id, string op, JsonElement message, CancellationToken ct)
     {

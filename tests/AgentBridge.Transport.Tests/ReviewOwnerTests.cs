@@ -96,6 +96,8 @@ public sealed class ReviewOwnerTests
         table.Rows.Values.Single(e => e.RowKey.StartsWith("O~", StringComparison.Ordinal))["generation"] = -5L;
         Assert.Equal("unavailable", Error(await Claim(HostA, Reader, Head)));
         Assert.Equal("unavailable", Error(await Send(HostA, "review-owner", Builder)));
+        // A read is not refused by it: it only gets no owner view (S5b-2).
+        Assert.Null(Error(await Send(HostA, "review-read", Builder, new { head = Head })));
     }
     // Review fixes: the read-all seat is asked in every fenced attempt, and a refusal still commits an expiry it saw.
     [Fact]
@@ -126,6 +128,37 @@ public sealed class ReviewOwnerTests
         table.Now -= TableReviewRecordStore.Lease + TimeSpan.FromSeconds(2);           // back before the binding's expiry
         Assert.Null(Error(await Send(HostA, "review-owner", Builder)));
     }
+
+    // S5b-2 (Engineering's S5 ruling): the owner view. The bound owner reads each final record's verdict and summary at a head of its own
+    // PR, and nothing of an open claim beyond claimed, nor any reader's model or session; released, expired or another session, it is gone.
+    [Fact]
+    public async Task The_bound_owner_reads_final_verdicts_and_summaries_of_its_own_pr_only()
+    {
+        Assert.Null(Error(await Send(HostA, "review-owner", Builder)));
+        Assert.Null(Error(await Claim(HostA, Reader, Head)));
+        Assert.Null(Error(await Send(HostA, "review-verdict", Reader, new { head = Head, family = "gpt", verdict = "NOT CLEAN", summary = "P1: the fence" })));
+        Assert.Null(Error(await Claim(HostB, Other, Head, "claude")));
+
+        JsonElement[] Records(JsonElement r) => [.. r.GetProperty("records").EnumerateArray()];
+        var mine = Records(await Send(HostA, "review-read", Builder, new { head = Head }));
+        var gpt = mine.Single(r => r.GetProperty("family").GetString() == "gpt");
+        Assert.Equal(("final", "NOT CLEAN", "P1: the fence"), (gpt.GetProperty("state").GetString(), gpt.GetProperty("verdict").GetString(), gpt.GetProperty("summary").GetString()));
+        Assert.Equal(["family", "state", "verdict", "summary", "writtenAt"], gpt.EnumerateObject().Select(p => p.Name));
+        var claude = mine.Single(r => r.GetProperty("family").GetString() == "claude");
+        Assert.Equal(["family", "state"], claude.EnumerateObject().Select(p => p.Name));
+
+        // Not the owner: another session on the same host sees no verdict; nor does the owner once expired or released.
+        static bool Hidden(JsonElement[] records) => records.All(r => !r.TryGetProperty("summary", out _));
+        published.Add((HostA, "builder-3"));
+        Assert.True(Hidden(Records(await Send(HostA, "review-read", "builder-3", new { head = Head }))));
+        table.Now += TableReviewRecordStore.OwnerFor;
+        Assert.True(Hidden(Records(await Send(HostA, "review-read", Builder, new { head = Head }))));
+        Assert.Null(Error(await Send(HostA, "review-owner", Builder)));
+        Assert.False(Hidden(Records(await Send(HostA, "review-read", Builder, new { head = Head }))));
+        Assert.Null(Error(await Send(HostA, "review-owner-release", Builder)));
+        Assert.True(Hidden(Records(await Send(HostA, "review-read", Builder, new { head = Head }))));
+    }
+
     Azure.Data.Tables.TableEntity OwnerRow() => table.Rows.Values.Single(e => e.RowKey.StartsWith("O~", StringComparison.Ordinal));
     void DropOwnerRow() => table.Rows.Remove(table.Rows.Single(r => r.Key.Row.StartsWith("O~", StringComparison.Ordinal)).Key);
 
