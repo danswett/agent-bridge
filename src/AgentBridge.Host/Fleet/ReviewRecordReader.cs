@@ -32,6 +32,8 @@ public sealed partial class ReviewRecordReader
         if (credentials is null) { throw new InvalidOperationException($"refused: {Op} isn't available on this host"); }
         if (credentials.Of(channel) is not { Kind: "session" } caller || !credentials.IsLive(caller))
         { throw new InvalidOperationException($"refused: {Op} is for a live session credential that has passed agent.hello"); }
+        if (Array.IndexOf(AgentProtocol.Scopes.ToArray(), caller.Scope) < Array.IndexOf(AgentProtocol.Scopes.ToArray(), AgentProtocol.ScopeRead))
+        { throw new InvalidOperationException($"refused: this agent's credential has scope '{caller.Scope}'; {Op} needs at least '{AgentProtocol.ScopeRead}'"); }
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => !Members.Contains(p.Name))
             || Text(data, "repository") is not { } repository || !RepoPattern().IsMatch(repository)
             || !data.TryGetProperty("pr", out var p) || p.ValueKind != JsonValueKind.Number || !p.TryGetInt32(out var pr) || pr < 1

@@ -889,7 +889,7 @@ Person host-CLI management actions use `person:local` with direction `local` in 
 
 The agents payload budget is 64 MiB across all days, including future days, archives and
 retired copies. A device-key authenticated coverage checkpoint can compact optional `agent.send`, `agent.reply`,
-`send`, `fleet.list`, `agent.renew` and `lookup` rows without gate, grant or role-authorization metadata;
+`send`, `fleet.list`, `review.read`, `agent.renew` and `lookup` rows without gate, grant or role-authorization metadata;
 all control, grant, batch and unknown records retain their order and sequences.
 Compaction keeps the original root, signs the source digest and new prefix, and uses a
 durable recovery plan. Interrupted replacement refuses readers until recovery completes;

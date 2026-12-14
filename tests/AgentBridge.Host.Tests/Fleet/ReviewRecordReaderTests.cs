@@ -34,10 +34,10 @@ public sealed class ReviewRecordReaderTests : IDisposable
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
     }
 
-    Chan Hello()
+    Chan Hello(string scope = AgentProtocol.ScopeRead)
     {
         var chan = new Chan();
-        var token = store.Mint("sess-quality", "launch-1", 100, Started, AgentProtocol.ScopeRead);
+        var token = store.Mint("sess-quality", "launch-1", 100, Started, scope);
         store.Accept(chan, store.Check(token, new ProcessAncestry([new PeerProcess(100, Started, "agent.exe")], true)).Accepted!);
         return chan;
     }
@@ -78,6 +78,17 @@ public sealed class ReviewRecordReaderTests : IDisposable
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.HandleAsync(new Chan(), Ask(new { repository = "danswett/agent-bridge", pr = 1, head = Head }), Audit));
         await Assert.ThrowsAsync<ArgumentException>(() => reader.HandleAsync(Hello(), Ask(new { repository = "danswett/agent-bridge", pr = 1, head = Head, readerSession = "other" }), Audit));
         await Assert.ThrowsAsync<ArgumentException>(() => reader.HandleAsync(Hello(), Ask(new { repository = "danswett/agent-bridge", pr = 1, head = Head[..8] }), Audit));
+        Assert.Empty(sent);
+    }
+
+    [Fact]
+    public async Task A_credential_without_read_scope_or_an_unwritable_audit_is_refused_before_the_relay()
+    {
+        var reader = Reader(new { t = "review-result", id = 7, error = (string?)null, head = Head, records = Array.Empty<object>() });
+        var ask = Ask(new { repository = "danswett/agent-bridge", pr = 1, head = Head });
+        var low = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.HandleAsync(Hello(AgentProtocol.ScopeNone), ask, Audit));
+        Assert.Contains("needs at least 'read'", low.Message);
+        await Assert.ThrowsAnyAsync<Exception>(() => reader.HandleAsync(Hello(), ask, audit: null));
         Assert.Empty(sent);
     }
 

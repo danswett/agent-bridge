@@ -32,7 +32,7 @@ public sealed partial class AgentAuditLog
 
     static bool Optional(JsonObject row) => Known(row) && !Gated(row) &&
         row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
-        (name is "agent.send" or "agent.reply" or "send" or "fleet.list" or "agent.renew" or "lookup" && row["coverage"] is null ||
+        (name is "agent.send" or "agent.reply" or "send" or "fleet.list" or "review.read" or "agent.renew" or "lookup" && row["coverage"] is null ||
             name == CheckpointAction && row["coverage"] is JsonObject);
 
     readonly Dictionary<string, (long Length, DateTime Write)> unclassifiedDays = [];
