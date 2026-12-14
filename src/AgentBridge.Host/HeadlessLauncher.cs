@@ -36,6 +36,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public TimeSpan CommitWait { get; init; } = TimeSpan.FromSeconds(90);
     // After a composition over a store, when the rows a host restart left starting are given up (HeadlessLaunch's registration grace).
     public TimeSpan SweepAfter { get; init; } = HeadlessLaunch.RegistrationGrace;
+    // What the sweep waits on before it runs (tests release it); by default SweepAfter.
+    internal Func<Task>? SweepDelay { get; init; }
 
     // A session's keeper channel (L4): StopOptions.InboxEnd and the inbox's wake reach the keeper through it.
     public KeeperChannels Channels { get; }
@@ -71,8 +73,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             {
                 var spawner = new KeeperSpawner((request, nonce, _) => Task.FromResult(Spawn(request, nonce)));
                 var launch = new HeadlessLaunch(current, spawner, clock);
-                // Before this composition launches anything: the rows still starting are snapshotted, and given up after the grace unless
-                // their keeper registers again meanwhile (a keeper that outlived the host reconnects, KeeperLink).
+                // Before this composition launches anything: the rows still starting (a keeper of the last incarnation that never registered) are
+                // snapshotted and given up after the grace (option (a), Dec 14). Such a keeper is refused here (it was not spawned by this
+                // incarnation) and exits; a keeper that had registered replays its registration and reconnects (KeeperLink), never a candidate.
                 launch.Reattach();
                 composed = held = (current, launch, new KeeperRegistration(launch, spawner, current));
                 _ = SweepAsync(launch);
@@ -94,7 +97,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         try
         {
-            await Task.Delay(SweepAfter);
+            await (SweepDelay?.Invoke() ?? Task.Delay(SweepAfter));
             if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
         }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: the restart sweep failed ({e.GetType().Name}); it runs again at the next composition"); }

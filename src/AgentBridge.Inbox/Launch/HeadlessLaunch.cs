@@ -64,8 +64,8 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     }
 
     // After the grace, each row still starting at Reattach is given up by compare-and-set (InboxStore.GiveUpStarting): it answers refused
-    // "host-restarted" from then on, and a late original keeper is refused "given-up". Losing the compare-and-set means the original
-    // registered within the grace (a keeper that reconnected): adopt it. Returns how many were given up.
+    // "host-restarted" from then on, and a late original keeper is refused "given-up". Losing the compare-and-set means the row registered or
+    // was given up meanwhile: leave it. Returns how many were given up.
     public Task<int> SweepAsync(CancellationToken ct = default)
     {
         lock (gate)
