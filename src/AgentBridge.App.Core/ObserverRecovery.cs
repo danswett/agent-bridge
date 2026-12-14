@@ -27,6 +27,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     public sealed record Failure(string Release, long Generation, DateTimeOffset At);
     // HistoryLost: an earlier journal was damaged, so failures before these are unknown.
     public sealed record Journal(bool HistoryLost, List<Failure> Failures);
+    // Every member present: one missing (HistoryLost too) is damage, never a healthy empty history.
+    static readonly JsonSerializerOptions JournalJson = new() { RespectRequiredConstructorParameters = true };
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Action<string> Log { get; init; } = _ => { };
 
@@ -127,7 +129,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         {
             // Absent: a fresh history, unless damaged evidence says one was lost (a crash after it was set aside).
             journal = !File.Exists(path) ? new(Directory.EnumerateFiles(root, "switch-failures.damaged-*.json").Any(), [])
-                : JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path)) is { Failures: { } failures } read
+                : JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path), JournalJson) is { Failures: { } failures } read
                     && failures.All(f => f is { Release.Length: > 0, Generation: > 0 } && f.At != default) ? read
                 : throw new JsonException("incomplete");
         }
