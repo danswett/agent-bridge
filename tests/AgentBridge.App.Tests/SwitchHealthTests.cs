@@ -131,4 +131,27 @@ public sealed class SwitchHealthTests
         }
         finally { Directory.Delete(root, recursive: true); }
     }
+
+    [Fact]
+    public void A_null_entry_is_damage_and_a_linked_install_root_is_refused()
+    {
+        var home = Directory.CreateTempSubdirectory("ab-switch-health-").FullName;
+        try
+        {
+            var path = Path.Combine(home, SwitchHealthFiles.ResultFile);
+            SwitchHealthFiles.Write(home, SwitchHealthFiles.ResultFile, Result());
+            File.WriteAllText(path, File.ReadAllText(path).Replace("\"Unresolved\":[]", "\"Unresolved\":[null]"));
+            Assert.Throws<InvalidDataException>(() => SwitchHealthFiles.Read<SwitchHealthFiles.Result>(home, SwitchHealthFiles.ResultFile));
+            if (!OperatingSystem.IsWindows()) { return; }
+            var real = Directory.CreateDirectory(Path.Combine(home, "real")).FullName;
+            var link = Path.Combine(home, "linked");
+            using (var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{real}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+            { mklink.WaitForExit(); Assert.Equal(0, mklink.ExitCode); }
+            Assert.Throws<InvalidDataException>(() => SwitchHealthFiles.Write(link, SwitchHealthFiles.ResultFile, Result()));
+            Assert.Throws<InvalidDataException>(() => SwitchHealthFiles.Read<SwitchHealthFiles.Result>(link, SwitchHealthFiles.ResultFile));
+            Assert.Empty(Directory.GetFiles(real));
+            Directory.Delete(link);
+        }
+        finally { Directory.Delete(home, recursive: true); }
+    }
 }
