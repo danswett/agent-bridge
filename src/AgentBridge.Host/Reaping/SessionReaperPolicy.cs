@@ -89,5 +89,10 @@ public static class SessionReaperPolicy
 
     static bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
+    // Roster cut 16b: whether a session is protected, as Plan would read it; null when Plan reads the list as unread (it then keeps
+    // every session, so no single answer is published).
+    internal static bool? Protected(IReadOnlyList<string>? protectedIds, IReadOnlyList<string>? protectedNames, string session) =>
+        protectedIds?.All(IsId) != true || protectedNames is not { Count: 0 } ? null : protectedIds.Any(id => Same(id, session));
+
     static bool Hash(string? value) => value is not null && Regex.IsMatch(value, @"\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z");
 }

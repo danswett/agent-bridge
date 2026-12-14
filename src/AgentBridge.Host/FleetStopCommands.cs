@@ -24,7 +24,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     // null otherwise or unreadable.
     internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session) => Latest(requests, session) is { EndWhenIdle: true } r ? r.Id : null;
     internal static string? ReviewerRequest(Core.Launch.LaunchRequestStore? requests, string session) => Latest(requests, session) is { DisplayRole: "reviewer" } r ? r.Id : null;
-    static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session)
+    internal static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session)
     {
         try
         {

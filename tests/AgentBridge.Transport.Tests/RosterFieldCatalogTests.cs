@@ -26,7 +26,9 @@ public sealed class RosterFieldCatalogTests
             // Roster cut 7 (#6122), behind rosterExecutionIdentityV1.
             "agentKind", "cliVersion", "hostVersion",
             // Roster cut 16a (#5743), behind rosterStopIntentV1.
-            "stopIntent"]));
+            "stopIntent",
+            // Roster cut 16b (#5743), behind rosterLifecycleV1.
+            "lifecycle"]));
         Assert.All(RosterFieldCatalog.Fields, f => Assert.Contains(f.Freshness, "ESLVUT"));
         Assert.Equal(1, RosterFieldCatalog.Version);
     }
@@ -40,7 +42,7 @@ public sealed class RosterFieldCatalogTests
             ["claim"] = "rosterClaimV1", ["metadata"] = "rosterMetadataV1", ["fieldObservedAt"] = "rosterFieldObservedAt",
             ["modelContext"] = "rosterModelContextV1", ["evidence"] = "rosterEvidence", ["laneErrors"] = "registryLaneErrors",
             ["screenProof"] = "rosterScreenProofV1", ["sessionHealth"] = "rosterSessionHealthV1", ["durableError"] = "rosterDurableErrorV1",
-            ["wait"] = "rosterWaitV1", ["executionIdentity"] = "rosterExecutionIdentityV1", ["stopIntent"] = "rosterStopIntentV1",
+            ["wait"] = "rosterWaitV1", ["executionIdentity"] = "rosterExecutionIdentityV1", ["stopIntent"] = "rosterStopIntentV1", ["lifecycle"] = "rosterLifecycleV1",
         };
         var groups = RosterFieldCatalog.Fields.Select(f => f.Group).Distinct().ToDictionary(g => g.Name, g => g.Capability);
         Assert.Equal(expected.OrderBy(p => p.Key), groups.OrderBy(p => p.Key));

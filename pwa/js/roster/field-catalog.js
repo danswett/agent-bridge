@@ -40,6 +40,7 @@ export const sessionMembers = Object.freeze([
   "cliVersion",
   "hostVersion",
   "stopIntent",
+  "lifecycle",
   "metadata",
   "claim",
   "name",

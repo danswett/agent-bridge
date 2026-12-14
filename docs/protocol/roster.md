@@ -257,6 +257,21 @@ stop, whose reservation is never released, so it is never read as free to stop a
 sequence. A journal the host cannot verify leaves the member out (unknown, never none). The row, and its intent, go when the
 session ends. It grants nothing and authorizes no stop; any other shape rejects the record.
 
+### Lifecycle (roster cut 16b, dark)
+
+Relays advertise `rosterLifecycleV1` (#5743; design/roster-contract.md "View, identity and lifecycle"). Only on that
+connection, and only once the same host floor as cut 7 is confirmed (passed as off today), does a host add optional session
+`lifecycle`, and only for a session it launched from a launch request record: `{class, policyRef, endWhenIdle, keepAlive?,
+protected?}`. `policyRef` is that latest launched record's id (at most 64 of letters, digits, `-`, `_` and `.`).
+`endWhenIdle` is the record's. `class` labels the launch: `persistent` for a lead, `reviewer-once` for a reviewer that ends
+when idle, `builder-assignment` for a builder, and `manual` otherwise. The role is self-declared in the launch, so `class` only
+labels: no reaper, stop or keep decision may read it from this row. `keepAlive` is published only as `false`, when the session
+ends when idle; `protected` only when the host config, read again for each publication as the reaper reads it each cycle,
+gives a protected list the reaper would plan from (true when the session is on it; with a config problem, a malformed id or
+any `protectedNames`, the reaper keeps every session and the member is left out). Either absent is unknown, never false:
+absent never means unprotected. Custody is not published until a committed custody source exists. Unknown members, a
+contradictory `endWhenIdle` with `keepAlive` true, or any other shape rejects the record.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
