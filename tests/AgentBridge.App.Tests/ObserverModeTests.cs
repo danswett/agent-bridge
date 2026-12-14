@@ -244,5 +244,15 @@ public sealed class ObserverModeTests : IDisposable
         Assert.Equal(Next, asked);
         Assert.Equal([said], log);
     }
+
+    // A request that fails rather than refuses is said and is a failure, never an unlogged crash.
+    [Fact]
+    public async Task A_request_that_fails_is_said_and_is_a_failure()
+    {
+        var log = new List<string>();
+
+        Assert.Equal(1, await ObserverMode.SwitchAsync(() => Next, _ => throw new System.ComponentModel.Win32Exception(5, "denied"), log.Add));
+        Assert.Equal(["update switch: 0.2.0 not published: Win32Exception: denied"], log);
+    }
 }
 
