@@ -610,7 +610,7 @@ public sealed class UpdateService
     // other failures return refused. The lease adds no idle test.
     (string Request, string Transition)? departed;
 
-    public async Task<UpdateDeparture> DepartAsync(string request, CancellationToken cancellationToken = default)
+    public async Task<UpdateDeparture> DepartAsync(string request, CancellationToken cancellationToken = default, bool keepRunning = false)
     {
         if (now is not { } parts || record is null) { return UpdateDeparture.Refused(ManageReason.Unavailable); }
         if (!UpdateProtocol.IsRequest(request)) { return UpdateDeparture.Refused(ManageReason.BadArgs); }
@@ -648,7 +648,7 @@ public sealed class UpdateService
             // answer (#6516): never a commit the app has stopped waiting for.
             using var deadline = new CancellationTokenSource(DepartBound, time);
             using var leave = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
-            try { result = await LeaveAsync(parts, new NowPress(signed, args.Release!, args.Batch == true, args.Unchecked == true), leave.Token); }
+            try { result = await LeaveAsync(parts, new NowPress(signed, args.Release!, args.Batch == true, args.Unchecked == true), leave.Token, keepRunning); }
             catch (OperationCanceledException) when (leave.IsCancellationRequested) { result = UpdateDeparture.Refused(ManageReason.Cancelled); }
             // Cancelled before the commit, thrown or answered (only Committed has committed): the
             // accepted press is kept for the next departure, as one sent back to waiting is. The
@@ -672,14 +672,15 @@ public sealed class UpdateService
 
     // host.update.depart (LocalApi lets only the app send it): DepartAsync, answered on the pipe.
     // A request that isn't a UUID is the app's mistake, an error rather than an outcome.
-    public async Task<UpdateDepartResult> DepartForAppAsync(string request)
+    public async Task<UpdateDepartResult> DepartForAppAsync(string request, bool keepRunning = false)
     {
         if (!UpdateProtocol.IsRequest(request)) { throw new ArgumentException($"{HostOps.UpdateDepart} needs the press's request (a UUID)"); }
-        var d = await DepartAsync(request);
+        var d = await DepartAsync(request, keepRunning: keepRunning);
         return new UpdateDepartResult(d.Outcome switch
         {
             UpdateDepartureOutcome.Committed => UpdateDepartOutcome.Committed,
             UpdateDepartureOutcome.Waiting => UpdateDepartOutcome.Waiting,
+            UpdateDepartureOutcome.Cleared => UpdateDepartOutcome.Cleared,
             _ => UpdateDepartOutcome.Refused,
         }, d.Code, d.Transition);
     }
@@ -691,7 +692,7 @@ public sealed class UpdateService
         Push();
     }
 
-    async Task<UpdateDeparture> LeaveAsync(UpdateNowParts parts, NowPress press, CancellationToken cancellationToken)
+    async Task<UpdateDeparture> LeaveAsync(UpdateNowParts parts, NowPress press, CancellationToken cancellationToken, bool keepRunning = false)
     {
         // Past its 15 minutes the press is not dropped (#6507): it no longer covers what the person
         // confirmed, so it leaves only a quiet machine.
@@ -720,6 +721,32 @@ public sealed class UpdateService
             if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var before and not UpdateBusyView.Cover.Covered)
             {
                 return UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(before));
+            }
+            // D3c, a slot install: the host stays, so nothing is announced, no restart slot spent and no departure committed;
+            // the policy and the consent window are read again as at the commit, and the lease goes in finally.
+            if (keepRunning)
+            {
+                protection = await RefreshPolicyAsync(cancellationToken);
+                parts.Eligibility.Refresh();
+                parts.OtherHosts.Refresh();
+                // In CommitUpdateNow's order: the restart allowance, then its callback's consent window, cancellation and
+                // policy, then the commit's own checks (eligibility among the purpose's conditions).
+                if (!parts.Manage.UpdateNowSlotLeft()) { return UpdateDeparture.Refused(UpdateCode.RestartCap); }
+                if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var stillBusy and not UpdateBusyView.Cover.Covered) { return UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(stillBusy)); }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (PolicyCode(protection, press.Release, press.Batch, press.Unchecked) is { } changedPolicy) { return UpdateDeparture.Refused(changedPolicy); }
+                // Last, as the commit does: the lease still held and the machine still quiet, refused with the commit's codes.
+                if (parts.Lifecycle.CheckQuiet(held) is { } notQuiet)
+                {
+                    return UpdateDeparture.Refused(notQuiet switch
+                    {
+                        DepartureBlocker.Ineligible => Ineligible(parts) ?? ManageReason.Changed,
+                        DepartureBlocker.OtherHostRunning => UpdateCode.OtherProfile,
+                        var k => ManageService.Reason(k),
+                    });
+                }
+                log($"update now: cleared for a slot install of {press.Release}, asked from {press.Signed.By}; the host keeps running");
+                return UpdateDeparture.Cleared();
             }
             var receipt = await parts.Lifecycle.AnnouncePlanned(held, cancellationToken);
             if (receipt.Value is null) { return UpdateDeparture.Refused(ManageService.Reason(receipt.Reason)); }
