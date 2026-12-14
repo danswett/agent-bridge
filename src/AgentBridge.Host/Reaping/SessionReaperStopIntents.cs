@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Reaping;
 
@@ -13,14 +14,7 @@ internal static class SessionReaperStopIntents
     internal static IReadOnlyList<string>? Read(Func<SessionReaperStopHistory> read, Func<int> pendingUnaudited,
         Action<string> log, DateTimeOffset now)
     {
-        var pending = pendingUnaudited();
-        var history = read();
-        if (pending != 0 || pendingUnaudited() != 0 || !history.Complete
-            || history.RetainedThrough != 0 || history.Adopted
-            || history.Rows.Any(row => row.Action == "audit_write_failed"
-                || row.Action == "session.stop" && (row.Gate is null
-                    || !row.Gate.Valid(row.Action, row.Target, row.Outcome)
-                    || row.At.Offset != TimeSpan.Zero || row.At > now)))
+        if (Verified(read, pendingUnaudited, now) is not { } history)
         {
             log("session reaper stop intent evidence unavailable; all sessions kept");
             return null;
@@ -28,6 +22,65 @@ internal static class SessionReaperStopIntents
         // A terminal result never releases a reservation. Old incarnations may overprotect, never authorize a retry.
         return history.Rows.Where(row => row.Action == "session.stop").Select(row => row.Target!)
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    // Roster cut 16a (#5743): each session's stop intent from the same verified journal the reaper reads, by its latest stop row
+    // (journal sequence): the stop operation's id, its state and that sequence. Null when the journal cannot be verified, so the
+    // roster says unknown; a session with no stop row is absent from the map and published as known none. A refused or busy stop
+    // stays reserved, as the reaper keeps it: a reservation is never released.
+    internal static IReadOnlyDictionary<string, RosterStopIntent.Intent>? Project(Func<SessionReaperStopHistory> read, Func<int> pendingUnaudited,
+        DateTimeOffset now)
+    {
+        if (Verified(read, pendingUnaudited, now) is not { } history) { return null; }
+        return history.Rows.Where(row => row.Action == "session.stop")
+            .GroupBy(row => row.Target!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.MaxBy(row => row.Gate!.Sequence)! is var last
+                ? new RosterStopIntent.Intent(StateOf(last.Outcome), last.Gate!.Operation.ToString("D"), last.Gate.Sequence) : RosterStopIntent.None,
+                StringComparer.OrdinalIgnoreCase);
+    }
+
+    // The journal's stop outcomes on the contract's states: ended applied; an intent written or awaiting confirmation reserved; a
+    // started attempt attempted; a failed or unconfirmed one unconfirmed; refused and busy keep their reservation.
+    internal static string StateOf(string outcome) => outcome switch
+    {
+        "ended" => "ended",
+        "attempted" => "attempted",
+        "failed" or "unconfirmed" => "unconfirmed",
+        _ => "reserved",
+    };
+
+    // The projection for publication, read at most every 30 s (the journal check hashes the audit history under its lock).
+    internal static Func<IReadOnlyDictionary<string, RosterStopIntent.Intent>?> Cached(AgentAuditLog audit, TimeProvider time)
+    {
+        var gate = new Lock();
+        (IReadOnlyDictionary<string, RosterStopIntent.Intent>? Value, long At)? last = null;
+        return () =>
+        {
+            lock (gate)
+            {
+                var at = time.GetTimestamp();
+                if (last is { } held && time.GetElapsedTime(held.At, at) < TimeSpan.FromSeconds(30)) { return held.Value; }
+                IReadOnlyDictionary<string, RosterStopIntent.Intent>? value;
+                try { value = Project(() => Load(audit), () => audit.PendingUnaudited, time.GetUtcNow()); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException) { value = null; }
+                last = (value, at);
+                return value;
+            }
+        };
+    }
+
+    // The journal as evidence: nothing pending, complete, from genesis, not adopted, and every stop row a valid gate row in the past.
+    static SessionReaperStopHistory? Verified(Func<SessionReaperStopHistory> read, Func<int> pendingUnaudited, DateTimeOffset now)
+    {
+        var pending = pendingUnaudited();
+        var history = read();
+        return pending != 0 || pendingUnaudited() != 0 || !history.Complete
+            || history.RetainedThrough != 0 || history.Adopted
+            || history.Rows.Any(row => row.Action == "audit_write_failed"
+                || row.Action == "session.stop" && (row.Gate is null
+                    || !row.Gate.Valid(row.Action, row.Target, row.Outcome)
+                    || row.At.Offset != TimeSpan.Zero || row.At > now))
+            ? null : history;
     }
 
     static SessionReaperStopHistory Load(AgentAuditLog audit)

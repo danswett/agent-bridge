@@ -18,6 +18,36 @@ public sealed class SessionReaperStopIntentsTests
     IReadOnlyList<string>? Read(SessionReaperStopHistory history, Func<int>? pending = null) =>
         SessionReaperStopIntents.Read(() => history, pending ?? (() => 0), log.Add, Now);
 
+    static AuditCommands.Row StopOf(Guid operation, long sequence, string phase, string outcome) =>
+        new(Now.AddMinutes(-1), "person:local", "session.stop", outcome, Request: Guid.NewGuid().ToString(),
+            Target: Target, Gate: new(1, operation, Guid.NewGuid(), sequence, phase, "local", "person-client", Guid.NewGuid(), "none"));
+
+    // Roster cut 16a (#5743): the roster's stop intent is the latest stop row's state, from the same verified journal.
+    [Theory]
+    [InlineData("intent", "attempted", "attempted")]                                       // pending
+    [InlineData("terminal", "ended", "ended")]                                             // applied
+    [InlineData("terminal", "refused", "reserved")]                                        // refused: the reservation stands
+    [InlineData("terminal", "busy", "reserved")]
+    [InlineData("terminal", "unconfirmed", "unconfirmed")]
+    [InlineData("terminal", "failed", "unconfirmed")]
+    public void The_projection_publishes_the_latest_stop_rows_state_operation_and_sequence(string phase, string outcome, string state)
+    {
+        var operation = Guid.NewGuid();
+        var history = new SessionReaperStopHistory([StopOf(operation, 1, "intent", "attempted"), StopOf(operation, 2, phase, outcome)], true, 0, false);
+        var intent = SessionReaperStopIntents.Project(() => history, () => 0, Now)![Target];
+        Assert.Equal((state, operation.ToString("D"), 2L), (intent.State, intent.Id, intent.Revision));
+        Assert.True(AgentBridge.Protocol.RosterStopIntent.ValidRow(System.Text.Json.JsonSerializer.SerializeToElement(new { stopIntent = intent },
+            AgentBridge.Protocol.ProtocolJson.Options)));
+    }
+
+    [Fact]
+    public void The_projection_is_unknown_when_the_journal_is_and_empty_when_no_stop_was_recorded()
+    {
+        Assert.Null(SessionReaperStopIntents.Project(() => new([StopOf(Guid.NewGuid(), 1, "intent", "attempted")], false, 0, false), () => 0, Now));
+        Assert.Null(SessionReaperStopIntents.Project(() => new([], true, 0, false), () => 1, Now));
+        Assert.Empty(SessionReaperStopIntents.Project(() => new([], true, 0, false), () => 0, Now)!);
+    }
+
     [Fact]
     public void Complete_verified_audit_history_can_report_no_observed_stop_rows()
     {
