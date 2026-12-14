@@ -1309,11 +1309,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     async Task<LaunchResult> RegisterHeadlessAsync(Guid key, string session, string? principal, LaunchedWith? launched, Action<string>? auditRegistered)
     {
         const string Ended = "the headless launch was given up before its session registered";
+        // Settled by another follower: bound to this session already (a replay racing the recovery), or given up.
+        LaunchResult Settled() => provenance.BoundTo(key, session) ? new(LaunchOutcome.Started) { Session = session, Launched = launched } : new(LaunchOutcome.Unconfirmed, Ended);
         var until = options.Time.GetUtcNow() + options.FollowFor;
         SessionProcess bound;
         while (true)
         {
-            if (!provenance.Unfinished(key)) { return new(LaunchOutcome.Unconfirmed, Ended); }
+            if (!provenance.Unfinished(key)) { return Settled(); }
             try { await source.RefreshAsync(); } catch (Exception) { }
             if (source.Get(session) is not null && source.ProcessOf(session) is { StartedAt: not null } process && options.Headless!.Owns(key, process))
             { bound = process; break; }
@@ -1328,7 +1330,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             await Task.Delay(options.PollInterval, options.Time);
         }
-        if (!provenance.BindUnfinished(key, session, bound)) { return new(LaunchOutcome.Unconfirmed, Ended); }
+        if (!provenance.BindUnfinished(key, session, bound)) { return Settled(); }
         if (principal is null || launched is null)
         {
             log($"launch {Short(key)}: headless session {Short(session)} recovered after a restart (pid {bound.Id})");

@@ -127,6 +127,12 @@ internal sealed class LaunchProvenance
         lock (gate) { Check(); return [.. origins.Where(e => e.Value.Process is null && e.Value.Headless).Select(e => e.Key)]; }
     }
 
+    // Whether this launch's record is already bound to this session (a follower that finds it so finished; one given up finds nothing).
+    public bool BoundTo(Guid request, string session)
+    {
+        lock (gate) { Check(); return origins.TryGetValue(request, out var origin) && origin.Process is not null && string.Equals(origin.Session, session, StringComparison.OrdinalIgnoreCase); }
+    }
+
     // Binds a launch record only while it is still unbound, in one locked step (a headless launch's one follower; a record given up
     // meanwhile stays gone). False when there was none to bind.
     public bool BindUnfinished(Guid request, string session, SessionProcess process)
