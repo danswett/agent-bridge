@@ -182,8 +182,12 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var request = Request();
         var key = LaunchService.Provisional(Guid.Parse(request.Request));
         await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
-        Assert.Equal("issued-token", Assert.Single(playing.Seen).Environment[Launchers.TokenVariable]);
+        var start = Assert.Single(playing.Seen);
+        Assert.Equal("issued-token", start.Environment[Launchers.TokenVariable]);
         Assert.Equal(how == "started" ? [$"prepare {key} {key} 1", $"bind {key} 7000", $"name {key} {Session}"] : [$"prepare {key} {key} 1", $"unnamed {key}"], issued.Calls);
+        // Eng's (5): the token reaches the keeper by its environment only: never the request, its arguments or the host's log.
+        Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(start.Request));
+        Assert.DoesNotContain(logged, l => l.Contains("issued-token"));
     }
 
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher

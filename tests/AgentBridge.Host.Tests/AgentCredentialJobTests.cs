@@ -87,6 +87,28 @@ public sealed class AgentCredentialJobTests : IDisposable
         Assert.Throws<ArgumentException>(() => store.PrepareHeadless(Guid.NewGuid().ToString("D"), "x", 1));
     }
 
+    // Eng's (2), (4), (6): named and bound to the keeper, the token answers only inside the keeper's tree, only with the launch's read scope,
+    // and is revoked once the keeper has exited.
+    [Fact]
+    public void A_named_headless_token_answers_only_inside_the_keepers_tree_with_read_scope_and_dies_with_the_keeper()
+    {
+        var alive = true;
+        var store = new AgentCredentials(root, "machine1", jobs: new FakeJobs(), rootAlive: (_, _) => alive, rootGone: (_, _) => !alive);
+        var provisional = "h" + Guid.NewGuid().ToString("N");
+        var token = store.PrepareHeadless(provisional, provisional, 1)!;
+        store.Bind(provisional, 100, Started);
+        Assert.True(store.NameLaunched(provisional, "sess-k"));
+
+        Assert.Equal((AgentProtocol.ScopeRead, 1), (store.Check(token, Inside()).Accepted?.Scope, store.Check(token, Inside()).Accepted?.Depth));
+        var stranger = new ProcessAncestry([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(999, Started, "other.exe")], true);
+        Assert.Null(store.Check(token, stranger).Accepted);
+
+        alive = false;
+        Assert.Null(store.Check(token, Inside()).Accepted);
+        alive = true;
+        Assert.Null(store.Check(token, Inside()).Accepted);
+    }
+
     // Unnamed after its commit window (120 s), the token is gone and can no longer be named; a token given up or revoked answers nothing.
     [Fact]
     public void An_unnamed_headless_token_expires_and_a_given_up_or_revoked_one_answers_nothing()
