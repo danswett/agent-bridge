@@ -20,7 +20,7 @@ public static class KeeperServe
     // The host's events to its keeper, on the keeper's own pipe connection.
     public const string Wake = "keeper.wake", End = "keeper.end";
     // Exit codes besides the runtime's own and KeeperMain.Refused.
-    public const int NoSession = 4, Drained = 5;
+    public const int NoSession = 4, Drained = 5, StartFailed = 8;
 
     // failed: a drain pass that threw (a wake's or the start's); the keeper keeps serving, as the timer's own failures do.
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,
@@ -36,14 +36,18 @@ public static class KeeperServe
         try
         {
             // The host's end is heard at once, even while a pass waits on the runtime: passes run beside the listener, never in it.
-            var started = Pass(() => drain.Start(stop.Token), failed);
-            passes.Add(started);
+            // A failed start is fatal: the drain's host would stay Starting and never deliver, so the runtime is ended rather than left alive.
+            var started = Begin(() => drain.Start(stop.Token));
+            var startFailed = Fails(started, failed, stop.Token);
+            passes.Add(startFailed);
             var timer = drain.Timer(stop.Token);
             passes.Add(timer);
             var ended = Listen(hostEvents, () => { lock (passes) { passes.Add(Pass(async () => { await started; await drain.Drain(stop.Token); }, failed)); } },
                 stop.Token);
             lock (passes) { passes.Add(ended); }
-            if (await Task.WhenAny(exited, ended) == ended && await ended) { await endRuntime(); }
+            var first = await Task.WhenAny(exited, ended, startFailed);
+            if (first == startFailed && startFailed.IsCompletedSuccessfully) { await endRuntime(); await exited; return StartFailed; }
+            if (first == ended && await ended) { await endRuntime(); }
             return await exited;
         }
         finally
@@ -76,9 +80,22 @@ public static class KeeperServe
         catch (Exception e) { failed?.Invoke(e); }
     }
 
+    // A start that throws before its first await faults the task like any other failure.
+    static async Task Begin(Func<Task> start) => await start();
+
+    // Completes only if the start failed (reporting why); otherwise it waits until cancelled.
+    static async Task Fails(Task started, Action<Exception>? failed, CancellationToken ct)
+    {
+        try { await started; }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception e) { failed?.Invoke(e); return; }
+        await Task.Delay(Timeout.Infinite, ct);
+    }
+
+    // Joining at the end: whatever a worker ended with has already been reported or no longer matters.
     static async Task Quietly(Task task)
     {
         try { await task; }
-        catch (OperationCanceledException) { }
+        catch (Exception) { }
     }
 }

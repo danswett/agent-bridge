@@ -53,6 +53,17 @@ public sealed class KeeperServeTests
         Assert.Equal("dispose", steps[^1]);
     }
 
+    // Self-review round 2: a failed start is fatal (the drain's host would stay Starting and never deliver): reported, runtime ended.
+    [Fact]
+    public async Task A_failed_start_ends_the_runtime()
+    {
+        start = _ => throw new IOException("store unavailable");
+        Assert.Equal(KeeperServe.StartFailed, await Serve().WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.IsType<IOException>(Assert.Single(failures));
+        Assert.Contains("end", steps);
+        Assert.Equal("dispose", steps[^1]);
+    }
+
     // Self-review: a wake's pass that throws is reported and the keeper keeps serving; at the end every worker stops before the drain goes.
     [Fact]
     public async Task A_failing_wake_pass_is_reported_and_workers_stop_before_the_drain_is_disposed()
