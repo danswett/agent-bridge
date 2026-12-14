@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
@@ -20,11 +21,13 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => DateTimeOffset.UtcNow);
 
-    HeadlessLauncher Open(TimeSpan? wait = null) => new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }) { CommitWait = wait ?? TimeSpan.FromSeconds(30) };
+    HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
+        Func<KeeperProcess>? starts = null) => new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, alive: alive, ancestry: ancestry)
+    { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) };
 
-    static HeadlessStart Start(Guid key) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
-        key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat" });
+    static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
+        key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat" }) { Committed = committed, Ended = ended };
 
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Prompt, string Peer)> held = new();
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Session)> delivered = new();
@@ -123,10 +126,121 @@ public sealed class HeadlessLauncherTests : IDisposable
 
         held.Clear();
         var again = Watch(Open());
+        Assert.Equal(session, again.Named(key));
+        Assert.Null(again.Named(Guid.NewGuid()));
         var replay = await again.LaunchAsync(Start(key), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Started, session), (replay.Outcome, replay.Session));
         Assert.Single(spawned);
         Assert.Empty(held);
+    }
+
+    // The launch is told its session once, on the keeper's first ack, a late one too (LaunchService then follows its registration).
+    [Fact]
+    public async Task The_launch_is_told_its_session_once_even_when_the_keeper_names_it_after_the_wait()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var told = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var headless = Open(TimeSpan.FromMilliseconds(50), alive: _ => true);
+        var key = Guid.NewGuid();
+        var launching = headless.LaunchAsync(Start(key, told.Enqueue), CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await launching).Outcome);
+
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        headless.Committed(key, session);
+        Assert.Equal([session], told);
+    }
+
+    // A keeper gone without naming a session (past the wait): the launch is told it ended, once, and a later ack tells it nothing.
+    [Fact]
+    public async Task A_keeper_gone_without_naming_a_session_ends_its_launch_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var ended = 0;
+        var told = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var headless = Open(TimeSpan.FromMilliseconds(50), alive: k => k == Keeper && Volatile.Read(ref running));
+        var key = Guid.NewGuid();
+        var launching = headless.LaunchAsync(Start(key, told.Enqueue, () => Interlocked.Increment(ref ended)), CancellationToken.None);
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await launching).Outcome);
+        await Task.Delay(50);
+        Assert.Equal(0, Volatile.Read(ref ended));
+
+        Volatile.Write(ref running, false);
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref ended) == 1, TimeSpan.FromSeconds(5)));
+        headless.Committed(key, Guid.NewGuid().ToString("D"));
+        Assert.Empty(told);
+        Assert.Equal(1, Volatile.Read(ref ended));
+    }
+
+    // The session's registered process is this launch's only when it runs under the keeper started for it (pid and start), read from the
+    // process tree now; after a host restart, under the keeper its launch row holds. Another tree, a reused pid or an unread tree is no.
+    [Fact]
+    public async Task Only_a_process_under_the_launchs_keeper_is_its_session()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var copilot = new SessionProcess(5001, DateTimeOffset.UtcNow);
+        AgentBridge.Local.PeerProcess P(int id, DateTimeOffset? at) => new(id, at, null);
+        var trees = new Dictionary<int, AgentBridge.Local.ProcessAncestry>();
+        HeadlessLauncher Over(AgentBridge.Local.ProcessAncestry tree) { trees[5001] = tree; return Open(ancestry: id => trees.GetValueOrDefault(id, AgentBridge.Local.ProcessAncestry.Unknown)); }
+
+        var headless = Over(new([P(5001, copilot.StartedAt), P(5000, null), P(Keeper.Pid, Keeper.StartedAt)], true));
+        var (key, _, _) = await Begin(headless);
+        Assert.True(headless.Owns(key, copilot));
+        Assert.False(headless.Owns(Guid.NewGuid(), copilot));
+        Assert.False(headless.Owns(key, copilot with { StartedAt = copilot.StartedAt!.Value.AddSeconds(5) }));
+
+        trees[5001] = new([P(5001, copilot.StartedAt), P(Keeper.Pid, Keeper.StartedAt.AddMinutes(-3))], true);
+        Assert.False(headless.Owns(key, copilot));
+        trees[5001] = AgentBridge.Local.ProcessAncestry.Unknown;
+        Assert.False(headless.Owns(key, copilot));
+
+        // A restarted host knows the keeper from the launch row it registered.
+        trees[5001] = new([P(5001, copilot.StartedAt), P(Keeper.Pid, Keeper.StartedAt)], true);
+        var restarted = Open(ancestry: id => trees.GetValueOrDefault(id, AgentBridge.Local.ProcessAncestry.Unknown));
+        Assert.True(restarted.Owns(key, copilot));
+    }
+
+    // A keeper that cannot be started fails the launch at once and tells it, once; nothing waits out the commit wait.
+    [Fact]
+    public async Task A_keeper_that_cannot_be_started_fails_the_launch_at_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var ended = 0;
+        var headless = Open(starts: () => throw new System.ComponentModel.Win32Exception(2));
+        var result = await headless.LaunchAsync(Start(Guid.NewGuid(), ended: () => Interlocked.Increment(ref ended)), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(LaunchOutcome.Failed, result.Outcome);
+        Assert.Equal(1, ended);
+    }
+
+    // The followers of one headless launch never undo each other: its record is bound or given up once, never both, each only while unbound;
+    // only records marked headless are recovered.
+    [Fact]
+    public void A_headless_launch_record_is_bound_or_given_up_once_and_never_both()
+    {
+        var file = new LaunchProvenance(Path.Combine(root, "launch-provenance.json"), _ => { });
+        var process = new SessionProcess(7100, DateTimeOffset.UtcNow);
+        const string session = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        var (bound, gone, console) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        file.Preparing(bound, "", "fleet", headless: true);
+        file.Preparing(gone, "", "fleet", headless: true);
+        file.Preparing(console, "", "fleet");
+        Assert.Equal(new[] { bound, gone }.Order(), file.UnfinishedHeadless().Order());
+
+        Assert.True(file.BindUnfinished(bound, session, process));
+        Assert.False(file.AbandonUnbound(bound));
+        Assert.False(file.BindUnfinished(bound, session, process with { Id = 7101 }));
+        Assert.True(file.Matches(bound, session, process));
+        Assert.True(file.BoundTo(bound, session));
+
+        Assert.True(file.AbandonUnbound(gone));
+        Assert.False(file.BindUnfinished(gone, session, process));
+        Assert.False(file.Unfinished(gone) || file.BoundTo(gone, session));
+        Assert.Empty(file.UnfinishedHeadless());
+        Assert.True(file.Unfinished(console));
     }
 
     // After a host restart no launch has run yet, but a keeper that outlived it is told the same details when it registers again.
