@@ -625,7 +625,12 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      it: the win-arm64 compare step passed on six consecutive main commits (8d0749f2f, a320792cc, 16337cb96, d6b4a5462,
      c8ff97b9b, c8227e7bc; read Dec 11, 2026), so its three shard legs and its comparison were removed to free Arm64
      runners for `app-installer (win-arm64)`, which they starved. The gating `app (win-arm64)` job still runs the whole Arm64
-     self-test whenever the plan selects the app (and in every whole-ring run); the x64 shadow and comparison continue unchanged.
+     self-test whenever the plan selects the app (and in every whole-ring run). The x64 shadow is **paused** (Dec 14, 2026)
+     unless the repository variable `AB_CI_APP_SHARDS_SHADOW` is `true`: shard 3 failed its high-contrast message picture on
+     every main run read (7 of 7, Dec 14: "pictures your message and its reply in high contrast ... (none)", a stage that
+     needs state an earlier stage makes), so its result was never uploaded and no comparison completed, while its four hosted
+     Windows jobs queued ahead of product-complete and quality-gate. Fix the stage's shard independence, then set the
+     variable to resume counting comparisons toward promotion.
      Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
      Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
      this first-stage join validates both complete stage sets independently, not check-count equality.
