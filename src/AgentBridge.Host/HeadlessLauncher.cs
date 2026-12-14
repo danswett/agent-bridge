@@ -72,13 +72,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         this.ancestry = ancestry ?? ProcessChain.Read;
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
         this.log = log ?? (_ => { });
-        Channels = new(session => store()?.LaunchOf(session));
+        Channels = new(session => Existing()?.LaunchOf(session));
     }
 
     // The launch path over the current store; a sign-in to another account composes it again over that account's store.
     (HeadlessLaunch Launch, KeeperRegistration Registration)? Compose()
     {
-        if (store() is not { } current) { return null; }
+        if (Existing() is not { } current) { return null; }
         lock (gate)
         {
             if (composed is not { } held || !ReferenceEquals(held.Store, current))
@@ -90,6 +90,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             return (held.Launch, held.Registration);
         }
     }
+
+    // The store, made on demand only while the switch is on. Off, the keeper ops and the channels read a store a launch already made (a keeper
+    // admitted before the switch went off still registers and names its session), and a host that never ran the pilot gets none: dark is dark.
+    InboxStore? Existing() =>
+        enabled() || account() is { Length: > 0 } signedIn && File.Exists(InboxStore.FileOf(root, signedIn)) ? store() : null;
 
     public HeadlessLaunch? Launch() => Compose()?.Launch;
     public KeeperRegistration? Registration() => Compose()?.Registration;
