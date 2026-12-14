@@ -124,7 +124,11 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    eligibility (including window-only expiry); refuse invalid gates, existing intent or pending transaction (step 7).
    `AdmissionGates.Halt` (U5) is the halt gate, on the verified policy the machine's hosts last renewed
    (`ReleaseDiscovery.CachedHaltPolicy`, no request): a halted release is refused even under a stale policy, and without
-   a fresh one nothing is admitted; the kill switch and the trigger's window are later U5 slices. Then durably
+   a fresh one nothing is admitted. `AdmissionGates.Window` (U5) is the trigger's eligibility: each request names its
+   trigger, and an explicit one (a person's press, Update all, the launcher's `--update-switch-v1`) bypasses the install
+   window and the person's hold, as the app never holds a press; one the window started is admitted only while that
+   profile's window is open and nothing is held, read from its settings (unreadable settings refuse). The person's hold is
+   this machine's update kill switch for unasked updates. Then durably
    register PID/start, transaction/expected generation, `startedAt`, `updateDeadline = startedAt + 60 s`
    and a nonrenewable 5 s writer deadline in `writer-intent.json`; unlock, then admit the sole helper.
    No helper lock request before that registration. Stagers recheck intent under the mutex BEFORE extraction;

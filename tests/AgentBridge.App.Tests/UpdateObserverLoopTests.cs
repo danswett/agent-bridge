@@ -87,10 +87,11 @@ public sealed class UpdateObserverLoopTests : IDisposable
 
     UpdateObserver.Identity? self;
     Func<string, string?> halt = _ => null;
+    Func<string, string?>? trigger;
 
     async Task<string> Step(TimeSpan? lockWait = null, Action? looked = null, Func<bool>? idleMayAdvance = null)
     {
-        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked, Self = self, Halt = halt }
+        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked, Self = self, Halt = halt, Trigger = trigger ?? (t => t == UpdateRequest.Explicit ? null : "install-window-unknown") }
             .StepAsync(Adapters(), CancellationToken.None));
         var (stepped, watchdog, idle) = (0, System.Diagnostics.Stopwatch.StartNew(), System.Diagnostics.Stopwatch.StartNew());
         while (!run.IsCompleted && watchdog.Elapsed < TimeSpan.FromSeconds(60))
@@ -319,10 +320,10 @@ public sealed class UpdateObserverLoopTests : IDisposable
         return new(me.Id, me.StartTime.ToUniversalTime().Ticks);
     }
 
-    UpdateRequest.Request Asked(long generation = 3, long? oldGeneration = null, UpdateObserver.Identity? helper = null)
+    UpdateRequest.Request Asked(long generation = 3, long? oldGeneration = null, UpdateObserver.Identity? helper = null, string trigger = UpdateRequest.Explicit)
     {
         var who = helper ?? Me();
-        return new("fedcba9876543210fedcba9876543210", generation, oldGeneration, Next, who.Pid, who.Started);
+        return new("fedcba9876543210fedcba9876543210", generation, oldGeneration, Next, who.Pid, who.Started, trigger);
     }
 
     // A requested helper, its gates passing under the lock, is admitted: its intent is registered, the request consumed.
@@ -402,7 +403,7 @@ public sealed class UpdateObserverLoopTests : IDisposable
     public void A_request_with_a_damaged_slot_reference_is_consumed_as_damage(string next)
     {
         File.WriteAllText(Path.Combine(root, UpdateRequest.FileName),
-            $$"""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":3,"OldGeneration":null,"Next":{{next}},"HelperPid":1,"HelperStarted":1}""");
+            $$"""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":3,"OldGeneration":null,"Next":{{next}},"HelperPid":1,"HelperStarted":1,"Trigger":"explicit"}""");
 
         Assert.Null(new UpdateRequest(root).Take());
         Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
@@ -505,6 +506,34 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.Null(new WriterIntent(root, time).Read());
         Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
         Assert.Equal("halt-policy-unavailable", new UpdateObserverLoop(root, profile, time, _ => { }).Halt("0.2.0"));
+    }
+
+    // U5: a window's trigger is refused at admission once its window has closed (or a hold is set); an explicit one is not,
+    // and unset, only an explicit trigger is admitted. A request with no trigger is damage.
+    [Theory]
+    [InlineData(UpdateRequest.Window, "outside-install-window", "request-refused: outside-install-window")]
+    [InlineData(UpdateRequest.Explicit, "outside-install-window", "admitted")]
+    [InlineData(UpdateRequest.Window, null, "request-refused: install-window-unknown")]
+    public async Task A_windows_trigger_is_refused_once_its_window_has_closed(string kind, string? closed, string outcome)
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        new UpdateRequest(root).Write(Asked(trigger: kind));
+        if (closed is not null) { trigger = t => t == UpdateRequest.Explicit ? null : closed; }
+
+        Assert.Equal(outcome, await Step());
+        Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"Trigger\":\"\"")]
+    public void A_request_with_no_trigger_is_consumed_as_damage(string trigger)
+    {
+        File.WriteAllText(Path.Combine(root, UpdateRequest.FileName),
+            $$"""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":3,"OldGeneration":null,"Next":{{JsonSerializer.Serialize(Next)}},"HelperPid":1,"HelperStarted":1{{trigger}}}""");
+
+        Assert.Null(new UpdateRequest(root).Take());
     }
 }
 

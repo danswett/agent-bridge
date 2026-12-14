@@ -26,6 +26,8 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
     public Func<int, long, bool> HelperProvenRunning { get; init; } = UpdateObserver.Running;
     // The halt gate for a requested release (AdmissionGates.Halt): null admits; otherwise why not. Unset refuses everything.
     public Func<string, string?> Halt { get; init; } = _ => "halt-policy-unavailable";
+    // The trigger's eligibility (AdmissionGates.Window): null admits. Unset, only an explicit trigger is.
+    public Func<string, string?> Trigger { get; init; } = trigger => trigger == UpdateRequest.Explicit ? null : "install-window-unknown";
 
     // HostsFor: how one switch's processes are asked, found and started (ObserverHosts); Alive: whether that exact
     // process may still run (unreadable is running); LauncherPassesSwitch: the recorded old launcher is a slot hostw the
@@ -125,7 +127,7 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
                 // (UpdateRequest). The request is consumed either way.
                 if (new UpdateRequest(root).Take() is { } request)
                 {
-                    found = UpdateRequest.Admit(root, held, request, HelperProvenRunning, Halt, time) is { } refused ? $"request-refused: {refused}" : "admitted";
+                    found = UpdateRequest.Admit(root, held, request, HelperProvenRunning, Halt, Trigger, time) is { } refused ? $"request-refused: {refused}" : "admitted";
                 }
             }
             // The switch completed is the one reconciliation judged, read under the same hold, never the earlier look.
