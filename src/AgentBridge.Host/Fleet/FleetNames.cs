@@ -27,6 +27,16 @@ public sealed class FleetNames
 
     public string? Get(string id) { lock (gate) { return names.GetValueOrDefault(id); } }
 
+    // The name a session is published under: its fleet name, else the title a person gave it (owner P0, Dec 13 19:05), each only
+    // when it is a valid name. One rule for the publisher and the launch duplicate check.
+    public static string? Published(string? fleetName, string? namedTitle)
+    {
+        var name = fleetName?.Trim();
+        if (name is not null && IsValidName(name)) { return name; }
+        var title = namedTitle?.Trim();
+        return title is not null && IsValidName(title) ? title : null;
+    }
+
     internal IReadOnlyList<string> Find(ISessionSource source, string name)
     {
         // Retain saved labels for resume, but probe only this key's live candidates.
