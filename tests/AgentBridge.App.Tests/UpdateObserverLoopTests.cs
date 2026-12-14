@@ -311,5 +311,73 @@ public sealed class UpdateObserverLoopTests : IDisposable
         }
         public void Dispose() { release.Set(); thread.Join(TimeSpan.FromSeconds(10)); holding.Dispose(); release.Dispose(); }
     }
+
+    static UpdateObserver.Identity Me()
+    {
+        using var me = System.Diagnostics.Process.GetCurrentProcess();
+        return new(me.Id, me.StartTime.ToUniversalTime().Ticks);
+    }
+
+    UpdateRequest.Request Asked(long generation = 3, long? oldGeneration = null, UpdateObserver.Identity? helper = null)
+    {
+        var who = helper ?? Me();
+        return new("fedcba9876543210fedcba9876543210", generation, oldGeneration, Next, who.Pid, who.Started);
+    }
+
+    // A requested helper, its gates passing under the lock, is admitted: its intent is registered, the request consumed.
+    [Fact]
+    public async Task A_requested_helper_is_admitted_by_registering_its_intent()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        new UpdateRequest(root).Write(Asked());
+
+        Assert.Equal("admitted", await Step());
+
+        var intent = new WriterIntent(root, time).Read()!;
+        Assert.Equal((Me().Pid, Me().Started, "fedcba9876543210fedcba9876543210", 3L), (intent.Pid, intent.Started, intent.Transaction, intent.Generation));
+        Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    [Theory]
+    [InlineData("helper-gone", "helper-not-running")]
+    [InlineData("pointer-moved", "pointer-changed")]
+    [InlineData("not-newer", "generation-not-newer")]
+    [InlineData("slot-missing", "slot-missing")]
+    [InlineData("no-watchdog", "")]
+    public async Task A_request_whose_gates_fail_is_refused_and_consumed(string gap, string why)
+    {
+        if (gap != "no-watchdog") { new UpdateObserver(root).Ready(Me(), Me()); }
+        if (gap != "slot-missing") { Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath)); }
+        new UpdateRequest(root).Write(gap switch
+        {
+            "helper-gone" => Asked(helper: new(Me().Pid, Me().Started + 1)),
+            "pointer-moved" => Asked(oldGeneration: 2),
+            _ => Asked(),
+        });
+        if (gap == "not-newer")
+        {
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":1}""");
+            new UpdateRequest(root).Write(Asked(generation: 1, oldGeneration: 1));
+        }
+
+        var outcome = await Step();
+
+        Assert.StartsWith("request-refused: " + why, outcome);
+        Assert.Null(new WriterIntent(root, time).Read());
+        Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    // A switch in flight keeps any request waiting: it is neither admitted nor consumed.
+    [Fact]
+    public async Task A_request_waits_while_a_switch_is_in_flight()
+    {
+        Pending(published: false);
+        helperRunning = true;
+        new UpdateRequest(root).Write(Asked(generation: 5));
+
+        Assert.Equal("owner-live", await Step());
+        Assert.True(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
 }
 
