@@ -804,13 +804,14 @@ async Task<int> ServeAsync(HostHandover handover)
     // #6866 step 4: a session launched into a catalog role claims its seat through this (the launch hook, LANE-NATIVE).
     using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
     // review.consumer (review-records.md S4a-2), off by default: review-head hints, re-read on GitHub, then coordinator claims as this
-    // host's chief seat holder. The read token is the agent-accounts vault's review.readToken, which this build has no store for yet:
-    // with no token every hint is dropped as unreadable, so turning it on claims nothing until that store lands.
+    // host's active chief seat holder, resolved at claim time. No IReviewReadToken is registered until the agent-accounts vault lands
+    // (#7183/#7202), so every hint is unreadable and nothing is claimed.
+    AgentBridge.Host.Fleet.IReviewReadToken? reviewToken = null;
     foreach (var problem in settings.ReviewProblems) { Log($"config.json: {problem}"); }
     var reviewClaimer = new AgentBridge.Host.Fleet.ReviewNeedClaimer(roleSeats.ReviewRequestAsync, () => roleSeats.HeldSession("chief"),
         settings.Review.Families, settings.Review.Models, Log);
     var reviewHeads = settings.Review.Consumer
-        ? new AgentBridge.Host.Fleet.ReviewHeadConsumer(new AgentBridge.Host.Fleet.GitHubHeadReader(new SocketsHttpHandler(), () => null).ReadAsync,
+        ? new AgentBridge.Host.Fleet.ReviewHeadConsumer(new AgentBridge.Host.Fleet.GitHubHeadReader(new SocketsHttpHandler(), () => reviewToken?.Read()).ReadAsync,
             async (repository, pr, head, ct) => (await reviewClaimer.ClaimAsync(repository, pr, head, ct)).Settled, log: Log)
         : null;
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
