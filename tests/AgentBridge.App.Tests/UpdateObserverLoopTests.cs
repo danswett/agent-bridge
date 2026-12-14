@@ -213,4 +213,23 @@ public sealed class UpdateObserverLoopTests : IDisposable
             holder.Join(TimeSpan.FromSeconds(10));
         }
     }
+
+    // A helper admitted (its intent registered) that died before any handoff: its intent goes once it has provably ended,
+    // never while it runs, so it never blocks the next update.
+    [Fact]
+    public async Task An_admitted_helper_that_died_before_handing_off_has_its_intent_cleared()
+    {
+        var now = time.GetUtcNow();
+        File.WriteAllText(Path.Combine(root, "writer-intent.json"), JsonSerializer.Serialize(new WriterIntent.Record(500, 600, Txn, 2, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget)));
+        helperRunning = true;
+
+        Assert.Equal("helper-admitted", await Step());
+        Assert.NotNull(new WriterIntent(root, time).Read());
+
+        helperRunning = false;
+        Assert.Equal("intent-cleared", await Step());
+        Assert.Null(new WriterIntent(root, time).Read());
+        Assert.Equal("idle", await Step());
+    }
 }
+
