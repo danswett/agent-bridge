@@ -345,7 +345,6 @@ public sealed class UpdateObserverLoopTests : IDisposable
     [InlineData("not-newer", "generation-not-newer")]
     [InlineData("slot-missing", "slot-missing")]
     [InlineData("no-watchdog", "watchdog-not-ready")]
-    [InlineData("intent-exists", "writer-intent-exists")]
     public async Task A_request_whose_gates_fail_is_refused_and_consumed(string gap, string why)
     {
         if (gap != "no-watchdog") { new UpdateObserver(root).Ready(Me(), Me()); }
@@ -356,12 +355,6 @@ public sealed class UpdateObserverLoopTests : IDisposable
             "pointer-moved" => Asked(oldGeneration: 2),
             _ => Asked(),
         });
-        if (gap == "intent-exists")
-        {
-            // Admitted before and not yet handed off: neither a handoff nor a transaction, so reconciliation is idle.
-            using (var held = Lock()) { new WriterIntent(root, time).Register(held, Me().Pid, Me().Started, "0123456789abcdef0123456789abcdef", 2, () => null); }
-            new UpdateRequest(root).Write(Asked());
-        }
         if (gap == "not-newer")
         {
             File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":1}""");
@@ -455,6 +448,24 @@ public sealed class UpdateObserverLoopTests : IDisposable
 
         Assert.True(new UpdateAcknowledgment(root, time).Acknowledged(record, new(42, 420)));
         Assert.Equal(new UpdateObserver.Identity(42, 420), await new UpdateAcknowledgment(root, time).WaitAsync(record, time.GetUtcNow(), Poll));
+    }
+
+    // A helper admitted (its intent registered) that died before any handoff: its intent goes once it has provably ended,
+    // never while it runs, so it never blocks the next update.
+    [Fact]
+    public async Task An_admitted_helper_that_died_before_handing_off_has_its_intent_cleared()
+    {
+        var now = time.GetUtcNow();
+        File.WriteAllText(Path.Combine(root, "writer-intent.json"), JsonSerializer.Serialize(new WriterIntent.Record(500, 600, Txn, 2, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget)));
+        helperRunning = true;
+
+        Assert.Equal("helper-admitted", await Step());
+        Assert.NotNull(new WriterIntent(root, time).Read());
+
+        helperRunning = false;
+        Assert.Equal("intent-cleared", await Step());
+        Assert.Null(new WriterIntent(root, time).Read());
+        Assert.Equal("idle", await Step());
     }
 }
 

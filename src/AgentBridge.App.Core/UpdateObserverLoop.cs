@@ -110,11 +110,21 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
             using var held = new WriterIntent(root, time).Recover(LockWait, adapters.Alive);
             if (held is null) { return "lock-held"; }
             found = new UpdateReconciler(root, time, adapters.HelperRunning).Reconcile(held);
-            // Nothing in flight: a requester's helper may be admitted, its intent registered under this same hold
-            // (UpdateRequest). The request is consumed either way.
-            if (found == "idle" && new UpdateRequest(root).Take() is { } request)
+            if (found == "idle")
             {
-                found = UpdateRequest.Admit(root, held, request, HelperProvenRunning, time) is { } refused ? $"request-refused: {refused}" : "admitted";
+                // An admitted helper that has not handed off yet: while it runs it has its turn (a request waits); once it
+                // has provably ended, its intent goes (no-handoff reconciliation), so it never blocks the next update.
+                var intents = new WriterIntent(root, time);
+                WriterIntent.Record? admitted;
+                try { admitted = intents.Read(); }
+                catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
+                if (admitted is not null) { return intents.Clear(held, admitted, adapters.HelperRunning) is null ? "intent-cleared" : "helper-admitted"; }
+                // Nothing in flight: a requester's helper may be admitted, its intent registered under this same hold
+                // (UpdateRequest). The request is consumed either way.
+                if (new UpdateRequest(root).Take() is { } request)
+                {
+                    found = UpdateRequest.Admit(root, held, request, HelperProvenRunning, time) is { } refused ? $"request-refused: {refused}" : "admitted";
+                }
             }
             // The switch completed is the one reconciliation judged, read under the same hold, never the earlier look.
             if (found == "published")
