@@ -31,9 +31,9 @@ public static class KeeperServe
         // The host's end is heard from the first moment, including while negotiation or a pass waits on the runtime. Wakes before the drain
         // runs are dropped: its start drains anyway.
         Action? wake = null;
-        var passes = new List<Task>();
+        // Outstanding workers only: a wake's pass leaves the set when it finishes, so a long-lived keeper holds no history.
+        var passes = new HashSet<Task>();
         var ended = Listen(hostEvents, () => Volatile.Read(ref wake)?.Invoke(), stop.Token);
-        passes.Add(ended);
         KeeperDrainHandle? drain = null;
         try
         {
@@ -67,7 +67,9 @@ public static class KeeperServe
             }
             Volatile.Write(ref wake, () =>
             {
-                lock (passes) { passes.Add(Pass(async () => { if (await Succeeded(started)) { await open.Drain(stop.Token); } }, failed)); }
+                Task pass;
+                lock (passes) { passes.Add(pass = Pass(async () => { if (await Succeeded(started)) { await open.Drain(stop.Token); } }, failed)); }
+                _ = pass.ContinueWith(done => { lock (passes) { passes.Remove(done); } }, TaskScheduler.Default);
             });
             var first = await Task.WhenAny(exited, ended, startFailed);
             if (first == startFailed && startFailed.IsCompletedSuccessfully) { await endRuntime(); await exited; return StartFailed; }
@@ -78,6 +80,8 @@ public static class KeeperServe
         {
             // Every worker is stopped and joined before the drain (and the store it owns) goes.
             stop.Cancel();
+            // The listener first, so no wake adds a worker after the snapshot.
+            await Quietly(ended);
             Task[] workers;
             lock (passes) { workers = [.. passes]; }
             foreach (var task in workers) { await Quietly(task); }
