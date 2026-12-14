@@ -66,6 +66,11 @@ same-account check.
      `/exit`); the host matches **that exact process's** exit as the adoption hand-off, not as a session end, and keeps the card.
      **Cancel** before the exit moves `adopting -> legacy`, hands held items back to the lane, and the session goes on as before. Any
      other holder appearing meanwhile, or the recorded process switching session (`/resume`), cancels the adoption the same way.
+     Eng's conditions on this flow (Dec 13 21:16): **(1)** the hand-off needs proof, not just a pid exit: that pid and start time held
+     **this** session id (its `inuse` lock) at the press and again just before the exit, and no other holder exists at the load;
+     **(2)** if the process exited mid-turn, a partial turn is never loaded silently: the card stays **Adopting** with a warning and the
+     person confirms or cancels; **(3)** pending adoption never holds mail forever: mail queues and is delivered after the load, and a
+     pending adoption with no exit within 30 minutes, or a failed load, returns to a visible state the person can retry or cancel, never typing.
      Ending a person's terminal for them would interrupt input the host cannot fence.
    Wait for **proof of exit**: the exact pid and start time are gone, and no other holder appeared. A process whose start time
    cannot be read cannot prove exit, so adoption is refused.
