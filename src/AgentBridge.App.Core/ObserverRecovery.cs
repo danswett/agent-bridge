@@ -159,6 +159,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         if (left <= TimeSpan.Zero) { return false; }
         using var held = HostLauncherContract.LockStopMarker(profileFolder, left < LockWait ? left : LockWait);
         if (held is null || Time.GetUtcNow() >= record.UpdateDeadline) { return false; }
+        // Proven again under the lock: a pair that ended while it was awaited is not done; the next look takes the start path.
+        if (running && install.PairIn(previous) is null) { return false; }
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
         // This switch's own marker is cleared even when the previous pair already runs (a legacy pair that outlived the
         // switch's deadline): left standing it would stop that launcher's restarts and refuse the next switch.

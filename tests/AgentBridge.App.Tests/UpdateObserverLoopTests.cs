@@ -150,6 +150,46 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.Null(TransactionNow);
     }
 
+    // A rollback that recovered (here to legacy; to a slot in RecoveryStepsTests) ends the switch's custody as a commit
+    // does: its handoff goes while its record stands, then the record, then the intent once its helper has ended; the
+    // observer is idle again, ready for the next update.
+    [Fact]
+    public async Task A_recovered_rollback_leaves_no_custody_behind()
+    {
+        Pending();
+        using (var held = Lock()) { Assert.Equal("recovering", new UpdateReconciler(root, time).BeginRecovery(held, Reserve, new(Txn, 3))); }
+
+        Assert.Equal("recovered", await Step());
+        Assert.Null(TransactionNow);
+        Assert.False(File.Exists(Path.Combine(root, "baseline-handoff.json")));
+        Assert.False(File.Exists(Path.Combine(root, "writer-intent.json")));
+        Assert.Equal("idle", await Step());
+    }
+
+    // Its handoff held open a moment: the record stays (recovery is done again from it, its steps already journaled),
+    // never an orphaned handoff no later look can end.
+    [Fact]
+    public async Task A_recovered_rollback_whose_handoff_cannot_go_yet_keeps_its_record_for_the_retry()
+    {
+        // Holding a file open blocks its delete only on Windows; Unix unlinks it anyway.
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        Pending();
+        using (var held = Lock()) { Assert.Equal("recovering", new UpdateReconciler(root, time).BeginRecovery(held, Reserve, new(Txn, 3))); }
+        var handoff = Path.Combine(root, "baseline-handoff.json");
+        using (new FileStream(handoff, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.Equal("handoff-kept", await Step());
+            Assert.Equal(UpdateTransaction.Phase.Recovering, TransactionNow!.Phase);
+        }
+
+        Assert.Equal("recovered", await Step());
+        Assert.Equal(["stop", "start", "account"], acts);
+        Assert.Null(TransactionNow);
+        Assert.False(File.Exists(handoff));
+        Assert.Equal("idle", await Step());
+    }
+
     [Fact]
     public async Task Terminal_failed_recovery_is_left_as_it_is()
     {
@@ -603,6 +643,9 @@ public sealed class UpdateObserverLoopTests : IDisposable
     [Fact]
     public async Task A_handoff_left_by_a_commit_is_cleared_by_a_later_look()
     {
+        // Holding a file open blocks its delete only on Windows; Unix unlinks it anyway.
+        if (!OperatingSystem.IsWindows()) { return; }
+
         Pending();
         Healthy();
         var handoff = Path.Combine(root, "baseline-handoff.json");

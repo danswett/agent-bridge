@@ -12,7 +12,7 @@ namespace AgentBridge.App.Core;
 // Without evidence, recovery starts at the cutoff. A result for another switch or host is ignored. Everything acts only
 // on this switch's own transaction: a newer one (another generation) wins, untouched. No caller yet. Not yet here (U5 and
 // the registry-writer handoff): recovery clears its transaction once its steps are done, before any rollback health
-// gate. A commit clears the switch's custody (U5): its baseline handoff while its record still stands, then the record, then
+// gate; it ends the switch's custody as a commit does (handoff, record, intent). A commit clears the switch's custody (U5): its baseline handoff while its record still stands, then the record, then
 // the writer intent once its helper has provably ended (otherwise the observer's next look clears it); U4 queues no
 // registrations, so none waits on the handoff.
 public sealed class SwitchCompletion(string root, string profileFolder, TimeProvider time, Action<string> log)
@@ -92,6 +92,13 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
         { log($"switch completion: its baseline handoff is kept: {e.Message}"); }
         if (new UpdateTransaction(root, time).Clear(held, record) is { } refused) { return refused; }
+        ClearIntent(held, record, alive);
+        return null;
+    }
+
+    // After its record: the intent goes once its helper has provably ended; otherwise the observer's next (idle) look.
+    void ClearIntent(WriterIntent.PackageLock held, UpdateTransaction.Record record, Func<int, long, bool> alive)
+    {
         try
         {
             var intents = new WriterIntent(root, time);
@@ -100,7 +107,25 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         }
         catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
         { log($"switch completion: its writer intent is kept: {e.Message}"); }
-        return null;
+    }
+
+    // Under the lock, once recovery is done: its handoff goes while its record stands (only the record can prove it is
+    // this switch's), then the record, then the intent. A handoff that cannot go yet keeps the record (handoff-kept): the
+    // next look resumes the recovery, its steps already journaled, and tries again; never a handoff no look can end.
+    string Recovered(WriterIntent.PackageLock held, UpdateTransaction.Record record, Func<int, long, bool> alive)
+    {
+        try
+        {
+            var handoffs = new BaselineHandoff(root, time);
+            if (handoffs.Read() is { } handoff && handoff.Transaction == record.Transaction && handoff.Generation == record.Generation
+                && handoffs.Clear(held, handoff) is { } kept)
+            { log($"switch recovery: its baseline handoff is kept: {kept}"); return "handoff-kept"; }
+        }
+        catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
+        { log($"switch recovery: its baseline handoff is kept: {e.Message}"); return "handoff-kept"; }
+        if (new UpdateTransaction(root, time).Clear(held, record) is { } refused) { return refused; }
+        ClearIntent(held, record, alive);
+        return "recovered";
     }
 
     // A relaunched observer carries on a recovery already begun for this record (section 5 step 7): the same steps, from
@@ -171,7 +196,7 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
                 var state = reconciler.ContinueRecovery(held, recovery);
                 if (state != "recovered") { return state; }
                 // Still this switch's: the lock has been held since it was checked.
-                return transactions.Read() is { } done ? transactions.Clear(held, done) ?? "recovered" : "recovered";
+                return transactions.Read() is { } done ? Recovered(held, done, hosts.Alive) : "recovered";
             });
             // A step not yet proven is retried; ContinueRecovery itself ends in failed recovery past the update deadline.
             if (step is not ("step-pending" or "rollback-publication-failed" or "lock-held")) { return step; }

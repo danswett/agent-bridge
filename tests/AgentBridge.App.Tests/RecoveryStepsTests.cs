@@ -9,7 +9,7 @@ public sealed partial class SlotPreparationTests
     readonly FakeTimeProvider recoveryTime = new(DateTimeOffset.UtcNow);
 
     // The old slot was live at generation 1; the candidate was published at 2 and failed, so recovery rolls back at 3.
-    (SlotPointer.Target Old, SlotPointer.Target Next, UpdateTransaction.Record Record) FailedSwitch(bool legacy = false)
+    (SlotPointer.Target Old, SlotPointer.Target Next, UpdateTransaction.Record Record) FailedSwitch(bool legacy = false, bool custody = false)
     {
         var old = PointerTarget("old");
         if (!legacy) { new SlotPointer(Root).Publish(old); }
@@ -22,6 +22,12 @@ public sealed partial class SlotPreparationTests
         using (var held = new WriterIntent(Root, recoveryTime).Lock(TimeSpan.FromSeconds(5))!)
         {
             var transactions = new UpdateTransaction(Root, recoveryTime);
+            if (custody)
+            {
+                // As a helper leaves it: its intent, and the baseline handoff persisted before the record.
+                File.WriteAllText(Path.Combine(Root, "writer-intent.json"), System.Text.Json.JsonSerializer.Serialize(intent));
+                new BaselineHandoff(Root, recoveryTime).Persist(held, intent, 10, 20, pending.OldPair);
+            }
             transactions.Publish(held, intent, pending);
             new SlotPointer(Root).Publish(next, generation: 2);
             transactions.Advance(held, pending, recovering);
@@ -48,6 +54,24 @@ public sealed partial class SlotPreparationTests
     {
         using var active = new SlotPointer(Root).Read()!;
         return (active.Target, active.Generation);
+    }
+
+    // A recovered rollback to a slot ends the switch's custody: handoff, record, then the ended helper's intent; none is
+    // left for a later look that could no longer prove it this switch's (the pointer is at the rollback generation).
+    [Fact]
+    public async Task A_recovered_rollback_to_a_slot_leaves_no_custody_behind()
+    {
+        var (old, _, record) = FailedSwitch(custody: true);
+        var hosts = new Hosts();
+
+        var done = await new SwitchCompletion(Root, Root, recoveryTime, _ => { }).ResumeRecoveryAsync(record, TimeSpan.FromSeconds(20),
+            new(_ => Task.CompletedTask, (_, _) => false, () => { }, () => null), hosts.Actions);
+
+        Assert.Equal("recovered", done);
+        Assert.Equal((old.Slot.RelativePath, (long?)3), (Active().Target.Slot.RelativePath, Active().Generation));
+        Assert.Null(new UpdateTransaction(Root, recoveryTime).Read());
+        Assert.False(File.Exists(Path.Combine(Root, "baseline-handoff.json")));
+        Assert.False(File.Exists(Path.Combine(Root, "writer-intent.json")));
     }
 
     [Fact]
