@@ -25,6 +25,19 @@ public sealed class FleetLaunchNamesTests : IDisposable
         policy = new(launcher, source, names, roster, fixture.Root, logs.Add);
     }
     public void Dispose() => fixture.Dispose();
+    // Owner P0 (Dec 13 19:05): a live session published under the title a person gave it holds that name for a named launch too.
+    [Fact]
+    public async Task A_named_launch_is_refused_a_name_a_live_session_is_published_under_by_its_title()
+    {
+        source.Sessions.Add(FleetPublisherTests.NewSession(1) with { NamedTitle = "SG Quality Lead" });
+
+        var result = await policy.RunAsync(Ask("SG Quality Lead"), "fixture", Start);
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("already held", result.Reason);
+        Assert.Single(source.Sessions);
+    }
+
     static LaunchRequest Ask(string name = "SG Builder 1829") => new() { Request = Guid.NewGuid().ToString(), FleetName = name, Prompt = "private prompt" };
     Task<LaunchResult> Start()
     {
