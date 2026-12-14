@@ -29,6 +29,8 @@ public sealed class LegacySwitch(string profileFolder, TimeProvider time, Action
         {
             if (held is null) { log("legacy switch not started: the stop marker's lock was held"); return false; }
             ct.ThrowIfCancellationRequested();
+            // The lock's wait may have used the rest of the deadline: past it the switch is recovery's, so nothing is written.
+            if (time.GetUtcNow() >= deadline) { log("legacy switch not started: past its deadline"); return false; }
             if (File.Exists(Marker)) { log("legacy switch not started: the host is already stopped"); return false; }
             File.WriteAllText(Marker, ours);
         }
@@ -45,6 +47,8 @@ public sealed class LegacySwitch(string profileFolder, TimeProvider time, Action
         {
             if (held is null) { log("legacy switch: the stop marker's lock was held; its stop stands"); return false; }
             ct.ThrowIfCancellationRequested();
+            // A pair that ended only after the deadline (between two looks, or during the lock's wait) is recovery's too.
+            if (time.GetUtcNow() > deadline) { log("legacy switch: past its deadline before the root alias started; its stop stands"); return false; }
             if (!File.Exists(Marker) || File.ReadAllText(Marker) != ours) { log("legacy switch: the host was stopped meanwhile; not starting the root alias"); return false; }
             File.Delete(Marker);
             startRootAlias(); // created while the lock is held

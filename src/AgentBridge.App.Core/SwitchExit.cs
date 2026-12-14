@@ -24,13 +24,14 @@ public sealed class SwitchExit(string profileFolder, TimeProvider time, Action<s
         var deadline = exitBy < record.UpdateDeadline ? exitBy : record.UpdateDeadline;
         var pair = record.OldPair;
         bool Running() => alive(pair.HostPid, pair.HostStarted) || alive(pair.LauncherPid, pair.LauncherStarted);
+        // Past the cutoff the switch is recovery's, on either path: nothing is asked of the old host, no stop marker is
+        // written, and nothing counts as its exit.
+        if (time.GetUtcNow() >= deadline) { log("switch exit: past its cutoff before it began; recovery takes over"); return false; }
         if (record.Previous is null || !launcherPassesSwitch)
         {
             return await new LegacySwitch(profileFolder, time, log) { Poll = Poll }
                 .RunAsync(record.Generation, askRestart, Running, startRootAlias, deadline, ct);
         }
-        // Past the cutoff the switch is recovery's: nothing is asked of the old host, and nothing counts as its exit.
-        if (time.GetUtcNow() >= deadline) { log("switch exit: past its cutoff before it began; recovery takes over"); return false; }
         var left = deadline - time.GetUtcNow();
         try { await askRestart(ct).WaitAsync(left > TimeSpan.Zero ? left : TimeSpan.Zero, time, ct); }
         // A host already going, or gone, still has to end; whether the pair ended is what counts.

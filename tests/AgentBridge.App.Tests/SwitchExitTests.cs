@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Time.Testing;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using Xunit;
@@ -88,13 +89,57 @@ public sealed class SwitchExitTests : IDisposable
         Assert.True(DateTimeOffset.UtcNow - started < TimeSpan.FromSeconds(10));
     }
 
-    [Fact]
-    public async Task A_cutoff_already_past_asks_nothing_and_counts_no_exit()
+    // Either path: the stop marker's (a legacy layout, or a launcher that does not pass 75 up) as well as host.restart's.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task A_cutoff_already_past_asks_nothing_and_counts_no_exit(bool legacy, bool launcherPassesSwitch)
     {
-        var asked = false;
-        var ended = await Exit().RunAsync(Record(legacy: false, DateTimeOffset.UtcNow.AddSeconds(30)), true, DateTimeOffset.UtcNow.AddSeconds(-1),
-            _ => { asked = true; return Task.CompletedTask; }, (_, _) => false, () => { });
+        var (asked, rootStarted) = (false, false);
+        var ended = await Exit().RunAsync(Record(legacy, DateTimeOffset.UtcNow.AddSeconds(30)), launcherPassesSwitch, DateTimeOffset.UtcNow.AddSeconds(-1),
+            _ => { asked = true; return Task.CompletedTask; }, (_, _) => false, () => rootStarted = true);
 
-        Assert.Equal((false, false), (ended, asked));
+        Assert.Equal((false, false, false, false), (ended, asked, rootStarted, File.Exists(Path.Combine(folder, HostLauncherContract.StopMarker))));
+    }
+
+    // Controlled time: the pair is running at the first look, then the cutoff passes before the next look finds it gone.
+    [Fact]
+    public async Task A_legacy_pair_that_ends_only_after_the_cutoff_starts_no_root_alias()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var cutoff = time.GetUtcNow().AddSeconds(1);
+        var (up, rootStarted) = (true, false);
+        var looked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = new SwitchExit(folder, time, _ => { }) { Poll = TimeSpan.FromSeconds(2) }.RunAsync(Record(legacy: true, time.GetUtcNow().AddSeconds(30)), true, cutoff,
+            _ => Task.CompletedTask, (_, _) => { var now = up; looked.TrySetResult(); return now; }, () => rootStarted = true);
+        await looked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        up = false;
+        for (var i = 0; i < 500 && !run.IsCompleted; i++) { time.Advance(TimeSpan.FromMilliseconds(500)); await Task.Delay(10); }
+
+        Assert.Equal((false, false), (await run.WaitAsync(TimeSpan.FromSeconds(10)), rootStarted));
+        Assert.True(File.Exists(Path.Combine(folder, HostLauncherContract.StopMarker)));
+    }
+
+    // The stop marker's lock can be held for up to its wait; a deadline that passes during it writes and asks nothing.
+    [Fact]
+    public async Task A_legacy_switch_whose_cutoff_passes_while_it_waits_for_the_marker_lock_writes_and_asks_nothing()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var asked = false;
+        var logs = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        Task<bool> run;
+        using (HostLauncherContract.LockStopMarker(folder, TimeSpan.Zero))
+        {
+            var cutoff = time.GetUtcNow().AddSeconds(1);
+            run = Task.Run(() => new SwitchExit(folder, time, logs.Enqueue).RunAsync(Record(legacy: true, time.GetUtcNow().AddSeconds(30)), true, cutoff,
+                _ => { asked = true; return Task.CompletedTask; }, (_, _) => false, () => { }));
+            await Task.Delay(100);
+            time.Advance(TimeSpan.FromSeconds(2));
+        }
+
+        Assert.Equal((false, false, false), (await run.WaitAsync(TimeSpan.FromSeconds(10)), asked, File.Exists(Path.Combine(folder, HostLauncherContract.StopMarker))));
+        // Refused inside the lock, not by the pre-check (which a slow start past the advance would reach instead).
+        Assert.Contains("legacy switch not started: past its deadline", logs);
     }
 }
