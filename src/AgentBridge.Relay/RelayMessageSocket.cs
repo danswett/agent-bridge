@@ -17,7 +17,7 @@ public sealed class RelayMessageSockets(RelayMessageIngress ingress, IRosterStor
         ArgumentNullException.ThrowIfNull(peer);
         var handlers = queue is null ? null :
             new RelayMessageHandlers(queue, peer, logs.CreateLogger<RelayMessageHandlers>(), time);
-        return new(ingress, peer, handlers, logs.CreateLogger<RelayMessageSocket>());
+        return new(ingress, peer, handlers, logs.CreateLogger<RelayMessageSocket>(), queue is null ? null : new(queue, peer, logs));
     }
 }
 
@@ -28,15 +28,16 @@ public sealed class RelayMessageSocket : IAsyncDisposable
     readonly RelayMessageIngress ingress;
     readonly IRelayMessagePeer peer;
     readonly RelayMessageHandlers? handlers;
+    readonly RelayMessageLookup? lookup;
     readonly ILogger<RelayMessageSocket> log;
     readonly CancellationTokenSource stop;
     readonly Task worker;
     int disposed;
 
     internal RelayMessageSocket(RelayMessageIngress ingress, IRelayMessagePeer peer,
-        RelayMessageHandlers? handlers, ILogger<RelayMessageSocket> log)
+        RelayMessageHandlers? handlers, ILogger<RelayMessageSocket> log, RelayMessageLookup? lookup = null)
     {
-        (this.ingress, this.peer, this.handlers, this.log) = (ingress, peer, handlers, log);
+        (this.ingress, this.peer, this.handlers, this.log, this.lookup) = (ingress, peer, handlers, log, lookup);
         stop = CancellationTokenSource.CreateLinkedTokenSource(peer.Disconnected);
         worker = handlers?.RunAsync(stop.Token) ?? Task.CompletedTask;
     }
@@ -68,6 +69,8 @@ public sealed class RelayMessageSocket : IAsyncDisposable
                 lifetime.Token);
         }
         else if (type is "message-subscribe" or "message-ack" or "message-outcome") { await handlers.HandleAsync(message, lifetime.Token); }
+        // S10: the original sender's receipt lookup (RelayMessageLookup).
+        else if (type == "message-receipt" && lookup is not null) { await lookup.HandleAsync(message, lifetime.Token); }
         else { await RefuseAsync("unsupported", lifetime.Token, message); }
     }
 

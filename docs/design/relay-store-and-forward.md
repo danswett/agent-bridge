@@ -263,7 +263,12 @@ Other failures (`queue-bound`, `revoked`, `key-unavailable`)
 remain deferred; seeded records with those states return storage `unavailable`. The schema has no
 stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the
 configured retention duration. Admission refusals are not stored failure receipts.
-Production receipt-query dispatch remains deferred.
+With S10 (#5579) a host socket's `message-receipt {request, host, principal}` reaches that
+handler (`RelayMessageLookup`), answered `message-receipt-result`. The principal counts only
+when it is the asking host's own (`agent:<device>/...`), else `not-approved`; another
+principal reads `not-found`. The host's `RelayMessageReceiptClient` asks over its connection,
+keyed apart from the request's put, and reads each answer distinctly. Unknown, unavailable
+(including no answer within 10 seconds) and a refusal never mean not delivered.
 Do not advertise the capability until all required production pieces exist.
 Mixed versions explicitly report unsupported; never downgrade an accepted
 durable message to legacy immediate typing or ask the sender to resend a new id.

@@ -348,4 +348,65 @@ public sealed class RelayMessageCompositionTests : IDisposable
             report.GetProperty("session").GetString(), report.GetProperty("outcome").GetString()));
         Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
     }
+
+    // S10: a lookup goes out as message-receipt for the asking agent, and every answer reads as its own receipt, correlated, none of
+    // them claiming more than the relay said; with no relay connection it is unavailable, never unknown or not delivered.
+    [Theory]
+    [InlineData("queued", null, null, "queued")]
+    [InlineData("delivered-to-host", null, "uncertain", "host uncertain")]
+    [InlineData("delivered-to-session", null, null, "session")]
+    [InlineData("failed", "expired", "late", "failed expired late")]
+    [InlineData("expired-retention", null, null, "expired-retention")]
+    [InlineData(null, null, "not-found", "unknown")]
+    [InlineData(null, null, "unavailable", "unavailable")]
+    [InlineData(null, null, "not-approved", "refused not-approved")]
+    [InlineData(null, null, "detached", "unavailable")]
+    public async Task A_receipt_lookup_reads_each_relay_answer_distinctly(string? state, string? reason, string? extra, string expected)
+    {
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts(verified: false))!;
+        var targetHost = Wire.DeviceId(target.Public);
+        var socket = new Socket(Self)
+        {
+            PutAnswer = (request, host) =>
+            {
+                var answer = new Dictionary<string, object?> { ["t"] = "message-receipt-result", ["request"] = request, ["host"] = host, ["state"] = state };
+                if (reason is not null) { answer["reason"] = reason; }
+                if (extra == "uncertain") { answer["uncertain"] = true; }
+                if (extra == "late") { answer["late"] = "delivered"; }
+                if (state is null) { answer["error"] = extra; }
+                return answer;
+            },
+        };
+        if (extra != "detached") { await composed.AttachAsync(socket, CancellationToken.None); }
+        var correlation = new RelayMessageCorrelation(Account, targetHost, Guid.NewGuid(), TargetSession);
+        var principal = $"agent:{Self}/{SenderSession}";
+        var receipt = await composed.LookupAsync(correlation, principal, CancellationToken.None);
+        Assert.Equal(correlation, receipt.Correlation);
+        Assert.Equal(expected, receipt switch
+        {
+            RelayMessageQueued => "queued",
+            RelayMessageAtHost { Uncertain: true } => "host uncertain",
+            RelayMessageAtSession => "session",
+            RelayMessageFailed { Reason: "expired", Late: "delivered" } => "failed expired late",
+            RelayMessageExpiredRetention => "expired-retention",
+            RelayMessageUnknown { State: null } => "unknown",
+            RelayMessageUnavailable => "unavailable",
+            RelayMessageRefused { Error: var error } => "refused " + error,
+            _ => receipt.ToString(),
+        });
+        if (extra == "detached") { return; }
+        var asked = socket.Sent.Single(f => f.GetProperty("t").GetString() == "message-receipt");
+        Assert.Equal((correlation.Request, targetHost, principal), (asked.GetProperty("request").GetGuid(), asked.GetProperty("host").GetString(), asked.GetProperty("principal").GetString()));
+    }
+
+    // A relay that never answers a lookup ends it unavailable, never waiting on it forever.
+    [Fact]
+    public async Task An_unanswered_receipt_lookup_is_unavailable()
+    {
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts(verified: false))!;
+        var socket = new Socket(Self) { PutAnswer = (_, _) => new { t = "message-receipt-result", request = Guid.NewGuid(), host = Self, state = "queued" } };
+        await composed.AttachAsync(socket, CancellationToken.None);
+        var correlation = new RelayMessageCorrelation(Account, Wire.DeviceId(target.Public), Guid.NewGuid(), TargetSession);
+        Assert.IsType<RelayMessageUnavailable>(await composed.LookupAsync(correlation, $"agent:{Self}/{SenderSession}", CancellationToken.None, TimeSpan.FromMilliseconds(200)));
+    }
 }

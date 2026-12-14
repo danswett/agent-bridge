@@ -138,6 +138,40 @@ public class RelayMessageSocketTests
         }
     }
 
+    // S10: the original sender host's own principal reads its receipt; another principal of that host reads not-found, and a principal
+    // that is not the asking host's own, or a host that only received the message, is not approved. Answers carry S9's uncertain.
+    [Fact]
+    public async Task Only_the_original_sender_principal_reads_a_receipt()
+    {
+        var store = new MemoryRosterStore(); var clock = new FakeTimeProvider();
+        await using var app = await App(store);
+        using var sender = new Peer("H"); using var target = new Peer("T");
+        var sockets = Sockets(app, store, clock);
+        await using var put = sockets.Attach(sender);
+        await using var held = sockets.Attach(target);
+        var request = Guid.NewGuid(); var principal = $"agent:{Roster.Id("H")}/agent_bridge_00000000000000a1";
+        var binding = new DurableMessageBinding("7", Roster.Id("H"), principal, Roster.Id("T"), "a", "instance", request);
+        var capsule = Convert.ToBase64String(DurableMessageCapsule.Seal("opaque evidence"u8, binding, World.Keys("T").Dh.Public));
+        await Control(put, new { t = "message-put", request, host = Roster.Id("T"), session = "a", principal, capsule });
+        Assert.Equal("queued", (await sender.Next()).GetProperty("state").GetString());
+        async Task<(string? State, string? Error)> Ask(RelayMessageSocket socket, Peer peer, string asking)
+        {
+            await Control(socket, new { t = "message-receipt", request, host = Roster.Id("T"), principal = asking });
+            var reply = await peer.Next();
+            Assert.Equal(("message-receipt-result", request), (reply.GetProperty("t").GetString(), reply.GetProperty("request").GetGuid()));
+            return (reply.GetProperty("state").GetString(), reply.GetProperty("error").GetString());
+        }
+        Assert.Equal(("queued", null), await Ask(put, sender, principal));
+        Assert.Equal((null, "not-found"), await Ask(put, sender, $"agent:{Roster.Id("H")}/agent_bridge_00000000000000a2"));
+        Assert.Equal((null, "not-approved"), await Ask(put, sender, $"agent:{Roster.Id("T")}/agent_bridge_00000000000000a1"));
+        Assert.Equal((null, "not-approved"), await Ask(held, target, principal));
+        await Control(held, new { t = "message-outcome", request, host = Roster.Id("T"), session = "a", outcome = "uncertain" });
+        Assert.True((await target.Next()).GetProperty("uncertain").GetBoolean());
+        await Control(put, new { t = "message-receipt", request, host = Roster.Id("T"), principal });
+        var answer = await sender.Next();
+        Assert.Equal(("delivered-to-host", true), (answer.GetProperty("state").GetString(), answer.GetProperty("uncertain").GetBoolean()));
+    }
+
     sealed class Peer(string name) : IRelayMessagePeer, IDisposable
     {
         readonly Channel<JsonElement> sent = Channel.CreateUnbounded<JsonElement>();
