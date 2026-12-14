@@ -65,42 +65,53 @@ public sealed class AgentCredentialJobTests : IDisposable
         return (token, key);
     }
 
-    // H2: a headless launch's token is issued under its launch's provisional session and answers nobody until the keeper names the session;
-    // then, in one step, it takes that session (another credential of it is revoked, as a relaunch's is) and is bound to its process.
+    // H2 (Eng ruling, Dec 14): a headless launch's token is issued under its launch's provisional session, bound to the keeper at spawn, and
+    // answers nothing until the keeper names its session; naming takes the session (another credential of it is revoked) once, in one save.
     [Fact]
-    public void A_headless_token_answers_nobody_until_named_then_takes_the_session_and_its_process()
+    public void A_headless_token_answers_nothing_until_named_then_takes_the_session_once()
     {
         var jobs = new FakeJobs();
         var store = Store(jobs);
-        var provisional = Guid.NewGuid().ToString("D");
-        var token = store.Prepare(provisional, "launch-h")!;
+        var provisional = "h" + Guid.NewGuid().ToString("N");
+        var token = store.PrepareHeadless(provisional, provisional, 1)!;
+        store.Bind(provisional, 100, Started);
         Assert.Null(store.Check(token, Inside()).Accepted);
         var (older, _) = Launched(store, jobs, session: "sess-h", launch: "launch-old", rootPid: 150);
 
-        Assert.True(store.NameLaunched(provisional, "sess-h", 100, Started));
+        Assert.True(store.NameLaunched(provisional, "sess-h"));
         Assert.Equal("sess-h", store.Check(token, Inside()).Accepted?.Session);
-        // Named and bound in one save: a store read again from disk (a host restart) already has both.
         Assert.Equal("sess-h", Store(new FakeJobs()).Check(token, Inside()).Accepted?.Session);
         Assert.Null(store.Check(older, new([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(150, Started, "agent.exe")], true)).Accepted);
-        Assert.False(store.NameLaunched(provisional, "sess-h", 100, Started));
+        Assert.False(store.NameLaunched(provisional, "sess-other"));
+        Assert.Equal("sess-h", store.Check(token, Inside()).Accepted?.Session);
+        Assert.Throws<ArgumentException>(() => store.PrepareHeadless(Guid.NewGuid().ToString("D"), "x", 1));
     }
 
-    // A headless launch that named no session leaves no live token; a named one is never given up as unnamed.
+    // Unnamed after its commit window (120 s), the token is gone and can no longer be named; a token given up or revoked answers nothing.
     [Fact]
-    public void An_unnamed_headless_token_is_given_up_and_a_named_one_is_kept()
+    public void An_unnamed_headless_token_expires_and_a_given_up_or_revoked_one_answers_nothing()
     {
-        var store = Store(null);
-        var provisional = Guid.NewGuid().ToString("D");
-        var token = store.Prepare(provisional, "launch-h")!;
-        store.AbandonUnnamed(provisional);
-        Assert.False(store.NameLaunched(provisional, "sess-h", 100, Started));
-        Assert.Null(store.Check(token, Inside()).Accepted);
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
+        var store = new AgentCredentials(root, "machine1", time: time, jobs: new FakeJobs());
+        var late = "h" + Guid.NewGuid().ToString("N");
+        store.PrepareHeadless(late, late, 1);
+        store.Bind(late, 100, Started);
+        time.Advance(AgentCredentials.HeadlessCommit + TimeSpan.FromSeconds(1));
+        Assert.False(store.NameLaunched(late, "sess-late"));
 
-        var named = Guid.NewGuid().ToString("D");
-        var kept = store.Prepare(named, "launch-k")!;
-        Assert.True(store.NameLaunched(named, "sess-k", 100, Started));
-        store.AbandonUnnamed(named);
-        Assert.Equal("sess-k", store.Check(kept, Inside()).Accepted?.Session);
+        var dropped = "h" + Guid.NewGuid().ToString("N");
+        var droppedToken = store.PrepareHeadless(dropped, dropped, 1)!;
+        store.Bind(dropped, 100, Started);
+        store.AbandonUnnamed(dropped);
+        Assert.False(store.NameLaunched(dropped, "sess-d"));
+        Assert.Null(store.Check(droppedToken, Inside()).Accepted);
+
+        var revoked = "h" + Guid.NewGuid().ToString("N");
+        var revokedToken = store.PrepareHeadless(revoked, revoked, 1)!;
+        store.Bind(revoked, 100, Started);
+        Assert.True(store.NameLaunched(revoked, "sess-r"));
+        store.RevokeLaunch(revoked);
+        Assert.Null(store.Check(revokedToken, Inside()).Accepted);
     }
 
     [Fact]

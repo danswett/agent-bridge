@@ -185,6 +185,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
+        try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
+        catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
     }
 

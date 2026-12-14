@@ -1228,11 +1228,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Marked headless, so a restart before the keeper's launch row exists is still recovered (RecoverHeadless).
         provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: agentPrincipal is not null ? 1 : 0,
             sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true);
-        // H2: the session's agent credential, issued before Copilot chooses the session's id, under the launch's key; it answers nobody until
-        // the keeper names the session and the follower binds it to the session's process (NameLaunched).
+        // H2 (Eng ruling, Dec 14): the session's agent credential, issued before Copilot chooses the session's id, one per launch under the
+        // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
+        // names its session (NameLaunched, on the first keeper.session ack).
         if (credentials is not null)
         {
-            try { environment[Launchers.TokenVariable] = credentials.Prepare(Provisional(key), Guid.NewGuid().ToString("N"), agentPrincipal is not null ? 1 : 0); }
+            try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(Provisional(key), Provisional(key), agentPrincipal is not null ? 1 : 0); }
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: no agent credential was issued: {e.GetType().Name}"); }
         }
@@ -1254,6 +1255,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         void Committed(string session)
         {
             if (Interlocked.Exchange(ref following, 1) != 0) { return; }
+            NameCredential(key, session);
             _ = FollowHeadless(key, session, peer, launched, auditRegistered).ContinueWith(t => registered.TrySetResult(t.Result), TaskScheduler.Default);
         }
         log($"launch {Short(key)}: headless Copilot in {plan.Where}");
@@ -1261,7 +1263,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
-                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true) }, ct);
+                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at) }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
@@ -1309,7 +1311,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 log($"launch {Short(key)}: a headless launch left unfinished by a restart could not be read ({e.GetType().Name}); its record is kept");
                 continue;
             }
-            if (session is not null) { _ = FollowHeadless(key, session, null, null, null); continue; }
+            if (session is not null) { NameCredential(key, session); _ = FollowHeadless(key, session, null, null, null); continue; }
             log($"launch {Short(key)}: a headless launch left unfinished by a restart named no session; its launch record is given up");
             try { if (provenance.AbandonUnbound(key)) { DropCredential(key); } }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
@@ -1320,6 +1322,25 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // agent gives (those are dashed UUIDs), so a caller choosing its request id cannot make Prepare's one-per-session rule revoke a live
     // session's credential.
     internal static string Provisional(Guid key) => "h" + key.ToString("N");
+
+    // H2: the credential answers only inside the keeper's tree from its spawn on, and only once the keeper has named its session.
+    void BindCredential(Guid key, int pid, DateTimeOffset startedAt)
+    {
+        try { credentials?.Bind(Provisional(key), pid, startedAt); }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+        { log($"launch {Short(key)}: the agent credential could not be bound to the keeper: {e.GetType().Name}"); }
+    }
+
+    void NameCredential(Guid key, string session)
+    {
+        try
+        {
+            if (credentials?.NameLaunched(Provisional(key), session) == false)
+            { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+        { log($"launch {Short(key)}: the agent credential could not be named: {e.GetType().Name}"); }
+    }
 
     // A headless launch given up: its unnamed credential (H2) is dead too.
     void DropCredential(Guid key)
@@ -1356,24 +1377,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 return new(LaunchOutcome.Unconfirmed, "the headless session was not seen registering; check the host log") { Session = session, Launched = launched };
             }
             await Task.Delay(options.PollInterval, options.Time);
-        }
-        // H2: the credential takes its session before the record is bound, so a crash between them leaves an unfinished record that the
-        // recovery at host start follows and names again, never a bound record with a credential that answers nobody. A store fault is
-        // retried until FollowFor; past it the record is bound all the same (the session runs, without a credential).
-        while (credentials is not null)
-        {
-            try
-            {
-                if (!credentials.NameLaunched(Provisional(key), session, bound.Id, bound.StartedAt!.Value))
-                { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name"); }
-                break;
-            }
-            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
-            {
-                log($"launch {Short(key)}: the agent credential could not be named yet: {e.GetType().Name}");
-                if (options.Time.GetUtcNow() >= until || !provenance.Unfinished(key)) { break; }
-                await Task.Delay(options.PollInterval, options.Time);
-            }
         }
         if (!provenance.BindUnfinished(key, session, bound)) { return Settled(); }
         if (principal is null || launched is null)

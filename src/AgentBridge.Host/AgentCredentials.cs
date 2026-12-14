@@ -413,37 +413,52 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.LaunchId == launchId && r.Credential.RootPid == 0, "its launch did not start"); }
     }
 
-    // H2: a headless launch's unbound token, issued under its provisional session, takes the session the keeper named and is bound to that
-    // session's process, in one step under the gate (one credential per session: any other of it is revoked, as a relaunch's is).
-    public bool NameLaunched(string provisional, string session, int processId, DateTimeOffset startedAt)
+    // H2 (Eng ruling, Dec 14): a headless launch's token, issued before Copilot chooses its session's id. One per launch (launchId), under the
+    // launch's provisional session ("h" + its key, never a session id an agent gives), with a short life to commit (HeadlessCommit). It is bound
+    // to the keeper's pid and start at spawn (Bind), so it is useless from any process outside the keeper's tree, and it answers nothing until
+    // the keeper names its session (Check refuses a provisional session).
+    public static readonly TimeSpan HeadlessCommit = TimeSpan.FromSeconds(120);
+
+    public string? PrepareHeadless(string provisional, string launchId, int depth) =>
+        Provisional(provisional) ? Mint(provisional, launchId, 0, default, AgentProtocol.ScopeRead, depth, lifetime: HeadlessCommit)
+        : throw new ArgumentException("a headless credential's provisional session is \"h\" and 32 hex digits", nameof(provisional));
+
+    internal static bool Provisional(string session) => session is { Length: 33 } && session[0] == 'h' && session.AsSpan(1).ContainsAnyExcept("0123456789abcdef") is false;
+
+    // On keeper.session commit: names the session once, in one save, and gives the token a session credential's life. One credential per
+    // session: any other of it is revoked, as a relaunch's is. False when there is no provisional token to name (never issued, expired, or
+    // named already: a second naming is never a rename).
+    public bool NameLaunched(string provisional, string session)
     {
-        if (!ValidSession(session) || processId <= 0) { return false; }
-        string key;
+        if (!ValidSession(session) || Provisional(session)) { return false; }
         lock (gate)
         {
             // Thrown, not false: the caller retries a store that cannot be written, and false means only that there is no token to name.
             if (problem is not null) { throw new InvalidOperationException($"agent credentials are unavailable: {problem}"); }
-            bool Unnamed(Record r) => r.Credential.Kind == "session" && r.Credential.Session == provisional && r.Credential.RootPid == 0;
+            var now = time.GetUtcNow();
+            bool Unnamed(Record r) => r.Credential.Kind == "session" && r.Credential.Session == provisional && r.Credential.ExpiresAt > now;
             if (records.FindIndex(Unnamed) < 0) { return false; }
             var replaced = records.Where(r => r.Credential.Session == session).ToList();
             foreach (var r in replaced) { LetGo(r.Hash); log($"agent credentials: revoked {r.Credential.Id} for {PrincipalOf(r.Credential)}: {EndedCredentials.Replaced}"); }
             records.RemoveAll(r => r.Credential.Session == session);
             var i = records.FindIndex(Unnamed);
-            // The session and its process in one save: a crash can leave the token unnamed (recovery names it) or named and bound, never
-            // named but bound to nothing.
-            records[i] = records[i] with { Credential = records[i].Credential with { Session = session, RootPid = processId, RootStartUtc = startedAt } };
-            key = records[i].Hash;
+            records[i] = records[i] with { Credential = records[i].Credential with { Session = session, ExpiresAt = now + TimeSpan.FromDays(DefaultDays) } };
             try { Save(); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Fault($"could not save: {e.Message}"); throw; }
             if (replaced.Count > 0) { Remember(replaced, EndedCredentials.Replaced); }
         }
-        EnrollJob(key, processId, startedAt);
         return true;
     }
 
     public void AbandonUnnamed(string provisional)
     {
-        lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.Session == provisional && r.Credential.RootPid == 0, "its headless launch named no session"); }
+        lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.Session == provisional, "its headless launch named no session"); }
+    }
+
+    // A keeper that named a second, different session (keeper.session refused "session-named"): its launch's credential is revoked.
+    public void RevokeLaunch(string launchId)
+    {
+        lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.LaunchId == launchId, "its keeper named another session"); }
     }
 
     // Whether this script credential may be used from this ancestry: not inside an agent session, and, for a task-bound one, only from a running instance of its
@@ -511,6 +526,8 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         }
         if (match is null) { return Unmatched(presented, ancestry); }
         if (match.Kind == "script") { return ScriptDecision(match, ancestry, agentCaller); }
+        // H2: a headless launch's token answers nothing until its keeper names the session.
+        if (Provisional(match.Session)) { return Outside(match, "its headless session is not named yet", ancestry); }
         if (NotInside(match, matchKey!, ancestry) is { } outside) { return Outside(match, outside, ancestry); }
         // The ancestry was read when the pipe connected; the session may have ended since.
         if (!rootAlive(match.RootPid, match.RootStartUtc))
