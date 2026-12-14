@@ -33,6 +33,14 @@ internal sealed class AttributedDoorbellComposer(IDoorbellComposer inner, Sessio
         return sent;
     }
 
+    public bool? ReenterOwn(string session, string text, Func<bool> enter)
+    {
+        var arm = new Arm(drivers.For(session), time, text);
+        var sent = inner.ReenterOwn(session, text, () => enter() && arm.Set());
+        if (sent == false) { arm.Undo(); }
+        return sent;
+    }
+
     // What the line reads as in the conversation ("From: Mailbox (3 messages)"): how many wait, or the host's ask for a first read.
     internal static string Label(string text) => Doorbell.Parse(text) is { N: var n }
         ? n == 1 ? "Mailbox (1 message)" : $"Mailbox ({n} messages)"

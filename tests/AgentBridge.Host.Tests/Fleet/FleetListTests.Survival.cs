@@ -27,6 +27,10 @@ public sealed partial class FleetListTests
         ["screenObservedAt"] = "delivery-time signal, read by the deliverer at send, not listed",
         ["activationId"] = "durable errors are dark; read into sessionsByState decisions, not a list column (roster.md Durable errors)",
         ["errorSupport"] = "durable errors are dark; read into sessionsByState decisions, not a list column (roster.md Durable errors)",
+        // Roster cut 7 (#6122): dark until the host flips rosterExecutionIdentityV1 after the relay reader floor; then listed (cut 7c).
+        ["agentKind"] = "dark: published only to a relay offering rosterExecutionIdentityV1, which production does not yet send (cut 7)",
+        ["hostVersion"] = "dark: published only to a relay offering rosterExecutionIdentityV1, which production does not yet send (cut 7)",
+        ["cliVersion"] = "dark: its producer is cut 7b (#7361), behind the same rosterExecutionIdentityV1 flag",
     };
 
     static readonly Dictionary<string, string> NotListedRecord = new(StringComparer.Ordinal)

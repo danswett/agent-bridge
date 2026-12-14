@@ -43,8 +43,9 @@ deadline-bounded wait, woken by each registry or presence publication with a jit
 1–3 s fallback poll, that refuses `lookupUnavailable` (never `notFound`) if the outage
 outlasts it. [6308, done-when 4](https://github.com/danswett/agent-bridge/issues/6308)'s
 30-second blip is met when the caller opts in; a request without `waitMs` is unchanged.
-The host's own `sessions find` opts in with `waitMs` 30000 and a 45-second reply wait. `send`,
-the MCP door and `fleet end`'s target read (which runs inside `fleet.end`'s own reply wait) do not yet.
+The host's own `sessions find` and `send`'s first look (not its fresh re-check) opt in with `waitMs` 30000 and a 45-second
+reply wait, so a send waits up to 30 s for a target whose host is restarting (for an update, say) instead of refusing
+`targetUnreachable` after the 7-second backoff. The MCP door and `fleet end`'s target read (which runs inside `fleet.end`'s own reply wait) do not yet.
 Each ID query writes one text/token-free `host.log` line,
 `fleet.find outcome=<found|notFound|coverageUnknown|targetUnreachable|unavailable|registryIncomplete|ambiguous>`,
 after completion or final failure; unverified matches and read failures log `unavailable`.

@@ -259,6 +259,59 @@ public sealed class LifecycleCoordinator
         return QuietResult<PlannedStateReceipt>.Blocked(failure);
     }
 
+    // D3c, a slot install (UpdateService KeepRunning): CommitDeparture's lease, quiet and purpose-condition checks, committing
+    // nothing and leaving the lease to its holder; null when every one passes. There is no announcement to check. skip: the one
+    // purpose condition a caller has no use for (a slot install stops no host, so OtherHostRunning; Eng, Dec 13).
+    public DepartureBlocker? CheckQuiet(QuietLease lease, DepartureBlocker? skip = null)
+    {
+        lock (state)
+        {
+            if (RejectReentry()) { return DepartureBlocker.ConditionFault; }
+            try
+            {
+                if (!Current(lease) || lease.Committed || !lease.Fence.StillHeld(out var fenceBlocker))
+                {
+                    return Expired(lease) ? DepartureBlocker.LeaseExpired : DepartureBlocker.ConditionFault;
+                }
+                DepartureBlocker? blocked = fenceBlocker switch
+                {
+                    DeliveryGate.Blocker.JournalUncertain => DepartureBlocker.JournalUncertain,
+                    DeliveryGate.Blocker.Typing => DepartureBlocker.Typing,
+                    DeliveryGate.Blocker.DeliveryInFlight => DepartureBlocker.DeliveryInFlight,
+                    _ => null,
+                };
+                if (!conditions.TryGetValue(lease.Purpose, out var registered)) { blocked = DepartureBlocker.ConditionFault; }
+                reentryFault = false;
+                evaluatingConditions = true;
+                try
+                {
+                    foreach (var (kind, condition) in registered ?? [])
+                    {
+                        if (kind == skip) { continue; }
+                        try { if (condition.IsBlocking()) { blocked ??= kind; } }
+                        catch { blocked = DepartureBlocker.ConditionFault; }
+                    }
+                }
+                finally { evaluatingConditions = false; }
+                if (reentryFault) { return DepartureBlocker.ConditionFault; }
+                // Again after the conditions, as the commit's TryCommit looks last: an expiry, typing, delivery or uncertainty
+                // that came while they were read still refuses.
+                if (!Current(lease) || !lease.Fence.StillHeld(out var after))
+                {
+                    return blocked ?? (Expired(lease) ? DepartureBlocker.LeaseExpired : DepartureBlocker.ConditionFault);
+                }
+                return blocked ?? after switch
+                {
+                    DeliveryGate.Blocker.JournalUncertain => DepartureBlocker.JournalUncertain,
+                    DeliveryGate.Blocker.Typing => DepartureBlocker.Typing,
+                    DeliveryGate.Blocker.DeliveryInFlight => DepartureBlocker.DeliveryInFlight,
+                    _ => null,
+                };
+            }
+            catch { return DepartureBlocker.ConditionFault; }
+        }
+    }
+
     public DepartureResult CommitDeparture(QuietLease lease)
     {
         CancellationWork? cancel = null;

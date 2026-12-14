@@ -24,14 +24,15 @@ public sealed class DoorbellTests : IDisposable
     sealed class FakeComposer : IDoorbellComposer
     {
         public readonly List<string> Typed = [];
-        public int Asked, Entered;
+        public int Asked, Entered, Reasked;
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
-        public bool Proof, Unknown;
+        public bool Proof, Unknown, Reown;
         public bool? WidthFits;
         public Action? Before, Pressed;
         public bool CanType(string session, string text) => WidthFits != false;
         public bool? Fits(string session, string text) => WidthFits;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Before?.Invoke(); Typed.Add(text); return Keys; }
+        public bool? ReenterOwn(string session, string text, Func<bool> enter) { Reasked++; if (Reown && enter()) { Entered++; return true; } return false; }
         public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; if (Unknown) { return null; } if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
     }
 
@@ -42,11 +43,13 @@ public sealed class DoorbellTests : IDisposable
     DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], Append, _ => { },
         replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
 
-    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null, Action<string>? log = null)
+    sealed class Owned(Func<int, bool> owns) : IInputOwnership { int asked; public bool InboxOwns(string sessionId) => owns(++asked); }
+
+    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null, Action<string>? log = null, IInputOwnership? ownership = null)
     {
         var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
             blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
-        return (store, new(store, journal, composer, time, log ?? (_ => { }), new AgentBridge.Host.Delivery.DeliveryGate(time)));
+        return (store, new(store, journal, composer, time, log ?? (_ => { }), new AgentBridge.Host.Delivery.DeliveryGate(time), ownership: ownership));
     }
 
     string RingAndSettle(DoorbellRinger ringer)
@@ -57,6 +60,21 @@ public sealed class DoorbellTests : IDisposable
     }
 
     DoorbellLane Clear(DateTimeOffset since) => new(false, true, true, true, since);
+
+    // inbox-contract §2: an inbox-owned session has no console input, so mail for it is never rung, probed or entered there.
+    [Fact]
+    public void An_inbox_owned_session_gets_no_ring_probe_or_key_even_when_the_inbox_takes_it_mid_ring()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal, ownership: new Owned(_ => true));
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(Item(), "agent", "normal"));
+        Assert.Equal("inbox-owned", ringer.Ring(target, 1));
+        Assert.Null(ringer.Probe(S, "probe", () => true, () => true));
+        Assert.Empty(journal.Rings(S)); Assert.Empty(composer.Typed); Assert.Equal(0, composer.Asked);
+
+        var (_, flips) = Open(journal, ownership: new Owned(n => n > 1)); // owned from the key fence on
+        Assert.Equal("not-current", flips.Ring(target, 2));
+        Assert.Empty(journal.Rings(S)); Assert.Empty(composer.Typed);
+    }
 
     [Theory, InlineData(false), InlineData(true)]
     public void A_width_refusal_stays_logged_once_when_a_widened_attempt_is_fenced_before_the_ring(bool throws)
@@ -321,6 +339,32 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal("doorbell-parked", ringer.Check(target, Clear(time.GetUtcNow() - TimeSpan.FromSeconds(119))));
         time.Advance(TimeSpan.FromTicks(1));
         Assert.Equal("park-timeout", ringer.Check(target, Clear(time.GetUtcNow() - TimeSpan.FromSeconds(119))));
+    }
+
+    // Owner P0 (Dec 14): a ring whose Enter went but whose words still sit in an idle session's box is entered again past the park
+    // bound, at most twice, and only through the composer's own-entered proof; a busy or unknown box gets no try, and a refused try counts.
+    [Fact]
+    public void A_ring_left_in_an_idle_box_is_entered_again_past_the_park_bound_at_most_twice()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        Assert.Equal("rung", ringer.Ring(target, ++position));
+        DoorbellLane Held() => new(false, true, false, true, time.GetUtcNow()); // idle, the box not empty
+        time.Advance(TimeSpan.FromMinutes(3) - TimeSpan.FromTicks(1));
+        Assert.Equal(("doorbell-parked", 0), (ringer.Check(target, Held()), composer.Reasked));
+        time.Advance(TimeSpan.FromTicks(1));
+        Assert.Equal(("doorbell-parked", 0), (ringer.Check(target, Held() with { Idle = false }), composer.Reasked));
+        Assert.Equal(("doorbell-parked", 0), (ringer.Check(target, Held() with { ComposerEmpty = null }), composer.Reasked));
+        // Other words in the box: refused with no key; the try counts, and the bound restarts from the same last key.
+        Assert.Equal(("doorbell-parked", 1, 0), (ringer.Check(target, Held()), composer.Reasked, composer.Entered));
+        composer.Reown = true;
+        Assert.Equal(("doorbell-parked", 2, 1), (ringer.Check(target, Held()), composer.Reasked, composer.Entered));
+        Assert.Equal(("doorbell-parked", 2, 1), (ringer.Check(target, Held()), composer.Reasked, composer.Entered));
+        time.Advance(TimeSpan.FromHours(1));
+        Assert.Equal(("doorbell-parked", 2, 1), (ringer.Check(target, Held()), composer.Reasked, composer.Entered));
+        Assert.Equal(0, composer.Asked);
+        Assert.Single(composer.Typed);
+        Assert.True(Assert.Single(journal.Rings(S)).Pending);
     }
 
     [Fact]

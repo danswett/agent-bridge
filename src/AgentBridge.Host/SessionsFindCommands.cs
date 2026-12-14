@@ -56,14 +56,7 @@ public static class SessionsFindCommands
             if (name is not null)
             {
                 stage = FleetList.Op;
-                var snapshot = await FleetListCommands.ReadAsync(request);
-                if (snapshot.Machines.Any(m => (machine is null || Text(m, "machine") == machine)
-                    && Text(m, "state") == "online" && !m.GetProperty("complete").GetBoolean()))
-                { throw new HostErrorException("refused: name lookup needs a complete online registry"); }
-                var candidates = snapshot.Names.Find(name).Where(s =>
-                    (machine is null || Text(s, "machine") == machine) && s.GetProperty("machineOnline").GetBoolean()
-                    && FleetSessionMatch.Active(Text(s, "state"))
-                    && !(s.TryGetProperty("stale", out var stale) && stale.ValueKind == JsonValueKind.True)).ToList();
+                var candidates = await FindNameAsync(request, name, machine);
                 var nameResult = candidates.Count switch { 0 => "notFound", 1 => "found", _ => "ambiguous" };
                 if (json)
                 {
@@ -134,6 +127,20 @@ public static class SessionsFindCommands
         return (role is not null ? sessionId is not null || name is not null || !LaunchProtocol.IsRole(role)
                 : name is null ? !FleetSessionMatch.IsId(sessionId) : sessionId is not null || !FleetNames.IsValidName(name))
             || machine is not null && !Wire.IsDeviceId(machine) ? null : (sessionId, name, machine, json, role);
+    }
+
+    // An exact native fleet name, over every page of one fleet.list snapshot: its live, current rows, optionally on one exact device.
+    // Names are untrusted display text, so an incomplete online registry refuses rather than answer from part of it.
+    internal static async Task<List<JsonElement>> FindNameAsync(Func<string, object?, Task<JsonElement>> request, string name, string? machine)
+    {
+        var snapshot = await FleetListCommands.ReadAsync(request);
+        if (snapshot.Machines.Any(m => (machine is null || Text(m, "machine") == machine)
+            && Text(m, "state") == "online" && !m.GetProperty("complete").GetBoolean()))
+        { throw new HostErrorException("refused: name lookup needs a complete online registry"); }
+        return snapshot.Names.Find(name).Where(s =>
+            (machine is null || Text(s, "machine") == machine) && s.GetProperty("machineOnline").GetBoolean()
+            && FleetSessionMatch.Active(Text(s, "state"))
+            && !(s.TryGetProperty("stale", out var stale) && stale.ValueKind == JsonValueKind.True)).ToList();
     }
 
     static int InvalidSelector(IReadOnlyList<string> args, TextWriter error)
