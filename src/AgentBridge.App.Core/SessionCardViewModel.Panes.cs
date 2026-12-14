@@ -124,6 +124,8 @@ public sealed partial class SessionCardViewModel
         // Not responding: the time it went silent, which the row's age counts from (ui.md §6.13).
         if (AuthState.Clock(SilentSince) is { } silent) { rows.Add(new("Not responding since", silent)); }
         if (Driven) { rows.Add(new("Driven by", DriverPrincipal ?? "an agent")); }
+        // A headless session: its replies and lane mail go through the inbox, never typed (v1-sessions.md inputOwner).
+        if (session.InputOwner == AgentBridge.Protocol.Session.InboxInput) { rows.Add(new("Input", "Inbox")); }
         rows.Add(new("Agent", AgentName));
         if (session.Model is { Length: > 0 } model) { rows.Add(new("Model", model)); }
         if (session.Effort is { Length: > 0 } effort) { rows.Add(new("Effort", effort)); }

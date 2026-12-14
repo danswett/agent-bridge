@@ -356,6 +356,8 @@ export function readSession(raw) {
     driver: readDriver(s.driver),
     // Which agent, when the host knows; only ever with an agent driving.
     driverPrincipal: readDriver(s.driver) === 'agent' ? str(s.driverPrincipal) : null,
+    // "inbox" while the inbox owns the session's input (a headless session); anything else is absent.
+    inputOwner: s.inputOwner === 'inbox' ? 'inbox' : null,
     activity: readActivity(s.activity) ?? readActivity({}),
     question: readQuestion(s.question),
     // Absent (null) from a host that lists none, or can't: Claude and Codex so far.

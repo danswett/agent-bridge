@@ -499,6 +499,11 @@ public sealed record Session
     // Opt-in session.get only: not part of list pages or subscriptions.
     public SessionQueue? Queue { get; init; }
     public QueueDeferral? QueueDeferral { get; init; }
+    // "inbox" while the inbox owns the session's input (a headless session: replies and lane mail are inbox appends, never typed).
+    // Absent otherwise, and from an older host; any other value reads as absent.
+    public string? InputOwner { get => inputOwner; init => inputOwner = value == InboxInput ? value : null; }
+    string? inputOwner;
+    public const string InboxInput = "inbox";
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };
