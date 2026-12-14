@@ -60,7 +60,7 @@ the ring-0 fast ring (`quality/README.md:227-243`).
 ### R1, post-merge continuous (FULL)
 
 **Admission (owner ruling A, Dec 13, for §6 (c)).** `full.yml` runs for every push to `main`, at once, beside that push's R0
-run, in a group per commit, and nothing cancels. A commit is validated when both are green; every consumer reads R0's
+run, one at a time in a shared queued group that never cancels (a push `main` has moved past when its turn comes cancels itself; the newer push's run validates it). A commit is validated when both are green; every consumer reads R0's
 result as well as R1's. Measured Dec 13 (`Chief\builder-status\CI-SPEED-20261213.txt`): with R1 following the whole CI run,
 merge to validated was p50 34.5 min even with R1 at 8; R0's run alone was p50 27. The trigger names the pushed commit only when
 an R0 push run exists for exactly it, and takes its number for the version. The plan below, written for R1 after R0, is
