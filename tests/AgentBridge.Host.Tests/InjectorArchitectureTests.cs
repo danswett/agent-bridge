@@ -209,7 +209,10 @@ public sealed class InjectorArchitectureTests
                             !trackingWrapper && field.DeclaringType == typeof(StopService) && field.Name == "ExitKeys" ||
                             field.FieldType == typeof(KeyPlan) && field.DeclaringType!.Name.StartsWith('<'),
                         MethodBase planMember when planMember.DeclaringType == typeof(KeyPlan) =>
-                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed" or nameof(KeyPlan.Pinned),
+                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed" or nameof(KeyPlan.Pinned) ||
+                            // The fence re-asks ownership inside the typing slot: it chains onto the plan's own fences, never its sends.
+                            method.DeclaringType == typeof(InboxOwnedConsoleFence) && method.Name == nameof(IConsoleInjector.InjectAsync) &&
+                                planMember.Name is "<Clone>$" or "get_Proceed" or "set_Proceed" or "get_Final" or "set_Final",
                         MethodBase keyMember when keyMember.DeclaringType == typeof(KeySend) => false,
                         MethodInfo factory when ContainsPlan(factory.ReturnType) => false,
                         // A ref, out or in helper can swap the plan, and a by-value helper can edit the list behind Sends.

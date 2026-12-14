@@ -17,8 +17,19 @@ internal sealed class InboxOwnedConsoleFence(IConsoleInjector inner, Func<int, I
     static readonly InjectionResult Untyped = new(InjectionStatus.NothingTyped, Refusal) { EnterWritten = false, SubmitWritten = false };
     readonly HashSet<int> said = [];
 
-    public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
-        Owned(processId) ? Task.FromResult(Untyped) : inner.InjectAsync(processId, plan, cancellationToken);
+    // Checked again once the worker holds the typing slot (an injection can wait there behind another), after the caller's own checks, and
+    // with the caller's Final when it has one, at each key; a plan without a Final is not given one, so a legacy delivery's worker is unchanged.
+    // Reads and resizes, which type nothing, are checked once, before the slot.
+    public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
+    {
+        if (Owned(processId)) { return Task.FromResult(Untyped); }
+        var proceed = plan.Proceed;
+        var final = plan.Final;
+        var rechecked = final is null
+            ? plan with { Proceed = () => proceed?.Invoke() ?? (Owned(processId) ? Refusal : null) }
+            : plan with { Proceed = () => proceed?.Invoke() ?? (Owned(processId) ? Refusal : null), Final = () => final() ?? (Owned(processId) ? Refusal : null) };
+        return inner.InjectAsync(processId, rechecked, cancellationToken);
+    }
 
     public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
         Owned(processId) ? Task.FromResult(new ConsoleScreen(null, Refusal)) : inner.ReadScreenAsync(processId, cancellationToken);

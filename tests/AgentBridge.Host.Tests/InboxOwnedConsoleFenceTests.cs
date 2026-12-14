@@ -59,6 +59,26 @@ public sealed class InboxOwnedConsoleFenceTests : IDisposable
         Assert.Equal(["inject 20"], inner.Calls);
     }
 
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_session_that_becomes_inbox_owned_while_its_typing_waits_for_the_slot_is_not_typed_into()
+    {
+        using var inbox = new HostInbox(root, () => account, () => DateTimeOffset.UtcNow);
+        var store = inbox.OrCreate()!;
+        var fence = Fence(inbox, new() { [10] = ["owned"] });
+        inner.Waiting = () => store.SetOwner("owned", InputOwner.Legacy, InputOwner.Inbox);
+
+        var typed = await fence.InjectAsync(10, Keys() with { Proceed = () => null });
+        Assert.Equal((InjectionStatus.NothingTyped, InboxOwnedConsoleFence.Refusal), (typed.Status, typed.Detail));
+        Assert.Empty(inner.Calls);
+        Assert.Null(inner.Last!.Final); // a legacy plan reaches the worker without a Final it did not have
+
+        var final = Keys() with { Final = () => null };
+        inner.Waiting = null;
+        await fence.InjectAsync(20, final);
+        Assert.Null(inner.Last!.Final!());
+        Assert.Equal(["inject 20"], inner.Calls);
+    }
+
     InboxOwnedConsoleFence Fence(HostInbox inbox, Dictionary<int, string[]> bound) =>
         new(inner, pid => bound.GetValueOrDefault(pid, []), Owners(inbox), logged.Add);
 
@@ -70,8 +90,18 @@ public sealed class InboxOwnedConsoleFenceTests : IDisposable
     {
         public readonly List<string> Calls = [];
 
+        public Action? Waiting;
+        public KeyPlan? Last;
+
+        // As the worker does: the plan's Proceed is asked once the typing slot is held, which may have meant a wait behind another delivery.
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
-        { Calls.Add($"inject {processId}"); return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "")); }
+        {
+            Waiting?.Invoke();
+            Last = plan;
+            if (plan.Proceed?.Invoke() is { } stop) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, stop)); }
+            Calls.Add($"inject {processId}");
+            return Task.FromResult(new InjectionResult(InjectionStatus.Typed, ""));
+        }
 
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         { Calls.Add($"read {processId}"); return Task.FromResult(new ConsoleScreen(["row"], null)); }
