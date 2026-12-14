@@ -35,8 +35,11 @@ public sealed class UpdateAcknowledgment(string root, TimeProvider? time = null)
         finally { File.Delete(staging); }
     }
 
-    // Whether this record is acknowledged already (the observer need not say it again).
-    public bool Acknowledged(UpdateTransaction.Record record) => Read() is { } ack && ack.Transaction == record.Transaction && ack.Generation == record.Generation;
+    // Whether this record is acknowledged already, by this observer when one is named (a replacement observer says it
+    // again, so the committer rechecks the one that runs).
+    public bool Acknowledged(UpdateTransaction.Record record, UpdateObserver.Identity? by = null) => Read() is { } ack
+        && ack.Transaction == record.Transaction && ack.Generation == record.Generation
+        && (by is null || (ack.ObserverPid == by.Pid && ack.ObserverStarted == by.Started));
 
     // The committer's side: the observer that acknowledged exactly this record, waited for until `until`; null when none did.
     public async Task<UpdateObserver.Identity?> WaitAsync(UpdateTransaction.Record record, DateTimeOffset until, TimeSpan poll, CancellationToken ct = default)

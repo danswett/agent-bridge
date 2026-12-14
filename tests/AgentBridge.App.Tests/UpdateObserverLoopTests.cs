@@ -311,5 +311,36 @@ public sealed class UpdateObserverLoopTests : IDisposable
         }
         public void Dispose() { release.Set(); thread.Join(TimeSpan.FromSeconds(10)); holding.Dispose(); release.Dispose(); }
     }
+
+    // An acknowledgment that cannot be written never keeps a dead or expired owner's switch from its abort.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task A_blocked_acknowledgment_does_not_hold_a_dead_or_expired_owners_abort(bool ownerRuns, bool expired)
+    {
+        var record = Pending(published: false);
+        self = new(41, 410);
+        helperRunning = ownerRuns;
+        Directory.CreateDirectory(Path.Combine(root, UpdateAcknowledgment.FileName));
+        if (expired) { time.Advance(WriterIntent.WriterBudget); }
+
+        Assert.Equal("aborted", await Step());
+        Assert.Equal(UpdateTransaction.Phase.Aborting, TransactionNow!.Phase);
+    }
+
+    // A replacement observer says it again, under its own identity, so the committer rechecks the one that runs.
+    [Fact]
+    public async Task A_replacement_observer_acknowledges_under_its_own_identity()
+    {
+        var record = Pending(published: false);
+        helperRunning = true;
+        new UpdateAcknowledgment(root, time).Acknowledge(record, new(41, 410));
+        self = new(42, 420);
+
+        await Step();
+
+        Assert.True(new UpdateAcknowledgment(root, time).Acknowledged(record, new(42, 420)));
+        Assert.Equal(new UpdateObserver.Identity(42, 420), await new UpdateAcknowledgment(root, time).WaitAsync(record, time.GetUtcNow(), Poll));
+    }
 }
 
