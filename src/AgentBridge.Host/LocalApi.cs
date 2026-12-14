@@ -22,15 +22,16 @@ public static class LocalApi
         RemoteAuthorization? authorization = null, AgentCredentials? credentials = null, AgentBridge.Host.Lite.ILiteSender? lite = null, AgentBridge.Host.Fleet.FleetList? fleet = null,
         AgentAuditLog? audit = null, TimeProvider? auditTime = null, AgentPipeLaunch? agentLaunch = null,         SamePcPinHandoff? samePcPin = null, AgentPipeLaunch? grantLaunch = null, FleetStopCommands? fleetStop = null, FleetResumeCommands? fleetResume = null,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null, ScriptAdmission? scriptAdmission = null, ClaudeApprovalWait? approvalWait = null,
-        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null) =>
+        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null, KeeperRegisterOp? keeperRegister = null) =>
                 Handler(sessions, control, callers, log, authorization, credentials,
-                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers);
+                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers, keeperRegister);
 
     static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log,
         RemoteAuthorization? authorization, AgentCredentials? credentials, AgentBridge.Host.Lite.ILiteSender? lite, AgentBridge.Host.Fleet.FleetList? fleet,
         AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop, FleetResumeCommands? fleetResume,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait,
-        Func<string, JsonElement, Func<bool>, object>? priority, Func<JsonElement, object>? inbox, InboxReadOps? mailbox, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers) => async (channel, op, data) =>
+        Func<string, JsonElement, Func<bool>, object>? priority, Func<JsonElement, object>? inbox, InboxReadOps? mailbox, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers,
+        KeeperRegisterOp? keeperRegister) => async (channel, op, data) =>
     {
         try
         {
@@ -257,7 +258,15 @@ public static class LocalApi
             if (op == AgentBridge.Host.Lite.LiteAgentReceipt.Op) { return await AgentBridge.Host.Lite.LiteAgentReceipt.HandleAsync(credentials, (lite is AgentBridge.Host.Lite.LiteSendLimits limited ? limited.Inner : lite) as AgentBridge.Host.Lite.ILiteReceipts, channel, data, appendAttempt: audit is null ? null : audit.Append); }
             if (op == AgentBridge.Host.Fleet.FleetList.Op) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).HandleAsync(channel, data, auditLog: audit); }
             if (op == AgentBridge.Host.Fleet.FleetList.FindOp) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).FindAsync(channel, data, auditLog: audit); }
+            if (op == AgentBridge.Host.Fleet.RoleSeatSelfClaim.Op)
+            { return fleet?.SeatClaim is { } seatClaim ? await seatClaim.HandleAsync(channel, data) : throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
             if (op is InboxReadOps.Read or InboxReadOps.Commit) { return InboxReadOps.Handle(mailbox, channel, op, data, log); }
+            // Headless launch (L1a-2b): the keeper is identified by the pipe itself, so no credential is asked for here.
+            if (op == KeeperRegisterOp.Op)
+            {
+                if (keeperRegister is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.register isn't available on this host"); }
+                return await keeperRegister.HandleAsync(channel, data);
+            }
             if (op == InboxReadOps.Register)
             { return InboxReadOps.HandleRegister(mailbox, channel, data, mailbox is null ? null : credentials?.Of(channel) is { Kind: "session" } held ? held.Session : null, log); }
             // Pipe only, and Windows only for now (§3.4): a relay channel never reaches this handler.

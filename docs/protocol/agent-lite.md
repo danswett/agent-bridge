@@ -79,7 +79,14 @@ call `agent.send` once using the returned node and device ID; a move, end,
 replacement, resume as a new process or new ambiguity in between refuses with
 code `targetChanged` (exit 1) and sends nothing. A fresh read that is
 `offline`, `incomplete` or `unverified` refuses with that code instead. A
-display-label rename alone is not a change. `startedAt` has whole-second
+display-label rename alone is not a change. A row the host answered from
+remembered activity (a session that recently messaged it, with an
+`authenticated-message` activity hint and no `startedAt`) names the session but
+no process: when one read is such a hint and the other is the published row
+of the same account scope, device, node and session ID, that is not a change.
+The published row's `startedAt` is then the one later re-checks compare. A
+hint on the fresh read, after a published row, is read again up to twice,
+one second apart, before it refuses. `startedAt` has whole-second
 precision, so a replacement process that started in the same second as the
 original, or a host that publishes no `startedAt`, cannot be told apart this
 way; the roster's

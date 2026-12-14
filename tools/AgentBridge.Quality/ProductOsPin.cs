@@ -184,7 +184,7 @@ static class ProductOsPin
             if (os.Length == 0 && product.Length > 0) os = Platforms.Where(p => !fast || p == "linux-x64").Select(Runner).ToArray();
             var ring1 = ring > 1 && (narrow.Length > 0 || compare) ? selector.Select(files, 1) : null;
             var ring1Ci = ring1 is null ? [] : Jobs(ring1);
-            var packaging = ring1 is not null && ChangedFiles.Git(root, "diff", "--name-only", $"{baseRef}...{head}").Split('\n', StringSplitOptions.TrimEntries).Any(f =>
+            var packaging = ring1 is not null && ChangedFiles.Git(root, "diff", "--name-only", "--find-renames=100%", $"{baseRef}...{head}").Split('\n', StringSplitOptions.TrimEntries).Any(f =>
                 f.Equals(".github/workflows/ci.yml", StringComparison.OrdinalIgnoreCase) || f.StartsWith(".github/actions/install-trivy/", StringComparison.OrdinalIgnoreCase));
             bool Own(string job) => packaging && Has(["app-pack", "app", "app-installer"], job) || ring1!.Suites.Any(s =>
                 Has(ring1Ci.GetValueOrDefault(job) ?? [], s.Suite.Id) && s.Reasons.Any(r =>

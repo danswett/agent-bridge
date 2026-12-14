@@ -8,8 +8,8 @@ internal static class ActionlintFindings
 {
     const string Usage = """
           actionlint-findings --findings FILE --exit-code N --allowed MESSAGE [--repo DIR]
-              Annotates actionlint JSON; only the exact queue-key findings at the three
-              approved job locations pass. An empty MESSAGE disables the exception.
+              Annotates actionlint JSON; only the exact queue-key findings at the
+              approved job and workflow locations pass. An empty MESSAGE disables the exception.
 
         """;
 
@@ -37,7 +37,9 @@ internal static class ActionlintFindings
         [".github/workflows/merge-rule.yml"] = "evaluate",
         [".github/workflows/full-red.yml"] = "report",
         [".github/workflows/relay.yml"] = "staging",
-        [".github/workflows/infra-deploy.yml"] = "staging"
+        [".github/workflows/infra-deploy.yml"] = "staging",
+        // "" is the workflow's own concurrency.
+        [".github/workflows/full.yml"] = ""
     };
 
     internal static int Run(Dictionary<string, string> options, TextWriter output)
@@ -60,9 +62,9 @@ internal static class ActionlintFindings
             if (items.ValueKind != JsonValueKind.Array) return Unread("actionlint's findings aren't a JSON array");
             if ((exit == 0) != (items.GetArrayLength() == 0))
                 return Unread($"actionlint exited {exit} with {items.GetArrayLength()} findings");
-            var queues = new Dictionary<string, int>(StringComparer.Ordinal);
+            var queues = new Dictionary<string, (int Line, int Column)>(StringComparer.Ordinal);
             foreach (var (path, job) in Targets)
-                if (JobQueue(Path.Combine(root, path), job) is int line) queues.Add(path, line);
+                if (JobQueue(Path.Combine(root, path), job) is { } at) queues.Add(path, at);
             var let = new HashSet<string>(StringComparer.Ordinal);
             var failed = false;
             foreach (var item in items.EnumerateArray())
@@ -83,7 +85,7 @@ internal static class ActionlintFindings
                 var column = item.GetProperty("column").GetInt64();
                 var file = FormattableString.Invariant($"file={Property(path)},line={line},col={column}");
                 if (queues.TryGetValue(path, out var queue) && !let.Contains(path) &&
-                    allowed.Length != 0 && message == allowed && kind == "syntax-check" && line == queue && column == 7)
+                    allowed.Length != 0 && message == allowed && kind == "syntax-check" && line == queue.Line && column == queue.Column)
                 {
                     let.Add(path);
                     output.WriteLine($"::notice {file},title=actionlint exception (#951)::{Message(message)}");
@@ -98,7 +100,7 @@ internal static class ActionlintFindings
                 if (allowed.Length != 0 && !let.Contains(path))
                 {
                     failed = true;
-                    Unread($"{path}'s {Targets[path]} sets queue: max, but actionlint didn't report the exception workflow-lint.yml lets through; if actionlint now knows queue, remove the exception (#951)");
+                    Unread($"{path}'s {(Targets[path] is "" ? "workflow" : Targets[path])} sets queue: max, but actionlint didn't report the exception workflow-lint.yml lets through; if actionlint now knows queue, remove the exception (#951)");
                 }
             return failed ? 1 : 0;
         }
@@ -123,15 +125,20 @@ internal static class ActionlintFindings
         return (matches[0] + 1, end);
     }
 
-    static int? JobQueue(string path, string job)
+    // The queue line (1-based) and column in the job's concurrency, or the workflow's when job is "".
+    static (int Line, int Column)? JobQueue(string path, string job)
     {
         if (!File.Exists(path)) return null;
         var lines = File.ReadAllLines(path);
-        if (Block(lines, 0, lines.Length, "jobs", 0) is not { } jobs ||
-            Block(lines, jobs.From, jobs.To, job, 2) is not { } target ||
-            Block(lines, target.From, target.To, "concurrency", 4) is not { } concurrency) return null;
+        var indent = job.Length == 0 ? 2 : 6;
+        (int From, int To)? found;
+        if (job.Length == 0) found = Block(lines, 0, lines.Length, "concurrency", 0);
+        else if (Block(lines, 0, lines.Length, "jobs", 0) is not { } jobs ||
+            Block(lines, jobs.From, jobs.To, job, 2) is not { } target) return null;
+        else found = Block(lines, target.From, target.To, "concurrency", 4);
+        if (found is not { } concurrency) return null;
         var queues = Enumerable.Range(concurrency.From, concurrency.To - concurrency.From)
             .Where(i => Regex.IsMatch(lines[i], @"^\s*queue\s*:", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)).ToArray();
-        return queues.Length == 1 && lines[queues[0]].TrimEnd() == "      queue: max" ? queues[0] + 1 : null;
+        return queues.Length == 1 && lines[queues[0]].TrimEnd() == new string(' ', indent) + "queue: max" ? (queues[0] + 1, indent + 1) : null;
     }
 }

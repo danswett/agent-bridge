@@ -92,6 +92,8 @@ public sealed class SendCommandsTests
             {
                 Assert.Equal("0123456789abcdef", json.GetProperty("sessionId").GetString());
                 Assert.Equal(++finds == 2, json.TryGetProperty("fresh", out var fresh) && fresh.GetBoolean());
+                // Only the first look waits out a target host's restart; the fresh re-check reads once.
+                Assert.Equal(finds == 1 ? (int?)FleetList.ClientFindWaitMs : null, json.TryGetProperty("waitMs", out var wait) ? wait.GetInt32() : null);
                 return Task.FromResult(Found());
             }
             if (op == LiteAgentSend.Op)
@@ -320,6 +322,53 @@ public sealed class SendCommandsTests
         Assert.Equal("targetChanged", reply.GetProperty("code").GetString());
         Assert.Equal("", reply.GetProperty("request").GetString());
         Assert.StartsWith("send: refused; targetChanged", error.ToString());
+    }
+
+    // A registry read that misses during publication falls back to the remembered activity of a session that messaged this host:
+    // an "unknown" row with an authenticated-message hint and no startedAt. The next read finds the published row of that same
+    // session. A hint names no execution, so the published row is not a change; the send pins it and still refuses a later move.
+    static JsonElement Hinted(JsonElement found)
+    {
+        var row = With(found, "state", "unknown");
+        return With(row, "activity", new { source = "authenticated-message", at = "2026-12-07T10:00:03Z" });
+    }
+
+    [Theory]
+    [InlineData("hint-then-published", 0, 2, 1)]
+    [InlineData("published-then-hint", 0, 3, 1)]
+    [InlineData("published-then-hints", 1, 4, 0)]
+    [InlineData("hint-then-moved", 1, 2, 0)]
+    [InlineData("hint-then-replaced", 1, 2, 0)]
+    public async Task A_remembered_activity_hint_and_the_published_row_of_the_same_session_are_not_a_changed_target(
+        string race, int exit, int finds, int sends)
+    {
+        var published = With(Found(sessionId: FullId), "startedAt", "2026-12-07T10:00:00Z");
+        var hint = Hinted(Found(sessionId: FullId));
+        JsonElement[] looks = race switch
+        {
+            "hint-then-published" => [hint, published, published],
+            "published-then-hint" => [published, hint, published],
+            "published-then-hints" => [published, hint, hint, hint],
+            "hint-then-moved" => [hint, With(published, "machine", new string('4', 32))],
+            _ => [hint, With(Found("agent_bridge_0123456789abcdee", "01234567-89ab-cdee-0123-456789abcdef"), "startedAt", "2026-12-07T10:00:00Z")],
+        };
+        var seen = 0;
+        var sent = 0;
+        var delays = new List<TimeSpan>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--session-id", FullId, "--text", "hello"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op == "fleet.find") { return Task.FromResult(looks[Math.Min(seen++, looks.Length - 1)]); }
+            if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            sent++;
+            Assert.Equal("agent_bridge_0123456789abcdef", JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("session").GetString());
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }, lookupRetryDelay: d => { delays.Add(d); return Task.CompletedTask; }));
+        Assert.Equal(finds, seen);
+        Assert.Equal(sends, sent);
+        Assert.Equal(race.StartsWith("published-then-hint", StringComparison.Ordinal) ? seen - 2 : 0, delays.Count);
+        if (exit != 0) { Assert.Equal("targetChanged", SingleReply(output).GetProperty("code").GetString()); }
     }
 
     // R2 (#6866): --role sends to the catalog role's seat holder. Every look names the role, so the fresh re-check asks the seat
