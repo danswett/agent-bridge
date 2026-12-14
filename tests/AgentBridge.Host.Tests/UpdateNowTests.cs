@@ -402,6 +402,40 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.False(restarted.Task.IsCompleted);
     }
 
+    // Eng's one exception (Dec 13): another profile's host refuses a departure, never a slot install, which stops no host.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Another_profiles_host_refuses_a_departure_but_not_a_slot_install(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        composedOtherHosts = () => "another profile's host (pid 77) runs from this installation";
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal(keepRunning ? (UpdateDepartureOutcome.Cleared, null) : (UpdateDepartureOutcome.Refused, UpdateCode.OtherProfile), (result.Outcome, result.Code));
+    }
+
+    // Every other refusal still applies: a machine made read-only since the press refuses both alike.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_machine_made_read_only_since_the_press_refuses_a_slot_install_as_a_departure(bool keepRunning)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        readOnly = "a sign-in is in progress";
+
+        var result = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
+
+        Assert.Equal(UpdateDepartureOutcome.Refused, result.Outcome);
+        Assert.NotNull(result.Code);
+        Assert.False(restarted.Task.IsCompleted);
+    }
+
     [Fact]
     public async Task A_cleared_slot_install_announces_commits_and_stops_nothing_and_lets_the_lease_go()
     {

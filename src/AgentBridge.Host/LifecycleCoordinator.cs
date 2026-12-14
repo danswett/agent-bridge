@@ -260,8 +260,9 @@ public sealed class LifecycleCoordinator
     }
 
     // D3c, a slot install (UpdateService KeepRunning): CommitDeparture's lease, quiet and purpose-condition checks, committing
-    // nothing and leaving the lease to its holder; null when every one passes. There is no announcement to check.
-    public DepartureBlocker? CheckQuiet(QuietLease lease)
+    // nothing and leaving the lease to its holder; null when every one passes. There is no announcement to check. skip: the one
+    // purpose condition a caller has no use for (a slot install stops no host, so OtherHostRunning; Eng, Dec 13).
+    public DepartureBlocker? CheckQuiet(QuietLease lease, DepartureBlocker? skip = null)
     {
         lock (state)
         {
@@ -286,6 +287,7 @@ public sealed class LifecycleCoordinator
                 {
                     foreach (var (kind, condition) in registered ?? [])
                     {
+                        if (kind == skip) { continue; }
                         try { if (condition.IsBlocking()) { blocked ??= kind; } }
                         catch { blocked = DepartureBlocker.ConditionFault; }
                     }

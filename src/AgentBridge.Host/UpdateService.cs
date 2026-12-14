@@ -736,12 +736,13 @@ public sealed class UpdateService
                 cancellationToken.ThrowIfCancellationRequested();
                 if (PolicyCode(protection, press.Release, press.Batch, press.Unchecked) is { } changedPolicy) { return UpdateDeparture.Refused(changedPolicy); }
                 // Last, as the commit does: the lease still held and the machine still quiet, refused with the commit's codes.
-                if (parts.Lifecycle.CheckQuiet(held) is { } notQuiet)
+                // Another profile's host is no reason to refuse: that check keeps a departure from stopping a host another
+                // profile uses, and a slot install stops none (C3; Eng, Dec 13). Everything else as the commit.
+                if (parts.Lifecycle.CheckQuiet(held, skip: DepartureBlocker.OtherHostRunning) is { } notQuiet)
                 {
                     return UpdateDeparture.Refused(notQuiet switch
                     {
                         DepartureBlocker.Ineligible => Ineligible(parts) ?? ManageReason.Changed,
-                        DepartureBlocker.OtherHostRunning => UpdateCode.OtherProfile,
                         var k => ManageService.Reason(k),
                     });
                 }
