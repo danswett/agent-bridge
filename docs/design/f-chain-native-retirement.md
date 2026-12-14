@@ -135,6 +135,25 @@ A lost acknowledgment, missing node or failed state read cannot establish
 quiescence. Preserve original bindings and report the blocker to the lead;
 person-only trust/grant/host changes stay with the person.
 
+## Gap slices found on Dec 13, 23:30 PT
+
+Reconciled against today's state; this adds no step to the map above. Done:
+native launch, end, send, find and list; roster names (#7232); the idle end of
+an agent-launched reviewer (#7165). In PR: the roles view (#7260), seat
+succession (#7238), the launch-request index (#7264, #7265, #7270), switch
+health (#7266), adoption and inbox hand-over (#7267, #7268), hint handling
+(#7269). Designed, not started: reader launch and claims (F6), placement (F7),
+reaper host integration (F8), role send ([role-ids](role-ids.md)). The
+slices below are in no design; lanes are proposals and Engineering rules.
+
+| Gap | Outcome | Proposed lane |
+| --- | --- | --- |
+| Review per PR head (F6 names launch, claims and policy, not the trigger or the record) | A new head starts one reader per required family; a changed head makes the old read stale; each reader's final verdict is a durable record bound to the exact head, each reader posts its own receipt and exact-head status, then ends when its record is written, and a `NOT CLEAN` record reaches the PR owner's session. Quality verifies, gates and arms. | ROSTER (record), NATIVE (launch) |
+| Head change as a trigger (no design says how the host learns of a new head without polling GitHub) | One owner-approved source of head changes; Engineering rules on it. | Engineering |
+| Built-in coordinator role (the supervisor covers generic idle and stall health; builder floor, merge-stall and nudges stay pack-side) | A beta user's fleet gets the coordinator's nudges, stall and health reports from the product, report-only first. | MESSAGING |
+| `CURRENT-IDS.txt` retirement (role send is designed; its replacement for the file is not) | The file is generated from the roles view, then removed once role send is live. | CI |
+| Claims across a host update (supervisor and index designs do not say seats and claims survive the switch) | An update keeps every seat and claim, proven by a restart test. | UPDATES |
+
 ## Evidence for later implementation cuts
 
 Use focused fake tests first: scope mismatch, stale fence, duplicate intent,

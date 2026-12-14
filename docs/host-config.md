@@ -914,6 +914,8 @@ the exception message and HResult for each failed IO append-open attempt and fin
 other failures are reported once until writing resumes. Opening the daily append stream retries
 only sharing/lock contention, at most three attempts with two 25 ms waits (50 ms total).
 Writes, flushes and head updates are never retried: an IO failure may follow durable bytes.
+Audit readers hold the folder's shared lock only while they snapshot it, so a slow read never
+makes an append wait out its 2 s lock deadline (design/agent-launch-scope.md).
 The host log reports recovery, and the caller must refuse and release any slot when the write
 returns false. No message text, prompt text or credential is included in these diagnostics.
 
