@@ -26,7 +26,8 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
     sealed record Row(Seat Seat, string? HostDevice, ETag ETag);
 
     // Outcome codes as RoleSeatRegistry, plus killed, too-many, and the fence's busy, unavailable and unknown.
-    internal sealed record Result(string? Error, Seat? Seat = null, IReadOnlyList<Seat>? Seats = null);
+    // Loads (seat reads only): S.load.assignedSubjects by roleId, read in the same view as the seats; a null value is unknown.
+    internal sealed record Result(string? Error, Seat? Seat = null, IReadOnlyList<Seat>? Seats = null, IReadOnlyDictionary<string, int?>? Loads = null);
 
     public Task<Result> OpenAsync(string account, string roleId, string roleClass, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
     {
@@ -166,8 +167,37 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
     public Task<Result> ReadAsync(string account, string? roleClass = null, CancellationToken ct = default, Func<CancellationToken, Task<bool>>? authorized = null)
     {
         if (Bad(account) || roleClass is not null && !LaunchProtocol.IsRole(roleClass)) { return Refused("bad-request"); }
-        return RunAsync(account, (s, rows, writes) => new(null, Seats: [.. rows.Values.Select(r => Routing(r.Seat, s.Now, s.Fence))
-            .Where(seat => roleClass is null || seat.RoleClass == roleClass).OrderBy(seat => seat.RoleId, StringComparer.Ordinal)]), ct, authorized);
+        return RunAsync(account, (s, rows, writes, setFence, custody) =>
+        {
+            var loads = Loads(rows.Keys, custody, s.Now, s.Fence.SeenAt, out var expirySeen);
+            // A custody expiry seen for the first time is committed (F's SeenAt), as by custody operations, so an earlier store
+            // time can never make that record assigned, or this count known, again.
+            if (expirySeen) { setFence(s.Fence); }
+            return new(null, Seats: [.. rows.Values.Select(r => Routing(r.Seat, s.Now, s.Fence))
+                .Where(seat => roleClass is null || seat.RoleClass == roleClass).OrderBy(seat => seat.RoleId, StringComparer.Ordinal)], Loads: loads);
+        }, ct, authorized, withCustody: true);
+    }
+
+    // S.load.assignedSubjects (roster-seat-index.md, roster-custody-index.md): each seat's distinct assigned, unexpired custody keys,
+    // from the same fenced read as the seat. An assigned record past its expiry without a release makes that seat's count unknown,
+    // and an unreadable custody row makes every count unknown: never zero. Released records never count.
+    static IReadOnlyDictionary<string, int?> Loads(IEnumerable<string> seats, IReadOnlyList<TableEntity>? custody, DateTimeOffset now, DateTimeOffset seenAt,
+        out bool expirySeen)
+    {
+        expirySeen = false;
+        var loads = seats.ToDictionary(id => id, int? (_) => 0, StringComparer.Ordinal);
+        foreach (var row in custody ?? [])
+        {
+            SubjectCustodyRegistry.Custody c;
+            try { c = ReadCustody(row); }
+            catch (Exception e) when (e is RequestFailedException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
+            { return loads.Keys.ToDictionary(id => id, int? (_) => null, StringComparer.Ordinal); }
+            if (c.State != SubjectCustodyRegistry.CustodyState.Assigned) { continue; }
+            if (c.ExpiresAt <= now && seenAt < c.ExpiresAt) { expirySeen = true; }
+            if (!loads.TryGetValue(c.RoleId, out var n) || n is null) { continue; }
+            loads[c.RoleId] = now < c.ExpiresAt ? n + 1 : null;
+        }
+        return loads;
     }
 
     // S1 send admission (roster-seats-phase1.md "Sends", Eng ruling S1): a role-addressed send is admitted by a transaction that
@@ -212,18 +242,24 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
 
     Task<Result> RunAsync(string account, Func<Snapshot, IReadOnlyDictionary<string, Row>, List<TableTransactionAction>, Result> decide, CancellationToken ct,
         Func<CancellationToken, Task<bool>>? authorized = null) =>
-        RunAsync(account, (s, rows, writes, _) => decide(s, rows, writes), ct, authorized);
+        RunAsync(account, (s, rows, writes, _, _) => decide(s, rows, writes), ct, authorized);
+
+    Task<Result> RunAsync(string account, Func<Snapshot, IReadOnlyDictionary<string, Row>, List<TableTransactionAction>, Action<Fence>, Result> decide,
+        CancellationToken ct, Func<CancellationToken, Task<bool>>? authorized = null) =>
+        RunAsync(account, (s, rows, writes, setFence, _) => decide(s, rows, writes, setFence), ct, authorized);
 
     // Each decision first commits up to MaxExpiriesPerWrite expired bindings it sees as removals (epoch + 1), then decides on
     // the seats as they are after those removals. Re-running after a committed expiry finds no expired binding: idempotent.
-    async Task<Result> RunAsync(string account, Func<Snapshot, IReadOnlyDictionary<string, Row>, List<TableTransactionAction>, Action<Fence>, Result> decide,
-        CancellationToken ct, Func<CancellationToken, Task<bool>>? authorized = null)
+    // withCustody: the custody rows are read in the same view too (seat reads' loads), raw; other decisions read seats only.
+    async Task<Result> RunAsync(string account, Func<Snapshot, IReadOnlyDictionary<string, Row>, List<TableTransactionAction>, Action<Fence>, IReadOnlyList<TableEntity>?, Result> decide,
+        CancellationToken ct, Func<CancellationToken, Task<bool>>? authorized = null, bool withCustody = false)
     {
-        var (status, result) = await fence.RunAsync(account, [Prefix], s =>
+        var (status, result) = await fence.RunAsync(account, withCustody ? [Prefix, CustodyPrefix] : [Prefix], s =>
         {
             var rows = new Dictionary<string, Row>(StringComparer.Ordinal);
             var expiries = new List<TableTransactionAction>();
-            foreach (var entity in s.Rows.Values.OrderBy(e => e.RowKey, StringComparer.Ordinal))
+            var custody = withCustody ? s.Rows.Values.Where(e => e.RowKey.StartsWith(CustodyPrefix, StringComparison.Ordinal)).ToList() : null;
+            foreach (var entity in s.Rows.Values.Where(e => e.RowKey.StartsWith(Prefix, StringComparison.Ordinal)).OrderBy(e => e.RowKey, StringComparer.Ordinal))
             {
                 var row = Read(entity);
                 // Every expired binding is seen as vacated, deterministically; at most MaxExpiriesPerWrite are written now, the
@@ -238,7 +274,7 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
             }
             var writes = new List<TableTransactionAction>();
             Fence? next = null;
-            var answer = decide(s, rows, writes, f => next = f);
+            var answer = decide(s, rows, writes, f => next = f, custody);
             // A row the decision writes already carries the expiry's epoch advance; keep one action per row.
             var written = writes.Select(w => ((TableEntity)w.Entity).RowKey).ToHashSet(StringComparer.Ordinal);
             writes.AddRange(expiries.Where(e => !written.Contains(((TableEntity)e.Entity).RowKey)));
