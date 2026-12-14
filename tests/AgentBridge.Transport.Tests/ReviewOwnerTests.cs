@@ -111,4 +111,44 @@ public sealed class ReviewOwnerTests
         table.Now -= TableReviewRecordStore.Lease + TimeSpan.FromSeconds(2);           // back before the binding's expiry
         Assert.Null(Error(await Send(HostA, "review-owner", Builder)));
     }
+    Azure.Data.Tables.TableEntity OwnerRow() => table.Rows.Values.Single(e => e.RowKey.StartsWith("O~", StringComparison.Ordinal));
+    void DropOwnerRow() => table.Rows.Remove(table.Rows.Single(r => r.Key.Row.StartsWith("O~", StringComparison.Ordinal)).Key);
+
+    // Review fix (P1): readers from before the owner row existed still count, and a verdict's writer is checked as a reader.
+    [Fact]
+    public async Task Readers_without_an_owner_row_and_a_verdicts_writer_are_never_owners()
+    {
+        Assert.Null(Error(await Claim(HostA, Reader, Head)));
+        DropOwnerRow();                                                                   // as written before S5a
+        Assert.Equal("conflict", Error(await Send(HostA, "review-owner", Reader)));       // a live claim
+        Assert.Null(Error(await Send(HostA, "review-verdict", Reader, new { head = Head, family = "gpt", verdict = "CLEAN" })));
+        DropOwnerRow();
+        Assert.Equal("conflict", Error(await Send(HostA, "review-owner", Reader)));       // a written verdict
+
+        // A holder the owner history names cannot finish a read it held.
+        Assert.Null(Error(await Claim(HostA, Builder, Next, "claude")));
+        var owner = OwnerRow();
+        owner["history"] = HostA + "/" + Builder;
+        owner["readers"] = HostA + "/" + Reader;
+        Assert.Equal("conflict", Error(await Send(HostA, "review-verdict", Builder, new { head = Next, family = "claude", verdict = "CLEAN" })));
+    }
+
+    // Review fix (P2): a refused claim commits the owner binding it saw expire.
+    [Fact]
+    public async Task A_refused_claim_keeps_an_owner_binding_it_saw_expire()
+    {
+        Assert.Null(Error(await Send(HostA, "review-owner", Builder)));
+        table.Now += TableReviewRecordStore.OwnerFor;
+        Assert.Equal("conflict", Error(await Claim(HostA, Builder, Head)));
+        table.Now -= TimeSpan.FromSeconds(1);
+        Assert.Equal(2, Generation(await Send(HostB, "review-owner", Other)));
+
+        // And a refusal the record itself decides (final) too.
+        Assert.Null(Error(await Claim(HostA, Reader, Next)));
+        Assert.Null(Error(await Send(HostA, "review-verdict", Reader, new { head = Next, family = "gpt", verdict = "CLEAN" })));
+        table.Now += TableReviewRecordStore.OwnerFor + TimeSpan.FromSeconds(1);   // the store clock trails the fence by the second rewound above
+        Assert.Equal("final", Error(await Claim(HostA, Chief, Next)));
+        table.Now -= TimeSpan.FromSeconds(1);
+        Assert.Equal(3, Generation(await Send(HostA, "review-owner", Builder)));
+    }
 }

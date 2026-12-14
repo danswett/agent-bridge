@@ -103,8 +103,10 @@ a pull request: every PR is authored by the one stored login, and branch names a
 *Built dark, held for the ruling:* **S5a** (`BindOwnerAsync`, `ReleaseOwnerAsync`; `review-owner` and
 `review-owner-release {repository, pr, readerSession}`, answered with the caller's own view: generation, expiry and
 `bound`): one owner row per PR beside its records, with its history (at most 16 holders) and readers (at most 32); every
-claim and handover reads it in the same transaction, refuses a past or present owner and records a new reader; an
-unreadable owner row fails the claim. Notices (S5b) and the host's verb and delivery (S5c) follow the ruling.
+claim, handover and verdict reads it in the same transaction, refuses a past or present owner and records a new reader; an
+unreadable owner row fails the claim. A bind reads every record of the account (records are keyed by head, not PR), so a
+session that holds or wrote any of the PR's records is refused even where no owner row existed yet; a pending
+coordinator claim is not a read. Refused claims commit an owner expiry they saw, as owner refusals do. Notices (S5b) and the host's verb and delivery (S5c) follow the ruling.
 
 **Alternative B: no new relay path.** Quality (or the Chief watcher) reads `NOT CLEAN` records through review-read and sends
 the builder a role or ID message as today. Nothing is built, but the product does not close the gap.
