@@ -96,7 +96,8 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.False(actions.StopFailedPair(Record));
         table[300] = [table[300][0]];
         Assert.True(actions.StopFailedPair(Record));
-        Assert.Equal(["end 1", "end 301", "end 300", "end 1", "end 301", "end 300"], acts);
+        // The retry's census cannot tell the orphaned host's parent: the launcher, already gone, is not ended again.
+        Assert.Equal(["end 1", "end 301", "end 300", "end 1", "end 300"], acts);
         Assert.Empty(table);
     }
 
@@ -317,6 +318,21 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.True(Actions.StartPreviousPair(Record));
         Assert.Equal(!ours, File.Exists(marker));
         Assert.Empty(starts);
+    }
+
+    // The doubt is not forgotten by a retry whose census cannot be read: the kept launcher is still not ended.
+    [Fact]
+    public void A_retry_with_an_unreadable_census_still_ends_no_launcher()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[301] = [table[301][0], new(1, null, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        var actions = Actions;
+        Assert.False(actions.StopFailedPair(Record));
+        table[999] = [new(999, T, null)];
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.DoesNotContain("end 301", acts);
+        Assert.DoesNotContain("end 300", acts);
     }
 }
 

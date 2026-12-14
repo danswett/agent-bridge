@@ -62,7 +62,12 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         var aliases = known.Where(p => p.Kind == "alias").ToList();
         foreach (var a in aliases) { (end ?? End)(a.Id, a.Started); }
         if (doubt || aliases.Any(a => live(a.Id, a.Started))) { return false; }
-        foreach (var p in known.Where(p => p.Kind == "launcher").Concat(known.Where(p => p.Kind == "host"))) { (end ?? End)(p.Id, p.Started); }
+        var launchers = known.Where(p => p.Kind == "launcher").ToList();
+        // A census that cannot be read may hide a kept launcher's alias: no launcher is ended then, and the hosts only once
+        // none of those runs (a host whose launcher has gone is still ended).
+        if (running is not null) { foreach (var l in launchers) { (end ?? End)(l.Id, l.Started); } }
+        else if (launchers.Any(l => live(l.Id, l.Started))) { return false; }
+        foreach (var p in known.Where(p => p.Kind == "host")) { (end ?? End)(p.Id, p.Started); }
         return !lost && !known.Any(p => live(p.Id, p.Started)) && install.In(record.Next.Slot.RelativePath) is [];
     }
 
