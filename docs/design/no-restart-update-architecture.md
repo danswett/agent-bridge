@@ -280,6 +280,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    Its trigger says who started it (U7a): `--trigger explicit` (a person, the default) or `window` (held by the
    install window and hold at admission); with slot activation off it stages nothing and exits 3, so the host's
    or app's install keeps the legacy path.
+   A host run from a slot (U7b) has no Velopack layout beside it; it names its installation (root, Update.exe,
+   packages, legacy current's app id and channel, its own release), so it checks and downloads, but never installs
+   in place, which would replace legacy current rather than its slot.
    Rollback health (U5, first slice): recovery's previous pair counts as started only once its host answers on the
    profile's pipe (`ObserverRecovery.PipeAnswers`; a refusal is an answer); until then the step stays undone and
    recovery ends in terminal failed recovery at its deadline. Strict rollback health (sessions, registrations) follows.

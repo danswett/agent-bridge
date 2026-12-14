@@ -161,6 +161,79 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.False(stopped);
     }
 
+    // U7b: an installation's root holding Update.exe and legacy current's manifest, and one slot under it.
+    string Installation(string manifest = "<id>AgentBridgeApp</id><version>0.1.0</version><channel>win-arm64</channel>")
+    {
+        Directory.CreateDirectory(Path.Combine(root, "current"));
+        File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+        File.WriteAllText(Path.Combine(root, "current", "sq.version"),
+            $"""<?xml version="1.0" encoding="utf-8"?><package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd"><metadata>{manifest}</metadata></package>""");
+        return Directory.CreateDirectory(Path.Combine(root, "slots", "0.2.0-abc")).FullName;
+    }
+
+    [Fact]
+    public void A_host_run_from_a_slot_is_its_installations_at_its_own_release()
+    {
+        var slot = Installation();
+
+        var locator = VelopackHostUpdates.SlotLocator(slot, "0.2.0")!;
+        Assert.Equal((root, Path.Combine(root, "Update.exe"), Path.Combine(root, "packages"), "AgentBridgeApp", "win-arm64", "0.2.0"),
+            (locator.RootAppDir, locator.UpdateExePath, locator.PackagesDir, locator.AppId, locator.Channel, locator.CurrentlyInstalledVersion?.ToString()));
+        Assert.Equal("0.2.0", new VelopackHostUpdates(root, "default", () => { }, _ => { }, payload: slot, version: "0.2.0").Installed);
+    }
+
+    [Theory]
+    [InlineData("no-update")]
+    [InlineData("no-manifest")]
+    [InlineData("another-app")]
+    [InlineData("no-channel")]
+    [InlineData("not-a-slot")]
+    [InlineData("bad-version")]
+    public void Anything_but_an_installations_slot_is_no_slot(string what)
+    {
+        var slot = Installation(what switch
+        {
+            "another-app" => "<id>SomethingElse</id><version>0.1.0</version><channel>win</channel>",
+            "no-channel" => "<id>AgentBridgeApp</id><version>0.1.0</version>",
+            _ => "<id>AgentBridgeApp</id><version>0.1.0</version><channel>win</channel>",
+        });
+        if (what == "no-update") { File.Delete(Path.Combine(root, "Update.exe")); }
+        if (what == "no-manifest") { File.Delete(Path.Combine(root, "current", "sq.version")); }
+        var payload = what == "not-a-slot" ? Directory.CreateDirectory(Path.Combine(root, "elsewhere", "0.2.0-abc")).FullName : slot;
+
+        Assert.Null(VelopackHostUpdates.SlotLocator(payload, what == "bad-version" ? "not-a-version" : "0.2.0"));
+    }
+
+    // A link anywhere it reads (legacy current, the slots folder) may name another installation: no slot.
+    [Theory]
+    [InlineData("current")]
+    [InlineData("slots")]
+    public void A_link_in_an_installations_path_is_no_slot(string linked)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var slot = Installation();
+        var real = Path.Combine(root, linked + "-real");
+        Directory.Move(Path.Combine(root, linked), real);
+        using (var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{Path.Combine(root, linked)}\" \"{real}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+        { mklink.WaitForExit(); Assert.Equal(0, mklink.ExitCode); }
+
+        try { Assert.Null(VelopackHostUpdates.SlotLocator(slot, "0.2.0")); }
+        finally { Directory.Delete(Path.Combine(root, linked)); }
+    }
+
+    // Installing in place replaces legacy current, not the slot this host runs from: refused, and nothing stops.
+    [Fact]
+    public async Task A_host_run_from_a_slot_never_installs_in_place()
+    {
+        var stopped = false;
+        var updates = new VelopackHostUpdates(root, "default", () => stopped = true, _ => { }, payload: Installation(), version: "0.2.0");
+        var release = new UpdateRelease("0.3.0", null, null);
+
+        Assert.Contains("update slot", Assert.Throws<InvalidOperationException>(() => updates.ApplyAndRestart(release)).Message);
+        Assert.Contains("update slot", (await Assert.ThrowsAsync<InvalidOperationException>(() => updates.ApplyAndRestartAsync(release))).Message);
+        Assert.False(stopped);
+    }
+
     [Fact]
     public async Task A_check_does_none_of_its_work_on_the_callers_thread()
     {

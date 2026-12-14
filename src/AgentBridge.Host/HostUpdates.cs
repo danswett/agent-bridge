@@ -5,6 +5,8 @@ using AgentBridge.Host.Core.Usage;
 using AgentBridge.Protocol;
 using Velopack;
 using Velopack.Locators;
+using Velopack.Logging;
+using Velopack.NuGet;
 using Velopack.Sources;
 
 namespace AgentBridge.Host;
@@ -20,9 +22,18 @@ namespace AgentBridge.Host;
 // the package (the app, whose update hook stops the host it manages), replaces the version, and
 // starts the app again in the background for this host's profile, which starts this host. So
 // handing the release over is followed by this host stopping, as serve does on Ctrl+C.
+//
+// U7b of #6367: a host run from one of the installation's slots (root\slots\<name>, no-restart-update-architecture.md
+// section 4) has no Velopack layout beside it, so Velopack's own locator finds no installation there. SlotLocator names
+// the installation instead: its root, Update.exe and packages, the app id and channel of legacy current's manifest, and
+// this host's own release. Such a host checks and downloads as any other; it never hands a release to the in-place
+// installer, which replaces legacy current, not the slot it runs from (the host-only switch does that, U7c).
 sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, Action<string> log, IVelopackLocator? locator = null, ReleaseDiscovery? discovery = null,
-    Func<CancellationToken, Task<string?>>? ready = null, Func<Task<IDisposable?>>? prepareStop = null, IFileDownloader? downloader = null) : IHostUpdates
+    Func<CancellationToken, Task<string?>>? ready = null, Func<Task<IDisposable?>>? prepareStop = null, IFileDownloader? downloader = null,
+    string? payload = null, string? version = null) : IHostUpdates
 {
+    // This host's installation when it runs from a slot, else null (Velopack's own locator, or the one handed in).
+    readonly Lazy<IVelopackLocator?> slot = new(() => locator is null ? SlotLocator(payload ?? AppContext.BaseDirectory, version ?? OwnVersion()) : null);
     public const string Repository = "https://github.com/danswett/agent-bridge";
     readonly object gate = new();
     // Shared with the app and every other profile's host through the app's folder (#530).
@@ -48,7 +59,55 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
     // The installed package decides the channel, and so the feed (releases.<channel>.json) a check
     // reads: x64's `win` or Arm64's `win-arm64` (build/app-channels.ps1). Nothing here names one,
     // so a copy is only ever offered its own architecture. A test hands in the package's place.
-    IVelopackLocator Locator() => locator ?? VelopackLocator.CreateDefaultForPlatform();
+    IVelopackLocator Locator() => locator ?? slot.Value ?? VelopackLocator.CreateDefaultForPlatform();
+
+    // A slot's payload folder (root\slots\<name>, the root holding Update.exe and legacy current's manifest naming this
+    // app and a channel) and a release: the installation's locator; otherwise null. Never a link where none may be.
+    internal static IVelopackLocator? SlotLocator(string payload, string release)
+    {
+        try
+        {
+            var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
+            var slots = Path.GetDirectoryName(folder);
+            if (slots is null || !string.Equals(Path.GetFileName(slots), "slots", StringComparison.OrdinalIgnoreCase)
+                || Path.GetDirectoryName(slots) is not { } root) { return null; }
+            var (update, manifestFile, packages) = (Path.Combine(root, "Update.exe"), Path.Combine(root, "current", "sq.version"), Path.Combine(root, "packages"));
+            // Each path read or written, and every folder above it, as SlotPointer.NoLinks has it.
+            if (new[] { folder, update, manifestFile, packages }.Any(Linked)) { return null; }
+            if (!File.Exists(update) || !SemanticVersion.TryParse(release, out _)
+                || !PackageManifest.TryParseFromFile(manifestFile, out var manifest)
+                || manifest.Id != "AgentBridgeApp" || string.IsNullOrEmpty(manifest.Channel)) { return null; }
+            return new TestVelopackLocator(manifest.Id, release, packages, folder, root, update, manifest.Channel,
+                NullVelopackLogger.Instance, null!, Environment.ProcessPath!);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
+    }
+
+    static bool Linked(string path)
+    {
+        for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
+        {
+            try { if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) { return true; } }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
+        }
+        return false;
+    }
+
+    // As the host says its version (hostVersion): the informational version without the SDK's "+<commit>".
+    static string OwnVersion()
+    {
+        var v = typeof(VelopackHostUpdates).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            is [System.Reflection.AssemblyInformationalVersionAttribute a, ..] ? a.InformationalVersion : "0.0.0";
+        return v.Split('+')[0];
+    }
+
+    void NotFromSlot()
+    {
+        if (slot.Value is not null)
+        {
+            throw new InvalidOperationException("this host runs from an update slot, which installing here would not replace; install from the app");
+        }
+    }
 
     // The app's feed.txt: a folder or URL holding releases.<channel>.json, for a test VM or a private
     // channel. Absent is GitHub; one that is there but cannot be read is an error, as in the app,
@@ -168,6 +227,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
     public void ApplyAndRestart(UpdateRelease release)
     {
         if (prepareStop is not null) { throw new InvalidOperationException("this update must acquire the delivery stop fence asynchronously"); }
+        NotFromSlot();
         var found = Of(release);
         if (!found.Downloaded) { throw new InvalidOperationException($"{release.Version} has not been downloaded here"); }
         found.Manager.WaitExitThenApplyUpdates(found.Info.TargetFullRelease, silent: true, restart: true, RestartArguments(profile));
@@ -177,6 +237,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 
     public async Task ApplyAndRestartAsync(UpdateRelease release)
     {
+        NotFromSlot();
         var found = Of(release);
         if (!found.Downloaded) { throw new InvalidOperationException($"{release.Version} has not been downloaded here"); }
         var prepared = prepareStop is not null ? await prepareStop() : null;
