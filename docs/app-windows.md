@@ -191,7 +191,7 @@ If the previous run still ended in a layout cycle, startup sets `<profile>-windo
 A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's layout pass), and the run marker keeps
 that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
 exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
-at the first start's size on its display, once, from a low-priority callback (DSWETT-HOME P0, Dec 14).
+at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
