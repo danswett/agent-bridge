@@ -1329,9 +1329,10 @@ jobs:
             runner: windows-11-arm
             out: out/app-arm64
             artifact: agent-bridge-windows-arm64
-            timeout: 22
+            timeout: 29
     runs-on: ${{ matrix.runner }}
-    # Twice the slowest healthy installer in the latest 20 main runs, rounded up (#2018).
+    # Twice the slowest healthy installer in the latest 20 main runs, rounded up (#2018); Arm64's adds its one
+    # retried installed self-test (#2026), still under 30.
     timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1368,11 +1369,11 @@ jobs:
           Assert-AppInstallerInput -InputPath "$env:RUNNER_TEMP/installer-input" -Releases '${{ matrix.out }}/releases' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Commit '${{ github.sha }}' -RunId '${{ github.run_id }}' | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/selftest" | Out-Null
           Copy-Item "$env:RUNNER_TEMP/installer-input/installer-input.json" "$env:RUNNER_TEMP/selftest/installer-input.json"
-      - name: The installer installs per user, into its own channel and architecture, and the installed app starts
+      - name: The installer installs per user, into its own channel and architecture
         # The Setup.exe a person downloads, run silently on this throwaway runner: per user, no
         # admin, into %LOCALAPPDATA%\AgentBridgeApp. A silent install starts nothing, so no host or
-        # logon task is registered; the installed copy then runs the same self-test. The channel it
-        # recorded is the feed it will update from, for good (build/app-channels.ps1).
+        # logon task is registered; the installed copy then runs the same self-test (next step). The
+        # channel it recorded is the feed it will update from, for good (build/app-channels.ps1).
         shell: pwsh
         run: |
           . ./build/app-channels.ps1
@@ -1398,7 +1399,31 @@ jobs:
           if ($bad) { exit 1 }
           . ./build/app-notices.ps1
           Write-AppDistributionEvidence -Publish "$env:RUNNER_TEMP/installer-input/publish" -Releases '${{ matrix.out }}/releases' -Version $env:APP_VERSION -Runtime '${{ matrix.runtime }}' -Installed "$root/current" -Out "$logs/distribution-evidence.json"
-          ./build/app-self-test.ps1 -Exe "$root/current/AgentBridge.exe" -Result "$logs/result.json" -TimeoutSeconds 720
+      - name: The installed app starts and passes the self-test
+        id: installed-selftest
+        # Arm64's hosted runner loses the foreground or a timing margin now and then (#2026), as app (win-arm64)
+        # does: one retry below, in this job, instead of a re-run of the whole job. The install above is never retried.
+        continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
+        shell: pwsh
+        run: |
+          ./build/app-self-test.ps1 -Exe "$env:LOCALAPPDATA/AgentBridgeApp/current/AgentBridge.exe" -Result "$env:RUNNER_TEMP/selftest/installed/result.json" -TimeoutSeconds 720
+          exit $LASTEXITCODE
+      - uses: ./.github/actions/arm64-foreground
+        if: steps.installed-selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
+      - name: The installed app starts and passes the self-test (win-arm64 retry, #2026)
+        id: installed-selftest-retry
+        if: steps.installed-selftest.outcome == 'failure' && matrix.runtime == 'win-arm64'
+        shell: pwsh
+        # The first attempt's evidence moves aside, so the steps below judge this attempt and its result file can't
+        # stand in for one this attempt never wrote; the install's own evidence comes along.
+        run: |
+          $logs = "$env:RUNNER_TEMP/selftest/installed"
+          $first = "$env:RUNNER_TEMP/selftest/installed-attempt-1"
+          Move-Item $logs $first
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          Copy-Item "$first/setup.log", "$first/distribution-evidence.json" $logs -ErrorAction SilentlyContinue
+          Write-Output "::warning title=app-installer (win-arm64) flake::the installed self-test failed once; retrying it once (#2026)"
+          ./build/app-self-test.ps1 -Exe "$env:LOCALAPPDATA/AgentBridgeApp/current/AgentBridge.exe" -Result "$logs/result.json" -TimeoutSeconds 720
           exit $LASTEXITCODE
       - name: A failed installed self-test includes the app process exit cause
         if: ${{ !cancelled() }}
