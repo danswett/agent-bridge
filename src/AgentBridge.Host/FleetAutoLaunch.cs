@@ -48,7 +48,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
         var inbound = agents.InboundLocal.Launch;
         var open = query.Ungranted && !agents.Restrictions;
         return ((open || inbound?.Agents.Contains(query.Agent) == true) && Offers(query, offered, available, inbound),
-            offered.Workspaces.Any(w => w.Label == query.Workspace && w.Isolate == true) && !agents.ExcludedWorkspaces.Contains(query.Workspace)
+            offered.Workspaces.Any(w => w.Label == query.Workspace && (open || w.Isolate == true)) && !agents.ExcludedWorkspaces.Contains(query.Workspace)
             && (open || inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace))));
     }
 

@@ -618,6 +618,26 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(reason is null ? 1 : 0, launcher.Workers);
     }
 
+    // Owner, Dec 13 16:24 (Phase 1): an ungranted launch may use an approved plain workspace, as a person's launch does. One the running
+    // launcher no longer has as approved is refused with the fixed code "workspace", which the sender shows, never "policy".
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, "workspace")]
+    public async Task A_launch_with_no_grant_may_use_an_approved_plain_workspace(bool runningIsolated, string? reason)
+    {
+        var config = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(config, File.ReadAllText(config).Replace("\"isolate\":true", "\"isolate\":false"));
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        launcher.FleetConfig = Running() with { Workspaces = [new("App", folder, runningIsolated)] };
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder plain", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((reason is null, reason), (receipt.Registered, receipt.Reason));
+        Assert.Equal(reason is null ? 1 : 0, launcher.Launches);
+    }
+
     // #6392: restrictions off keeps the own-account fence: no signed-in account, or a switch between prepare and dispatch, refuses.
     [Theory]
     [InlineData(null, null)]

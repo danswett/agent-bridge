@@ -166,8 +166,9 @@ public sealed class AgentPipeLaunch
         { throw Refusal(invalid); }
         var ungranted = fleet?.Ungranted == true;
         var grant = policy.Enabled ? policy.InboundLocal.Launch : null;
-        var approved = settings.Launch.Workspaces.Where(w => w.Isolate && (ungranted || grant is not null
-            && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal))))
+        // Ungranted (Phase 1, owner Dec 13 16:24): any approved workspace, plain or isolated; a grant: its isolated ones.
+        var approved = settings.Launch.Workspaces.Where(w => ungranted || w.Isolate && grant is not null
+            && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal)))
             .Select(w => w.Label).ToArray();
         // A remote subject has no local credential: its source host attested scope/depth, and the grant gate checks the workspace.
         // Ungranted (restrictions off): FleetGrantLaunch.Subject already checked the credential and dispatch checks the workspace.
@@ -176,7 +177,7 @@ public sealed class AgentPipeLaunch
         if (ungranted ? request.Agent is null || !approved.Contains(request.Workspace, StringComparer.Ordinal)
             : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
         {
-            throw Refusal(ungranted ? "the launch must name an agent and an isolated launch workspace (launch.workspaces)"
+            throw Refusal(ungranted ? "the launch must name an agent and an approved launch workspace (launch.workspaces)"
                 : "the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)");
         }
 
