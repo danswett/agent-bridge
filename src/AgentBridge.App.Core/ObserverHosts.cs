@@ -25,18 +25,31 @@ public sealed class ObserverHosts(string root, string profileFolder, string prof
         () => install.PairIn(record.Next.Slot.RelativePath));
 
     // host.restart for this switch: {"switch":{"transaction","generation"}}. A refusal (no baseline) is the host's error.
-    // Bounded by askBy, the switch's cutoff: nothing is sent past it (checked again once connected), and waiting stops there.
-    public static async Task AskSwitchAsync(string profileFolder, UpdateTransaction.Record record, TimeSpan wait, DateTimeOffset askBy,
-        TimeProvider time, CancellationToken ct)
+    public static Task AskSwitchAsync(string profileFolder, UpdateTransaction.Record record, TimeSpan wait, DateTimeOffset askBy,
+        TimeProvider time, CancellationToken ct) => AskAsync(
+            c => LocalClient.ConnectAsync(LocalEndpoint.For(profileFolder), wait, c),
+            (channel, body, c) => channel.CallAsync(HostOps.Restart, body, wait, c), record, askBy, time, ct);
+
+    // The ask's bounds, apart from the pipe: askBy is the switch's cutoff. Nothing is sent past it (checked again once
+    // connected), and waiting stops there. The cutoff passing is a timeout, which the exit step treats as an ask that
+    // failed (it then waits for the pair, and recovery follows); only the caller's own cancellation is a cancellation.
+    public static async Task AskAsync<TChannel>(Func<CancellationToken, Task<TChannel>> connect, Func<TChannel, JsonElement, CancellationToken, Task> send,
+        UpdateTransaction.Record record, DateTimeOffset askBy, TimeProvider time, CancellationToken ct) where TChannel : IAsyncDisposable
     {
-        var left = askBy - time.GetUtcNow();
-        if (left <= TimeSpan.Zero) { throw new TimeoutException("past the switch's cutoff: the old host was not asked"); }
+        if (askBy - time.GetUtcNow() is var left && left <= TimeSpan.Zero) { throw new TimeoutException("past the switch's cutoff: the old host was not asked"); }
         using var cutoff = new CancellationTokenSource(left, time);
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct, cutoff.Token);
-        await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(profileFolder), wait, bounded.Token);
-        if (time.GetUtcNow() >= askBy) { throw new TimeoutException("past the switch's cutoff: the old host was not asked"); }
-        using var body = JsonSerializer.SerializeToDocument(new { @switch = new { transaction = record.Transaction, generation = record.Generation } });
-        await channel.CallAsync(HostOps.Restart, body.RootElement, wait, bounded.Token);
+        try
+        {
+            await using var channel = await connect(bounded.Token);
+            if (time.GetUtcNow() >= askBy) { throw new TimeoutException("past the switch's cutoff: the old host was not asked"); }
+            using var body = JsonSerializer.SerializeToDocument(new { @switch = new { transaction = record.Transaction, generation = record.Generation } });
+            await send(channel, body.RootElement, bounded.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("the switch's cutoff passed while the old host was being asked");
+        }
     }
 
     // The root alias as a logon task starts it (serve --profile), marked as started for a switch (its first launcher leaves
