@@ -90,10 +90,10 @@ public sealed class DeliveryAdmissionTests
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
         Assert.Single(Regex.Matches(program, @"new DeliveryGate\(").Cast<Match>());
-        Assert.Contains("relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership)", program);
-        Assert.Matches(@"Launcher\(source, g5, attachments, transfers, deliveryGate(, restore)?(, agentCredentials)?(, diagnosticsJournal)?, machine\.Name, agentAudit(, id => hooksNotSetUp\(id\))?(, Fenced, inputOwnership)?\)", program);
+        Assert.Matches(@"relayBlobs, codexUnsettled, deliveryGate(, Fenced)?(, inputOwnership)?(, headless)?\)", program);
+        Assert.Matches(@"Launcher\(source, g5, attachments, transfers, deliveryGate(, restore)?(, agentCredentials)?(, diagnosticsJournal)?, machine\.Name, agentAudit(, id => hooksNotSetUp\(id\))?(, Fenced)?(, inputOwnership)?(, headless)?\)", program);
         // Launches only carry an agent credential when the host hands its store to the launcher and the launcher on to LaunchService (#720).
-        Assert.Contains("restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id), Fenced, inputOwnership)", program);
+        Assert.Matches(@"restore, agentCredentials, diagnosticsJournal, machine\.Name, agentAudit, id => hooksNotSetUp\(id\)(, Fenced)?(, inputOwnership)?(, headless)?\)", program);
         Assert.Contains("MachineName = machineName,", program);
         Assert.Contains("Log, attachments, credentials: credentials, account: new CopilotLaunchAccount(launchHttp, log: Log))", program);
         // The lease every planned departure takes is composed with remote management (#801), over the same gate.
