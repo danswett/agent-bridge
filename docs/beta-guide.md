@@ -316,8 +316,11 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    normally with a person-issued grant. The local no-grant exception requires the host's
    exact proof of an agent-started fleet worker (not itself/person-started), its full UUID,
    and no dirty/unpushed work;
-   MCP `end_agent_session` uses only that narrow local route. Remote ending and errored/hung
-   recovery require a grant; healthy busy sessions still need a person. Unconfirmed is not ended.
+   MCP `end_agent_session` uses that same route; with `machine` (an exact device id) it asks
+   that host to end its own agent-started worker on its own launch record, as
+   `fleet end --target` does (the far host's provenance, standing and unpushed-work rules
+   decide; never a person-started session or a lead). Errored/hung
+   recovery requires a grant; healthy busy sessions still need a person. Unconfirmed is not ended.
    **Resume remains on HOLD:** leave `agents.resume.roles` absent/empty; no enabling steps
    are authorized. None of this lifts the invitation, real-report or diagnostics holds.
 

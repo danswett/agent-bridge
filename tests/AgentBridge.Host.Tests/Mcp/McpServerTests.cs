@@ -164,6 +164,25 @@ public sealed class McpServerTests
         Assert.Equal("unknown", (string?)replies[2]["result"]!["structuredContent"]!["status"]);
     }
 
+    // Chief P0 ruling (Dec 13 23:30): end_agent_session pinned to another machine sends the grantless end there (fleet end --target),
+    // where that host's own launch record and rules decide; without a pin it stays on this machine.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_machine_pin_ends_on_that_device_through_the_grantless_route(bool pinned)
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+        conn.Answer = _ => new JsonObject { ["outcome"] = "ended" };
+        var pin = pinned ? $",\"machine\":\"{OtherHost}\"" : "";
+        var replies = await RunAsync(With(conn), Call(1, "end_agent_session", $$"""{"session_id":"11111111-1111-4111-8111-111111111111"{{pin}}}"""));
+        Assert.Equal(["fleet.end"], conn.Ops);
+        Assert.Equal(pinned ? OtherHost : null, (string?)conn.Data[0]!["target"]);
+        Assert.Equal(pinned ? TimeSpan.FromSeconds(60) : null, conn.Timeouts[0]);
+        var answer = replies[0]["result"]!["structuredContent"]!;
+        Assert.Equal("ended", (string?)answer["outcome"]);
+        Assert.Equal(pinned ? OtherHost : null, (string?)answer["machine"]);
+    }
+
     // Chief P0 (Dec 13): find_fleet_session by an exact name reads every fleet.list page, as sessions find --name does; never fleet.find.
     [Theory]
     [InlineData("SG Lead", null, "ambiguous")]
@@ -273,6 +292,7 @@ public sealed class McpServerTests
     [InlineData("find_fleet_session", """{"name":"SG Lead","fresh":true}""")]
     [InlineData("find_fleet_session", """{"name":"SG Lead","machine":"VM5"}""")]
     [InlineData("find_fleet_session", """{"name":""}""")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","machine":"DSWETT-DEV-VM5"}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
         var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage", "fleet.list");

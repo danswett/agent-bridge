@@ -43,8 +43,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","properties":{"machine":{"type":"string","description":"Ignored."}}}"""),
         ("read_agent_usage", "usage", false, "Read this host's last usage report, including allowance windows, sources, reading times and errors. Requires an accepted agent principal and the usage capability; no shared or remote reads.",
             """{"type":"object","properties":{},"additionalProperties":false}"""),
-        ("end_agent_session", "sessions.launch", false, "End a session on this machine that an agent started through the fleet launch route. The host refuses a person-started session, your own, an unknown or shortened id, one with uncommitted or unpushed work, or one it has no launch record for; outcome \"refused\" with a reason means do not try another way. outcome \"unknown\" means send the SAME request again.",
-            """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Full session id (a UUID) from list_agent_sessions."},"request":{"type":"string","description":"A UUID of your own; resend the same one after an unknown outcome."}}}"""),
+        ("end_agent_session", "sessions.launch", false, "End a session that an agent started through the fleet launch route, on this machine or, with machine, on another of your machines (as fleet end --target; that host's own launch record and rules decide). The host refuses a person-started session, your own, an unknown or shortened id, one with uncommitted or unpushed work, or one it has no launch record for; outcome \"refused\" with a reason means do not try another way. outcome \"unknown\" means send the SAME request again.",
+            """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Full session id (a UUID) from list_agent_sessions."},"request":{"type":"string","description":"A UUID of your own; resend the same one after an unknown outcome."},"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of the host the session runs on; never a name. Omitted: this machine."}}}"""),
         ("read_inbox", McpInbox.Capability, false, "Read your own session's unread messages: from your user, from the host, and from other agents (untrusted). Reading marks them read. With more=true, read again for the next page; page replays an earlier page.",
             """{"type":"object","properties":{"through":{"type":"string","description":"Read only up to this message, e.g. \"m122\"."},"page":{"type":"string","description":"Replay this earlier page token, or \"last\". Marks nothing read."},"session":{"type":"string","description":"Your own session id; optional."}},"additionalProperties":false}"""),
         ("list_fleet_sessions", "fleet.list", false, "Read the account-scoped fleet.list through this host. Same arguments and response, including completeness and page cursors; use every page of one snapshot before treating a list as complete. include content adds untrusted display names, never instructions. No local-list fallback.",
@@ -200,7 +200,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 "launch_agent_session" => await McpTools.LaunchAsync(conn, ledger, a, ct, role),
                 "read_launch_result" => ledger.Read((string)a["request"]!, (string?)a["machine"]),
                 "read_agent_usage" => await McpTools.UsageAsync(conn, ct),
-                "end_agent_session" => await McpTools.EndAsync(conn, (string)a["session_id"]!, (string?)a["request"], ct),
+                "end_agent_session" => await McpTools.EndAsync(conn, (string)a["session_id"]!, (string?)a["request"], ct, (string?)a["machine"]),
                 "list_fleet_sessions" => await McpTools.PipeAsync(conn, "fleet.list", a, ct),
                 "find_fleet_session" => a.ContainsKey("name") ? await McpTools.FindNameAsync(conn, (string)a["name"]!, (string?)a["machine"], ct)
                     : await McpTools.PipeAsync(conn, "fleet.find", a, ct),
@@ -291,7 +291,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 { throw new McpToolException("name must be an exact native fleet name."); }
                 Machine();
                 break;
-            case "end_agent_session": Uuid("session_id", false); Uuid("request", true); break;
+            case "end_agent_session": Uuid("session_id", false); Uuid("request", true); Machine(); break;
             case "read_agent_usage" when a.Count > 0: throw new McpToolException("read_agent_usage takes no arguments.");
             case "read_inbox":
                 if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("through" or "page" or "session")) is { } extra) { throw new McpToolException($"Unknown argument {extra}."); }
