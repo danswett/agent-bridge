@@ -48,6 +48,17 @@ public sealed class RestoreTests : IDisposable
         Assert.Null(r.LaunchedModelOf("s2"));
     }
 
+    // A reader still running across a host restart keeps its launch's model, read from its restore entry.
+    [Fact]
+    public async Task The_launched_model_survives_a_host_restart()
+    {
+        Previous(Fixture.T0, true, E("a") with { Launch = new RestoreLaunch("copilot", "App", null, "work", "gpt-6.1-sol", "high", null, LaunchProtocol.Ask) });
+        source.Sessions.Add(S("a"));
+        await using var r = Recorder();
+        r.Start();
+        Assert.Equal("gpt-6.1-sol", r.LaunchedModelOf("a"));
+    }
+
     bool Logged(string part) { lock (logs) { return logs.Any(l => l.Contains(part, StringComparison.Ordinal)); } }
 
     // A restore runs off the caller's thread; what it does is waited for, never slept on blindly.

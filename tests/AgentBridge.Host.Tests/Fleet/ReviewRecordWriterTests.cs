@@ -35,10 +35,10 @@ public sealed class ReviewRecordWriterTests : IDisposable
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
     }
 
-    Chan Hello(string session = "sess-reader")
+    Chan Hello(string session = "sess-reader", string scope = AgentProtocol.ScopeRead)
     {
         var chan = new Chan();
-        var token = store.Mint(session, "launch-1", 100, Started, AgentProtocol.ScopeRead);
+        var token = store.Mint(session, "launch-1", 100, Started, scope);
         store.Accept(chan, store.Check(token, new ProcessAncestry([new PeerProcess(100, Started, "agent.exe")], true)).Accepted!);
         return chan;
     }
@@ -94,6 +94,29 @@ public sealed class ReviewRecordWriterTests : IDisposable
         await Assert.ThrowsAsync<ArgumentException>(() => writer.HandleAsync(Hello(), ReviewRecordWriter.ClaimOp, Ask(new { repository = "danswett/agent-bridge", pr = 1, head = Head.ToUpperInvariant() }), Audit));
         Assert.Empty(sent);
         Assert.Equal(["claude"], new[] { "claude-opus-5.5" }.Select(ReviewRecordWriter.FamilyOf));    // a builder's model is a family too; the relay's conflict keeps reads apart
+    }
+
+    [Theory]
+    [InlineData(ReviewRecordWriter.ClaimOp), InlineData(ReviewRecordWriter.ReleaseOp), InlineData(ReviewRecordWriter.VerdictOp)]
+    public async Task A_credential_without_read_scope_or_an_unwritable_audit_is_refused_before_the_relay(string op)
+    {
+        var writer = Writer(Ok);
+        var ask = op == ReviewRecordWriter.VerdictOp ? Ask(new { repository = "danswett/agent-bridge", pr = 1, head = Head, verdict = "CLEAN" })
+            : Ask(new { repository = "danswett/agent-bridge", pr = 1, head = Head });
+        var low = await Assert.ThrowsAsync<InvalidOperationException>(() => writer.HandleAsync(Hello(scope: AgentProtocol.ScopeNone), op, ask, Audit));
+        Assert.Contains("needs at least 'read'", low.Message);
+        await Assert.ThrowsAnyAsync<Exception>(() => writer.HandleAsync(Hello(), op, ask, audit: null));
+        Assert.Empty(sent);
+    }
+
+    [Fact]
+    public void A_summary_files_byte_order_mark_is_not_part_of_the_findings_or_the_limit()
+    {
+        byte[] bom = [0xEF, 0xBB, 0xBF];
+        Assert.Equal("P1: x", ReviewWriteCommands.Summary([.. bom, .. "P1: x"u8]));
+        Assert.Equal(ReviewRecordWriter.MaxSummary, ReviewWriteCommands.Summary([.. bom, .. new byte[ReviewRecordWriter.MaxSummary]])!.Length);
+        Assert.Null(ReviewWriteCommands.Summary(new byte[ReviewRecordWriter.MaxSummary + 1]));
+        Assert.Throws<System.Text.DecoderFallbackException>(() => ReviewWriteCommands.Summary([0xFF]));
     }
 
     [Fact]

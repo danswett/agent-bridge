@@ -31,12 +31,13 @@ public static class ReviewWriteCommands
         {
             try
             {
-                // At most one byte past the limit is read, so an oversized file is refused without loading it.
-                var bytes = new byte[Fleet.ReviewRecordWriter.MaxSummary + 1];
+                // At most one byte past the limit (after a UTF-8 byte order mark) is read, so an oversized file is refused without
+                // loading it.
+                var bytes = new byte[Bom.Length + Fleet.ReviewRecordWriter.MaxSummary + 1];
                 int length;
                 await using (var stream = File.OpenRead(file)) { length = await stream.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false); }
-                if (length > Fleet.ReviewRecordWriter.MaxSummary) { error.WriteLine($"review verdict: the summary is over {Fleet.ReviewRecordWriter.MaxSummary} bytes"); return 2; }
-                summary = new UTF8Encoding(false, true).GetString(bytes, 0, length);
+                if (Summary(bytes.AsSpan(0, length)) is not { } text) { error.WriteLine($"review verdict: the summary is over {Fleet.ReviewRecordWriter.MaxSummary} bytes"); return 2; }
+                summary = text;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException)
             { error.WriteLine($"review verdict: the summary file could not be read ({e.GetType().Name})"); return 1; }
@@ -57,6 +58,16 @@ public static class ReviewWriteCommands
             error.WriteLine($"review {o.Verb}: {e.Message}");
             return 1;
         }
+    }
+
+    static ReadOnlySpan<byte> Bom => [0xEF, 0xBB, 0xBF];
+
+    // A summary file's text: strict UTF-8 without a leading byte order mark (an editor's, never part of the findings), or null when
+    // what is left is over the limit.
+    internal static string? Summary(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.StartsWith(Bom)) { bytes = bytes[Bom.Length..]; }
+        return bytes.Length > Fleet.ReviewRecordWriter.MaxSummary ? null : new UTF8Encoding(false, true).GetString(bytes);
     }
 
     internal sealed record Options(string Verb, string Repo, int Pr, string Head, string? Verdict, string? SummaryFile, string Profile);

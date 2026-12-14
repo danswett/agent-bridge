@@ -41,6 +41,8 @@ public sealed partial class ReviewRecordWriter
         if (credentials is null) { throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
         if (credentials.Of(channel) is not { Kind: "session" } caller || !credentials.IsLive(caller))
         { throw new InvalidOperationException($"refused: {op} is for a live session credential that has passed agent.hello"); }
+        if (Array.IndexOf(AgentProtocol.Scopes.ToArray(), caller.Scope) < Array.IndexOf(AgentProtocol.Scopes.ToArray(), AgentProtocol.ScopeRead))
+        { throw new InvalidOperationException($"refused: this agent's credential has scope '{caller.Scope}'; {op} needs at least '{AgentProtocol.ScopeRead}'"); }
         var members = op == VerdictOp ? Verdict : Record;
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => !members.Contains(p.Name))
             || Text(data, "repository") is not { } repository || !RepoPattern().IsMatch(repository)
