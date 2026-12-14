@@ -8,9 +8,6 @@ namespace AgentBridge.Host.Delivery.Launch;
 // here, or refuses it when no path is composed.
 public interface IHeadlessLauncher
 {
-    // Every part the path needs is bound (the first prompt held and delivered through the inbox); until then it is neither offered nor taken.
-    bool Composed { get; }
-
     Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct);
 
     // The session this launch's keeper already named (a replay after a host restart), else null: nothing is prepared again for it.
@@ -19,6 +16,9 @@ public interface IHeadlessLauncher
     // Whether a registered process is the one this launch's keeper runs: under that keeper in the process tree (no console starter
     // proves it, as for a console launch). False when it cannot be told.
     bool Owns(Guid key, SessionProcess process) => false;
+
+    // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
+    bool Composed { get; }
 }
 
 // What a keeper is started with: the settled launch. Environment is the session's (the account's token included, never logged); Copilot is

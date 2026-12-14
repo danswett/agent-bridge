@@ -279,13 +279,14 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // A replay of a launch whose keeper already named its session (after a host restart) answers with it; nothing is prepared again. Its
-    // record left unfinished by the restart is bound once the session registers under the keeper.
+    // record left unfinished by the restart is bound once the session registers under the keeper. A path not composed still answers it.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_replayed_headless_launch_answers_with_its_named_session_and_prepares_nothing(bool unfinished)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task A_replayed_headless_launch_answers_with_its_named_session_and_prepares_nothing(bool unfinished, bool composed)
     {
-        var playing = new Playing(f) { NamedBefore = Session };
+        var playing = new Playing(f) { NamedBefore = Session, Composed = composed };
         var key = Guid.NewGuid();
         if (unfinished)
         {
