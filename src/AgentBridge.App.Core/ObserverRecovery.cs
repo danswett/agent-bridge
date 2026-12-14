@@ -40,7 +40,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     public sealed record Process(int Id, long Started, string Kind);
     // EvidenceLost: a kept record for this generation was damaged, so a process it named may no longer be told: the stop
     // is then never proven (recovery ends terminal rather than leave one running).
-    public sealed record FailedPair(long Generation, List<Process> Processes, bool EvidenceLost = false);
+    // Every member required: a record missing one is damaged, never one that clears a recorded loss.
+    public sealed record FailedPair(long Generation, List<Process> Processes, bool EvidenceLost);
 
     bool StopFailedPair(UpdateTransaction.Record record)
     {
@@ -48,17 +49,25 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         var kept = Kept(path, record.Generation);
         var (known, lost) = (kept.Processes, kept.EvidenceLost);
         var running = install.In(record.Next.Slot.RelativePath);
+        // A launcher whose parent cannot be told (its image, or a root alias's start, unknown) may sit under an alias still
+        // running: the stop stays unproven and that launcher is not orphaned behind it.
+        var above = (running ?? []).Where(IsLauncher).Select(l => install.RootAliasAbove(l.Id)).ToList();
+        var doubt = above.Any(a => !a.Known);
         var found = (running ?? []).Select(p => new Process(p.Id, p.StartedAt!.Value.UtcTicks, IsLauncher(p) ? "launcher" : "host"))
-            .Concat((running ?? []).Where(IsLauncher).Select(l => install.RootAliasAbove(l.Id)).OfType<PeerProcess>()
-                .Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
-            .Where(p => !known.Contains(p)).ToList();
+            .Concat(above.Select(a => a.Alias).OfType<PeerProcess>().Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
+            .Distinct().Where(p => !known.Contains(p)).ToList();
         if (found.Count > 0 || !File.Exists(path)) { known = [.. known, .. found]; Write(path, new FailedPair(record.Generation, known, lost)); }
         var live = (alive ?? WriterIntent.Alive);
         // Root aliases first, and the rest only once those are gone (none restarts another; an alias is tried again).
         var aliases = known.Where(p => p.Kind == "alias").ToList();
         foreach (var a in aliases) { (end ?? End)(a.Id, a.Started); }
-        if (aliases.Any(a => live(a.Id, a.Started))) { return false; }
-        foreach (var p in known.Where(p => p.Kind == "launcher").Concat(known.Where(p => p.Kind == "host"))) { (end ?? End)(p.Id, p.Started); }
+        if (doubt || aliases.Any(a => live(a.Id, a.Started))) { return false; }
+        var launchers = known.Where(p => p.Kind == "launcher").ToList();
+        // A census that cannot be read may hide a kept launcher's alias: no launcher is ended then, and the hosts only once
+        // none of those runs (a host whose launcher has gone is still ended).
+        if (running is not null) { foreach (var l in launchers) { (end ?? End)(l.Id, l.Started); } }
+        else if (launchers.Any(l => live(l.Id, l.Started))) { return false; }
+        foreach (var p in known.Where(p => p.Kind == "host")) { (end ?? End)(p.Id, p.Started); }
         return !lost && !known.Any(p => live(p.Id, p.Started)) && install.In(record.Next.Slot.RelativePath) is [];
     }
 
@@ -67,14 +76,16 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     FailedPair Kept(string path, long generation)
     {
         var aside = $"switch-failed-pair.damaged-g{generation}-";
-        if (!File.Exists(path)) { return new(generation, [], Directory.EnumerateFiles(root, aside + "*.json").Any()); }
+        // A loss once set aside stays recorded, whatever the main record says.
+        var lost = Directory.EnumerateFiles(root, aside + "*.json").Any();
+        if (!File.Exists(path)) { return new(generation, [], lost); }
         try
         {
-            // Whole or damaged: a generation, and every process named by pid, start and kind.
-            if (JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path)) is { Generation: > 0, Processes: { } processes } read
+            // Whole or damaged: every member, a generation, and every process named by pid, start and kind.
+            if (JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path), JournalJson) is { Generation: > 0, Processes: { } processes } read
                 && processes.All(p => p is { Id: > 0, Started: > 0, Kind: "alias" or "launcher" or "host" }))
             {
-                return read.Generation == generation ? read : new(generation, []);
+                return read.Generation == generation ? read with { EvidenceLost = read.EvidenceLost || lost } : new(generation, [], lost);
             }
         }
         catch (JsonException) { }
@@ -102,24 +113,32 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     bool StartPreviousPair(UpdateTransaction.Record record)
     {
         var previous = record.Previous?.Slot.RelativePath ?? "current";
-        if (install.PairIn(previous) is not null) { return true; }
+        var running = install.PairIn(previous) is not null;
         // The update's own watchdog and observer run the root image too: they are no root alias.
-        if (install.RootAliasMayRun(control)) { return false; }
-        using var held = HostLauncherContract.LockStopMarker(profileFolder, TimeSpan.FromSeconds(2));
-        if (held is null) { return false; }
+        if (!running && install.RootAliasMayRun(control)) { return false; }
+        // The lock's wait never outlasts the transaction's deadline, and past it nothing is changed or started.
+        var left = record.UpdateDeadline - Time.GetUtcNow();
+        if (left <= TimeSpan.Zero) { return false; }
+        using var held = HostLauncherContract.LockStopMarker(profileFolder, left < LockWait ? left : LockWait);
+        if (held is null || Time.GetUtcNow() >= record.UpdateDeadline) { return false; }
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
+        // This switch's own marker is cleared even when the previous pair already runs (a legacy pair that outlived the
+        // switch's deadline): left standing it would stop that launcher's restarts and refuse the next switch.
         if (File.Exists(marker))
         {
             if (File.ReadAllText(marker) != LegacySwitch.MarkerText(record.Generation))
             {
-                Log("switch recovery: the host was stopped by a person; the previous pair is not started");
-                return false;
+                if (!running) { Log("switch recovery: the host was stopped by a person; the previous pair is not started"); }
+                return running;
             }
             File.Delete(marker);
         }
+        if (running) { return true; }
         (start ?? ObserverHosts.Start)(ObserverHosts.RootAliasStart(root, profile)); // started while the lock is held
         return false;
     }
+
+    static readonly TimeSpan LockWait = TimeSpan.FromSeconds(2);
 
     void Account(UpdateTransaction.Record record)
     {
