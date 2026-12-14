@@ -33,6 +33,8 @@ param production = {
   extraCustomDomains: ['relay.slipgates.com']
   blobStorageName: 'abblobprodwus2'
   rosterStorageName: 'abrosterprodwus2'
+  // Role seats (roleSeatsV1, docs/relay-deploy.md): on in staging since #7123; here only after staging's what-if, deploy and smoke.
+  roleSeats: true
 }
 
 param staging = {
