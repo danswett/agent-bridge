@@ -108,7 +108,9 @@ public sealed class SwitchRequesterTests : IDisposable
         new UpdateObserver(root).Ready(Me(), Me());
         Directory.CreateDirectory(Path.Combine(root, UpdateRequest.FileName));
 
-        await Assert.ThrowsAnyAsync<UnauthorizedAccessException>(() => Requester.RequestAsync(Next));
+        // Windows refuses the move onto a folder with UnauthorizedAccessException; Unix (rename onto a directory: EISDIR) with IOException.
+        var failed = await Assert.ThrowsAnyAsync<Exception>(() => Requester.RequestAsync(Next));
+        Assert.True(failed is IOException or UnauthorizedAccessException, failed.GetType().Name);
 
         Assert.Equal(["--update-commit-v1"], released);
     }
