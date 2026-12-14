@@ -14,19 +14,29 @@ namespace AgentBridge.App.Core;
 public sealed class ObserverHosts(string root, string profileFolder, string profile, InstallProcesses install, Action<ProcessStartInfo>? start = null)
 {
     public TimeSpan AskWait { get; init; } = TimeSpan.FromSeconds(5);
+    // The observer loop's: the old host is never asked past the switch's cutoff (its deadline less this).
+    public TimeSpan RollbackReserve { get; init; } = TimeSpan.FromSeconds(20);
+    public TimeProvider Time { get; init; } = TimeProvider.System;
 
     public SwitchCompletion.Hosts For(UpdateTransaction.Record record) => new(
-        ct => AskSwitchAsync(profileFolder, record, AskWait, ct),
+        ct => AskSwitchAsync(profileFolder, record, AskWait, record.UpdateDeadline - RollbackReserve, Time, ct),
         WriterIntent.Alive,
         () => (start ?? Start)(RootAliasStart(root, profile)),
         () => install.PairIn(record.Next.Slot.RelativePath));
 
     // host.restart for this switch: {"switch":{"transaction","generation"}}. A refusal (no baseline) is the host's error.
-    public static async Task AskSwitchAsync(string profileFolder, UpdateTransaction.Record record, TimeSpan wait, CancellationToken ct)
+    // Bounded by askBy, the switch's cutoff: nothing is sent past it (checked again once connected), and waiting stops there.
+    public static async Task AskSwitchAsync(string profileFolder, UpdateTransaction.Record record, TimeSpan wait, DateTimeOffset askBy,
+        TimeProvider time, CancellationToken ct)
     {
-        await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(profileFolder), wait, ct);
+        var left = askBy - time.GetUtcNow();
+        if (left <= TimeSpan.Zero) { throw new TimeoutException("past the switch's cutoff: the old host was not asked"); }
+        using var cutoff = new CancellationTokenSource(left, time);
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct, cutoff.Token);
+        await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(profileFolder), wait, bounded.Token);
+        if (time.GetUtcNow() >= askBy) { throw new TimeoutException("past the switch's cutoff: the old host was not asked"); }
         using var body = JsonSerializer.SerializeToDocument(new { @switch = new { transaction = record.Transaction, generation = record.Generation } });
-        await channel.CallAsync(HostOps.Restart, body.RootElement).WaitAsync(wait, ct);
+        await channel.CallAsync(HostOps.Restart, body.RootElement, wait, bounded.Token);
     }
 
     // The root alias as a logon task starts it (serve --profile), marked as started for a switch.

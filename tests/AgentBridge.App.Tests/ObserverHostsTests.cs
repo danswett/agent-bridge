@@ -59,12 +59,27 @@ public sealed class ObserverHostsTests : IDisposable
             return refuses ? throw new InvalidOperationException("switch-baseline-refused: a session's process is unknown") : Task.FromResult<object?>(new { restarting = true });
         }, _ => { });
 
-        var ask = ObserverHosts.AskSwitchAsync(folder, Record, TimeSpan.FromSeconds(5), CancellationToken.None);
+        var ask = ObserverHosts.AskSwitchAsync(folder, Record, TimeSpan.FromSeconds(5), DateTimeOffset.UtcNow.AddMinutes(1), TimeProvider.System, CancellationToken.None);
         if (refuses) { Assert.Contains("switch-baseline-refused", (await Assert.ThrowsAsync<HostErrorException>(() => ask)).Message); }
         else { await ask; }
 
         Assert.Equal(HostOps.Restart, asked!.Value.Op);
         using var body = JsonDocument.Parse(asked.Value.Body);
         Assert.Equal((Txn, 3L), (body.RootElement.GetProperty("switch").GetProperty("transaction").GetString(), body.RootElement.GetProperty("switch").GetProperty("generation").GetInt64()));
+    }
+
+    // Past the switch's cutoff the old host is never asked: recovery owns the switch by then.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Past_the_cutoff_the_old_host_is_not_asked()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
+        var asked = false;
+        await using var server = LocalServer.Start(LocalEndpoint.For(folder), (_, _, _) => { asked = true; return Task.FromResult<object?>(new { }); }, _ => { });
+
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            ObserverHosts.AskSwitchAsync(folder, Record, TimeSpan.FromSeconds(5), DateTimeOffset.UtcNow.AddSeconds(-1), TimeProvider.System, CancellationToken.None));
+        await Task.Delay(200);
+        Assert.False(asked);
     }
 }
