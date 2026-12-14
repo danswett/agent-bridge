@@ -118,6 +118,9 @@ public sealed class LaunchServiceOptions
     public Func<bool>? AgentLaunchOn { get; init; }
     // The headless path (L3); without it a headless request is refused, never started as a console.
     public IHeadlessLauncher? Headless { get; init; }
+    // L5 (inbox-contract §6): whether a session's input is its inbox. Such a session is never resumed into a console: that process would be
+    // typed into (folder trust, sizing) and would run beside its keeper. Null: no session is inbox-owned.
+    public IInputOwnership? InputOwnership { get; init; }
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
     public bool HomeAssistantEnabled { get; init; }
     public Uri? HomeAssistantBaseUrl { get; init; }
@@ -1477,6 +1480,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return Refused("that session is already running; two agents on one session would corrupt it");
             }
+            if (plan.Resume is { } owned && options.InputOwnership?.InboxOwns(owned.Id) == true) { return Refused(IInputOwnership.ConsoleRetired); }
             // Or whose agent's discovery became held meanwhile. And a new Codex session, which is
             // bound to its launch as the first new Codex session to appear: with Codex's
             // discovery held, one that was running unseen could appear first and be taken for it.
