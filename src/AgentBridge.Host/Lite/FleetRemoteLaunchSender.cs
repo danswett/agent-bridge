@@ -31,10 +31,14 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan WarmUpRetryEvery = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan WarmUpRetryBudget = TimeSpan.FromSeconds(180);
-    // How long a local caller without --wait holds a remote launch: in the worst case four attempts of 70 s each (roster read 30 s, relay open 10 s,
-    // relay request 30 s), each retry 60 s after the previous refusal (460 s), plus margin. Without it the 15-second pipe default would report a
+    // How long the relay request of a launch without a watch waits for the target's answer: its start plus the 20 s ready wait, with margin.
+    public static readonly TimeSpan RequestWait = TimeSpan.FromSeconds(90);
+    // How long a local caller without --wait holds a remote launch: in the worst case four attempts of 130 s each (roster read 30 s, relay open 10 s,
+    // relay request 90 s), each retry 60 s after the previous refusal (700 s), plus margin. Without it the 15-second pipe default would report a
     // warm-up retry as unconfirmed.
-    public static readonly TimeSpan CallerWait = TimeSpan.FromMinutes(8);
+    public static readonly TimeSpan CallerWait = TimeSpan.FromMinutes(12);
+    // Fixed-code lines for each remote launch attempt (request, target, outcome, reason code or failure type); never free text from the peer.
+    public Action<string>? Log { get; init; }
     public IScopedFleetRoster? AvailabilityRoster { get; init; }
     public LaunchSlotResponder? SlotResponder { get; init; }
     readonly TimeProvider time = clock ?? TimeProvider.System;
@@ -63,7 +67,11 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         Pin? pin = null;
         for (var k = 1; ; k++)
         {
-            var (receipt, sent) = await AttemptAsync(caller, input, pin, ct);
+            var cause = new System.Runtime.CompilerServices.StrongBox<string?>();
+            var attempted = time.GetTimestamp();
+            var (receipt, sent) = await AttemptAsync(caller, input, pin, ct, cause);
+            Log?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"fleet remote launch: request={input.Request:D} target={Short(input.Target)} attempt={k} outcome={receipt.Result.Outcome.ToString().ToLowerInvariant()} {(cause.Value is { } why ? "cause=" + why : "reason=" + (receipt.Reason ?? "none"))} ms={(long)time.GetElapsedTime(attempted).TotalMilliseconds}"));
             var refused = time.GetUtcNow();
             pin ??= sent;
             var slot = start + k * WarmUpRetryEvery;
@@ -75,7 +83,11 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         }
     }
 
-    async Task<(FleetLaunchReceipt Receipt, Pin? Sent)> AttemptAsync(AgentCredential caller, FleetLaunchInput input, Pin? pin, CancellationToken ct)
+    // A device or node id shortened to its first eight hex digits, for logs.
+    static string Short(string? target) => target is null ? "none" : (target.StartsWith("agent_bridge_", StringComparison.Ordinal) ? target[13..] : target) is { Length: >= 8 } id ? id[..8] : "other";
+
+    async Task<(FleetLaunchReceipt Receipt, Pin? Sent)> AttemptAsync(AgentCredential caller, FleetLaunchInput input, Pin? pin, CancellationToken ct,
+        System.Runtime.CompilerServices.StrongBox<string?> cause)
     {
         // A refusal before anything is sent is the source host's own refused use: it is audited here with the same row and the same hourly limiter every other
         // refused launch uses (LocalApi.AuditRefusal, the function the receiver audit of #4170 also writes through). If the row cannot be written, that is the refusal.
@@ -178,14 +190,18 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             var receipt = FleetLaunchCommands.ReadReceipt(reply);
             // The peer's receipt is rebuilt from fixed fields only (outcome, canonical session id, permissions, counters, a fixed reason code): no free-text
             // reason, no peer cwd or trust question is passed through. Anything that does not fit is not a result this host can show.
-            return Normalize(receipt, input) is { } peer ? (peer, (account, source, device)) : Unconfirmed();
+            return Normalize(receipt, input) is { } peer ? (peer, (account, source, device)) : Unconfirmed("invalid-receipt");
         }
         catch (LitePeerNotTrustedException) { return Refuse("peer-not-trusted"); }
         catch (LitePeerOfflineException) { return Refuse("target-offline"); }
-        catch (Exception) { return Unconfirmed(); }
+        catch (Exception e) { return Unconfirmed(e.GetType().Name); }
         finally { watching.Cancel(); await watcher; }
 
-        (FleetLaunchReceipt, Pin?) Unconfirmed() => (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input, null), null);
+        (FleetLaunchReceipt, Pin?) Unconfirmed(string why)
+        {
+            cause.Value = why;
+            return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input, null), null);
+        }
     }
 
     static FleetLaunchReceipt? Normalize(FleetLaunchReceipt? r, FleetLaunchInput input)
