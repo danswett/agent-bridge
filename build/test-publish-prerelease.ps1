@@ -1544,7 +1544,8 @@ Check 'The Windows SDK package pin has matching reviewed notice material' {
 
 Check 'Offline upstream notices preserve exact bytes and refuse unpinned packages, metadata or notice material' {
     foreach ($case in 'valid', 'archive', 'metadata', 'notice', 'version', 'unreviewed',
-        'url-valid', 'url-metadata', 'url-source', 'url-copyright', 'url-expression') {
+        'url-valid', 'url-metadata', 'url-source', 'url-copyright', 'url-expression',
+        'nocommit-valid', 'nocommit-source', 'extra-changed', 'extra-null') {
         Reset
         . (Join-Path $PSScriptRoot 'app-notices.ps1')
         $publish = Join-Path $scratch 'publish'
@@ -1561,13 +1562,17 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
         $nuspec = Join-Path $folder 'notice.curated.nuspec'
         $archive = Join-Path $folder 'notice.curated.1.0.0.nupkg'
         $urlOnly = $case.StartsWith('url-')
+        # No commit in the package's repository declaration: the reviewed commit is pinned with evidence, and an Apache-style
+        # NOTICE rides along as a further pinned notice.
+        $noCommit = $case.StartsWith('nocommit-') -or $case.StartsWith('extra-')
+        $commitAttribute = if ($noCommit) { '' } else { " commit=`"$commit`"" }
         $noticeName = if ($urlOnly) { 'license.rtf' } else { 'license.txt' }
         $notice = Join-Path $upstream $noticeName
         $provenancePath = Join-Path $upstream 'provenance.json'
         $declaration = if ($urlOnly) {
             '<licenseUrl>https://example.test/SDK-LICENSE.rtf</licenseUrl><copyright>Copyright fixture</copyright>'
         } else {
-            "<license type=`"expression`">BSD-2-Clause</license><repository type=`"git`" url=`"https://github.com/example/notice`" commit=`"$commit`" />"
+            "<license type=`"expression`">BSD-2-Clause</license><repository type=`"git`" url=`"https://github.com/example/notice`"$commitAttribute />"
         }
         $metadata = "<package><metadata><id>Notice.Curated</id><version>1.0.0</version>$declaration</metadata></package>"
         Set-Content -LiteralPath $nuspec $metadata
@@ -1590,6 +1595,13 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
             $provenance.repositoryCommit = $commit
             $provenance.noticeSourceUrl = "https://github.com/example/notice/blob/$commit/license.txt"
         }
+        if ($noCommit) {
+            $extraNotice = Join-Path $upstream 'NOTICE.TXT'
+            [IO.File]::WriteAllBytes($extraNotice, [Text.Encoding]::UTF8.GetBytes("Notice fixture for bundled third-party code.`n"))
+            $provenance.repositoryCommitEvidence = "https://github.com/example/notice/commit/$commit"
+            $provenance.additionalNotices = @(@{ file = 'NOTICE.TXT'; sourceUrl = "https://github.com/example/notice/blob/$commit/NOTICE.TXT"
+                    sha256 = (Get-FileHash $extraNotice -Algorithm SHA256).Hash.ToLowerInvariant() })
+        }
         $expectedNotice = [Convert]::ToBase64String([IO.File]::ReadAllBytes($notice))
         switch ($case) {
             'archive' { Add-Content -LiteralPath $archive 'changed' }
@@ -1600,19 +1612,22 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
             'url-source' { $provenance.noticeSourceUrl = 'https://example.test/OTHER-LICENSE.rtf' }
             'url-copyright' { $provenance.copyright = 'Different copyright' }
             'url-expression' { Set-Content -LiteralPath $nuspec ($metadata.Replace('<licenseUrl>', '<license type="expression">MIT</license><licenseUrl>')) }
+            'nocommit-source' { $provenance.noticeSourceUrl = 'https://github.com/example/notice/blob/main/license.txt' }
+            'extra-changed' { Add-Content -LiteralPath $extraNotice 'changed' }
+            'extra-null' { $provenance.additionalNotices = @($null) }
         }
         $provenance | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $provenancePath
         if ($case -eq 'unreviewed') { Remove-Item -LiteralPath $provenancePath }
         $failure = $null
         try { New-AppNotices $repositoryRoot $publish '0.1.600' 'win-x64' $commit $packageRoot }
         catch { $failure = $_.Exception.Message }
-        if ($case -in 'valid', 'url-valid') {
+        if ($case -in 'valid', 'url-valid', 'nocommit-valid') {
             Assert ($null -eq $failure) "reviewed upstream notice refused: $failure"
             $manifest = Get-AppNotices $publish '0.1.600' 'win-x64'
             $bundled = Join-Path $publish 'ThirdPartyNotices' 'packages' 'Notice.Curated' '1.0.0'
             Assert ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $bundled $noticeName))) -ceq $expectedNotice) 'upstream notice bytes changed'
             Assert ((Get-FileHash (Join-Path $bundled 'provenance.json')).Hash -ceq (Get-FileHash $provenancePath).Hash) 'upstream provenance bytes changed'
-            Assert ($manifest.packages[0].files.Count -eq 2) 'upstream notice or provenance omitted from the hashed inventory'
+            Assert ($manifest.packages[0].files.Count -eq $(if ($noCommit) { 3 } else { 2 })) 'upstream notice, further notice or provenance omitted from the hashed inventory'
             if ($urlOnly) {
                 Assert ($manifest.packages[0].licenseUrl -ceq $provenance.licenseUrl) 'package-declared licence URL lost'
                 Assert (-not $manifest.packages[0].licenseType -and -not $manifest.packages[0].licenseValue) 'URL-only terms were relabelled as a declared expression or file'
@@ -1624,7 +1639,8 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
                 'notice' { '*upstream notice hash mismatch*' }
                 'version' { '*upstream notice provenance does not identify*' }
                 'unreviewed' { '*has no restored notice files*' }
-                { $_ -in 'url-metadata', 'url-source', 'url-copyright', 'url-expression' } { '*upstream notice provenance does not identify*' }
+                { $_ -in 'url-metadata', 'url-source', 'url-copyright', 'url-expression', 'nocommit-source', 'extra-null' } { '*upstream notice provenance does not identify*' }
+                'extra-changed' { '*upstream notice hash mismatch*' }
             }
             Assert ($failure -like $expected) "wrong or missing upstream refusal for $case`: $failure"
         }
