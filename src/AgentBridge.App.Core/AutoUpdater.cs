@@ -1877,6 +1877,8 @@ public sealed class AutoUpdater
     // Only a host the package look could not place is asked over the pipes whose it is (#6497).
     async Task<string?> OthersInPackageAsync(int? pid)
     {
+        // D3c (C3): a slot install stops no host, so another profile's is no reason to wait.
+        if (updater.KeepsHostRunning) { return null; }
         if (await Task.Run(() => othersInPackage(pid)) is null) { return null; }
         await manager.ProveParticipantsAsync();
         return await Task.Run(() => othersInPackage(pid));
@@ -1936,20 +1938,24 @@ public sealed class AutoUpdater
             if (DeferInstallForTpm(request)) { Refused(HostGone); return; }
         }
         UpdateDepartResult left;
-        try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request), timeout: DepartWait); }
+        // D3c (#7234): a slot install asks the host for the same checks without leaving; only then is KeepRunning sent.
+        try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request, updater.KeepsHostRunning), timeout: DepartWait); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
             Finish(ref installRequest, request, UpdateOutcome.Refused, $"the host could not be asked to leave for the update: {e.Message}", code: ManageReason.Unavailable);
             return;
         }
+        // Cleared answers only KeepRunning; to a legacy request it is no answer to install on.
+        if (left.Outcome == UpdateDepartOutcome.Cleared && !updater.KeepsHostRunning) { left = left with { Outcome = UpdateDepartOutcome.Refused, Code = ManageReason.Unavailable }; }
         switch (left.Outcome)
         {
             case UpdateDepartOutcome.Committed:
+            case UpdateDepartOutcome.Cleared:
                 var accept = terms.Accept;
                 log($"update now: pressed on {by ?? "another device"}, going over {(accept is null ? "nothing busy" : $"{accept.Working} with a turn running and {accept.Waiting} with a question or approval waiting{(accept.Unknown == true ? ", with sessions not yet reported" : "")}")}");
                 // The host left for this press: it is the one installed and answered, even should
                 // another have replaced it while the host was asked.
-                await InstallAsync(because, (request, true), fileBudget: fileBudget, beforeHandoff: beforeHandoff);
+                await InstallAsync(because, (request, true), fileBudget: fileBudget, beforeHandoff: beforeHandoff, keepHost: left.Outcome == UpdateDepartOutcome.Cleared);
                 return;
             case UpdateDepartOutcome.Waiting:
                 var code = UpdateProtocol.IsCode(left.Code) ? left.Code : UpdateWaitingCode.Unknown;
@@ -2008,6 +2014,8 @@ public sealed class AutoUpdater
     async Task<InstallationFiles.Budget> WaitForFilesAsync()
     {
         var fileBudget = new InstallationFiles.Budget(time);
+        // D3c (C3): a slot install replaces no file the hosts or app run from, so none is waited for.
+        if (updater.KeepsHostRunning) { return fileBudget; }
         try
         {
             await manager.WaitForInstallationFilesAsync(preflight,
@@ -2028,13 +2036,16 @@ public sealed class AutoUpdater
     // not, still on this version with the host back. answers: the press this install answers, as
     // the tick decided it, and whether the host departed for it (an Update now), which it then
     // answers whatever press has come since; else the one being carried out now.
-    async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null, Action? beforeHandoff = null, LocalInstall? consent = null)
+    async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null, Action? beforeHandoff = null, LocalInstall? consent = null, bool? keepHost = null)
     {
         var to = consent?.Release ?? Pending!;
         var source = consent?.Source ?? updater.Source;
         var sourceKey = updater.SourceKey;
         var request = answers is { } pinned ? pinned.Request : Asked(UpdateAskKind.Install);
         var departed = answers is { Departed: true } ? request : null;
+        // D3c: the hosts stay for a slot install, automatic or Cleared (#7234); a departure the host committed is stopped as
+        // ever, even by the slot updater (an older host that ignored KeepRunning), so it is never left fenced.
+        var keep = keepHost ?? (departed is null && updater.KeepsHostRunning);
         var local = answers is null;
         var asked = !local && request is not null;
         if (consent is not null) { consent.Request ??= request; }
@@ -2065,9 +2076,9 @@ public sealed class AutoUpdater
                     if (vetted.Why is { } since) { throw new InstallRefusedException(since, vetted.Code); }
                 }
                 fileBudget.ExcludeSince(nonFileWork);
-                await manager.CheckInstallationFilesAsync(preflight, fileBudget, fresh: true);
+                if (!keep) { await manager.CheckInstallationFilesAsync(preflight, fileBudget, fresh: true); }
             }
-            else { await manager.CheckInstallationFilesAsync(preflight, fileBudget ??= new InstallationFiles.Budget(time), fresh: true); }
+            else if (!keep) { await manager.CheckInstallationFilesAsync(preflight, fileBudget ??= new InstallationFiles.Budget(time), fresh: true); }
             Validate();
             updatingIn = open ? to : null;
             installingAt = null;
@@ -2094,7 +2105,7 @@ public sealed class AutoUpdater
                 beforeHandoff?.Invoke();
                 save(prefs() with { UpdateDeliveryRetry = null });
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
-            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What
@@ -2185,7 +2196,9 @@ public sealed class AutoUpdater
         catch (Exception e) when (InternalCancellation(e) && !prefs().UpdateHandedOver)
         {
             installing = false;
-            lock (asks) { if (departed is not null && installRequest == departed) { (interruptedDeparture, idleSince) = (departed, null); } }
+            lock (asks) { if (departed is not null && !keep && installRequest == departed) { (interruptedDeparture, idleSince) = (departed, null); } }
+            // A Cleared press is spent on the host with nothing departed to go on again: it ends here, interrupted.
+            if (departed is not null && keep) { End(UpdateOutcome.Refused, Interrupted, InterruptionCode); }
             save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
             RetryInterrupted(e);
             return Interrupted;
@@ -2218,7 +2231,7 @@ public sealed class AutoUpdater
             if (departed is not null) { return; }
             if (!local && (Asked(UpdateAskKind.Install) != request || NowPress)) { throw new InstallRefusedException(NotNow); }
             if (asked && DeferInstallForReconnect(request)) { throw new InstallRefusedException(NotNow, hold: true); }
-            if (othersInPackage(host.Status?.ProcessId) is { } other) { throw new InstallRefusedException(other, UpdateCode.OtherProfile); }
+            if (!updater.KeepsHostRunning && othersInPackage(host.Status?.ProcessId) is { } other) { throw new InstallRefusedException(other, UpdateCode.OtherProfile); }
             if (WhyNot(asked || local) is { } why && !(local && why == HostGone))
             {
                 if (asked && why == HostGone && DeferInstallForTpm())

@@ -1,4 +1,6 @@
+using System.Collections.Immutable;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -68,45 +70,62 @@ public static class AuditCommands
                 if (status != "none") { fault?.Invoke(status); error.WriteLine($"audit: {status}; report incomplete."); }
             }
             if (anchored) { boundary?.Invoke(AgentAuditLog.RetainedThrough(folder), AgentAuditLog.Adopted(folder)); }
+            void Emit(Parsed line)
+            {
+                if (line.Error is { } text) { error.WriteLine(text); return; }
+                if (line.Row is not { } row) { return; }
+                if ((row.Gate is not null || row.Action == FleetEndBatch.Op) && !anchored) { fault?.Invoke("audit-incomplete"); error.WriteLine("audit: missing durable head; report incomplete."); }
+                if (row.PreviousTailIncomplete) { error.WriteLine("audit: recovered incomplete final record; report incomplete."); }
+                if (since is { } start && row.At < start
+                    || options.TryGetValue("--action", out var action) && row.Action != action
+                    || options.TryGetValue("--outcome", out var outcome) && row.Outcome != outcome) { return; }
+                // A copy: the remembered row is shared by later reads, and its chain is a mutable array.
+                if (receive is not null) { receive(row with { Chain = row.Chain is { } chain ? [.. chain] : null }); }
+                else { output.WriteLine(JsonSerializer.Serialize(row with { At = TimeZoneInfo.ConvertTime(row.At, Pacific) }, Json)); }
+            }
+            var key = Path.GetFullPath(folder);
+            ImmutableDictionary<string, Prefix> known;
+            lock (Prefixes) { known = Prefixes.GetValueOrDefault(key) ?? ImmutableDictionary<string, Prefix>.Empty; }
+            var kept = ImmutableDictionary.CreateBuilder<string, Prefix>(StringComparer.Ordinal);
             var files = Directory.GetFiles(folder, "*.jsonl");
             foreach (var file in files.Where(IsDaily).Order(StringComparer.Ordinal))
             {
+                var name = Path.GetFileName(file);
                 using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                var length = stream.Length;
                 var terminated = true;
-                if (stream.Length > 0) { stream.Seek(-1, SeekOrigin.End); terminated = stream.ReadByte() == '\n'; stream.Position = 0; }
+                if (length > 0) { stream.Seek(-1, SeekOrigin.End); terminated = stream.ReadByte() == '\n'; stream.Position = 0; }
+                var held = known.GetValueOrDefault(name);
+                if (terminated && Extend(stream, length, held, name) is { } prefix)
+                {
+                    kept[name] = prefix;
+                    foreach (var line in prefix.Lines) { Emit(line); }
+                    continue;
+                }
+                // Anything Extend could not prove (a torn tail, another encoding, a fault) is read from the first byte as always.
+                if (held is not null) { kept[name] = held; }
+                stream.Position = 0;
                 using var reader = new StreamReader(stream, new UTF8Encoding(false, true));
                 var number = 0;
                 while (reader.ReadLine() is { } raw)
                 {
                     number++;
                     if (reader.EndOfStream && !terminated) { error.WriteLine("audit: unterminated final record; report incomplete."); }
-                    try
-                    {
-                        var bytes = Encoding.UTF8.GetBytes(raw);
-                        var jsonReader = new Utf8JsonReader(bytes, isFinalBlock: !reader.EndOfStream || terminated, state: default);
-                        if (!JsonDocument.TryParseValue(ref jsonReader, out var document))
-                        {
-                            error.WriteLine($"audit: {Path.GetFileName(file)} line {number}: incomplete final record ignored.");
-                            continue;
-                        }
-                        using var doc = document!;
-                        if (jsonReader.Read() || jsonReader.BytesConsumed != bytes.Length) { throw new JsonException(); }
-                        var row = Read(doc.RootElement);
-                        if (row is null) { continue; }
-                        if ((row.Gate is not null || row.Action == FleetEndBatch.Op) && !anchored) { fault?.Invoke("audit-incomplete"); error.WriteLine("audit: missing durable head; report incomplete."); }
-                        if (row.PreviousTailIncomplete) { error.WriteLine("audit: recovered incomplete final record; report incomplete."); }
-                        if (since is { } start && row.At < start
-                            || options.TryGetValue("--action", out var action) && row.Action != action
-                            || options.TryGetValue("--outcome", out var outcome) && row.Outcome != outcome) { continue; }
-                        if (receive is not null) { receive(row); }
-                        else { output.WriteLine(JsonSerializer.Serialize(row with { At = TimeZoneInfo.ConvertTime(row.At, Pacific) }, Json)); }
-                    }
+                    try { Emit(Parse(raw, !reader.EndOfStream || terminated, name, number)); }
                     catch (JsonException)
                     {
-                        error.WriteLine($"audit: {Path.GetFileName(file)} line {number}: malformed record or unsupported version; report incomplete.");
+                        error.WriteLine($"audit: {name} line {number}: malformed record or unsupported version; report incomplete.");
                         return 1;
                     }
                 }
+            }
+            lock (Prefixes)
+            {
+                // The least recently read folder goes first; only files still present are kept, so a day retention removed drops out.
+                PrefixOrder.Remove(key);
+                if (PrefixOrder.Count >= 64) { Prefixes.Remove(PrefixOrder[0]); PrefixOrder.RemoveAt(0); }
+                PrefixOrder.Add(key);
+                Prefixes[key] = kept.ToImmutable();
             }
             return 0;
         }
@@ -115,6 +134,74 @@ public static class AuditCommands
             error.WriteLine("audit: could not read the audit files; report incomplete.");
             return 1;
         }
+    }
+
+    // One line before anchoring and filters: a row, an error to print, or neither (a header). Malformed throws JsonException.
+    readonly record struct Parsed(Row? Row, string? Error);
+    [ThreadStatic] internal static long LinesParsed;
+    static Parsed Parse(string raw, bool final, string name, int number)
+    {
+        LinesParsed++;
+        var bytes = Encoding.UTF8.GetBytes(raw);
+        var jsonReader = new Utf8JsonReader(bytes, isFinalBlock: final, state: default);
+        if (!JsonDocument.TryParseValue(ref jsonReader, out var document)) { return new(null, $"audit: {name} line {number}: incomplete final record ignored."); }
+        using var doc = document!;
+        if (jsonReader.Read() || jsonReader.BytesConsumed != bytes.Length) { throw new JsonException(); }
+        return new(Read(doc.RootElement), null);
+    }
+
+    // Every launch confirmation and launch intent loads the whole projection, and re-parsing every retained day made each
+    // one cost O(history), past the two seconds a writer waits for the lock. So, as the chain memo does, a read remembers
+    // per day file what the lines up to its final LF parsed to, bound to the SHA-256 of exactly those bytes. A later read
+    // hashes that prefix and parses only what follows; changed, shorter or torn files are read from the first byte as
+    // before, so the rows, errors and verdict are exactly a cold read's. Rows are immutable records; callers get new lists.
+    sealed record Prefix(long Length, byte[] Sha256, ImmutableArray<Parsed> Lines, int Count);
+    static readonly Dictionary<string, ImmutableDictionary<string, Prefix>> Prefixes = new(StringComparer.Ordinal);
+    static readonly List<string> PrefixOrder = [];
+    internal static void ForgetPrefixes(string folder)
+    {
+        var key = Path.GetFullPath(folder);
+        lock (Prefixes) { Prefixes.Remove(key); PrefixOrder.Remove(key); }
+    }
+
+    // A file that ends in LF, read from its remembered prefix when that still hashes the same. Null: read it whole.
+    static Prefix? Extend(FileStream stream, long length, Prefix? held, string name)
+    {
+        try
+        {
+            stream.Position = 0;
+            // An LF byte is a line end only in UTF-8: a UTF-16 or UTF-32 byte-order mark keeps the whole-file read.
+            if (length == 0 || stream.ReadByte() is 0x00 or 0xFE or 0xFF) { return null; }
+            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var lines = ImmutableArray.CreateBuilder<Parsed>();
+            var (from, number) = (0L, 0);
+            if (held is not null && held.Length <= length)
+            {
+                stream.Position = 0;
+                new AgentAuditLog.Window(stream, held.Length, sha).CopyTo(Stream.Null);
+                if (sha.GetCurrentHash().AsSpan().SequenceEqual(held.Sha256))
+                {
+                    if (held.Length == length) { return held; }
+                    (from, number) = (held.Length, held.Count);
+                    lines.AddRange(held.Lines);
+                }
+                else { sha.GetHashAndReset(); }
+            }
+            stream.Position = from;
+            // As the whole-file read: a byte-order mark is detected only at the file's start, and every later window starts just past an LF.
+            using (var reader = from == 0 ? new StreamReader(new AgentAuditLog.Window(stream, length, sha), new UTF8Encoding(false, true))
+                : new StreamReader(new AgentAuditLog.Window(stream, length - from, sha), new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: false))
+            {
+                while (reader.ReadLine() is { } raw)
+                {
+                    // Before the final LF every record is complete, so it is parsed as the final block, as the whole-file read does.
+                    var line = Parse(raw, true, name, ++number);
+                    if (line.Row is not null || line.Error is not null) { lines.Add(line); }
+                }
+            }
+            return new(length, sha.GetHashAndReset(), lines.ToImmutable(), number);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or DecoderFallbackException or JsonException) { return null; }
     }
 
     static Row? Read(JsonElement root)

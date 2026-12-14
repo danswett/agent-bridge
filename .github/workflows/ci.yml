@@ -38,7 +38,7 @@ permissions:
 # AB_CI_RUNNER_POOLS, a shard no idle ab-ci-main runner can take runs hosted instead of waiting. GitHub promises no
 # order between them, so nothing here relies on one: each run plans from the last commit main's CI
 # passed on and the latest published release, so untested and unpaid app changes reach a later run, merge-rule
-# judges main's newest finished run by run id and ignores cancelled or unfinished product evidence (quality/README.md §4.9),
+# judges main's newest finished run by run id (or a newer one still going once its own jobs make it green) and ignores cancelled or unfinished product evidence (quality/README.md §4.9),
 # and publish's checks keep releases in version and commit order (publish-gate). A re-run (attempt 2 on) has a group of
 # its own too, its run id, never cancelled.
 concurrency:

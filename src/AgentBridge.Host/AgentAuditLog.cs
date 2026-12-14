@@ -340,7 +340,7 @@ public sealed partial class AgentAuditLog
     }
 
     // Reads at most count bytes of a file from its position, hashing what it hands out; it never closes the file.
-    sealed class Window(Stream inner, long count, IncrementalHash? sha) : Stream
+    internal sealed class Window(Stream inner, long count, IncrementalHash? sha) : Stream
     {
         long left = count;
         public override int Read(byte[] buffer, int offset, int length) => Read(buffer.AsSpan(offset, length));
