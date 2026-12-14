@@ -74,12 +74,7 @@ public static class KeeperCommand
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
                     return await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
-                        async (session, c) =>
-                        {
-                            var refused = Refusal(await link.Current.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c), "committed");
-                            if (refused is null) { link.Named(async (again, c2) => Refusal(await again.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed")); }
-                            return refused;
-                        },
+                        (session, c) => link.NameAsync(async (over, c2) => Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed"), c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
                 });

@@ -35,13 +35,14 @@ public sealed class KeeperLinkTests
     readonly List<string> steps = [];
     readonly Queue<Func<Conn>> connections = new();
     string? registerRefuses, renameRefuses;
+    Func<CancellationToken, Task>? registering;
 
     KeeperLink Link() => new(_ =>
         {
             lock (steps) { steps.Add("connect"); }
             return connections.TryDequeue(out var next) ? Task.FromResult<IClientChannel>(next()) : throw new IOException("no host yet");
         },
-        (channel, _) => { lock (steps) { steps.Add("register"); } return Task.FromResult(registerRefuses); },
+        async (channel, c) => { lock (steps) { steps.Add("register"); } if (registering is { } wait) { await wait(c); } return registerRefuses; },
         line => { lock (log) { log.Add(line); } })
     { FirstRetry = TimeSpan.FromMilliseconds(5), LongestRetry = TimeSpan.FromMilliseconds(20) };
 
@@ -64,9 +65,13 @@ public sealed class KeeperLinkTests
         connections.Enqueue(() => second);
         var link = Link();
         Assert.Same(first, await link.ConnectAsync(default));
-        link.Named((channel, _) => { lock (steps) { steps.Add(ReferenceEquals(channel, second) ? "rename second" : "rename other"); } return Task.FromResult(renameRefuses); });
         using var stop = new CancellationTokenSource();
         var running = link.RunAsync(stop.Token);
+        Assert.Null(await link.NameAsync((channel, _) =>
+        {
+            lock (steps) { steps.Add(ReferenceEquals(channel, first) ? "name first" : ReferenceEquals(channel, second) ? "rename second" : "rename other"); }
+            return Task.FromResult(renameRefuses);
+        }, default));
 
         first.Send("keeper.wake");
         Assert.Equal("keeper.wake", await Next(link));
@@ -75,7 +80,7 @@ public sealed class KeeperLinkTests
         second.Send("keeper.end");
         Assert.Equal("keeper.end", await Next(link));
 
-        Assert.Equal(["connect", "connect", "connect", "register", "rename second"], steps);
+        Assert.Equal(["connect", "name first", "connect", "connect", "register", "rename second"], steps);
         Assert.True(first.Disposed);
         stop.Cancel();
         await running.WaitAsync(TimeSpan.FromSeconds(10));
@@ -97,8 +102,10 @@ public sealed class KeeperLinkTests
         renameRefuses = which == "rename" ? "session-released" : null;
         var link = Link();
         await link.ConnectAsync(default);
-        link.Named((_, _) => Task.FromResult(renameRefuses));
         var running = link.RunAsync(CancellationToken.None);
+        renameRefuses = null;
+        Assert.Null(await link.NameAsync((_, _) => Task.FromResult(renameRefuses), default));
+        renameRefuses = which == "rename" ? "session-released" : null;
 
         first.Drop();
         await running.WaitAsync(TimeSpan.FromSeconds(10));
@@ -107,5 +114,56 @@ public sealed class KeeperLinkTests
         Assert.Contains(log, l => l.Contains(which == "register" ? "version" : "session-released"));
         Assert.Equal(AgentBridge.Inbox.Keeper.KeeperServe.End, await Next(link));
         Assert.False(await link.Events.WaitToReadAsync());
+    }
+
+    // The host restarting while ACP negotiates: the first naming meets a connection that is gone, waits for the next one and names there.
+    [Fact]
+    public async Task Naming_over_a_connection_that_went_waits_for_the_next_one()
+    {
+        var first = new Conn();
+        var second = new Conn();
+        connections.Enqueue(() => first);
+        connections.Enqueue(() => second);
+        var link = Link();
+        await link.ConnectAsync(default);
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+        var tried = new List<string>();
+
+        var naming = link.NameAsync((channel, _) =>
+        {
+            if (ReferenceEquals(channel, first)) { tried.Add("first"); first.Drop(); throw new IOException("pipe broken"); }
+            tried.Add("second");
+            return Task.FromResult<string?>(null);
+        }, default);
+
+        Assert.Null(await naming.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["first", "second"], tried);
+        Assert.Same(second, link.Current);
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // Cancelled while a new connection registers: that connection, never installed, is disposed too.
+    [Fact]
+    public async Task A_connection_cancelled_mid_registration_is_disposed()
+    {
+        var first = new Conn();
+        var second = new Conn();
+        connections.Enqueue(() => first);
+        connections.Enqueue(() => second);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        registering = async c => { entered.TrySetResult(); await Task.Delay(Timeout.Infinite, c); };
+        var link = Link();
+        await link.ConnectAsync(default);
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+
+        first.Drop();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(second.Disposed);
+        Assert.True(first.Disposed);
     }
 }

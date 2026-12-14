@@ -23,6 +23,7 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
     readonly TimeProvider clock = time ?? TimeProvider.System;
     IClientChannel? current;
     Func<IClientChannel, CancellationToken, Task<string?>>? rename;
+    volatile bool stopped;
 
     public ChannelReader<string> Events => events.Reader;
     // Wakes the keeper raises itself (its runtime's progress, #7218 F1), beside the host's.
@@ -38,8 +39,30 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
         return channel;
     }
 
-    // The session is named: each reconnect names it again with this, after registering.
-    public void Named(Func<IClientChannel, CancellationToken, Task<string?>> again) => Volatile.Write(ref rename, again);
+    // Names the session over the current connection; a connection lost meanwhile (the host restarting while ACP negotiated) is waited out
+    // and the naming tried again over the next one. Once named, each reconnect names it again. A refusal is returned as it is.
+    public async Task<string?> NameAsync(Func<IClientChannel, CancellationToken, Task<string?>> name, CancellationToken ct)
+    {
+        while (true)
+        {
+            var channel = Current;
+            try
+            {
+                var refused = await name(channel, ct);
+                if (refused is null) { Volatile.Write(ref rename, name); }
+                return refused;
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException && !ct.IsCancellationRequested)
+            {
+                log($"keeper: the host's connection went while naming the session ({e.GetType().Name}); waiting for the next one");
+                while (ReferenceEquals(Volatile.Read(ref current), channel))
+                {
+                    if (stopped) { throw new IOException("the keeper's link to its host has ended"); }
+                    await Task.Delay(FirstRetry, clock, ct);
+                }
+            }
+        }
+    }
 
     // Until ct ends: the current connection's events into Events, and a new connection each time one closes.
     public async Task RunAsync(CancellationToken ct)
@@ -57,6 +80,7 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         finally
         {
+            stopped = true;
             events.Writer.TryComplete();
             if (Volatile.Read(ref current) is { } last) { await Quietly(last); }
         }
@@ -76,21 +100,21 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
         {
             await Task.Delay(wait, clock, ct);
             IClientChannel? channel = null;
+            var installed = false;
             try
             {
                 channel = await connect(ct);
                 if (await register(channel, ct) is { } refused)
                 {
                     log($"keeper: the host refused the keeper's registration again ({refused}); the keeper ends");
-                    await Quietly(channel);
                     return false;
                 }
                 if (Volatile.Read(ref rename) is { } again && await again(channel, ct) is { } unnamed)
                 {
                     log($"keeper: the host refused the keeper's session again ({unnamed}); the keeper ends");
-                    await Quietly(channel);
                     return false;
                 }
+                installed = true;
                 if (Interlocked.Exchange(ref current, channel) is { } old) { await Quietly(old); }
                 log("keeper: reconnected to the host");
                 return true;
@@ -99,9 +123,10 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                 or InvalidOperationException or UnauthorizedAccessException || e is OperationCanceledException && !ct.IsCancellationRequested)
             {
                 log($"keeper: no connection to the host yet ({e.GetType().Name}); retrying in {wait.TotalSeconds:0.#} s");
-                if (channel is not null) { await Quietly(channel); }
                 wait = wait * 2 < LongestRetry ? wait * 2 : LongestRetry;
             }
+            // A connection not installed (a refusal, a failure, cancellation mid-registration) goes here, on every path.
+            finally { if (!installed && channel is not null) { await Quietly(channel); } }
         }
     }
 
