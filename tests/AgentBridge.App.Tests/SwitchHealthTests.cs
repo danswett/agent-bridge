@@ -103,6 +103,7 @@ public sealed class SwitchHealthTests
     {
         Assert.Equal((V.Failed, "malformed"), Judge(Result() with { Sessions = null! }));
         Assert.Equal((V.Failed, "malformed"), Judge(Result() with { Unresolved = [null!] }));
+        Assert.Equal((V.Failed, "malformed"), Judge(Result(), baseline: Baseline with { Sessions = [new(null!, "i1", 500, 5000)] }));
         Assert.Equal(V.Failed, Judge(Result(new L("s1", "i1")), (_, _) => throw new System.ComponentModel.Win32Exception(5)).Item1);
         Assert.Equal(V.Pass, Judge(Result(new L("s1", "i1"), new L("s2", "i2")), baseline: Baseline with { Sessions = [] }).Item1);
     }
