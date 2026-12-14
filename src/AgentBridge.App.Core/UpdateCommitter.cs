@@ -10,7 +10,9 @@ namespace AgentBridge.App.Core;
 // verified, both inherited deadlines and the acknowledging observer's exact identity are checked again. Without
 // acknowledgment, past a deadline, with that observer gone or if the pointer cannot be published, the record moves to
 // aborting and the old pointer stays authoritative; a publication whose outcome cannot be read is left pending for
-// the observer to reconcile. Effect fencing comes with its own slice. No caller yet.
+// the observer to reconcile. The release's gates (U5: its halt, its lockout) are checked again under the lock before the
+// record is published (refused, nothing is) and at the commit point (refused, the record moves to aborting: a halt
+// published after registration takes the safe abort path). Effect fencing comes with its own slice.
 public sealed class UpdateCommitter(string root, TimeProvider? time = null)
 {
     public sealed record Request(int Pid, long Started, string Transaction, long Generation, long? OldGeneration,
@@ -25,9 +27,10 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
     // not committed is left aborting for the observer's abort handoff. The acknowledgment returns the acknowledging
     // observer's identity, or null for none.
     public string? Commit(Request request, Func<UpdateTransaction.Record, UpdateObserver.Identity?> acknowledge,
-        Func<int, long, bool>? running = null)
+        Func<int, long, bool>? running = null, Func<string?>? gates = null)
     {
         running ??= UpdateObserver.Running;
+        gates ??= () => null;
         var intents = new WriterIntent(root, time);
         if (intents.AdmitLock(request.Pid, request.Started, request.Transaction, request.Generation) is { } refused) { return refused; }
         WriterIntent.Record? intent;
@@ -72,6 +75,7 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
         if (transactions.Read() is not null) { return "transaction-pending"; }
         // Waiting for the lock and verifying the old slot spend the helper's budget too: an expired handoff publishes nothing.
         if (time.GetUtcNow() >= intent.WriterDeadline) { return "writer-deadline-passed"; }
+        if (Gate(gates) is { } closed) { return closed; }
         transactions.Publish(held, intent, record);
 
         string? Abort(string why)
@@ -98,6 +102,7 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
             try { alive = running(observer.Pid, observer.Started); }
             catch (Exception e) when (e is not Refused) { throw new Refused("observer-unverifiable"); }
             if (!alive) { throw new Refused("observer-gone"); }
+            if (Gate(gates) is { } closed) { throw new Refused(closed); }
         }
         try { pointer.Publish(request.Next, AtCommitPoint, request.Generation); }
         catch (Refused why) { return Abort(why.Message); }
@@ -110,6 +115,13 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
             return published == request.Generation ? null : Abort("pointer-publication-failed");
         }
         return null;
+    }
+
+    // A gate that cannot be asked refuses.
+    static string? Gate(Func<string?> gates)
+    {
+        try { return gates(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return $"gates-unavailable: {e.GetType().Name}"; }
     }
 
     static bool Unreadable(Exception e) =>
