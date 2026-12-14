@@ -77,6 +77,39 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Contains(400, table.Keys);
     }
 
+    // The launcher ended but its host did not: once its parent has gone its ancestry no longer tells it, but it was
+    // identified before, so the retry still ends it.
+    [Fact]
+    public void A_host_whose_launcher_already_ended_is_still_ended_on_the_retry()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var refusals = 1;
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) =>
+            {
+                acts.Add($"end {pid}");
+                if (pid == 300 && refusals-- > 0) { return false; }
+                table.Remove(pid);
+                return true;
+            }, starts.Add, (pid, _) => table.ContainsKey(pid)).Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        table[300] = [table[300][0]];
+        Assert.True(actions.StopFailedPair(Record));
+        Assert.Equal(["end 1", "end 301", "end 300", "end 1", "end 301", "end 300"], acts);
+        Assert.Empty(table);
+    }
+
+    // A host running from the failed slot is ended even when its launcher runs from elsewhere.
+    [Fact]
+    public void A_failed_slots_host_under_another_folders_launcher_is_ended()
+    {
+        table[300] = [new(300, T.AddMinutes(2), Path.Combine(root, Next.Slot.RelativePath, Exe("agent-bridge-host"))), new(101, T.AddMinutes(1), Path.Combine(root, "current", Exe("agent-bridge-hostw")))];
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.Contains("end 300", acts);
+    }
+
     [Fact]
     public void A_failed_pair_not_proven_gone_is_not_done()
     {

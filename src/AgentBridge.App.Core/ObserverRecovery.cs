@@ -8,8 +8,10 @@ namespace AgentBridge.App.Core;
 // each true only once its effect is proven, so UpdateReconciler.ContinueRecovery journals it and moves on (and retries
 // it otherwise). The failed pair is every launcher and host still running from the failed slot, and the root alias that
 // started each launcher, each ended by pid and exact start: the root aliases first, and the launchers and hosts only once
-// those are proven gone (so none restarts another, and an alias still running is tried again, not orphaned); proven when
-// none is left and none is in doubt. The previous pair is started through the root alias, which resolves the rolled-back
+// those are proven gone (so none restarts another, and an alias still running is tried again, not orphaned); the ones
+// identified are kept (switch-failed-pair.json), so one whose launcher has gone is still ended; proven when none of them
+// is left and nothing else runs from the slot. Helpers running the failed slot's image (an agent's MCP server) are left
+// running: the slot stays theirs until they end (its lease and reclaim are a later slice). The previous pair is started through the root alias, which resolves the rolled-back
 // pointer (or legacy current), never while a root alias may already run (a retry starts no second one). Under the stop
 // marker's lock: only this switch's own marker is cleared, and the root alias is started while the lock is held, as a
 // switch's (its first launcher leaves a Stop standing, even one written after it started); a person's Stop is honoured:
@@ -29,15 +31,50 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
 
     public UpdateReconciler.RecoveryActions Actions => new(StopFailedPair, StartPreviousPair, Account);
 
+    public const string FailedPairFile = "switch-failed-pair.json";
+    // The failed pair's processes once identified, kept across retries and relaunches: one whose parent has gone since
+    // (its launcher ended, it did not) can no longer be told by its ancestry, but is still ended by pid and exact start.
+    public sealed record Process(int Id, long Started, string Kind);
+    public sealed record FailedPair(long Generation, List<Process> Processes);
+
     bool StopFailedPair(UpdateTransaction.Record record)
     {
-        if (install.In(record.Next.Slot.RelativePath) is not { } running) { return false; }
-        var launchers = running.Where(IsLauncher).ToList();
-        var aliases = launchers.Select(l => install.RootAliasAbove(l.Id)).OfType<PeerProcess>().DistinctBy(a => a.Id).ToList();
-        foreach (var a in aliases) { (end ?? End)(a.Id, a.StartedAt!.Value.UtcTicks); }
-        if (aliases.Any(a => (alive ?? WriterIntent.Alive)(a.Id, a.StartedAt!.Value.UtcTicks))) { return false; }
-        foreach (var p in launchers.Concat(running.Where(p => !IsLauncher(p)))) { (end ?? End)(p.Id, p.StartedAt!.Value.UtcTicks); }
-        return install.In(record.Next.Slot.RelativePath) is [];
+        var path = Path.Combine(root, FailedPairFile);
+        var known = Read(path) is { } kept && kept.Generation == record.Generation ? kept.Processes : [];
+        var running = install.In(record.Next.Slot.RelativePath);
+        var found = (running ?? []).Select(p => new Process(p.Id, p.StartedAt!.Value.UtcTicks, IsLauncher(p) ? "launcher" : "host"))
+            .Concat((running ?? []).Where(IsLauncher).Select(l => install.RootAliasAbove(l.Id)).OfType<PeerProcess>()
+                .Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
+            .Where(p => !known.Contains(p)).ToList();
+        if (found.Count > 0) { known = [.. known, .. found]; Write(path, new FailedPair(record.Generation, known)); }
+        var live = (alive ?? WriterIntent.Alive);
+        // Root aliases first, and the rest only once those are gone (none restarts another; an alias is tried again).
+        var aliases = known.Where(p => p.Kind == "alias").ToList();
+        foreach (var a in aliases) { (end ?? End)(a.Id, a.Started); }
+        if (aliases.Any(a => live(a.Id, a.Started))) { return false; }
+        foreach (var p in known.Where(p => p.Kind == "launcher").Concat(known.Where(p => p.Kind == "host"))) { (end ?? End)(p.Id, p.Started); }
+        return !known.Any(p => live(p.Id, p.Started)) && install.In(record.Next.Slot.RelativePath) is [];
+    }
+
+    static FailedPair? Read(string path)
+    {
+        try { return File.Exists(path) ? JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path)) is { Processes: not null } read ? read : null : null; }
+        catch (JsonException) { return null; }
+    }
+
+    static void Write<T>(string path, T value)
+    {
+        var staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                file.Write(JsonSerializer.SerializeToUtf8Bytes(value));
+                file.Flush(flushToDisk: true);
+            }
+            File.Move(staging, path, overwrite: true);
+        }
+        finally { File.Delete(staging); }
     }
 
     static bool IsLauncher(PeerProcess p) => Path.GetFileNameWithoutExtension(p.Image) == "agent-bridge-hostw";
@@ -82,17 +119,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         }
         if (journal.Failures.Any(f => f.Generation == record.Generation)) { return; }
         journal.Failures.Add(new(record.Release, record.Generation, Time.GetUtcNow()));
-        var staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                file.Write(JsonSerializer.SerializeToUtf8Bytes(journal));
-                file.Flush(flushToDisk: true);
-            }
-            File.Move(staging, path, overwrite: true);
-        }
-        finally { File.Delete(staging); }
+        Write(path, journal);
     }
 
     // Ends that exact process; true once it has (or another process now has its id).
@@ -100,7 +127,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     {
         try
         {
-            using var process = Process.GetProcessById(pid);
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
             if (process.StartTime.ToUniversalTime().Ticks != started) { return true; }
             process.Kill(entireProcessTree: false);
             return process.WaitForExit(TimeSpan.FromSeconds(5));
