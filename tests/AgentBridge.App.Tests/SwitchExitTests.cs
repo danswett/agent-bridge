@@ -127,16 +127,19 @@ public sealed class SwitchExitTests : IDisposable
     {
         var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
         var asked = false;
+        var logs = new System.Collections.Concurrent.ConcurrentQueue<string>();
         Task<bool> run;
         using (HostLauncherContract.LockStopMarker(folder, TimeSpan.Zero))
         {
             var cutoff = time.GetUtcNow().AddSeconds(1);
-            run = Task.Run(() => new SwitchExit(folder, time, _ => { }).RunAsync(Record(legacy: true, time.GetUtcNow().AddSeconds(30)), true, cutoff,
+            run = Task.Run(() => new SwitchExit(folder, time, logs.Enqueue).RunAsync(Record(legacy: true, time.GetUtcNow().AddSeconds(30)), true, cutoff,
                 _ => { asked = true; return Task.CompletedTask; }, (_, _) => false, () => { }));
             await Task.Delay(100);
             time.Advance(TimeSpan.FromSeconds(2));
         }
 
         Assert.Equal((false, false, false), (await run.WaitAsync(TimeSpan.FromSeconds(10)), asked, File.Exists(Path.Combine(folder, HostLauncherContract.StopMarker))));
+        // Refused inside the lock, not by the pre-check (which a slow start past the advance would reach instead).
+        Assert.Contains("legacy switch not started: past its deadline", logs);
     }
 }
