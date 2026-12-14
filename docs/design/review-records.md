@@ -81,8 +81,8 @@ a pull request: every PR is authored by the one stored login, and branch names a
   checked inside the fenced attempt, as for a claim. **Who may bind:** the first bind wins; replacing a live binding needs
   the holder's `review-owner-release`, or a read-all seat holder (S2b-2) rebinding it. **Independence:** a session that
   holds or wrote any claim on that PR cannot bind it, and a session that is or ever was bound to it (the PR's owner history
-    is kept with the binding row, and outlives release and expiry) is `conflict` for any claim or handover on it, so an owner
-    is never one of its own readers and owner notices never open another family's findings to a reader. The binding expires
+  is kept with the binding row, and outlives release and expiry) is `conflict` for any claim or handover on it, so an owner
+  is never one of its own readers and owner notices never open another family's findings to a reader. The binding expires
   14 days after its last bind; a `pull_request closed` delivery (S3, a new handled action) clears it. The host verb is
   `agent-bridge-host review own --pr <n>`, run as the owning session's own credential session; nothing infers an owner.
 - *Notices.* A notice is outstanding for each final `NOT CLEAN` record of a bound PR not yet acknowledged under the
