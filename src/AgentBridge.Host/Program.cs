@@ -1298,7 +1298,8 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed)), Log); }
+                // Then the session shows inputOwner "inbox" now, whether its hooks registered it before or after this commit (v1-sessions.md).
+                committed: (request, session) => { headless.Committed(request, session); _ = source.InputOwnerChangedAsync(session); })), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
