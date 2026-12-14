@@ -65,6 +65,22 @@ See [sessions.list](v1-sessions.md#sessionslist) and
 - Each accepted call invokes the `AuditFleetList` hook with the agent's principal. It records nothing until the audit log (#1401) is assigned to it.
 - Reads the connection-local registry/presence view, including known-only machines, without query-triggered network I/O; see [host-local fleet reads](../design/local-fleet-registry.md) for `fresh: true` and relay-first deployment requirements. A relay without `registryStreamV1` refuses `unsupported`, not a per-query fetch fallback.
 
+### Role roster (`view: "roles"`, dark)
+
+```json
+{ "id": 4, "op": "fleet.list", "data": { "view": "roles", "roles": ["chief", "quality"] } }
+```
+
+The agent-readable role roster ([role-roster.md](../design/role-roster.md)): one relay `seat-read` of every seat and ONE scoped
+registry snapshot, never a read per role. `roles` is 1 to 64 distinct catalog role names; any other member (`include`, `page`, a
+machine or account) or value refuses before any read. Reply: `{ "fleetScope", "roles": [ { "role", "roleId", "state"?, "result",
+"session"? } ] }`, one row per requested role in request order. `result` is `found` (one uniquely verified live holder: `session`
+is `{ "id", "node", "machine", "state", "since", "model"? }`), `noHolder`, `quiescing` (pending; never an ID), `closed` (a closing
+or closed seat), `notOpen` (no seat), `offline` (the holder is not live where coverage is known) or `incomplete` (two live
+matches, an unverified one, or unknown coverage). No row carries a name; only `found` carries IDs. An unreadable seat table,
+no role seats on this host or a connection, account or scope change before the answer completes refuses the whole read.
+Nothing is kept; the answer grants no send or other authority.
+
 ### Paging
 
 One message holds at most 65,519 bytes, so a large fleet's unpaged reply is refused as `response too large`. A client that expects that asks for pages; a call without `page` is answered exactly as above.

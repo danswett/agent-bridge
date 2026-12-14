@@ -105,6 +105,27 @@ public sealed class RoleSeatClientTests
         }
     }
 
+    // The role roster's one read of every seat: an active holder's ID only, never a pending (quiescing) holder's; a reply that
+    // cannot be read is unavailable, never an empty list.
+    [Fact]
+    public async Task Reading_every_seat_keeps_only_an_active_holders_id()
+    {
+        object reply = new { };
+        object? sent = null;
+        using var client = new RoleSeatClient(new FakeTimeProvider(), null, (message, _) =>
+        { sent = message(1); return Task.FromResult<JsonElement?>(JsonSerializer.SerializeToElement(reply)); });
+        object Seat(string id, string binding, string holder) => new { roleId = id, roleClass = "lead", state = "open", holderEpoch = 2, binding = new { state = binding, holderSessionId = holder } };
+        reply = new { error = (string?)null, seats = new[] { Seat("r1", "active", "s1"), Seat("r2", "quiescing", "s2") } };
+
+        var all = await client.ReadAllAsync();
+
+        Assert.Equal("""{"t":"seat-read","id":1}""", JsonSerializer.Serialize(sent));
+        Assert.Equal([new SeatView("r1", "lead", "open", "active", "s1"), new SeatView("r2", "lead", "open", "quiescing", null)], all.Seats);
+        reply = new { error = (string?)null, seats = new[] { new { roleId = "r1" } } };
+        var unreadable = await client.ReadAllAsync();
+        Assert.Equal(("unavailable", 0), (unreadable.Error, unreadable.Seats.Count));
+    }
+
     static (FakeTimeProvider Time, FakeRelay Relay, RoleSeatClient Client) Fake()
     {
         var time = new FakeTimeProvider(DateTimeOffset.UnixEpoch);

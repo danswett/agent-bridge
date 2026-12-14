@@ -465,7 +465,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             using var fresh = RegistryReads.Scope(IsFresh(data));
             AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
             object? result;
-            if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("launchOptions", out var target))
+            if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("view", out _))
+            { mode = "roles"; result = await RolesAsync(data, caller, ct); }
+            else if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("launchOptions", out var target))
             { mode = "launchOptions"; result = await LaunchOptionsAsync(data, target, caller, ct); }
             else if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("page", out var page))
             { mode = "page"; result = await PageAsync(channel, page, withNames, caller, laps, ct); }
