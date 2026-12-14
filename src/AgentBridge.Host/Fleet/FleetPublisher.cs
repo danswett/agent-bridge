@@ -34,7 +34,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -85,6 +85,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var durable = share && relaySupportsDurableErrors && activations is not null && errors is not null
                 ? DurableErrors(ordered.Select(e => (e.Session, captured[e.Session.Id].Process)), activations, errors) : null;
             // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
+            // Cut 7 (#6122): the host's own version on every row, from the same reading machine health takes, never guessed.
+            var hostVersion = relaySupportsExecutionIdentity ? RosterExecutionIdentity.Clean(health?.Invoke(clock.GetUtcNow())?.HostVersion?.Value) : null;
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
@@ -115,6 +117,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         error = durable is not null ? durableRow?.Error
                             : relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
                             ? new { kind = "not-responding", code = "lane-parked", reason } : null,
+                        agentKind = relaySupportsExecutionIdentity ? RosterExecutionIdentity.KindOf(s.Agent) : null,
+                        hostVersion = relaySupportsExecutionIdentity ? hostVersion : null,
                         startedAt = fields.Process is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),

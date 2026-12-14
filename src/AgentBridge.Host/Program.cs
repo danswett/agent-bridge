@@ -1408,6 +1408,10 @@ async Task<int> ServeAsync(HostHandover handover)
                 // Dark (R1b): readers before FleetLaunchOffers.SeatRoles drop an offer carrying seatRoles, and the seat launch hook (#7059)
                 // must be wired; flip to relay.Capabilities.Contains(FleetLaunchOffers.SeatRolesCapability) after an SRE-confirmed reader floor.
                 relaySupportsLaunchSeatRoles: false,
+                // Dark (roster cut 7, #6122): hosts before it refuse shard rows with agentKind/cliVersion/hostVersion (RelayFleetRoster.Shards
+                // checks members against the catalog); flip to relay.Capabilities.Contains(RosterExecutionIdentity.RelayCapability) after an
+                // SRE-confirmed reader floor.
+                relaySupportsExecutionIdentity: false,
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
