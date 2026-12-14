@@ -333,7 +333,7 @@ uncertain and how terminal retention interacts with later authenticated outcomes
 Never label socket/paste/queued evidence `delivered-to-session`, erase uncertainty,
 regress a terminal failure or retry potentially typed keys to obtain a receipt.
 
-**O3 proposal (LANE-NATIVE, Dec 14, for Engineering's ruling; nothing here is approved).**
+**O3 decision (Engineering, Dec 14 11:25 PT: LANE-NATIVE's proposal accepted as written).**
 It keeps the relay's host-custody fact and the session fact apart, and makes every
 transition monotonic under the existing account-document CAS.
 
@@ -386,10 +386,11 @@ transition monotonic under the existing account-document CAS.
 6. *Retention.* `receiptRetention` runs from the latest committed transition (`TerminalAt`,
    or `OutcomeAt` when later). A report for a retained-out tombstone is answered
    `expired-retention`, and the host stops resending it.
-   - **Question for Eng:** `failed:expired` means no committed host ack, not "never
-     written" (O2). An authenticated outcome that arrives for it later keeps the failure
-     (no regression) and adds `late: delivered | uncertain`. Lookup then tells the sender
-     not to resend. The alternative is to drop the late report. Recommended: keep `late`.
+   - `failed:expired` means no committed host ack, not "never written" (O2). Ruled: an
+     authenticated outcome that arrives for it later keeps the failure and adds
+     `late: delivered | uncertain` with its `OutcomeAt`; the report is not dropped. A late
+     `delivered` never turns `failed` into `delivered`. Lookup then tells the sender not
+     to resend.
 7. *Schema.* New optional entry fields: `Uncertain`, `OutcomeAt`, `Reason` and `Late`.
    A document that holds any of them is written as version 4, fenced exactly like
    version 3's evidence. An older replica misses the ETag and fails closed. The reader
@@ -406,9 +407,8 @@ transition monotonic under the existing account-document CAS.
    - `delivered-to-host` reads as Queued `delivered-to-host`.
    - Socket, paste or queued evidence never reads as `delivered-to-session`.
 
-S9 then builds items 1-5 and 7. S10 builds item 8's lookup. S13 makes the target
+S9 builds items 1-5 and 7. S10 builds item 8's lookup. S13 makes the target
 host's `target-ended` report visible, gated by item 5's no-possible-send proof.
-Item 6's question needs a ruling before S9.
 
 **O4 - Seats:** decide authenticated successor resolution and immutable logical-seat
 versus exact-session binding/custody transfer. No accepted request is silently
