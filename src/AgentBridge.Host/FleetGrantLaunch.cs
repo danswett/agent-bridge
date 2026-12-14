@@ -195,7 +195,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         var input = context.Input;
         var (settings, problem) = HostSettings.Load(folder);
         if (problem is not null || settings.SectionProblems.Any())
-        { throw new FleetLaunchDenied("policy", problem is not null ? "config.json cannot be read" : "config.json: " + settings.SectionProblems.First()); }
+        { throw new FleetLaunchDenied("policy", problem is not null ? "config.json cannot be read" : "config.json has a setting problem (agent-bridge-host config show)"); }
         if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled)
         { throw new FleetLaunchDenied("kill-switch"); }
         if (context.Ungranted && settings.Agents.Restrictions) { throw new FleetLaunchDenied("grant-missing"); }

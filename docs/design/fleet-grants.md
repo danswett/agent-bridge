@@ -578,9 +578,9 @@ each time with every pre-send check made again and a fresh envelope with a new n
 about 2.5 minutes later; a plain `fleet launch --target` waits up to 12 minutes for it (each attempt's relay request waits up to 90 s for the
 target's start and ready wait; Chief P0, Dec 13: at 30 s a 20 s ready wait lost the answer). The sending host logs each attempt with fixed codes
 (request, short target, attempt, outcome, reason code or failure type). The receiving host logs each request it serves
-(request, short peer, outcome, reason code), and a launch its pipeline refuses also logs its request, principal, code and fixed
-host-side cause (for example the config section problem or the unapproved workspace behind a `policy`); the receipt and the audit
-still carry only the code. Only if the budget runs out does the caller get `warming-up`, and
+(request, short peer, outcome, reason code; a request refused before its envelope verifies is logged at most at the rate-cap
+pace per peer), and a launch its pipeline refuses also logs its request, principal, code and fixed host-side cause (for
+example a config setting problem or the unapproved workspace behind a `policy`); the receipt and the audit still carry only the code. Only if the budget runs out does the caller get `warming-up`, and
 after a REFUSAL the caller may retry with a fresh envelope and the SAME request id (never a new request id: that would be a new operation and could double-launch); an UNCONFIRMED result is never retried or resent, it is resolved with `launches status`. No store or new file is added. Noted alternative, not chosen: a durable (sourceDevice, nonce)
 file that survives restart and removes the pause, at the cost of a private atomic store and its recovery rules.
 The sender's envelope `generation` is diagnostic only: the receiver fences on its own grant generation (as local launches do).

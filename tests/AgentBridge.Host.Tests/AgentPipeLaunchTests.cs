@@ -1661,6 +1661,20 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.DoesNotContain(lines, l => l.Contains("hello", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Requests_refused_before_their_envelope_verifies_are_logged_at_most_at_the_rate_cap_pace()
+    {
+        using var key = P256KeyPair.Generate();
+        var lines = new List<string>();
+        var r = OpenRemote(key, source: new FleetPublisherTests.Source(), log: lines.Add);
+        for (var i = 0; i < RateCap.PerMinute + 3; i++) { Assert.Equal(LaunchOutcome.Refused, (await r.Receiver.ReceiveAsync(r.Channel, default)).Result.Outcome); }
+        Assert.Equal(RateCap.PerMinute, lines.Count(l => l.StartsWith("fleet remote launch received: request=none ", StringComparison.Ordinal)));
+        // A verified request is still logged after the unverified budget is spent.
+        var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", "Nowhere", "claude", Permissions: "ask", Prompt: "hello");
+        await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject));
+        Assert.Contains(lines, l => l.StartsWith($"fleet remote launch received: request={request} ", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData("admission")]
     [InlineData("prepare")]

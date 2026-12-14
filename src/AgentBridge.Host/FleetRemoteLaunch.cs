@@ -32,18 +32,22 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
     readonly FleetActionReplayCache replays = new(4096, TimeSpan.FromSeconds(30), startedAt ?? (clock ?? TimeProvider.System).GetUtcNow());
 
     // The host log: one line per received request with its id, the peer and the outcome, so a refusal is found on the target as on the sender.
+    // A request refused before its envelope verified is logged at most at the RateCap pace per peer, so unsigned traffic cannot roll the log.
     internal Action<string>? Log { get; set; }
+    readonly RateCap unverifiedLogs = new(clock ?? TimeProvider.System);
 
     public async Task<FleetLaunchReceipt> ReceiveAsync(LiteChannel channel, JsonElement data, Task? closed = null)
     {
         var started = time.GetTimestamp();
-        var receipt = await ReceiveCoreAsync(channel, data, closed);
-        Log?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        var verified = new System.Runtime.CompilerServices.StrongBox<bool>();
+        var receipt = await ReceiveCoreAsync(channel, data, closed, verified);
+        if (Log is null || !verified.Value && !unverifiedLogs.Allow(channel.PeerId, Op)) { return receipt; }
+        Log.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
             $"fleet remote launch received: request={(receipt.Request == Guid.Empty ? "none" : receipt.Request.ToString("D"))} peer={(channel.PeerId is { Length: >= 8 } p ? p[..8] : "other")} outcome={receipt.Result.Outcome.ToString().ToLowerInvariant()} reason={receipt.Reason ?? "none"} ms={(long)time.GetElapsedTime(started).TotalMilliseconds}"));
         return receipt;
     }
 
-    async Task<FleetLaunchReceipt> ReceiveCoreAsync(LiteChannel channel, JsonElement data, Task? closed)
+    async Task<FleetLaunchReceipt> ReceiveCoreAsync(LiteChannel channel, JsonElement data, Task? closed, System.Runtime.CompilerServices.StrongBox<bool> verified)
     {
         // The lite kill (ILiteMode.On, the same switch as lite messaging) turns remote launch off, before any parse or side effect.
         if (!gate.On) { return Refuse("kill-switch"); }
@@ -68,6 +72,7 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
         FleetActionBody action;
         try { action = FleetActionEnvelope.Verify(signed, point, channel.Account, channel.PeerId, channel.Self, now); }
         catch (InvalidDataException) { return Reject("policy", input); }
+        verified.Value = true;
         if (action.GrantId != input.Grant.ToString("D") || action.Request != input.Request
             || action.PayloadSha256 != FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)))
         { return Reject("policy", input, channel.PeerId); }
