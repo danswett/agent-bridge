@@ -871,9 +871,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      landing pull requests on a broken main, which makes the breakage hard to untangle. Each run
      walks main's `ci.yml` push runs newest first, across up to 100 runs. It does not demand
      a separate finished run for every merged commit: the newest finished usable product
-     evidence decides, subject to the finished-run holds and reliance checks below. An
-     unfinished or cancelled whole run proves nothing and is passed over before its jobs
-     are read, even when it has partial product evidence; cumulative
+     evidence decides, subject to the finished-run holds and reliance checks below. A cancelled
+     whole run proves nothing and is passed over before its jobs are read. A run still going
+     counts only once its own jobs alone make it green, relying on no parent and on no older run's result: its plan and every required job (below, by
+     the run's own `main_green`) finished and passed, so a slow job that doesn't hold main, such
+     as an Arm64 installer or `app (win-arm64)`, no longer leaves main judged by an older finished
+     run (owner P0, Dec 13 2026). Any other verdict on it, a required job still running, not yet
+     created or failed included, passes it over, as does a jobless tip's pending plan fallback,
+     even when it has partial product evidence; cumulative
      planning carries its untested changes and unpublished app changes into a later run.
      **A completed `startup_failure` or `success` tip run with no jobs uses the newest earlier
      run with a plan within ten commits, including the tip.** Discovery reads the
@@ -926,7 +931,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
-     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
+     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **This hold is on a finished run only** (a run still going counts only when green, above). While that run is re-run,
      whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
      until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
      re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`
@@ -1423,7 +1428,7 @@ Linux), `ha-integration`, the three `light-*` jobs, and `app (win-x64)` as a **b
 `app (win-arm64)`, `product (windows-11-arm)`, `pwa-ui` and `pwa-e2e` (Chromium and WebKit), `spikes` and `spikes-linux`, and an aggregate
 `full-gate` that, like `quality-gate`, fails when a job it selected was skipped (so a FULL run whose WebKit lane did not run is not a pass).
 * **When FULL is to run.** For every push to `main`, at once, beside that push's FAST run (owner ruling A, Dec 13, for #6369's c1: R0 and R1 green within 15 minutes of a merge, which R1 waiting for the whole CI run, then 27 min p50, could not reach). Its `trigger` names the pushed commit only when a FAST push run on main exists for exactly it (read by commit through the API, with a few tries, since both start together; it need not have passed yet), so it packs as
-  `0.1.<that run's number>` and the version stays above every release: a workflow of its own would count from 1, below them all. A commit is validated when both its FAST and its FULL run are green: Pages, `release-full-run` and the train read the FAST run's result as well as FULL's, never FULL's alone. Every pushed commit has its own FULL run in its own group (`full-push-<sha>`) and nothing cancels: FULL runs for different commits overlap. A run's name, `Full <sha>`, is the commit it tested, and Pages, the train and `full-red` attribute by it. (Until Dec 13 FULL followed each green FAST run as a `workflow_run` of `CI`, only the newest; the catalog check, `FullLane`, now allows `push` to `main` exactly, `schedule` and `workflow_dispatch`, and pins the trigger's `ok`.) To re-run it, dispatch FULL by hand on `main` while that commit is still
+  `0.1.<that run's number>` and the version stays above every release: a workflow of its own would count from 1, below them all. A commit is validated when both its FAST and its FULL run are green: Pages, `release-full-run` and the train read the FAST run's result as well as FULL's, never FULL's alone. Pushes share one group (`full-push`, `queue: max`) that never cancels: one FULL run goes at a time and every push's run waits its turn, since GitHub admits waiting runs by arrival, not commit order. A push's first attempt admitted after `main` has moved past it cancels itself in `trigger` (`actions: write`) when `main`'s head has its own pushed FULL run that is waiting, running, or finished green or red, so the queue doesn't back up: that run validates its ancestors, and the cancelled run reads as having tested nothing. Otherwise it tests its commit. A re-run waits its turn and tests its commit. A group per commit (Dec 13, #7154) put about 12 hosted jobs on every push beside R0, and R0's Windows shards queued 4-7 minutes for runners. A run's name, `Full <sha>`, is the commit it tested, and Pages, the train and `full-red` attribute by it. (Until Dec 13 FULL followed each green FAST run as a `workflow_run` of `CI`, only the newest; the catalog check, `FullLane`, now allows `push` to `main` exactly, `schedule` and `workflow_dispatch`, and pins the trigger's `ok`.) To re-run it, dispatch FULL by hand on `main` while that commit is still
   main's tip: `gh workflow run full.yml --ref main` (no input: it tests the tip of `main`). A by-hand FULL run on `main` at the exact commit counts for Pages and the train (`release-full-run`: `head_branch` is `main`,
   `head_sha` is that commit), and one on any branch never counts; only people who can run workflows here (write access) can dispatch it. There is no scheduled sweep for a commit without a FULL run and the release train
   does not dispatch FULL (neither exists yet).
