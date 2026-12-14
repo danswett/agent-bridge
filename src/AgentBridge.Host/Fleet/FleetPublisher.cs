@@ -85,8 +85,9 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var durable = share && relaySupportsDurableErrors && activations is not null && errors is not null
                 ? DurableErrors(ordered.Select(e => (e.Session, captured[e.Session.Id].Process)), activations, errors) : null;
             // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
-            // Cut 7 (#6122): the host's own version on every row, from the same reading machine health takes, never guessed.
-            var hostVersion = relaySupportsExecutionIdentity ? RosterExecutionIdentity.Clean(health?.Invoke(clock.GetUtcNow())?.HostVersion?.Value) : null;
+            // Cut 7 (#6122): the host's own version on every row, from the one machine-health reading this record also sends, never guessed.
+            var healthReading = relaySupportsExecutionIdentity || share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;
+            var hostVersion = relaySupportsExecutionIdentity ? RosterExecutionIdentity.Clean(healthReading?.HostVersion?.Value) : null;
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
@@ -130,7 +131,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var omittedGroups = new HashSet<string>(StringComparer.Ordinal);
             var sessions = ordered.Select(e => Project(e, null, omittedGroups)).ToList();
             ReportOmittedGroups(omittedGroups);
-            var observedHealth = share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;
+            var observedHealth = share && relaySupportsHealth ? healthReading : null;
             // An older relay refuses the unknown laneDelivery member, so it goes only to one that offers rosterLaneDeliveryV1.
             if (observedHealth is not null && !relaySupportsLaneDelivery) { observedHealth = observedHealth with { LaneDelivery = null }; }
             if (observedHealth is not null && !relaySupportsDevBoxKeepAwake) { observedHealth = observedHealth with { DevBoxKeepAwake = null }; }

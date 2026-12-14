@@ -49,6 +49,19 @@ public sealed class FleetExecutionIdentityTests
     }
 
     [Fact]
+    public async Task One_publication_reads_machine_health_once_for_the_rows_and_the_record()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var reads = 0;
+        var versions = new Queue<string>(["0.1.13500", "0.1.13501"]);
+        var publisher = new FleetPublisher(source, "machine", time: time,
+            health: at => { reads++; return new MachineHealth(new HealthObservation(versions.Dequeue(), at), null); });
+        Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsHealth: true, relaySupportsExecutionIdentity: true));
+        Assert.Equal(1, reads);
+        Assert.Equal("0.1.13500", Row(0).GetProperty("hostVersion").GetString());
+    }
+
+    [Fact]
     public void The_relay_takes_the_closed_kinds_and_bounded_printable_versions_only()
     {
         static JsonElement R(object row) => JsonSerializer.SerializeToElement(row);
