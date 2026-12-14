@@ -61,7 +61,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         // Every stop is an effect of its own: none is begun past the transaction's deadline, and the real one waits no longer
         // than what is left of it, so recovery reaches its terminal state on time.
         TimeSpan Left() => record.UpdateDeadline - Time.GetUtcNow();
-        var ending = end ?? ((pid, started) => End(pid, started, Left()));
+        var ending = end ?? ((pid, started) => End(pid, started, Left));
         bool Stop(Process p)
         {
             if (Left() <= TimeSpan.Zero) { return false; }
@@ -176,15 +176,17 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     }
 
     // Ends that exact process; true once it has (or another process now has its id).
-    static bool End(int pid, long started, TimeSpan left)
+    // left: what remains of the deadline, asked again before each effect and wait.
+    static bool End(int pid, long started, Func<TimeSpan> left)
     {
-        if (left <= TimeSpan.Zero) { return false; }
         try
         {
             using var process = System.Diagnostics.Process.GetProcessById(pid);
             if (process.StartTime.ToUniversalTime().Ticks != started) { return true; }
+            if (left() <= TimeSpan.Zero) { return false; }
             process.Kill(entireProcessTree: false);
-            return process.WaitForExit(left < TimeSpan.FromSeconds(5) ? left : TimeSpan.FromSeconds(5));
+            var wait = left();
+            return wait > TimeSpan.Zero && process.WaitForExit(wait < TimeSpan.FromSeconds(5) ? wait : TimeSpan.FromSeconds(5));
         }
         catch (ArgumentException) { return true; }
         catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
