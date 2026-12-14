@@ -1,0 +1,79 @@
+using AgentBridge.App.Core;
+using Xunit;
+using V = AgentBridge.App.Core.SwitchHealth.Verdict;
+using L = AgentBridge.App.Core.SwitchHealth.Listed;
+
+// U4b: the health gate passes only this switch's new host, with every check met and every still-live baseline session
+// re-adopted under the same ids.
+public sealed class SwitchHealthTests
+{
+    const string Txn = "0123456789abcdef0123456789abcdef";
+    static readonly SlotPointer.Target Next = new(new SlotPreparation.Prepared($"slots/0.2.0-{new string('a', 64)}", "0.2.0",
+        new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
+    static readonly UpdateTransaction.Record Record = new(Txn, 3, UpdateTransaction.Phase.PendingHealth, "0.2.0", Next, null,
+        new(100, 200, 101, 201), DateTimeOffset.UtcNow.AddMinutes(1));
+    static readonly SwitchHealth.Baseline Baseline = new(Txn, 3, [new("s1", "i1", 500, 5000), new("s2", "i2", 501, 5001)]);
+    static SwitchHealth.Result Result(params SwitchHealth.Listed[] sessions) =>
+        new(Txn, 3, Next.Slot.RelativePath, 300, 3000, true, true, true, true, sessions.Length == 0 ? [new("s1", "i1"), new("s2", "i2")] : sessions);
+    static (V, string?) Judge(SwitchHealth.Result result, Func<int, long, bool>? alive = null, SwitchHealth.Baseline? baseline = null) =>
+        SwitchHealth.Judge(Record, 300, 3000, baseline ?? Baseline, result, alive ?? ((_, _) => true));
+
+    [Fact]
+    public void Every_check_met_and_every_session_re_adopted_passes()
+    {
+        Assert.Equal((V.Pass, null), Judge(Result()));
+    }
+
+    [Theory]
+    [InlineData("transaction")]
+    [InlineData("generation")]
+    [InlineData("slot")]
+    [InlineData("pid")]
+    [InlineData("start")]
+    public void A_result_for_another_switch_or_host_is_ignored(string differs)
+    {
+        var r = Result();
+        r = differs switch
+        {
+            "transaction" => r with { Transaction = new string('f', 32) },
+            "generation" => r with { Generation = 4 },
+            "slot" => r with { Slot = "slots/other" },
+            "pid" => r with { HostPid = 301 },
+            _ => r with { HostStarted = 3001 },
+        };
+        Assert.Equal(V.NotThisSwitch, Judge(r).Item1);
+    }
+
+    [Theory]
+    [InlineData("pipe")]
+    [InlineData("relay")]
+    [InlineData("restore")]
+    [InlineData("replay")]
+    public void Any_check_not_met_fails_by_name(string check)
+    {
+        var r = Result();
+        r = check switch
+        {
+            "pipe" => r with { PipeAnswered = false },
+            "relay" => r with { RelayAccepted = false },
+            "restore" => r with { Restored = false },
+            _ => r with { Replayed = false },
+        };
+        Assert.Equal((V.Failed, check), Judge(r));
+    }
+
+    [Fact]
+    public void A_live_session_missing_or_under_another_identity_fails_and_only_a_verified_ended_one_may_be_missing()
+    {
+        Assert.Equal(V.Failed, Judge(Result(new L("s1", "i1"))).Item1);
+        Assert.Equal(V.Pass, Judge(Result(new L("s1", "i1")), (pid, _) => pid != 501).Item1);
+        Assert.Equal(V.Failed, Judge(Result(new L("s1", "other"), new L("s2", "i2"))).Item1);
+        Assert.Equal(V.Failed, Judge(Result(new L("s1", "i1"), new L("s1", "i1"), new L("s2", "i2"))).Item1);
+    }
+
+    [Fact]
+    public void A_baseline_for_another_switch_fails()
+    {
+        Assert.Equal(V.Failed, Judge(Result(), baseline: Baseline with { Generation = 2 }).Item1);
+    }
+}

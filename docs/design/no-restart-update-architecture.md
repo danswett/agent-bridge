@@ -226,6 +226,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
 
    The new host's **health result file** binds transaction generation/slot and its own pid/start.
    The root alias ignores any result that does not match all of these.
+   `SwitchHealth.Judge` (U4b) is that judgment: a result for another switch or host is ignored; a missing check, a
+   baseline for another switch, or a live baseline session not listed once under its ids fails by name.
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
    The **root alias** serializes recovery and commit with the same OS package-writer mutex.
    **Hung-owner takeover:** the pre-armed writer intent applies even before baseline persistence/
