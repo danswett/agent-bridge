@@ -108,7 +108,7 @@ public sealed partial class AgentAuditLog
         if (required && !File.Exists(file)) { throw new IOException("the retired launch requests are missing"); }
         var ids = new SortedSet<string>(File.Exists(file) ? File.ReadLines(file).Where(l => l.Length > 0) : [], StringComparer.Ordinal);
         var before = ids.Count;
-        foreach (var raw in File.ReadLines(day).Where(l => l.Length > 0))
+        foreach (var raw in File.ReadLines(day).Select(l => l.TrimStart('\uFEFF')).Where(l => l.Length > 0))
         {
             using var doc = JsonDocument.Parse(raw);
             if (doc.RootElement.ValueKind == JsonValueKind.Object && Member(doc.RootElement, "action", out var action)

@@ -143,6 +143,24 @@ public sealed partial class AuditStorageBoundTests
         Assert.Contains("\"retiredLaunches\":true", File.ReadAllText(Path.Combine(Audit, "launches.head")), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task The_first_grant_rotation_carries_its_launch_requests_into_the_expired_list()
+    {
+        var writer = Writer(1_000_000);
+        writer.LiveSession = _ => false;
+        var (intent, started) = Launch(Guid.NewGuid());
+        Assert.True(writer.Append(intent) && writer.Append(started));
+        Assert.Null(AuditRotationTests.Rotate(writer, key));
+        Assert.DoesNotContain(GateAuditProjection.Load(Profile).Rows, r => r.Request == intent.Request);
+        Assert.Equal([intent.Request], File.ReadAllLines(Path.Combine(Audit, AgentAuditLog.RetiredLaunchesName)));
+        Assert.Contains("\"retiredLaunches\":true", File.ReadAllText(Path.Combine(Audit, "launches.head")), StringComparison.Ordinal);
+        var launcher = new CountingLauncher();
+        var replay = new LaunchRequest { Request = intent.Request, Agent = "copilot", Workspace = "App", Prompt = "fixture prompt" };
+        var result = await GateLaunchAudit.LaunchAsync(launcher, replay, "fixture", writer, new("local", "agent", "agent:fixture/session", null));
+        Assert.Contains("expired", result.Reason!, StringComparison.Ordinal);
+        Assert.Equal(0, launcher.Calls);
+    }
+
     sealed class CountingLauncher : ISessionLauncher
     {
         internal int Calls;

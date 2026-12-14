@@ -101,6 +101,8 @@ public sealed partial class AgentAuditLog
                 RotationStep?.Invoke(launch ? 4 : 1);
             }
             if (mine.Length > 0 && !Matches(retired, mine)) { throw new IOException("the retired audit does not match its rotation record"); }
+            // Rotation retires launch days too: their request ids join the expired list before the live files go (Eng m19).
+            if (launch && mine.Length > 0) { CarryLaunchRequests(folder, retired, false); }
             Line? binding = null;
             if (launch && mine.Length > 0)
             {
