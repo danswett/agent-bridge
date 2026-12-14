@@ -163,10 +163,15 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     sealed class Issued : ILaunchCredentials
     {
         public readonly List<string> Calls = [];
+        public int NameFails;
         public string? Prepare(string session, string launchId, int depth = 1) { Calls.Add($"prepare {session} {depth}"); return "issued-token"; }
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {processId}");
         public void Abandon(string launchId) => Calls.Add("abandon");
-        public bool NameLaunched(string provisional, string session, int processId, DateTimeOffset startedAt) { Calls.Add($"name {provisional} {session} {processId}"); return true; }
+        public bool NameLaunched(string provisional, string session, int processId, DateTimeOffset startedAt)
+        {
+            Calls.Add($"name {provisional} {session} {processId}");
+            return NameFails-- > 0 ? throw new IOException("credential store busy") : true;
+        }
         public void AbandonUnnamed(string provisional) => Calls.Add($"unnamed {provisional}");
     }
 
@@ -182,6 +187,19 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
         Assert.Equal("issued-token", Assert.Single(playing.Seen).Environment[Launchers.TokenVariable]);
         Assert.Equal(how == "started" ? [$"prepare {key} 1", $"name {key} {Session} 7100"] : [$"prepare {key} 1", $"unnamed {key}"], issued.Calls);
+    }
+
+    // A credential store fault while naming is retried before the record is bound (never a bound record with an unnamed credential).
+    [Fact]
+    public async Task A_credential_that_cannot_be_named_yet_is_retried_before_the_launch_is_bound()
+    {
+        var playing = new Playing(f);
+        var issued = new Issued { NameFails = 1 };
+        var request = Request();
+        var key = LaunchService.Provisional(Guid.Parse(request.Request));
+        var result = await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+        Assert.Equal([$"prepare {key} 1", $"name {key} {Session} 7100", $"name {key} {Session} 7100"], issued.Calls);
     }
 
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher

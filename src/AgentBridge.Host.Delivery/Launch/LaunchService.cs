@@ -1357,14 +1357,25 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             await Task.Delay(options.PollInterval, options.Time);
         }
-        if (!provenance.BindUnfinished(key, session, bound)) { return Settled(); }
-        try
+        // H2: the credential takes its session before the record is bound, so a crash between them leaves an unfinished record that the
+        // recovery at host start follows and names again, never a bound record with a credential that answers nobody. A store fault is
+        // retried until FollowFor; past it the record is bound all the same (the session runs, without a credential).
+        while (credentials is not null)
         {
-            if (credentials?.NameLaunched(Provisional(key), session, bound.Id, bound.StartedAt!.Value) == false)
-            { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name"); }
+            try
+            {
+                if (!credentials.NameLaunched(Provisional(key), session, bound.Id, bound.StartedAt!.Value))
+                { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name"); }
+                break;
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                log($"launch {Short(key)}: the agent credential could not be named yet: {e.GetType().Name}");
+                if (options.Time.GetUtcNow() >= until || !provenance.Unfinished(key)) { break; }
+                await Task.Delay(options.PollInterval, options.Time);
+            }
         }
-        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
-        { log($"launch {Short(key)}: the agent credential could not be named: {e.GetType().Name}"); }
+        if (!provenance.BindUnfinished(key, session, bound)) { return Settled(); }
         if (principal is null || launched is null)
         {
             log($"launch {Short(key)}: headless session {Short(session)} recovered after a restart (pid {bound.Id})");
