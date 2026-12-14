@@ -1104,7 +1104,9 @@ jobs:
     name: app-shard (${{ matrix.runtime }}, ${{ matrix.shard }}/3)
     timeout-minutes: 30
     needs: [plan, app-pack]
-    if: "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true'"
+    # Paused unless AB_CI_APP_SHARDS_SHADOW is 'true' (#6369): shard 3 fails its high-contrast message picture every run (it needs
+    # state an earlier stage makes), so no comparison has completed, and these four hosted Windows jobs only delayed the gates.
+    if: "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true'"
     # Shadow proof only: the unchanged whole app job still decides every release.
     continue-on-error: true
     # x64 only: Arm64 met the three-main-comparison parity criterion (quality/README.md) and its three
