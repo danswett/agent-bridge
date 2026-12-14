@@ -121,6 +121,21 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
+    public async Task A_root_started_for_a_switch_starts_its_first_slot_launcher_as_a_switch_too()
+    {
+        LegacyFile();
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        new SlotPointer(Root).Publish(PointerTarget("next"));
+        string? mode = null;
+        Assert.Equal(0, await StableEntryMode.RunAsync(Path.Combine(Root, "agent-bridge-hostw.exe"), ["serve"], info =>
+        {
+            mode = info.Environment[AgentBridge.Local.HostLauncherContract.StableEntryVariable];
+            return Task.FromResult(0);
+        }, resumed: true));
+        Assert.Equal("switch", mode);
+    }
+
+    [Fact]
     public async Task The_apps_stable_entry_returns_a_switch_code_as_it_is()
     {
         LegacyFile();
