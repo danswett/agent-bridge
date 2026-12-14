@@ -196,7 +196,39 @@ public sealed class ObserverModeTests : IDisposable
     public void The_trigger_takes_a_package_its_release_and_its_digest()
     {
         Assert.True(ObserverMode.Requested(Trigger()));
-        Assert.Equal((root, "work", Path.Combine(root, "p.nupkg"), "0.2.0", new PackageDigest(PackageDigest.Sha256, Hex)), ObserverMode.ParseSwitch(Trigger(), root));
+        Assert.Equal((root, "work", Path.Combine(root, "p.nupkg"), "0.2.0", new PackageDigest(PackageDigest.Sha256, Hex), "explicit"), ObserverMode.ParseSwitch(Trigger(), root));
+    }
+
+    // U7a: whether a person asked or the install window started it; anything else is refused.
+    [Theory]
+    [InlineData("explicit", "explicit")]
+    [InlineData("window", "window")]
+    [InlineData("Window", null)]
+    [InlineData("later", null)]
+    public void The_trigger_says_who_started_it(string given, string? taken) =>
+        Assert.Equal(taken, ObserverMode.ParseSwitch([.. Trigger(), "--trigger", given], root)?.Trigger);
+
+    [Fact]
+    public void A_trigger_naming_no_trigger_after_its_flag_or_more_after_it_is_refused()
+    {
+        Assert.Null(ObserverMode.ParseSwitch([.. Trigger(), "--trigger"], root));
+        Assert.Null(ObserverMode.ParseSwitch([.. Trigger(), "--trigger", "window", "--extra"], root));
+    }
+
+    // Slot activation off (or unreadable): nothing staged, nothing asked, and the exit tells the caller to install the
+    // legacy way.
+    [Fact]
+    public async Task With_slot_activation_off_nothing_is_staged_and_the_exit_says_so()
+    {
+        var log = new List<string>();
+        var (staged, asked) = (false, false);
+        Task<string?> Ask(SlotPointer.Target _) { asked = true; return Task.FromResult<string?>(null); }
+
+        Assert.Equal(ObserverMode.Off, await ObserverMode.SwitchAsync(() => false, () => { staged = true; return Next; }, Ask, log.Add));
+        Assert.Equal(ObserverMode.Off, await ObserverMode.SwitchAsync(() => throw new IOException("unreadable"), () => { staged = true; return Next; }, Ask, log.Add));
+        Assert.False(staged);
+        Assert.False(asked);
+        Assert.Equal(["update switch: slot activation is off; nothing staged", "update switch: slot activation is off; nothing staged"], log);
     }
 
     [Theory]
@@ -227,7 +259,7 @@ public sealed class ObserverModeTests : IDisposable
         var log = new List<string>();
         var asked = false;
 
-        Assert.Equal(1, await ObserverMode.SwitchAsync(() => throw new PackageMismatchException("changed"), _ => { asked = true; return Task.FromResult<string?>(null); }, log.Add));
+        Assert.Equal(1, await ObserverMode.SwitchAsync(() => true, () => throw new PackageMismatchException("changed"), _ => { asked = true; return Task.FromResult<string?>(null); }, log.Add));
         Assert.False(asked);
         Assert.Contains("no slot prepared: PackageMismatchException: changed", Assert.Single(log));
     }
@@ -237,7 +269,7 @@ public sealed class ObserverModeTests : IDisposable
     {
         var log = new List<string>();
 
-        Assert.Equal(1, await ObserverMode.SwitchAsync(() => throw new KeyNotFoundException("runtimeTarget"), _ => Task.FromResult<string?>(null), log.Add));
+        Assert.Equal(1, await ObserverMode.SwitchAsync(() => true, () => throw new KeyNotFoundException("runtimeTarget"), _ => Task.FromResult<string?>(null), log.Add));
         Assert.Contains("no slot prepared: KeyNotFoundException: runtimeTarget", Assert.Single(log));
     }
 
@@ -249,7 +281,7 @@ public sealed class ObserverModeTests : IDisposable
         var log = new List<string>();
         SlotPointer.Target? asked = null;
 
-        Assert.Equal(code, await ObserverMode.SwitchAsync(() => Next, next => { asked = next; return Task.FromResult(refused); }, log.Add));
+        Assert.Equal(code, await ObserverMode.SwitchAsync(() => true, () => Next, next => { asked = next; return Task.FromResult(refused); }, log.Add));
         Assert.Equal(Next, asked);
         Assert.Equal([said], log);
     }
@@ -260,7 +292,7 @@ public sealed class ObserverModeTests : IDisposable
     {
         var log = new List<string>();
 
-        Assert.Equal(1, await ObserverMode.SwitchAsync(() => Next, _ => throw new System.ComponentModel.Win32Exception(5, "denied"), log.Add));
+        Assert.Equal(1, await ObserverMode.SwitchAsync(() => true, () => Next, _ => throw new System.ComponentModel.Win32Exception(5, "denied"), log.Add));
         Assert.Equal(["update switch: 0.2.0 not published: Win32Exception: denied"], log);
     }
 }
