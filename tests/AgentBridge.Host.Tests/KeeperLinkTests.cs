@@ -1,0 +1,110 @@
+using System.Text.Json;
+using System.Threading.Channels;
+using AgentBridge.Host;
+using AgentBridge.Transport;
+using Xunit;
+
+// Keeper reconnect (DARK): when the host's connection closes (a host restart), the keeper connects again with backoff, registers with the
+// same request and nonce, names its session again once it was named, and its host events flow from the new connection. A refusal is final.
+public sealed class KeeperLinkTests
+{
+    sealed class Conn : IClientChannel
+    {
+        public readonly Channel<ChannelEvent> Sent = Channel.CreateUnbounded<ChannelEvent>();
+        public readonly TaskCompletionSource Closing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Disposed;
+        public string PeerId => "host";
+        public string PeerName => "host";
+        public string PeerKind => "host";
+        public bool IsOpen => !Closing.Task.IsCompleted;
+        public Task Closed => Closing.Task;
+        public ChannelReader<ChannelEvent> Events => Sent.Reader;
+        public Exception? CloseReason => null;
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
+        public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
+            throw new NotSupportedException();
+        public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
+            throw new NotSupportedException();
+        public ValueTask DisposeAsync() { Disposed = true; return ValueTask.CompletedTask; }
+        public void Send(string name) => Sent.Writer.TryWrite(new(name, 0, default));
+        // The host restarts: its end of the pipe goes, and the events stop.
+        public void Drop() { Closing.TrySetResult(); Sent.Writer.TryComplete(); }
+    }
+
+    readonly List<string> log = [];
+    readonly List<string> steps = [];
+    readonly Queue<Func<Conn>> connections = new();
+    string? registerRefuses, renameRefuses;
+
+    KeeperLink Link() => new(_ =>
+        {
+            lock (steps) { steps.Add("connect"); }
+            return connections.TryDequeue(out var next) ? Task.FromResult<IClientChannel>(next()) : throw new IOException("no host yet");
+        },
+        (channel, _) => { lock (steps) { steps.Add("register"); } return Task.FromResult(registerRefuses); },
+        line => { lock (log) { log.Add(line); } })
+    { FirstRetry = TimeSpan.FromMilliseconds(5), LongestRetry = TimeSpan.FromMilliseconds(20) };
+
+    static async Task<string> Next(KeeperLink link) => await link.Events.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+    static async Task WaitFor(Func<bool> done)
+    {
+        var until = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (!done()) { if (DateTime.UtcNow > until) { throw new TimeoutException(); } await Task.Delay(10); }
+    }
+
+    [Fact]
+    public async Task After_the_hosts_connection_closes_it_reconnects_registers_names_its_session_again_and_its_events_flow()
+    {
+        var first = new Conn();
+        var second = new Conn();
+        connections.Enqueue(() => first);
+        // The host is still restarting for a moment: the first tries find no pipe.
+        connections.Enqueue(() => throw new IOException("pipe not there"));
+        connections.Enqueue(() => second);
+        var link = Link();
+        Assert.Same(first, await link.ConnectAsync(default));
+        link.Named((channel, _) => { lock (steps) { steps.Add(ReferenceEquals(channel, second) ? "rename second" : "rename other"); } return Task.FromResult(renameRefuses); });
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+
+        first.Send("keeper.wake");
+        Assert.Equal("keeper.wake", await Next(link));
+        first.Drop();
+        await WaitFor(() => ReferenceEquals(link.Current, second));
+        second.Send("keeper.end");
+        Assert.Equal("keeper.end", await Next(link));
+
+        Assert.Equal(["connect", "connect", "connect", "register", "rename second"], steps);
+        Assert.True(first.Disposed);
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(second.Disposed);
+    }
+
+    // A host that refuses the keeper again (another version, a launch row no longer its, a session released) is not tried again: the keeper
+    // keeps draining on its timer until its runtime ends, and nothing reaches it from the host.
+    [Theory]
+    [InlineData("register")]
+    [InlineData("rename")]
+    public async Task A_refusal_on_reconnecting_is_final(string which)
+    {
+        var first = new Conn();
+        var second = new Conn();
+        connections.Enqueue(() => first);
+        connections.Enqueue(() => second);
+        registerRefuses = which == "register" ? "version" : null;
+        renameRefuses = which == "rename" ? "session-released" : null;
+        var link = Link();
+        await link.ConnectAsync(default);
+        link.Named((_, _) => Task.FromResult(renameRefuses));
+        var running = link.RunAsync(CancellationToken.None);
+
+        first.Drop();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(second.Disposed);
+        Assert.Same(first, link.Current);
+        Assert.Contains(log, l => l.Contains(which == "register" ? "version" : "session-released"));
+        Assert.False(await link.Events.WaitToReadAsync());
+    }
+}
