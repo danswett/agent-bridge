@@ -19,7 +19,7 @@ public sealed class SwitchExitTests : IDisposable
     public async Task A_slot_switch_asks_the_old_host_to_restart_and_waits_for_both_of_the_pair_to_end()
     {
         var (asked, hostUp, launcherUp, rootStarted) = (false, true, true, false);
-        var run = Exit().RunAsync(Record(legacy: false, DateTimeOffset.UtcNow.AddSeconds(10)), _ => { asked = true; hostUp = false; return Task.CompletedTask; },
+        var run = Exit().RunAsync(Record(legacy: false, DateTimeOffset.UtcNow.AddSeconds(10)), true, DateTimeOffset.UtcNow.AddSeconds(10), _ => { asked = true; hostUp = false; return Task.CompletedTask; },
             (pid, _) => pid == OldPair.HostPid ? hostUp : launcherUp, () => rootStarted = true);
         await Task.Delay(100);
         Assert.False(run.IsCompleted);
@@ -34,7 +34,7 @@ public sealed class SwitchExitTests : IDisposable
     {
         var up = true;
         var rootStarted = false;
-        var ended = await Exit().RunAsync(Record(legacy: true, DateTimeOffset.UtcNow.AddSeconds(10)),
+        var ended = await Exit().RunAsync(Record(legacy: true, DateTimeOffset.UtcNow.AddSeconds(10)), true, DateTimeOffset.UtcNow.AddSeconds(10),
             _ => { Assert.True(File.Exists(Path.Combine(folder, HostLauncherContract.StopMarker))); up = false; return Task.CompletedTask; },
             (_, _) => up, () => rootStarted = true).WaitAsync(TimeSpan.FromSeconds(10));
 
@@ -47,7 +47,7 @@ public sealed class SwitchExitTests : IDisposable
     public async Task A_pair_still_running_at_the_deadline_is_left_to_recovery(bool legacy)
     {
         var rootStarted = false;
-        var ended = await Exit().RunAsync(Record(legacy, DateTimeOffset.UtcNow.AddMilliseconds(200)), _ => new TaskCompletionSource().Task,
+        var ended = await Exit().RunAsync(Record(legacy, DateTimeOffset.UtcNow.AddMilliseconds(200)), true, DateTimeOffset.UtcNow.AddSeconds(30), _ => new TaskCompletionSource().Task,
             (_, _) => true, () => rootStarted = true).WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal((false, false), (ended, rootStarted));
@@ -57,6 +57,34 @@ public sealed class SwitchExitTests : IDisposable
     public async Task Only_a_transaction_pending_health_switches()
     {
         await Assert.ThrowsAsync<InvalidOperationException>(() => Exit().RunAsync(Record(false, DateTimeOffset.UtcNow.AddSeconds(10), UpdateTransaction.Phase.Aborting),
-            _ => Task.CompletedTask, (_, _) => false, () => { }));
+            true, DateTimeOffset.UtcNow.AddSeconds(10), _ => Task.CompletedTask, (_, _) => false, () => { }));
+    }
+
+    // A slot switch whose launcher was not started by the root alias (a logon task not yet routed): 75 would be answered by
+    // that launcher starting the old host again, so it leaves by the stop marker and the root alias is started.
+    [Fact]
+    public async Task A_slot_switch_from_a_launcher_the_root_alias_did_not_start_leaves_by_the_stop_marker()
+    {
+        var up = true;
+        var rootStarted = false;
+        var ended = await Exit().RunAsync(Record(legacy: false, DateTimeOffset.UtcNow.AddSeconds(10)), false, DateTimeOffset.UtcNow.AddSeconds(10),
+            _ => { Assert.True(File.Exists(Path.Combine(folder, HostLauncherContract.StopMarker))); up = false; return Task.CompletedTask; },
+            (_, _) => up, () => rootStarted = true).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal((true, true), (ended, rootStarted));
+    }
+
+    // The exit's own cutoff, earlier than the transaction's deadline, leaves recovery its share: a hung pair yields at it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_hung_pair_yields_at_the_exit_cutoff_while_the_transaction_still_has_time(bool legacy)
+    {
+        var started = DateTimeOffset.UtcNow;
+        var ended = await Exit().RunAsync(Record(legacy, started.AddSeconds(30)), true, started.AddMilliseconds(200), _ => new TaskCompletionSource().Task,
+            (_, _) => true, () => { }).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(ended);
+        Assert.True(DateTimeOffset.UtcNow - started < TimeSpan.FromSeconds(10));
     }
 }

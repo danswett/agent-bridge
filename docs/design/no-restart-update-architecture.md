@@ -186,8 +186,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
      generation even when no app is open; otherwise do not commit.
 3. **Exit.** After committer unlock, the observer asks the recorded old host to record departure
    (#2507), checkpoint `RestoreRecorder`, then exit 75 (`host.restart`); legacy uses the stop-marker path.
-   `SwitchExit` (U4a) takes that branch by layout and waits for both of the old pair to end by the transaction's own
-   deadline, never renewing it; past it recovery (step 7) takes over.
+   `SwitchExit` (U4a) asks for 75 only when the recorded launcher passes it up (a slot hostw the root alias started);
+   otherwise, legacy's first switch included, it leaves by the stop marker. It waits for both of the old pair to end by
+   an exit cutoff never later than the transaction's deadline, never renewing it; past it recovery (step 7) takes over.
 4. **Re-resolve.** Today's launcher starts from its own **old-slot** folder (Program.cs:12).
    Slot hostw must therefore pass 75 up as a distinct *switch* exit code.
    - **The root alias** (`root\agent-bridge-hostw.exe`, D2, never rewritten after bootstrap, D3a)
