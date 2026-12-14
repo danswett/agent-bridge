@@ -95,6 +95,8 @@ internal sealed class RelayMessageTargetResolver(string folder, Action<string> l
             else if (change.Kind == SessionChangeKind.Removed) { resolver.Removed(change.Id, stable); }
             resolver.Settle(source);
         };
+        // Subscribed first, then seeded, so a session discovered before this is known too (a repeat is harmless).
+        foreach (var session in source.Snapshot()) { if (source.ProcessOf(session.Id) is { } process) { resolver.Seen(session.Id, process); } }
         return resolver;
     }
 

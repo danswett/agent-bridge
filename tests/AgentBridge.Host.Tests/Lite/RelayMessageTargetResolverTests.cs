@@ -39,6 +39,16 @@ public sealed class RelayMessageTargetResolverTests : IDisposable
         Assert.False(restarted.Ended(source, "s"));
     }
 
+    // A session discovered before the resolver started watching is still known by its exact process.
+    [Fact]
+    public void A_session_discovered_before_the_resolver_is_known()
+    {
+        source.Up("s", Incarnation);
+        var resolver = Resolver();
+        source.Down("s");
+        Assert.True(resolver.Ended(source, "s"));
+    }
+
     // A discovery pass that moves while the evidence is read (one that may be holding a resumed incarnation) is not evidence.
     [Fact]
     public void A_pass_that_moves_while_it_is_read_is_not_ended()
