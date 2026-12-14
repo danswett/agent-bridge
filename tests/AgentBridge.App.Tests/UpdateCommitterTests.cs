@@ -322,5 +322,27 @@ public sealed partial class SlotPreparationTests
         Assert.Contains("gates: () => HaltOf(commitProfile, release) ?? AdmissionGates.Lockout(commit.Root, release)",
             File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.HostLauncher", "ObserverMode.cs")));
     }
+
+    // The gates' reads take time: a deadline they cross is checked after them, at both points.
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, true)]
+    public void A_deadline_the_gates_cross_still_publishes_nothing(int slowAsk, bool recordPublished)
+    {
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        var request = Admitted(PointerTarget("new"), 7, 1);
+        var asked = 0;
+        string? Gates()
+        {
+            if (++asked == slowAsk) { commitTime.Advance(WriterIntent.WriterBudget); }
+            return null;
+        }
+
+        Assert.Equal("writer-deadline-passed", new UpdateCommitter(Root, commitTime).Commit(request, _ => Acknowledger, Running, Gates));
+
+        Assert.Equal(recordPublished, Transaction is not null);
+        if (recordPublished) { Assert.Equal(UpdateTransaction.Phase.Aborting, Transaction!.Phase); }
+        Assert.Equal(1, new SlotPointer(Root).Generation());
+    }
 }
 
