@@ -782,15 +782,21 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, launch once) registers for the launch the host spawned it for:
 
 ```json
-{ "id": 1, "op": "keeper.register", "data": { "request": "<launch request id>", "nonce": "<one-shot nonce>" } }
+{ "id": 1, "op": "keeper.register", "data": { "request": "<launch request id>", "nonce": "<one-shot nonce>", "version": 1 } }
 ```
 
 No credential is asked for: the keeper's identity is the pipe client's process id and start time, read by the host from the pipe, never
 anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
-from the process the launch row already holds. The reply is `{ "result": "registered" }` or `{ "result": "refused", "reason", "message" }`.
-Reasons: `headless-off` (`agents.headless.copilot` is off on this host; the message names it), `unavailable` (the headless launch path
-is not composed on this host yet), `bad-argument` (anything but exactly a `request` and a `nonce`, each a UUID), `keeper-not-spawned`, and the
+from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
+`version` (Engineering's L5 condition 3: refused, never half-served). The reply is
+`{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
+secret, the launch's account is put in the keeper's environment at spawn) or `{ "result": "refused", "reason", "message" }`.
+Reasons: `version`, `headless-off` (`agents.headless.copilot` is off on this host; the message names it), `unavailable` (the headless launch path
+is not composed on this host yet), `bad-argument` (anything but exactly a `request` and a `nonce`, each a UUID, and a numeric `version`), `keeper-not-spawned`, and the
 launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
+
+The keeper keeps that connection open. The host's events to it there are `keeper.wake` (its session has new work; a hint, since the keeper also
+drains on a timer and on reconnect) and `keeper.end` (end the runtime). A closed connection does not end the keeper.
 
 ### `keeper.session` (headless launch, L3)
 

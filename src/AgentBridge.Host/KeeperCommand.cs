@@ -1,0 +1,105 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Threading.Channels;
+using AgentBridge.Inbox.Adapters.Copilot;
+using AgentBridge.Inbox.Keeper;
+using AgentBridge.Inbox.Launch;
+using AgentBridge.Inbox.Store;
+using AgentBridge.Local;
+using AgentBridge.Transport;
+
+namespace AgentBridge.Host;
+
+// L3c of headless launch (inbox-contract §6 and §7.6; Eng's L5 ruling, Dec 13): `agent-bridge-host keeper [--profile <name>] --request <id>
+// --nonce <n> --cwd <path> --permissions ask|allowAll [--model <m>]`, which only the host starts (KeeperProcesses, nothing inherited). The keeper
+// enters its own kill-on-close job, registers over the host pipe (the host knows it by the pipe's pid and start time, and its protocol
+// version), starts Copilot over ACP with the launch's permissions, names its session (keeper.session) before any prompt, then drains that
+// session's inbox (KeeperDrain) on each host wake and on its timer until the runtime exits or the host ends it. The launch's account was put
+// in its environment by the host at spawn, so no token crosses the pipe. INERT until r-t: nothing spawns it yet.
+public static class KeeperCommand
+{
+    static readonly TimeSpan DrainEvery = TimeSpan.FromSeconds(30);
+
+    public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter error)
+    {
+        var rest = args.Skip(1).ToList();
+        var profile = "default";
+        if (rest.IndexOf("--profile") is var at and >= 0)
+        {
+            if (at + 1 >= rest.Count || !Identity.IsValidProfile(rest[at + 1])) { error.WriteLine("keeper: --profile needs a profile name"); return 2; }
+            profile = rest[at + 1];
+            rest.RemoveRange(at, 2);
+        }
+        KeeperArguments launch;
+        try { launch = KeeperArguments.Parse(rest); }
+        catch (ArgumentException e) { error.WriteLine($"keeper: {e.Message}"); return 2; }
+        if (!OperatingSystem.IsWindows()) { error.WriteLine("keeper: Windows only"); return 2; }
+
+        using var job = KeeperRuntimeJob.Create();
+        await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
+        await channel.HelloAsync();
+        KeeperHostDetails? host = null;
+        AcpRuntime? runtime = null;
+        try
+        {
+            return await KeeperMain.RunAsync(launch, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), job.EnterSelf,
+                a => AcpRuntime.Copilot(host!.Copilot, a.WorkingDirectory, a.Model),
+                async (request, nonce, _, ct) =>
+                {
+                    (host, var refused) = ReadAck(await channel.CallAsync(KeeperRegisterOp.Op,
+                        new { request = request.ToString("D"), nonce = nonce.ToString("D"), version = KeeperRegisterOp.Version }, ct: ct));
+                    return refused;
+                },
+                async (info, ct) =>
+                {
+                    runtime = AcpRuntime.Start(info);
+                    var acp = new AcpClient(runtime);
+                    _ = acp.RunAsync();
+                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory);
+                    var events = Channel.CreateUnbounded<string>();
+                    _ = Pump(channel, events.Writer);
+                    return await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
+                        async (session, c) => Refusal(await channel.CallAsync(KeeperSessionOp.Op, new { request = launch.RequestId.ToString("D"), session }, ct: c)),
+                        session => Drain(host!, session, adapter, error), events.Reader, async () => await runtime.DisposeAsync(), ct);
+                });
+        }
+        catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException)
+        {
+            error.WriteLine($"keeper: {e.GetType().Name}: {e.Message}");
+            return 6;
+        }
+        finally { if (runtime is not null) { await runtime.DisposeAsync(); } }
+    }
+
+    // The registration's answer: the host's details on registered, otherwise the refusal reason (null details).
+    internal static (KeeperHostDetails? Host, string? Refused) ReadAck(JsonElement reply)
+    {
+        if (Refusal(reply) is { } refused) { return (null, refused); }
+        return reply.TryGetProperty("account", out var a) && a.GetString() is { Length: > 0 } account
+            && reply.TryGetProperty("store", out var s) && s.GetString() is { Length: > 0 } store && Path.IsPathFullyQualified(store)
+            && reply.TryGetProperty("copilot", out var c) && c.GetString() is { Length: > 0 } copilot && Path.IsPathFullyQualified(copilot)
+            ? (new KeeperHostDetails(account, store, copilot), null) : (null, "bad-ack");
+    }
+
+    // Null when the host answered with any result but "refused"; otherwise its reason.
+    internal static string? Refusal(JsonElement reply) =>
+        reply.ValueKind != JsonValueKind.Object || !reply.TryGetProperty("result", out var r) ? "bad-ack"
+        : r.GetString() != "refused" ? null
+        : reply.TryGetProperty("reason", out var why) && why.GetString() is { Length: > 0 } reason ? reason : "refused";
+
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error)
+    {
+        var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
+        var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);
+        if (drain is null) { store.Dispose(); return null; }
+        return KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+    }
+
+    // The host's events on this connection, by name; the connection closing ends the pump, not the keeper.
+    static async Task Pump(LocalChannel channel, ChannelWriter<string> to)
+    {
+        try { await foreach (var e in channel.Events.ReadAllAsync()) { await to.WriteAsync(e.Name); } }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or ChannelClosedException) { }
+        finally { to.TryComplete(); }
+    }
+}
