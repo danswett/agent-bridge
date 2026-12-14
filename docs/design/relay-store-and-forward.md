@@ -248,11 +248,20 @@ sender status, successor routing and worker lifecycle wiring remain deferred.
 An inert receipt-query handler now reads sender-authorized mailbox receipts,
 including failed-expiry outcomes and permanent `expired-retention` tombstones.
 Responses include target host/request correlation; non-owners see only unknown.
-The current v2 reader accepts only `queued`, `delivered-to-host`, `failed:expired`
-and `expired-retention` records. Reads of `delivered-to-session` and non-expiry
-failures (`queue-bound`, `target-ended`, `revoked`, `key-unavailable`) are deferred
-with their terminal-outcome writers and schema support; seeded records with those
-states currently return storage `unavailable`, not a receipt. The schema has no
+The reader accepts `queued`, `delivered-to-host`, `failed:expired` and
+`expired-retention` records, and, with S9 (#5578), the target host's session outcomes
+as O3 was ruled ([slices](relay-store-and-forward-slices.md)): `delivered-to-session`,
+`failed:target-ended` and `failed:refused`, a sticky `Uncertain` flag on host custody,
+`Late` on `failed:expired`, and their `OutcomeAt`. A document holding outcome fields is
+version 4, fenced like version 3's evidence, so a version 2 or 3 replica fails closed.
+The host reports with `message-outcome {request, host, session, outcome, reason?}`,
+which only the mailbox's target host may send. Repeats are idempotent; any other change
+to a terminal state is `state-regression`. Results, lookups and the sender's receipt
+carry `uncertain` and `late` when set, and the sender never reads either as safe to
+resend. Each entry not yet past an outcome reserves room for one in the document bound.
+Retention runs from the latest committed transition. Other failures (`queue-bound`,
+`revoked`, `key-unavailable`) remain deferred; seeded records with those states return
+storage `unavailable`, not a receipt. The schema has no
 stored `Reason` or `ReceiptExpiresAt` fields; expiry uses `TerminalAt` and the
 configured retention duration. Admission refusals are not stored failure receipts.
 Production receipt-query dispatch remains deferred.

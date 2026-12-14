@@ -67,7 +67,7 @@ public sealed class RelayMessageSocket : IAsyncDisposable
             await peer.SendAsync(await ingress.HandleAsync(peer.Account, peer.Device, host, message, lifetime.Token),
                 lifetime.Token);
         }
-        else if (type is "message-subscribe" or "message-ack") { await handlers.HandleAsync(message, lifetime.Token); }
+        else if (type is "message-subscribe" or "message-ack" or "message-outcome") { await handlers.HandleAsync(message, lifetime.Token); }
         else { await RefuseAsync("unsupported", lifetime.Token, message); }
     }
 

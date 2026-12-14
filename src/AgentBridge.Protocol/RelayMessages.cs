@@ -3,7 +3,13 @@ using System.Text.Json;
 namespace AgentBridge.Protocol;
 
 public sealed record RelayMessageCorrelation(string Account, string Host, Guid Request, string Session);
-public abstract record RelayMessageReceipt(RelayMessageCorrelation Correlation);
+public abstract record RelayMessageReceipt(RelayMessageCorrelation Correlation)
+{
+    // O3: the handoff may have typed (sticky history on host custody), and the target host's outcome after expiry.
+    // Either means the message may have arrived: never resend it.
+    public bool Uncertain { get; init; }
+    public string? Late { get; init; }
+}
 public sealed record RelayMessageQueued(RelayMessageCorrelation Correlation) : RelayMessageReceipt(Correlation);
 public sealed record RelayMessageAtHost(RelayMessageCorrelation Correlation) : RelayMessageReceipt(Correlation);
 public sealed record RelayMessageAtSession(RelayMessageCorrelation Correlation) : RelayMessageReceipt(Correlation);
@@ -21,7 +27,7 @@ public sealed class RelayMessageException(string code) : JsonException("Relay me
 public static class RelayMessages
 {
     public const int MaxBytes = ProtocolJson.MaxMessageBytes;
-    static readonly string[] Fields = ["t", "host", "request", "state", "error", "reason"];
+    static readonly string[] Fields = ["t", "host", "request", "state", "error", "reason", "uncertain", "late"];
     static readonly string[] Required = ["t", "host", "request", "state"];
 
     // The existing reply carries host/request only. Account/session belong to the bound
@@ -56,6 +62,13 @@ public static class RelayMessages
             var state = String(values, "state");
             var error = String(values, "error");
             var reason = String(values, "reason");
+            // Present only when set: uncertain is exactly true on host custody, late is delivered or uncertain on expiry.
+            var uncertain = values.TryGetValue("uncertain", out var flag)
+                ? flag.ValueKind == JsonValueKind.True ? true : throw new RelayMessageException("field") : false;
+            var late = String(values, "late");
+            if (uncertain && state is not ("delivered-to-host" or "delivered-to-session") ||
+                late is not null && (late is not ("delivered" or "uncertain") || state != "failed" || reason != "expired"))
+            { throw new RelayMessageException("outcome"); }
             if (error is not null)
             {
                 if (state is not null || reason is not null) { throw new RelayMessageException("outcome"); }
@@ -64,14 +77,14 @@ public static class RelayMessages
             if (state == "failed")
             {
                 if (reason is null) { throw new RelayMessageException("reason"); }
-                return new RelayMessageFailed(expected, reason);
+                return new RelayMessageFailed(expected, reason) { Late = late };
             }
             if (reason is not null) { throw new RelayMessageException("outcome"); }
             return state switch
             {
                 "queued" => new RelayMessageQueued(expected),
-                "delivered-to-host" => new RelayMessageAtHost(expected),
-                "delivered-to-session" => new RelayMessageAtSession(expected),
+                "delivered-to-host" => new RelayMessageAtHost(expected) { Uncertain = uncertain },
+                "delivered-to-session" => new RelayMessageAtSession(expected) { Uncertain = uncertain },
                 "expired-retention" => new RelayMessageExpiredRetention(expected),
                 _ => new RelayMessageUnknown(expected, state),
             };
