@@ -34,14 +34,14 @@ public class CiRunnerPoolTests
     [InlineData("16", "[1,2,3,4,5,6,7,8,9]", "none")]
     public void A_push_admits_at_most_the_per_vm_cap_minus_each_vms_busy_runners(string? cap, string expected, string reason)
     {
-        // vm3: 6 idle, 2 busy (one ab-ci-pr). vm7: 4 idle, 1 busy Linux runner. One idle runner whose name names no VM.
-        var runners = Enumerable.Range(1, 6).Select(i => Runner("ab-ci-main", name: $"ab-ci-vm3-{i}"))
-            .Concat([Runner("ab-ci-main", busy: true, name: "ab-ci-vm3-7"), Runner("ab-ci-pr", busy: true, name: "ab-ci-vm3-8")])
-            .Concat(Enumerable.Range(1, 4).Select(i => Runner("ab-ci-main", name: $"ab-ci-vm7-{i}")))
-            .Concat([Runner("ab-ci-linux", busy: true, name: "ab-ci-linux-vm7-1"), Runner("ab-ci-main", name: "spare")]).ToArray();
+        // vm01: 6 idle, 2 busy (one ab-ci-pr). vm02: 4 idle, 1 busy Linux runner. One idle runner whose name names no VM.
+        var runners = Enumerable.Range(1, 6).Select(i => Runner("ab-ci-main", name: $"ab-ci-vm01-{i}"))
+            .Concat([Runner("ab-ci-main", busy: true, name: "ab-ci-vm01-7"), Runner("ab-ci-pr", busy: true, name: "ab-ci-vm01-8")])
+            .Concat(Enumerable.Range(1, 4).Select(i => Runner("ab-ci-main", name: $"ab-ci-vm02-{i}")))
+            .Concat([Runner("ab-ci-linux", busy: true, name: "ab-ci-linux-vm02-1"), Runner("ab-ci-main", name: "spare")]).ToArray();
         var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
         var result = RunPool("push", pages, scenario: cap is null ? null : new Dictionary<string, string> { ["PER_VM_CAP"] = cap });
-        // Default cap 3: vm3 admits 1 (3 - 2 busy), vm7 2 (3 - 1), the unnamed spare 1 = 4, under 11 idle - 1 kept.
+        // Default cap 3: vm01 admits 1 (3 - 2 busy), vm02 2 (3 - 1), the unnamed spare 1 = 4, under 11 idle - 1 kept.
         Assert.Equal(expected, result.Shards);
         Assert.Equal($"Runner pool: ab-ci-main=11; ab-ci-pr=0; hosted fallback reason: {reason}", result.Summary);
     }
