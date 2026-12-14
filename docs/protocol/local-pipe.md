@@ -777,6 +777,37 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 30 | printed, but not confirmed: the commit was refused or its reply was lost, or the ingest log could not record the print so nothing was committed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
 
+### `keeper.register` (headless launch, L1a-2b)
+
+How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, launch once) registers for the launch the host spawned it for:
+
+```json
+{ "id": 1, "op": "keeper.register", "data": { "request": "<launch request id>", "nonce": "<one-shot nonce>" } }
+```
+
+No credential is asked for: the keeper's identity is the pipe client's process id and start time, read by the host from the pipe, never
+anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
+from the process the launch row already holds. The reply is `{ "result": "registered" }` or `{ "result": "refused", "reason", "message" }`.
+Reasons: `headless-off` (`agents.headless.copilot` is off on this host; the message names it), `unavailable` (the headless launch path
+is not composed on this host yet), `bad-argument` (anything but exactly a `request` and a `nonce`, each a UUID), `keeper-not-spawned`, and the
+launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
+
+### `keeper.session` (headless launch, L3)
+
+After ACP `session/new`, and before any prompt, the keeper names the session it started (agreed with MESSAGING, Dec 13):
+
+```json
+{ "id": 2, "op": "keeper.session", "data": { "request": "<launch request id>", "session": "<lowercase session UUID>" } }
+```
+
+The host takes it only from the keeper registered for that request, identified by the pipe exactly as for `keeper.register`, and persists the
+session's input as inbox-owned before it acks; the first prompt is then an ordinary inbox append, never typed. The reply is
+`{ "result": "committed" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `headless-off`, `unavailable`, `bad-argument`,
+`keeper-not-spawned` (the client process could not be read), `unknown-request`, `not-registered`, `wrong-keeper`, `bad-session`,
+`session-named` (this launch already named another session), `session-owned` (the session is already inbox-owned by something else), and the
+sessions gate's `backpressure: sessions`. The launch row records the named session in the same transaction, so the same keeper naming the
+same session again, after a lost ack or a host restart (reattach), is acked again. On a refusal the keeper ends its runtime. Windows only.
+
 ### `inbox.register` (#6156)
 
 How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).

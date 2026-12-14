@@ -44,6 +44,9 @@ public static partial class LaunchProtocol
         if (CheckMcpProfiles(launch.McpProfiles) is { } profiles) { return profiles; }
         if (launch.FleetName is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "fleetName is only for a new session"; }
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
+        if (launch.Headless == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || launch.OneShot == true
+            || launch.Attachments is { Count: > 0 }))
+        { return "headless is only for an explicit new copilot session, without oneShot or attachments"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
         {
             if (value is null) { continue; }
@@ -101,6 +104,7 @@ public static partial class LaunchProtocol
 
         var prompt = launch.Prompt ?? "";
         if (Encoding.UTF8.GetByteCount(prompt) > MaxPrompt) { return $"the prompt is longer than {MaxPrompt / 1024} KiB; send the rest as an attachment or a reply once it has started"; }
+
         if (launch.OneShot == true && launch.FleetName is not null) { return "oneShot does not support fleetName"; }
         if (launch.OneShot == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || Flatten(prompt).Length == 0))
         { return "oneShot requires an explicit new copilot session with a prompt"; }
@@ -201,6 +205,10 @@ public sealed record LaunchRequest
     public LaunchTransfer? Transfer { get; init; }
     public string? Claim { get; init; }
     public bool? EndWhenIdle { get; init; }
+    // Headless (inbox-contract §6, docs/design/session-adoption.md section 4): the session runs under a keeper over ACP, its input inbox-owned
+    // from the start and its first prompt sent through the inbox, never typed. Only an explicit new Copilot session; the host admits it only
+    // while its person-set agents.headless.copilot is on.
+    public bool? Headless { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
     public DateTimeOffset? QueueDeadline { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
