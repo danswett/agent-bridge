@@ -48,9 +48,12 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
             var channel = Current;
             try
             {
-                var refused = await name(channel, ct);
-                if (refused is null) { Volatile.Write(ref rename, name); }
-                return refused;
+                if (await name(channel, ct) is { } refused) { return refused; }
+                Volatile.Write(ref rename, name);
+                // A reconnect that installed another connection before the name was recorded did not name it there: name it there too (the
+                // host acks the same keeper naming the same session again).
+                if (ReferenceEquals(Volatile.Read(ref current), channel)) { return null; }
+                continue;
             }
             catch (Exception e) when (e is IOException or ObjectDisposedException && !ct.IsCancellationRequested)
             {

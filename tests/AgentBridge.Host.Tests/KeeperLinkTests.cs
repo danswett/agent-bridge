@@ -166,4 +166,37 @@ public sealed class KeeperLinkTests
         Assert.True(second.Disposed);
         Assert.True(first.Disposed);
     }
+
+    // A naming acked on the old connection but seen only after a reconnect installed the next one, unnamed: it is named there too.
+    [Fact]
+    public async Task A_naming_acked_across_a_reconnect_is_repeated_on_the_new_connection()
+    {
+        var first = new Conn();
+        var second = new Conn();
+        connections.Enqueue(() => first);
+        connections.Enqueue(() => second);
+        var link = Link();
+        await link.ConnectAsync(default);
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+        var tried = new List<string>();
+
+        var naming = link.NameAsync(async (channel, _) =>
+        {
+            if (ReferenceEquals(channel, first))
+            {
+                tried.Add("first");
+                first.Drop();
+                await WaitFor(() => ReferenceEquals(link.Current, second));
+                return null;
+            }
+            tried.Add("second");
+            return null;
+        }, default);
+
+        Assert.Null(await naming.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["first", "second"], tried);
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+    }
 }
