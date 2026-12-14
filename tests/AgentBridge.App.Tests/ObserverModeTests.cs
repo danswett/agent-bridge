@@ -21,8 +21,48 @@ public sealed class ObserverModeTests : IDisposable
     [Theory]
     [InlineData("slots/0.2.0-abc")]
     [InlineData("current")]
-    public void Only_the_root_image_runs_the_modes(string folder) =>
-        Assert.Null(ObserverMode.Parse([ObserverMode.Observer, "--profile", "work"], Directory.CreateDirectory(Path.Combine(root, folder)).FullName));
+    public void Only_the_root_image_runs_the_modes(string folder)
+    {
+        // Even beside an Update.exe of its own: a slot or legacy current is never the root.
+        var image = Directory.CreateDirectory(Path.Combine(root, folder)).FullName;
+        File.WriteAllText(Path.Combine(image, "Update.exe"), "");
+
+        Assert.Null(ObserverMode.Parse([ObserverMode.Observer, "--profile", "work"], image));
+    }
+
+    // Recovery counts this observer and the watchdog its readiness names, each by exact start, as no root alias; nothing
+    // else, and nothing when readiness cannot be read.
+    [Theory]
+    [InlineData(10, 100L, true)]
+    [InlineData(20, 200L, true)]
+    [InlineData(30, 300L, false)]
+    [InlineData(10, 101L, false)]
+    [InlineData(20, 201L, false)]
+    public void The_updates_own_processes_are_this_observer_and_its_watchdog(int pid, long started, bool control)
+    {
+        var ready = new UpdateObserver.Readiness(new(20, 200), new(10, 100));
+
+        Assert.Equal(control, ObserverMode.ControlOf(new(10, 100), () => ready)(pid, started));
+    }
+
+    // The observer's recovery is given exactly that: its own identity and its readiness.
+    [Fact]
+    public void The_observers_recovery_counts_its_own_processes_as_no_alias()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains("control: ControlOf(self, new UpdateObserver(root).Read)",
+            File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.HostLauncher", "ObserverMode.cs")));
+    }
+
+    [Fact]
+    public void Readiness_that_cannot_be_read_names_no_watchdog()
+    {
+        Assert.False(ObserverMode.ControlOf(new(10, 100), () => throw new InvalidDataException("damaged"))(20, 200));
+        Assert.False(ObserverMode.ControlOf(new(10, 100), () => null)(20, 200));
+        Assert.True(ObserverMode.ControlOf(new(10, 100), () => throw new IOException("locked"))(10, 100));
+    }
 
     [Theory]
     [InlineData("--update-observer-v1", "--profile", "..\\other")]

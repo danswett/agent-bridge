@@ -217,6 +217,7 @@ public sealed class ObserverRecoveryTests : IDisposable
     [InlineData("{}")]
     [InlineData("""{"HistoryLost":false,"Failures":null}""")]
     [InlineData("""{"HistoryLost":false,"Failures":[null]}""")]
+    [InlineData("""{"Failures":[]}""")]
     [InlineData("""{"HistoryLost":false,"Failures":[{"Generation":2}]}""")]
     public void A_damaged_journal_is_kept_aside_and_its_loss_recorded(string damaged)
     {
@@ -242,7 +243,8 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.True(Journal.HistoryLost);
     }
 
-    // The update's own watchdog and observer run the root image: they are no root alias, so the previous pair is started.
+    // The update's own watchdog and observer run the root image: they are no root alias, so the previous pair is started
+    // once, while they stay alive.
     [Fact]
     public void The_updates_own_processes_on_the_root_image_do_not_hold_the_start()
     {
