@@ -1,3 +1,7 @@
+using AgentBridge.Local;
+using Baseline = AgentBridge.Local.SwitchHealthFiles.Baseline;
+using Result = AgentBridge.Local.SwitchHealthFiles.Result;
+
 namespace AgentBridge.App.Core;
 
 // U4b of #6367 (no-restart-update-architecture.md section 5 step 6, "Health gate"): whether the new host passes. Its
@@ -9,13 +13,6 @@ namespace AgentBridge.App.Core;
 // is never a pass. Pure; no caller yet (U4c's observer loop reads the files).
 public static class SwitchHealth
 {
-    public sealed record Session(string SessionId, string InstanceId, int ConsolePid, long ConsoleStarted);
-    public sealed record Baseline(string Transaction, long Generation, IReadOnlyList<Session> Sessions);
-    public sealed record Listed(string SessionId, string InstanceId);
-    // Unresolved: each re-adoption or discovery the new host could not settle (failed, partial or unresolved); any fails health.
-    public sealed record Result(string Transaction, long Generation, string Slot, int HostPid, long HostStarted,
-        bool PipeAnswered, bool RelayAccepted, bool Restored, bool Replayed, IReadOnlyList<Listed> Sessions, IReadOnlyList<string> Unresolved);
-
     public enum Verdict { Pass, NotThisSwitch, Failed }
 
     // alive(pid, startTicks): whether that exact process runs now; one that cannot be told leaves termination unverified.

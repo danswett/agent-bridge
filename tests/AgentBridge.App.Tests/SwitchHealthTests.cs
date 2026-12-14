@@ -1,7 +1,8 @@
 using AgentBridge.App.Core;
 using Xunit;
 using V = AgentBridge.App.Core.SwitchHealth.Verdict;
-using L = AgentBridge.App.Core.SwitchHealth.Listed;
+using L = AgentBridge.Local.SwitchHealthFiles.Listed;
+using AgentBridge.Local;
 
 // U4b: the health gate passes only this switch's new host, with every check met and every still-live baseline session
 // re-adopted under the same ids.
@@ -12,10 +13,10 @@ public sealed class SwitchHealthTests
         new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
     static readonly UpdateTransaction.Record Record = new(Txn, 3, UpdateTransaction.Phase.PendingHealth, "0.2.0", Next, null,
         new(100, 200, 101, 201), DateTimeOffset.UtcNow.AddMinutes(1));
-    static readonly SwitchHealth.Baseline Baseline = new(Txn, 3, [new("s1", "i1", 500, 5000), new("s2", "i2", 501, 5001)]);
-    static SwitchHealth.Result Result(params SwitchHealth.Listed[] sessions) =>
+    static readonly SwitchHealthFiles.Baseline Baseline = new(Txn, 3, [new("s1", "i1", 500, 5000), new("s2", "i2", 501, 5001)]);
+    static SwitchHealthFiles.Result Result(params SwitchHealthFiles.Listed[] sessions) =>
         new(Txn, 3, Next.Slot.RelativePath, 300, 3000, true, true, true, true, sessions.Length == 0 ? [new("s1", "i1"), new("s2", "i2")] : sessions, []);
-    static (V, string?) Judge(SwitchHealth.Result result, Func<int, long, bool>? alive = null, SwitchHealth.Baseline? baseline = null) =>
+    static (V, string?) Judge(SwitchHealthFiles.Result result, Func<int, long, bool>? alive = null, SwitchHealthFiles.Baseline? baseline = null) =>
         SwitchHealth.Judge(Record, 300, 3000, baseline ?? Baseline, result, alive ?? ((_, _) => true));
 
     [Fact]
@@ -106,5 +107,28 @@ public sealed class SwitchHealthTests
         Assert.Equal((V.Failed, "malformed"), Judge(Result(), baseline: Baseline with { Sessions = [new(null!, "i1", 500, 5000)] }));
         Assert.Equal(V.Failed, Judge(Result(new L("s1", "i1")), (_, _) => throw new System.ComponentModel.Win32Exception(5)).Item1);
         Assert.Equal(V.Pass, Judge(Result(new L("s1", "i1"), new L("s2", "i2")), baseline: Baseline with { Sessions = [] }).Item1);
+    }
+
+    [Fact]
+    public void The_health_files_round_trip_absent_is_null_and_a_damaged_one_is_refused()
+    {
+        var root = Directory.CreateTempSubdirectory("ab-switch-health-").FullName;
+        try
+        {
+            Assert.Null(SwitchHealthFiles.Read<SwitchHealthFiles.Result>(root, SwitchHealthFiles.ResultFile));
+            var result = Result();
+            SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile, result);
+            SwitchHealthFiles.Write(root, SwitchHealthFiles.BaselineFile, Baseline);
+            var read = SwitchHealthFiles.Read<SwitchHealthFiles.Result>(root, SwitchHealthFiles.ResultFile)!;
+            Assert.Equal(V.Pass, SwitchHealth.Judge(Record, 300, 3000, SwitchHealthFiles.Read<SwitchHealthFiles.Baseline>(root, SwitchHealthFiles.BaselineFile)!, read, (_, _) => true).Verdict);
+            Assert.Equal(result.Sessions, read.Sessions);
+            var path = Path.Combine(root, SwitchHealthFiles.ResultFile);
+            foreach (var damaged in new[] { "{}", File.ReadAllText(path).Replace("\"Replayed\":true", "\"Replayed\":true,\"Extra\":1"), "not json" })
+            {
+                File.WriteAllText(path, damaged);
+                Assert.Throws<InvalidDataException>(() => SwitchHealthFiles.Read<SwitchHealthFiles.Result>(root, SwitchHealthFiles.ResultFile));
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
     }
 }
