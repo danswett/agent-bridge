@@ -587,6 +587,9 @@ public sealed class UpdateObserverLoopTests : IDisposable
     [Fact]
     public async Task A_handoff_left_by_a_commit_is_cleared_by_a_later_look()
     {
+        // Holding a file open blocks its delete only on Windows; Unix unlinks it anyway.
+        if (!OperatingSystem.IsWindows()) { return; }
+
         Pending();
         Healthy();
         var handoff = Path.Combine(root, "baseline-handoff.json");
