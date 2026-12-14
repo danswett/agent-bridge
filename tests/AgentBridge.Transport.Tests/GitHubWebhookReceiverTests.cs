@@ -76,4 +76,20 @@ public sealed class GitHubWebhookReceiverTests
         Assert.Equal(202, await Receive(Body(pr: 999), Delivery(999)));
         Assert.Equal(GitHubWebhookReceiver.RepoPerMinute + 1, pushed.Count); // a new minute allows it again
     }
+    // Retention rides the webhook: the first delivery for an account starts a pass, the next within the hour does not.
+    [Fact]
+    public async Task A_delivery_starts_at_most_one_retention_pass_an_hour()
+    {
+        Assert.Null(await store.MarkNeededAsync(Account, "danswett/agent-bridge", 1, new string('e', 40)));
+        table.Now += TableReviewRecordStore.NeededFor;
+        Assert.Equal(202, await Receive(Body(), Delivery(20)));
+        await receiver.LastPrune!;
+        Assert.DoesNotContain(table.Rows.Values, e => e.GetInt32("pr") == 1);
+        var first = receiver.LastPrune;
+        Assert.Equal(202, await Receive(Body(pr: 2), Delivery(21)));
+        Assert.Same(first, receiver.LastPrune);
+        clock.Advance(TableReviewRecordStore.PruneEvery);
+        Assert.Equal(202, await Receive(Body(pr: 3), Delivery(22)));
+        Assert.NotSame(first, receiver.LastPrune);
+    }
 }

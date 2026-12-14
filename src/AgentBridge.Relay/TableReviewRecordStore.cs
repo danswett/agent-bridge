@@ -19,7 +19,7 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         Bad(account) ? Task.FromResult(false) : fence.MirrorAuthorityAsync(account, killed, version, ct);
 
     internal static readonly TimeSpan Lease = TimeSpan.FromMinutes(15);
-    // A write reads only its own head's records: at most MaxFamilies of them. Retention (pruning old heads) is a later slice.
+    // A write reads only its own head's records: at most MaxFamilies of them. Old heads go by PruneAsync (retention).
     internal const int MaxSummary = 4096, MaxFamilies = 8;
     const string Prefix = "R~";
     internal static readonly string[] Verdicts = ["CLEAN", "NOT CLEAN"];
@@ -149,6 +149,41 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         return status switch { Status.Committed => result, Status.Busy => "busy", Status.Unknown => "unknown", _ => "unavailable" };
     }
 
+    // Retention (review-records.md "Retention"): a record goes RecordRetention after its verdict, or, with none, after its last change
+    // (a live claim renews that); a review-needed marker once it has expired. One pass deletes at most PruneBatch rows, in one
+    // fenced transaction with F, each bound to the ETag it was read at, so a racing write wins and the row waits for a later pass.
+    // A head whose records are pruned reads as needed again: retention never makes a read look done. Returns the rows deleted.
+    internal static readonly TimeSpan RecordRetention = TimeSpan.FromDays(30);
+    internal const int PruneBatch = 64;
+
+    public async Task<int?> PruneAsync(string account, CancellationToken ct = default)
+    {
+        if (Bad(account)) { return null; }
+        var (status, result) = await fence.RunAsync(account, [Prefix, NeededPrefix], s =>
+        {
+            var old = s.Rows.Values.Where(e => Expired(e, s.Now)).Take(PruneBatch)
+                .Select(e => new TableTransactionAction(TableTransactionActionType.Delete, new TableEntity("", e.RowKey), e.ETag)).ToList();
+            return new Decision<int>(old.Count, old);
+        }, ct);
+        return status is Status.Committed or Status.ReadOnly ? result : null;
+    }
+
+    // A row with no time it can be aged by (unreadable as a record) is kept: retention never deletes what it cannot read.
+    static bool Expired(TableEntity e, DateTimeOffset now) => e.RowKey.StartsWith(NeededPrefix, StringComparison.Ordinal)
+        ? e.GetDateTimeOffset("expiresAt") is { } expires && expires <= now
+        : (e.GetDateTimeOffset("writtenAt") ?? e.GetDateTimeOffset("changedAt")) is { } at && at + RecordRetention <= now
+            && (e.GetDateTimeOffset("leaseEnds") is not { } lease || lease <= now);
+
+    // At most one pass per account per PruneEvery on this relay, started by the webhook path; nothing else waits on it.
+    internal static readonly TimeSpan PruneEvery = TimeSpan.FromHours(1);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> pruned = new(StringComparer.Ordinal);
+
+    public bool PruneDue(string account, long nowMs)
+    {
+        var last = pruned.GetOrAdd(account, long.MinValue);
+        return (last == long.MinValue || nowMs - last >= (long)PruneEvery.TotalMilliseconds) && pruned.TryUpdate(account, nowMs, last);
+    }
+
     delegate ReviewResult Decide(DateTimeOffset now, ReviewRecord? current, IReadOnlyCollection<ReviewRecord> head);
 
     async Task<ReviewResult> Change(string account, Key key, Func<CancellationToken, Task<bool>>? authorized, CancellationToken ct, Decide decide)
@@ -164,8 +199,8 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
             if (answer.Error is not null || answer.Record is not { } next)
             { return new Decision<ReviewResult>(answer with { At = s.Now }, [], ExpirySeen(s, records.Values.Select(r => r.Record)) ? s.Fence : null); }
             if (current.Record is null && records.Count >= MaxFamilies) { return new Decision<ReviewResult>(new("too-many"), []); }
-            TableTransactionAction write = current.Record is null ? new(TableTransactionActionType.Add, Entity(row, next))
-                : new(TableTransactionActionType.UpdateReplace, Entity(row, next), current.ETag);
+            TableTransactionAction write = current.Record is null ? new(TableTransactionActionType.Add, Entity(row, next, s.Now))
+                : new(TableTransactionActionType.UpdateReplace, Entity(row, next, s.Now), current.ETag);
             return new Decision<ReviewResult>(answer with { At = s.Now }, [write]);
         }, ct, authorized);
         return Map(status, result);
@@ -206,8 +241,10 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
 
     static string RowKey(Key k) => HeadPrefix(k.Repository, k.Pr, k.Head) + k.Family;
 
-    static TableEntity Entity(string row, ReviewRecord r) => new("", row)
+    // changedAt: the store's time of the record's last change, which retention counts a record without a verdict from.
+    static TableEntity Entity(string row, ReviewRecord r, DateTimeOffset now) => new("", row)
     {
+        ["changedAt"] = now,
         ["repository"] = r.Key.Repository, ["pr"] = r.Key.Pr, ["head"] = r.Key.Head, ["family"] = r.Key.Family, ["revision"] = r.Revision,
         ["holder"] = r.Holder, ["leaseEnds"] = r.LeaseEnds, ["readerSession"] = r.ReaderSession, ["model"] = r.Model,
         ["verdict"] = r.Verdict, ["summary"] = r.Summary, ["writer"] = r.Writer, ["writtenAt"] = r.WrittenAt, ["pendingHandover"] = r.PendingHandover,

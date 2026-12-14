@@ -100,6 +100,53 @@ public sealed class TableReviewRecordStoreTests
         row["verdict"] = "MAYBE";
         Assert.Equal("unavailable", (await store.ReadAsync(Account, Repo, 7278, Head)).Error);
     }
+    // Retention: a record goes RecordRetention after its verdict, or after its last change with none; a needed marker once it
+    // expires. A live claim is never pruned, and a row retention cannot age is kept.
+    [Fact]
+    public async Task Retention_deletes_old_records_and_expired_markers_and_keeps_everything_younger_or_live()
+    {
+        Assert.Null((await Claim(Gpt, A)).Error);
+        Assert.Null((await store.WriteVerdictAsync(Account, Gpt, A, "NOT CLEAN", "P1")).Error);
+        Assert.Null((await Claim(Claude, B)).Error);                       // never written, lease lapses
+        Assert.Null(await store.MarkNeededAsync(Account, Repo, 7278, Head));
+        table.Now += RecordRetention - TimeSpan.FromMinutes(1);
+        var young = new Key(Repo, 7279, Next, "gpt");
+        Assert.Null((await Claim(young, A)).Error);                        // live claim, changed just now
+        Assert.Null(await store.MarkNeededAsync(Account, Repo, 7279, Next)); // a marker not yet expired
+        // A live lease keeps a row whatever its change time says.
+        table.Rows.Values.Single(e => e.GetInt32("pr") == 7279 && e.GetString("family") == "gpt")["changedAt"] = table.Now - RecordRetention * 2;
+        Assert.Equal(1, await store.PruneAsync(Account));                  // only the expired marker so far
+        Assert.Equal(2, (await store.ReadAsync(Account, Repo, 7278, Head)).Records!.Count);
+
+        table.Now += TimeSpan.FromMinutes(2);
+        Assert.Equal(2, await store.PruneAsync(Account));                  // both old records of the old head
+        Assert.Empty((await store.ReadAsync(Account, Repo, 7278, Head)).Records!);
+        Assert.Single((await store.ReadAsync(Account, Repo, 7279, Next)).Records!);
+        Assert.Equal(0, await store.PruneAsync(Account));
+
+        var row = table.Rows.Values.Single(e => e.GetString("family") == "gpt" && e.GetInt32("pr") == 7279);
+        row.Remove("changedAt");
+        table.Now += RecordRetention * 2;
+        Assert.Equal(1, await store.PruneAsync(Account));                  // the now-expired marker; with no time to age it by, the row stays
+        Assert.Contains(table.Rows.Values, e => e.GetInt32("pr") == 7279 && e.GetString("family") == "gpt");
+    }
+
+    [Fact]
+    public async Task One_pass_deletes_at_most_a_batch_and_a_relay_starts_one_pass_an_hour_per_account()
+    {
+        for (var pr = 1; pr <= 9; pr++)
+        {
+            for (var f = 0; f < MaxFamilies; f++) { Assert.Null((await Claim(new Key(Repo, pr, Head, $"f{f}"), $"device/reader-{pr}-{f}")).Error); }
+        }
+        table.Now += RecordRetention + Lease;
+        Assert.Equal(PruneBatch, await store.PruneAsync(Account));
+        Assert.Equal(9 * MaxFamilies - PruneBatch, await store.PruneAsync(Account));
+
+        Assert.True(store.PruneDue(Account, 0));
+        Assert.False(store.PruneDue(Account, (long)PruneEvery.TotalMilliseconds - 1));
+        Assert.True(store.PruneDue("account-b", 1));
+        Assert.True(store.PruneDue(Account, (long)PruneEvery.TotalMilliseconds));
+    }
 }
 
 // gpt #7379 P1: the account kill lives on the seat fence, and review writes commit on their own table's fence. The kill is mirrored

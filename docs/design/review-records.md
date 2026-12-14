@@ -68,4 +68,10 @@ Quality or the Chief watcher arms or merges.
   `stale`, and the S2b-1 `conflict` rule applies to the new holder. A pending claim is not a read: it neither counts toward
   nor is refused by that rule, so one coordinator claims every family at a head. **S4a-2**: the host consumer (`review.consumer`, docs/host-config.md): for a current head, as this host's
   `chief` seat holder, one `review-read` and a coordinator claim for each family with no verdict and no live claim.
-- Later: retention (pruning old heads).
+- **Retention** (`TableReviewRecordStore.PruneAsync`; defaults proposed, for Engineering to confirm): a record is deleted 30
+  days after its verdict, or, with none, 30 days after its last change (`changedAt`, the store's time; a live lease always
+  keeps it); a review-needed marker once it has expired; webhook delivery rows after their 24-hour window (S3a). One pass
+  deletes at most 64 rows in one fenced transaction with F, each bound to the ETag it was read at, so a racing write wins and
+  the row waits for a later pass; a row with no time to age it by is kept. The webhook path starts at most one pass per
+  account per hour on each relay, off the response path. A pruned head reads as needed again: retention never makes a read
+  look done, and a pull request still open at a head after 30 days is simply read again.

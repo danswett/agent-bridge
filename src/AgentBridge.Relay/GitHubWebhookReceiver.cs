@@ -48,8 +48,20 @@ internal sealed class GitHubWebhookReceiver
         if (!Allowed("repo:" + hint.Repository.ToLowerInvariant(), RepoPerMinute) || !Allowed("source:" + hint.Installation, SourcePerMinute)) { return 202; }
         if (await store.SeenDeliveryAsync(id, ct) is not null) { return 202; }
         if ((await store.MarkNeededAsync(account, hint.Repository, hint.Pr, hint.Head, ct)) is null) { await push(account, hint); }
+        // Retention: at most one pass an hour for the account, off the response path (GitHub waits on this answer).
+        if (store.PruneDue(account, time.GetUtcNow().ToUnixTimeMilliseconds()))
+        {
+            LastPrune = Task.Run(async () =>
+            {
+                try { await store.PruneAsync(account); }
+                catch (Exception e) when (e is not OutOfMemoryException) { }
+            });
+        }
         return 202;
     }
+
+    // Test use: the latest retention pass started.
+    internal Task? LastPrune { get; private set; }
 
     // A fixed one-minute window per key: enough to stop a flood without state beyond the current minute.
     bool Allowed(string key, int perMinute)
