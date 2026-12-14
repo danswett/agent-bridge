@@ -677,6 +677,24 @@ role assignment can take a few minutes; until then seat messages answer `unavail
 `roleSendV1` also needs `Relay__Messages__*`, which stays off until hosts take delivery of
 queued messages.
 
+### Review records and the GitHub webhook (reviewRecordsV1, dark)
+
+Off until an app sets `reviewRecords: true` (it needs `roleSeats: true`: the account kill is the
+seat fence; [design/review-records.md](design/review-records.md)). Then `roster-store.bicep` adds
+the `reviewrecords` table beside `roleseats`, with **Storage Table Data Contributor on that table
+only** for the app's identity, and the app gets `Relay__ReviewRecords__Enabled=true`,
+`__TableEndpoint`, `__TableName` and `__ManagedIdentityClientId`. No key or secret.
+
+`githubWebhook: true` (needs `reviewRecords`) wires the vault secret `github-webhook-secret` to
+`Relay__GitHubWebhook__Secret` by Key Vault reference, so `POST /v1/github/webhook` verifies
+deliveries. Put the secret in the vault **before** setting the flag, or the revision cannot start.
+The GitHub App's webhook secret must be the same value: the owner copies it between the vault and
+the App settings himself, never into chat, a repository, a log or a command-line argument.
+`githubWebhookInstallations` sets `Relay__GitHubWebhook__Installations`
+(`installationId:owner/name=accountId` entries separated by `;`, ids only); unset, every delivery
+is acknowledged and dropped. Staging first, then production with a person's approval, as for the
+seats; rollback is unsetting the flags and redeploying (the table can stay).
+
 ### Host-gone state (#970, proposed; not built)
 
 What #970 adds beside the roster ([protocol/host-gone.md](protocol/host-gone.md#privacy-and-retention)),
