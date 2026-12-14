@@ -10,15 +10,18 @@ namespace AgentBridge.Quality;
 /// judges or arms. A verdict counts only when its header binds it to this repository, pull request, exact 40-hex head and a
 /// model of the family it is filed under; anything else is reported invalid for a person, never read as done or as needed.
 /// The first record source is today's verdict folder (root and processed/ for verdicts, claims/ for reader claims, files named
-/// repo-pr-head8-family); a later slice adds the engine's protected record.
+/// repo-pr-head8-family); slice 1b adds the relay's durable review records (ReviewNeedRelay.cs), with the folder as the fallback.
 /// </summary>
 static partial class ReviewNeed
 {
     internal const string Usage = """
-          review-need --repo owner/name --pr N --head SHA --verdicts DIR [--families gpt,sonnet] [--claim-minutes M] [--json]
+          review-need --repo owner/name --pr N --head SHA [--verdicts DIR] [--source files|relay|auto] [--host PATH]
+                      [--families gpt,sonnet] [--claim-minutes M] [--json]
               Which required reader families a PR's exact head still needs, from the verdict records in DIR
-              (DIR and DIR/processed: repo-pr-head8-family.txt; DIR/claims: .claim). Read-only: never launches,
-              claims, posts or arms.
+              (DIR and DIR/processed: repo-pr-head8-family.txt; DIR/claims: .claim; the default source, files), the
+              relay's review records through this session's host (relay: agent-bridge-host review read), or both
+              (auto: the relay's answer unless it is only needed, else DIR's; DIR alone if the relay cannot answer).
+              Read-only: never launches, claims, posts or arms.
 
         """;
 
@@ -42,14 +45,16 @@ static partial class ReviewNeed
     }
 
     [QualityCommand("review-need", Usage, 12)]
-    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, host => new HostRelay(host));
+
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<string, IRelay> relayAt)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Count; i++)
         {
             var name = args[i];
             if (name == "--json") { options["json"] = ""; continue; }
-            if (name is not ("--repo" or "--pr" or "--head" or "--verdicts" or "--families" or "--claim-minutes"))
+            if (name is not ("--repo" or "--pr" or "--head" or "--verdicts" or "--families" or "--claim-minutes" or "--source" or "--host"))
                 throw new ArgumentException($"Unexpected argument '{name}'.");
             if (i + 1 == args.Count || !options.TryAdd(name[2..], args[++i]))
                 throw new ArgumentException($"{name} needs one value.");
@@ -57,7 +62,10 @@ static partial class ReviewNeed
         string Need(string key) => options.GetValueOrDefault(key) ?? throw new ArgumentException($"review-need needs --{key}.");
         var repo = Need("repo");
         var head = Need("head");
-        var directory = Need("verdicts");
+        var source = options.GetValueOrDefault("source") ?? "files";
+        if (source is not ("files" or "relay" or "auto")) throw new ArgumentException("--source must be files, relay or auto.");
+        if (source == "relay" && options.ContainsKey("verdicts")) throw new ArgumentException("--source relay reads no verdict folder; drop --verdicts or use --source auto.");
+        var directory = source == "relay" ? null : Need("verdicts");
         if (!RepoPattern().IsMatch(repo)) throw new ArgumentException("--repo must be owner/name.");
         if (!int.TryParse(Need("pr"), NumberStyles.None, CultureInfo.InvariantCulture, out var pr) || pr <= 0) throw new ArgumentException("--pr must be a positive number.");
         if (!HeadPattern().IsMatch(head)) throw new ArgumentException("--head must be the full 40-character lowercase commit SHA.");
@@ -67,21 +75,26 @@ static partial class ReviewNeed
         var claimMinutes = options.TryGetValue("claim-minutes", out var m)
             ? int.TryParse(m, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) && parsed > 0 ? parsed : throw new ArgumentException("--claim-minutes must be a positive number.")
             : 120;
-        if (!Directory.Exists(directory)) throw new ArgumentException($"No verdict folder at {directory}.");
+        if (directory is not null && !Directory.Exists(directory)) throw new ArgumentException($"No verdict folder at {directory}.");
 
-        var needs = Evaluate(repo, pr, head, families, new FolderRecords(directory), DateTimeOffset.UtcNow, TimeSpan.FromMinutes(claimMinutes));
+        var relay = source == "files" ? null : relayAt(options.GetValueOrDefault("host") ?? "agent-bridge-host").Read(repo, pr, head);
+        if (source == "relay" && relay!.Error is { } refused) throw new InvalidOperationException($"review-need: the relay could not answer: {refused}");
+        var files = directory is null ? null : Evaluate(repo, pr, head, families, new FolderRecords(directory), DateTimeOffset.UtcNow, TimeSpan.FromMinutes(claimMinutes));
+        var fromRelay = relay?.Records is { } records ? EvaluateRelay(repo, pr, head, families, records) : null;
+        var needs = fromRelay is null ? [.. files!.Select(f => (Need: f, Source: "files"))] : files is null ? [.. fromRelay.Select(r => (Need: r, Source: "relay"))] : Combine(fromRelay, files);
         if (options.ContainsKey("json"))
         {
-            output.WriteLine(JsonSerializer.Serialize(needs.Select(n => new
+            output.WriteLine(JsonSerializer.Serialize(needs.Select(s => (n: s.Need, s.Source)).Select(x => new
             {
-                family = n.Family, state = Name(n.State), key = n.Key, launch = n.Launch, record = n.Record, otherHeads = n.OtherHeads, why = n.Why,
+                family = x.n.Family, state = Name(x.n.State), key = x.n.Key, launch = x.n.Launch, record = x.n.Record, otherHeads = x.n.OtherHeads, why = x.n.Why, source = x.Source,
             })));
         }
         else
         {
-            foreach (var n in needs)
+            if (relay?.Error is { } unanswered) output.WriteLine($"relay: {unanswered}; the verdict folder alone was read");
+            foreach (var n in needs.Select(s => s.Need))
                 output.WriteLine($"{n.Key} {Name(n.State)}{(n.Record is null ? "" : $" {n.Record}")}{(n.OtherHeads.Count == 0 ? "" : $" (other heads: {string.Join(", ", n.OtherHeads)})")}{(n.Why is null ? "" : $": {n.Why}")}");
-            var launch = string.Join(",", needs.Where(n => n.Launch).Select(n => n.Family));
+            var launch = string.Join(",", needs.Where(s => s.Need.Launch).Select(s => s.Need.Family));
             output.WriteLine($"launch: {(launch.Length > 0 ? launch : "none")}");
         }
         return 0;
