@@ -37,7 +37,7 @@ public sealed class ObserverRecoveryTests : IDisposable
 
     UpdateReconciler.RecoveryActions Actions => new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
         (pid, _) => { acts.Add($"end {pid}"); if (ends) { table.Remove(pid); aliasUp = aliasUp && pid != 1; } return ends; }, starts.Add,
-        (pid, _) => table.ContainsKey(pid) || (pid == 1 && aliasUp)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T), RollbackAnswers = () => answers }.Actions;
+        (pid, _) => table.ContainsKey(pid) || (pid == 1 && aliasUp)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T), RollbackAnswers = _ => answers }.Actions;
     bool aliasUp = true, answers = true;
 
     [Fact]
@@ -390,7 +390,7 @@ public sealed class ObserverRecoveryTests : IDisposable
         await using var server = host == "none" ? null : LocalServer.Start(LocalEndpoint.For(folder), (_, op, _) =>
             host == "refuses" ? throw new InvalidOperationException("refused") : Task.FromResult<object?>(new { ok = op }), _ => { });
 
-        Assert.Equal(answers, await Task.Run(ObserverRecovery.PipeAnswers(folder, TimeSpan.FromSeconds(3))));
+        Assert.Equal(answers, await Task.Run(() => ObserverRecovery.PipeAnswers(folder, TimeSpan.FromSeconds(3))(TimeSpan.FromMinutes(1))));
     }
 
     [Fact]
@@ -401,6 +401,25 @@ public sealed class ObserverRecoveryTests : IDisposable
 
         Assert.Contains("RollbackAnswers = ObserverRecovery.PipeAnswers(profileFolder, TimeSpan.FromSeconds(3))",
             File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.HostLauncher", "ObserverMode.cs")));
+    }
+
+    // The probe never waits past the deadline: asked with what is left of it (and nothing once it has passed).
+    [Fact]
+    public void The_rollback_probe_is_bounded_by_the_deadline()
+    {
+        Pair(100, 101, "current");
+        TimeSpan? asked = null;
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T.AddSeconds(59.5));
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (_, _) => true, starts.Add) { Time = time, RollbackAnswers = left => { asked = left; return false; } }.Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Equal(TimeSpan.FromSeconds(0.5), asked);
+        var folder = Directory.CreateDirectory(Path.Combine(profile, "silent")).FullName;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.False(ObserverRecovery.PipeAnswers(folder, TimeSpan.FromSeconds(3))(TimeSpan.FromMilliseconds(200)));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2));
+        Assert.False(ObserverRecovery.PipeAnswers(folder, TimeSpan.FromSeconds(3))(TimeSpan.Zero));
     }
 }
 
