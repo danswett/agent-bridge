@@ -622,6 +622,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // persists it (agents.headless.copilot on); until then no store exists and nothing changes.
     using var hostInbox = new HostInbox(Path.Combine(identity.Folder, "inbox"), () => identity.Account?.AccountId, () => DateTimeOffset.UtcNow);
     var inputOwnership = new InboxInputOwnership(hostInbox.Owns, Log);
+    // The card's inputOwner "inbox" (v1-sessions.md) reads the very answer delivery acts on, fail-closed included.
+    source.InboxOwned = inputOwnership.InboxOwns;
     // A process is held by every session discovery binds to it, by recorded pid or tracked process, so either binding refuses.
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
     IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
@@ -1296,7 +1298,8 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed)), Log); }
+                // Then the session shows inputOwner "inbox" now, whether its hooks registered it before or after this commit (v1-sessions.md).
+                committed: (request, session) => { headless.Committed(request, session); _ = source.InputOwnerChangedAsync(session); })), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);

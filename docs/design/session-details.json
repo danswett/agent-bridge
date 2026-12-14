@@ -8,6 +8,7 @@
     { "row": "Last activity" },
     { "row": "Not responding since" },
     { "row": "Driven by" },
+    { "row": "Input" },
     { "row": "Agent" },
     { "row": "Model" },
     { "row": "Effort" },
@@ -47,6 +48,7 @@
         "processId": 4312,
         "driver": "agent",
         "driverPrincipal": "homeassistant:demo",
+        "inputOwner": "inbox",
         "activity": { "turnCount": 12, "compactions": 3, "background": { "agents": 2, "shells": 1 } },
         "attention": {
           "kind": "notResponding",
@@ -61,6 +63,7 @@
         { "row": "Message", "value": "The agent has not answered for 21 minutes." },
         { "row": "Not responding since", "match": "^\\d{1,2}[:.]\\d{2}" },
         { "row": "Driven by", "value": "homeassistant:demo" },
+        { "row": "Input", "value": "Inbox" },
         { "row": "Agent", "value": "Copilot" },
         { "row": "Model", "value": "claude-opus-5.5" },
         { "row": "Effort", "value": "high" },
@@ -106,6 +109,7 @@
       "session": {
         "id": "7a1e0b3c-claude-sparse",
         "agent": "claude",
+        "inputOwner": "console",
         "status": "idle",
         "statusSince": "2026-11-06T11:20:00Z",
         "updatedAt": "2026-11-06T12:18:00Z",

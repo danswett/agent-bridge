@@ -68,6 +68,8 @@ export function detailRows(s, { status = null, machine = null, away = false, now
   add('Last activity', !away && s.attention?.kind === 'error' ? ago(s.attention.lastEventAt, now) : null, 'last-activity');
   add('Not responding since', away ? null : clockTime(silentSince(s)), 'silent');
   add('Driven by', state.driven && !away ? (s.driverPrincipal || 'an agent') : null, 'driver');
+  // A headless session: its replies and lane mail go through the inbox, never typed (v1-sessions.md inputOwner).
+  add('Input', s.inputOwner === 'inbox' ? 'Inbox' : null, 'input');
   add('Agent', { copilot: 'Copilot', claude: 'Claude', codex: 'Codex' }[s.agent] ?? 'Agent', 'agent');
   add('Model', s.model, 'model');
   add('Effort', s.effort, 'effort');
