@@ -111,7 +111,8 @@ public sealed class ObserverHostsTests : IDisposable
 
         time.Advance(TimeSpan.FromSeconds(21));
 
-        await Assert.ThrowsAsync<TimeoutException>(() => ask.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Same(ask, await Task.WhenAny(ask, Task.Delay(TimeSpan.FromSeconds(10))));
+        await Assert.ThrowsAsync<TimeoutException>(() => ask);
     }
 
     [Fact]
@@ -126,7 +127,8 @@ public sealed class ObserverHostsTests : IDisposable
 
         caller.Cancel();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ask.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Same(ask, await Task.WhenAny(ask, Task.Delay(TimeSpan.FromSeconds(10))));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ask);
     }
 }
 

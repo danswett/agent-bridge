@@ -63,20 +63,29 @@ public sealed class UpdateObserverLoopTests : IDisposable
     void Healthy(bool restored = true) => SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile,
         new SwitchHealthFiles.Result(Txn, 3, Next.Slot.RelativePath, NewPair.HostPid, NewPair.HostStarted, true, true, restored, true, [], []));
 
-    // Set to make the old host's ask a real bounded one that never answers (its cutoff passes while it waits).
-    bool askHangs;
+    // Set to make the old host's ask a real bounded one that never answers (its cutoff passes while it waits); what it
+    // ended with is kept.
+    bool askHangs, askSent;
+    Exception? askEnded;
 
     UpdateObserverLoop.Adapters Adapters() => new(
         record => askHangs
-            ? new(ct => ObserverHosts.AskAsync(_ => Task.FromResult(new NoChannel()), (_, _, c) => Task.Delay(Timeout.InfiniteTimeSpan, c), record,
-                record.UpdateDeadline - Reserve, time, ct), (pid, started) => running.Contains((pid, started)), () => acts.Add("root-alias"), () => NewPair)
+            ? new(async ct =>
+                {
+                    try
+                    {
+                        await ObserverHosts.AskAsync(_ => Task.FromResult(new NoChannel()), (_, _, c) => { askSent = true; return Task.Delay(Timeout.InfiniteTimeSpan, c); },
+                            record, record.UpdateDeadline - Reserve, time, ct);
+                    }
+                    catch (Exception e) { askEnded = e; throw; }
+                }, (pid, started) => running.Contains((pid, started)), () => acts.Add("root-alias"), () => NewPair)
             : new(_ => { acts.Add("ask"); running.Remove((OldPair.HostPid, OldPair.HostStarted)); running.Remove((OldPair.LauncherPid, OldPair.LauncherStarted)); return Task.CompletedTask; },
             (pid, started) => running.Contains((pid, started)), () => acts.Add("root-alias"), () => NewPair),
         (pid, started) => running.Contains((pid, started)),
         new(_ => { acts.Add("stop"); return true; }, _ => { acts.Add("start"); return true; }, _ => acts.Add("account")),
         _ => false, (_, _) => helperRunning);
 
-    async Task<string> Step(TimeSpan? lockWait = null, Action? looked = null)
+    async Task<string> Step(TimeSpan? lockWait = null, Action? looked = null, Func<bool>? idleMayAdvance = null)
     {
         var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked }
             .StepAsync(Adapters(), CancellationToken.None));
@@ -86,7 +95,7 @@ public sealed class UpdateObserverLoopTests : IDisposable
             var timers = Volatile.Read(ref time.Timers);
             // One poll per wait the worker registers; one long wait (an ask that is never answered) is moved on once the
             // worker has been idle a while.
-            if (timers > stepped || idle.Elapsed > TimeSpan.FromMilliseconds(100)) { stepped = timers; time.Advance(Poll); idle.Restart(); }
+            if (timers > stepped || (idleMayAdvance?.Invoke() == true && idle.Elapsed > TimeSpan.FromMilliseconds(100))) { stepped = timers; time.Advance(Poll); idle.Restart(); }
             await Task.Delay(1);
         }
         return await run.WaitAsync(TimeSpan.FromSeconds(10));
@@ -233,9 +242,13 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Pending();
         askHangs = true;
 
-        Assert.Equal("recovered", await Step());
+        // Time moves on its own only once the ask is out and waiting for its answer.
+        Assert.Equal("recovered", await Step(idleMayAdvance: () => askSent));
         Assert.Equal(["stop", "start", "account"], acts.Where(a => a is "stop" or "start" or "account"));
         Assert.Null(TransactionNow);
+        // The ask itself ended as a timeout, the exit step's failed ask, not as a cancellation.
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref askEnded) is not null, TimeSpan.FromSeconds(5)));
+        Assert.IsType<TimeoutException>(askEnded);
     }
 }
 
