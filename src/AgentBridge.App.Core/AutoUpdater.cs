@@ -129,7 +129,10 @@ public sealed class AutoUpdater
     public const string HostGone = "the app is not connected to its host, so whether its sessions are busy cannot be told";
     // How long a link still being made is left to finish before it is ended and made again (#800's stuck link still is).
     public static readonly TimeSpan ConnectingGrace = TimeSpan.FromSeconds(30);
-    DateTimeOffset? connectingSeen;
+    // When this updater first saw the link's current attempt being made, and the link's leaving count then: any state but
+    // Connecting since (connected, refused, not running) starts the next attempt's grace afresh.
+    (long Left, DateTimeOffset At)? connectingSeen;
+    long linkLeftConnecting;
     public const string SessionsUnread = "the host's sessions are not yet read in full, so whether they are busy cannot be told";
     // A refusal still in force is logged again this often, not only when it changes.
     public static readonly TimeSpan SayAgainAfter = TimeSpan.FromHours(1);
@@ -306,6 +309,7 @@ public sealed class AutoUpdater
         host.Changed += () =>
         {
             lock (asks) { if (!DeferInstallForTpm()) { installTpmDeferred = null; } }
+            if (host.State != LinkState.Connecting) { Interlocked.Increment(ref linkLeftConnecting); }
         };
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
@@ -1626,8 +1630,9 @@ public sealed class AutoUpdater
     async Task ReattachAsync()
     {
         var now = time.GetUtcNow();
-        if (host.State != LinkState.Connecting) { connectingSeen = null; }
-        else { connectingSeen ??= now; }
+        var left = Interlocked.Read(ref linkLeftConnecting);
+        if (host.State != LinkState.Connecting || connectingSeen is { } before && before.Left != left) { connectingSeen = null; }
+        if (host.State == LinkState.Connecting) { connectingSeen ??= (left, now); }
         if (reattachAt is { } at && now < at) { return; }
         reattachAt = now + reattachWait;
         reattachWait = reattachWait * 2 < ReattachAtMost ? reattachWait * 2 : ReattachAtMost;
@@ -1645,7 +1650,7 @@ public sealed class AutoUpdater
             {
                 // A link still being made (the app's own start, or after a drop) is left its grace: ended at once, it cut
                 // the app's start short and every reply under way with it (DSWETT-HOME, Dec 14). Asked again at once.
-                if (host.State == LinkState.Connecting && connectingSeen is { } seen && now - seen < ConnectingGrace)
+                if (host.State == LinkState.Connecting && connectingSeen is { } seen && now - seen.At < ConnectingGrace)
                 {
                     (reattachAt, reattachWait) = (null, ReattachFirst);
                     SayReattach("waiting", "the app's link to the host is still being made; left to finish before it is made again", now);

@@ -3660,6 +3660,39 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the stuck link made again", TimeSpan.FromSeconds(30));
     }
 
+    // A grace ends with its attempt: a link that connected and later dropped gets a fresh grace, not the first one's leftover.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_later_attempt_gets_its_own_grace()
+    {
+        TaskCompletionSource? gate = null;
+        linkConnect = async ct =>
+        {
+            if (Volatile.Read(ref gate) is { } g) { await g.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        async Task DropAsync()
+        {
+            Volatile.Write(ref gate, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            await host.StopAsync();
+            host.Start();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the link's attempt under way", TimeSpan.FromSeconds(30));
+        }
+        await DropAsync();
+        await auto.TickAsync();
+        Volatile.Read(ref gate)!.TrySetResult();
+        Volatile.Write(ref gate, null);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made", TimeSpan.FromSeconds(30));
+
+        time.Advance(AutoUpdater.ConnectingGrace + TimeSpan.FromSeconds(1));
+        await DropAsync();
+        await auto.TickAsync();
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Volatile.Read(ref gate)?.TrySetResult();
+    }
+
     sealed class TpmChannel : IClientChannel
     {
         readonly System.Threading.Channels.Channel<ChannelEvent> events = System.Threading.Channels.Channel.CreateUnbounded<ChannelEvent>();
