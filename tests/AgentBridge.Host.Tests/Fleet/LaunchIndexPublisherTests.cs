@@ -41,6 +41,8 @@ public sealed class LaunchIndexPublisherTests
         var put = Assert.Single(Puts);
         Assert.Equal((Me, Caller, "caller-session", Request, 1L, "starting"), (put.GetProperty("machine").GetString(), put.GetProperty("callerDevice").GetString(),
             put.GetProperty("principal").GetString(), put.GetProperty("requestId").GetString(), put.GetProperty("revision").GetInt64(), put.GetProperty("outcome").GetString()));
+        // The journal's committed outcome time travels with it (review, d0a4d4db).
+        Assert.Equal(DateTimeOffset.UnixEpoch, put.GetProperty("changedAt").GetDateTimeOffset());
 
         await publisher.PublishAsync();
         Assert.Single(Puts);
@@ -87,6 +89,18 @@ public sealed class LaunchIndexPublisherTests
         rows = [Row(Request, $"agent:{Caller}/two", "failed")];
         await publisher.PublishAsync();
         Assert.Equal([("one", 1L), ("two", 1L), ("two", 2L)], Puts.Select(p => (p.GetProperty("principal").GetString()!, p.GetProperty("revision").GetInt64())));
+    }
+
+    // Review (sonnet, dd0ff89b): an open the relay leaves unanswered ends at its own wait without failing; the caller's cancel is
+    // the caller's and propagates.
+    [Fact]
+    public async Task An_unanswered_open_times_out_quietly_but_a_callers_cancel_propagates()
+    {
+        using var publisher = new LaunchIndexPublisher(() => rows, () => Me, time, null, async (_, token) => { await Task.Delay(Timeout.Infinite, token); return null; });
+        await publisher.OpenAsync(Me, Request, "caller-session");
+        using var cancel = new CancellationTokenSource();
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publisher.OpenAsync(Me, Request, "caller-session", cancel.Token));
     }
 
     [Fact]

@@ -29,7 +29,7 @@ public sealed class LaunchIndexIngress
     {
         ["launch-index-open"] = ["t", "id", "machine", "requestId", "principal"],
         ["launch-index-put"] = ["t", "id", "machine", "callerDevice", "principal", "requestId", "revision", "outcome", "sessionId", "activationId",
-            "permissions", "registered", "sourceRequestId"],
+            "permissions", "registered", "sourceRequestId", "changedAt"],
         ["launch-index-get"] = ["t", "id", "machine", "requestId", "sourceRequestId", "principal"],
     };
 
@@ -61,9 +61,10 @@ public sealed class LaunchIndexIngress
                 if (machine != device) { return Reply(id, "not-allowed"); }
                 var caller = RoleSeatIngress.Text(message, "callerDevice");
                 if (!Device(caller) || caller == device || request is null || RoleSeatIngress.Long(message, "revision") is not { } revision
-                    || RoleSeatIngress.Text(message, "outcome") is not { } outcome || !Flag(message, out var registered)) { return Reply(id, "bad-request"); }
+                    || RoleSeatIngress.Text(message, "outcome") is not { } outcome || !Flag(message, out var registered) || !When(message, out var changedAt))
+                { return Reply(id, "bad-request"); }
                 var update = new TableRoleSeatStore.LaunchUpdate(outcome, RoleSeatIngress.Text(message, "sessionId"), RoleSeatIngress.Text(message, "activationId"),
-                    RoleSeatIngress.Text(message, "permissions"), registered, RoleSeatIngress.Text(message, "sourceRequestId"));
+                    RoleSeatIngress.Text(message, "permissions"), registered, RoleSeatIngress.Text(message, "sourceRequestId"), changedAt);
                 var put = await store.UpdateLaunchAsync(account, Scope(account, caller!, principal), device, request, revision, update, Admitted, ct);
                 // Stale carries the current revision so a restarted target can resume; the key already proved the scope.
                 return put is { Error: "stale", Row: { } at } ? JsonSerializer.SerializeToElement(new { t = "launch-index-result", id, error = "stale", revision = at.Revision }, Json)
@@ -88,6 +89,16 @@ public sealed class LaunchIndexIngress
     // An optional text member is absent, null or a string: any other type is a bad request, never read as absent.
     static bool Optional(JsonElement m, params string[] names) =>
         names.All(n => !m.TryGetProperty(n, out var v) || v.ValueKind is JsonValueKind.Null || v.ValueKind == JsonValueKind.String && RoleSeatIngress.Text(m, n) is not null);
+
+    // changedAt: absent or null is store time; otherwise an RFC 3339 time (the journal's outcome time). Anything else is bad.
+    static bool When(JsonElement m, out DateTimeOffset? value)
+    {
+        value = null;
+        if (!m.TryGetProperty("changedAt", out var c) || c.ValueKind == JsonValueKind.Null) { return true; }
+        if (c.ValueKind != JsonValueKind.String || !c.TryGetDateTimeOffset(out var at)) { return false; }
+        value = at;
+        return true;
+    }
 
     // registered: absent or null is unknown; otherwise exactly true or false. A wrong type is a bad request.
     static bool Flag(JsonElement m, out bool? value)

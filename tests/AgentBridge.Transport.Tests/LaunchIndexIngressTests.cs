@@ -84,6 +84,8 @@ public sealed class LaunchIndexIngressTests
             Assert.Equal("bad-request", Error(await Send(Target, "launch-index-put", body)));
         }
         Assert.Equal("bad-request", Error(await Send(Caller, "launch-index-get", new { machine = Target, requestId = Request, principal = Agent, sourceRequestId = 5 })));
+        Assert.Equal("bad-request", Error(await Send(Target, "launch-index-put", new { machine = Target, callerDevice = Caller, principal = Agent, requestId = Request, revision = 1,
+            outcome = "failed", changedAt = 5 })));
         Assert.Equal(1, (await Get()).GetProperty("view").GetProperty("revision").GetInt64());
         removed.Add(Target);
         Assert.Equal("not-allowed", Error(await Put()));
