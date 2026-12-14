@@ -90,7 +90,7 @@ public static partial class ReviewOwnCommands
         {
             var bound = reply.TryGetProperty("bound", out var b) && b.ValueKind == JsonValueKind.True;
             output.WriteLine(bound
-                ? $"{parsed.Request.Repository}#{parsed.Request.Pr}: owned by this session (generation {reply.GetProperty("generation").GetInt64()}, until {reply.GetProperty("expiresAt")})"
+                ? $"{parsed.Request.Repository}#{parsed.Request.Pr}: owned by this session (generation {(reply.TryGetProperty("generation", out var g) ? g.GetRawText() : "unknown")}, until {(reply.TryGetProperty("expiresAt", out var x) ? x.GetString() : "unknown")})"
                 : $"{parsed.Request.Repository}#{parsed.Request.Pr}: released");
         }
         return 0;

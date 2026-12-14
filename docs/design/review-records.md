@@ -84,7 +84,7 @@ a pull request: every PR is authored by the one stored login, and branch names a
   is kept with the binding row, and outlives release and expiry) is `conflict` for any claim or handover on it, so an owner
   is never one of its own readers and owner notices never open another family's findings to a reader. The binding expires
   14 days after its last bind, which is the guarantee; clearing it on a `pull_request` closed or merged delivery is best effort, once the webhook (S3) handles those actions. The host verb is
-  `agent-bridge-host review own --pr <n>`, run as the owning session's own credential session; nothing infers an owner.
+  `agent-bridge-host review own --repo <owner/name> --pr <n>`, run as the owning session's own credential session; nothing infers an owner.
 - *Notices.* A notice is outstanding for each final `NOT CLEAN` record of a bound PR not yet acknowledged under the
   current generation: when the verdict is written, when a binding is made or replaced (every such record of the PR is
   re-queued for the new generation, including ones that were `none` or `ended`), and while it is pending. Each carries an
