@@ -33,6 +33,17 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(rollbackReserve, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(rollbackReserve, WriterIntent.UpdateBudget);
         var cutoff = record.UpdateDeadline - rollbackReserve;
+        // Fenced before any effect (a stop marker, an ask, a root alias start): the durable transaction must still be this
+        // record, pending health. Once it is, nothing else can replace it while this observer holds the singleton: a new
+        // commit is refused while it is pending, and only an observer clears it.
+        string fence;
+        while ((fence = Locked(hosts, held => Ours(new UpdateTransaction(root, time), record)
+            ?? (new UpdateTransaction(root, time).Read() is { Phase: UpdateTransaction.Phase.PendingHealth } ? "ours" : "not-pending-health"))) == "lock-held"
+            && time.GetUtcNow() < cutoff)
+        {
+            await Task.Delay(Poll, time, ct);
+        }
+        if (fence != "ours") { return fence; }
         var exited = await new SwitchExit(profileFolder, time, log) { Poll = Poll }
             .RunAsync(record, launcherPassesSwitch, exitBy < cutoff ? exitBy : cutoff, hosts.AskRestart, hosts.Alive, hosts.StartRootAlias, ct);
         var (failed, passed) = exited ? await HealthAsync(record, cutoff, hosts, ct) : ("the old pair did not leave by its cutoff", null);
@@ -40,8 +51,10 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         {
             // Inside the lock as well: a pass is only this switch's while the cutoff has not passed and the pair that
             // passed still runs, both of it.
+            // The cutoff again after the pair's probes, which take time too: the clear is the decision.
             var committed = Locked(hosts, held => time.GetUtcNow() >= cutoff ? "past-cutoff"
                 : !Serving(hosts, passed!) ? "candidate-gone"
+                : time.GetUtcNow() >= cutoff ? "past-cutoff"
                 : new UpdateTransaction(root, time).Clear(held, record) ?? "committed");
             if (committed == "lock-held" && time.GetUtcNow() < cutoff) { await Task.Delay(Poll, time, ct); continue; }
             if (committed == "candidate-gone") { failed = "the new pair ended or was replaced before its pass was committed"; break; }

@@ -211,32 +211,22 @@ public sealed class SwitchCompletionTests : IDisposable
     {
         var record = Published();
         Healthy();
-        using var holding = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
-        var holder = new Thread(() =>
-        {
-            using var held = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5));
-            holding.Set();
-            release.Wait(TimeSpan.FromSeconds(60));
-        }) { IsBackground = true };
-        holder.Start();
+        LockHolder? holder = null;
+        var looks = 0;
         try
         {
-            Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
-            // Released just before the step that crosses the cutoff: the next attempt gets the lock past it.
-            var outcome = await Drive(Run(record, Hosts()), next =>
+            // Taken elsewhere as the pass is found; released just before the step that crosses the cutoff, so the
+            // commit's next attempt gets the lock past it.
+            var outcome = await Drive(Run(record, Hosts(() => { looks++; holder ??= new LockHolder(root, time); })), next =>
             {
-                if (next >= record.UpdateDeadline - Reserve && !release.IsSet) { release.Set(); holder.Join(TimeSpan.FromSeconds(10)); }
+                if (next >= record.UpdateDeadline - Reserve && holder is { Released: false }) { holder.Release(); }
             });
 
             Assert.Equal("recovered", outcome);
+            Assert.Equal(1, looks);
             Assert.Equal(["stop", "start", "account"], recovered);
         }
-        finally
-        {
-            release.Set();
-            holder.Join(TimeSpan.FromSeconds(10));
-        }
+        finally { holder?.Dispose(); }
     }
 
     [Fact]
@@ -318,21 +308,25 @@ public sealed class SwitchCompletionTests : IDisposable
     {
         var record = Published();
         Healthy();
-        var looks = 0;
-        using var holder = new LockHolder(root, time);
+        LockHolder? holder = null;
 
-        // The pass is found at the first look; the commit then waits for the lock, and meanwhile one of the pair ends.
-        var outcome = await Drive(Run(record, Hosts(() => looks++)), _ =>
+        // The pass is found at the first look, as the lock is taken elsewhere; the commit then waits for it, and
+        // meanwhile one of the pair ends.
+        try
         {
-            if (looks >= 1 && !holder.Released)
+            var outcome = await Drive(Run(record, Hosts(() => holder ??= new LockHolder(root, time))), _ =>
             {
-                if (hostEnds) { newHostUp = false; } else { newLauncherUp = false; }
-                holder.Release();
-            }
-        });
+                if (holder is { Released: false })
+                {
+                    if (hostEnds) { newHostUp = false; } else { newLauncherUp = false; }
+                    holder.Release();
+                }
+            });
 
-        Assert.Equal("recovered", outcome);
-        Assert.Equal(["stop", "start", "account"], recovered);
+            Assert.Equal("recovered", outcome);
+            Assert.Equal(["stop", "start", "account"], recovered);
+        }
+        finally { holder?.Dispose(); }
     }
 
     // Newer generation wins: a switch whose transaction was finished elsewhere and replaced by a newer one that is
@@ -359,8 +353,13 @@ public sealed class SwitchCompletionTests : IDisposable
             Assert.Equal("recovering", new UpdateReconciler(root, time).BeginRecovery(held, Reserve, new(TxnB, 5)));
         }
         var bNow = TransactionNow;
+        var (asks, rootStarts) = (0, 0);
+        var hosts = Hosts() with { AskRestart = _ => { asks++; return Task.CompletedTask; }, StartRootAlias = () => rootStarts++ };
 
-        Assert.Equal("superseded", await Drive(Run(a, Hosts())));
+        // Fenced before any effect: no ask, no stop marker, no root alias start for a switch that is no longer the one.
+        Assert.Equal("superseded", await Drive(Run(a, hosts)));
+        Assert.Equal((0, 0), (asks, rootStarts));
+        Assert.False(File.Exists(Path.Combine(profile, HostLauncherContract.StopMarker)));
         Assert.Empty(recovered);
         Assert.Equal(bNow, TransactionNow);
     }
@@ -422,5 +421,27 @@ public sealed class SwitchCompletionTests : IDisposable
             if (++looks == 3) { Directory.Delete(unopenable); Healthy(); }
         }))));
         Assert.Empty(recovered);
+    }
+
+    // The pair's final probes, under the commit lock, can run past the cutoff: then the clear is not made.
+    [Fact]
+    public async Task A_cutoff_crossed_by_the_final_probes_does_not_commit()
+    {
+        var record = Published();
+        Healthy();
+        var looks = 0;
+        var hosts = Hosts() with
+        {
+            NewPair = () =>
+            {
+                // The second look is the commit's own, under the lock: resolving the pair takes the clock to the deadline.
+                if (++looks == 2) { time.SetUtcNow(record.UpdateDeadline - Reserve); }
+                return newHostUp ? NewPair : null;
+            },
+        };
+
+        Assert.Equal("recovered", await Drive(Run(record, hosts)));
+        Assert.Equal(2, looks);
+        Assert.Equal(["stop", "start", "account"], recovered);
     }
 }
