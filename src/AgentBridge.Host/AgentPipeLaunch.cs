@@ -27,6 +27,8 @@ public sealed class AgentPipeLaunch
     readonly AgentLaunchCallerCheck callers;
     readonly LocalApi.RefusalAudits refusals;
     readonly TimeProvider clock;
+    // The host log: a refused fleet launch names its request and its cause here, since the receipt and audit carry only the fixed code.
+    internal Action<string>? Log { get; set; }
     readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet)> unconfirmed = [];
 
     public AgentPipeLaunch(string folder, AgentCredentials credentials, SessionService sessions,
@@ -121,11 +123,20 @@ public sealed class AgentPipeLaunch
         {
             if (context?.Starting == true) { return fleetGrants!.Finish(context, new(LaunchOutcome.Unconfirmed)); }
             var reason = e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "policy";
+            Log?.Invoke($"fleet launch refused: request={input?.Request.ToString("D") ?? "none"} principal={caller.Principal} reason={reason} cause={Cause(e)}");
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
             catch (InvalidOperationException) { reason = "audit-unavailable"; }
             return context?.Admitted == true ? fleetGrants!.Finish(context, new(LaunchOutcome.Refused, reason))
                 : FleetGrantLaunch.Receipt(context, new(LaunchOutcome.Refused), input, reason);
         }
+    }
+    // Only fixed host-side text: a denial's own detail, or a refusal's message. A JSON error may quote the request, so only its type is named.
+    static string Cause(Exception e)
+    {
+        var text = e is FleetLaunchDenied denied ? denied.Detail ?? e.Message : e is InvalidOperationException ? e.Message : e.GetType().Name;
+        text = text.StartsWith("refused: ", StringComparison.Ordinal) ? text[9..] : text;
+        text = new string([.. text.Select(c => char.IsControl(c) ? ' ' : c)]);
+        return text.Length > 200 ? text[..200] : text;
     }
     async Task<FleetLaunchReceipt> WatchUngrantedAsync(LaunchCaller caller, FleetLaunchContext context, Task? closed)
     {

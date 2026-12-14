@@ -31,7 +31,19 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
     // correctly bound envelope refused only by the warm-up says so (`warming-up`), so the sender knows to retry the same request id.
     readonly FleetActionReplayCache replays = new(4096, TimeSpan.FromSeconds(30), startedAt ?? (clock ?? TimeProvider.System).GetUtcNow());
 
+    // The host log: one line per received request with its id, the peer and the outcome, so a refusal is found on the target as on the sender.
+    internal Action<string>? Log { get; set; }
+
     public async Task<FleetLaunchReceipt> ReceiveAsync(LiteChannel channel, JsonElement data, Task? closed = null)
+    {
+        var started = time.GetTimestamp();
+        var receipt = await ReceiveCoreAsync(channel, data, closed);
+        Log?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"fleet remote launch received: request={(receipt.Request == Guid.Empty ? "none" : receipt.Request.ToString("D"))} peer={(channel.PeerId is { Length: >= 8 } p ? p[..8] : "other")} outcome={receipt.Result.Outcome.ToString().ToLowerInvariant()} reason={receipt.Reason ?? "none"} ms={(long)time.GetElapsedTime(started).TotalMilliseconds}"));
+        return receipt;
+    }
+
+    async Task<FleetLaunchReceipt> ReceiveCoreAsync(LiteChannel channel, JsonElement data, Task? closed)
     {
         // The lite kill (ILiteMode.On, the same switch as lite messaging) turns remote launch off, before any parse or side effect.
         if (!gate.On) { return Refuse("kill-switch"); }

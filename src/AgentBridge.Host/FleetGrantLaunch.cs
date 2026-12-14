@@ -32,7 +32,11 @@ internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject S
     // Phase 1 (#6382): no grant named; admitted only while agents.restrictions is off, with no grant counters.
     public bool Ungranted => Input.Grant == Guid.Empty;
 }
-internal sealed class FleetLaunchDenied(string reason) : InvalidOperationException(reason);
+// The message is the fixed wire code; Detail, when set, is a fixed host-side cause for this host's log only, never sent or audited.
+internal sealed class FleetLaunchDenied(string reason, string? detail = null) : InvalidOperationException(reason)
+{
+    public string? Detail { get; } = detail;
+}
 
 public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string?> account, string device,
     AgentCredentials credentials, ISessionLauncher launcher, ProfileDisk? disk = null, Func<int, GrantProcessObservation>? inspect = null)
@@ -190,12 +194,14 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     {
         var input = context.Input;
         var (settings, problem) = HostSettings.Load(folder);
-        if (problem is not null || settings.SectionProblems.Any()) { throw new FleetLaunchDenied("policy"); }
+        if (problem is not null || settings.SectionProblems.Any())
+        { throw new FleetLaunchDenied("policy", problem is not null ? "config.json cannot be read" : "config.json: " + settings.SectionProblems.First()); }
         if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled)
         { throw new FleetLaunchDenied("kill-switch"); }
         if (context.Ungranted && settings.Agents.Restrictions) { throw new FleetLaunchDenied("grant-missing"); }
         // With no grant the own-account boundary is the remaining fence: the host must still be signed in to the account it prepared under.
-        if (context.Ungranted && (account() is not { Length: > 0 } current || current != context.Subject.Account)) { throw new FleetLaunchDenied("policy"); }
+        if (context.Ungranted && (account() is not { Length: > 0 } current || current != context.Subject.Account))
+        { throw new FleetLaunchDenied("policy", "this host is not signed in to the launch's account"); }
         // Under 1 GiB free on the profile's disk (agent-launch-scope.md section 11); free space that cannot be read allows the launch.
         if ((disk ?? credentials.FleetGrant.Disk).Refusal() is not null) { throw new FleetLaunchDenied("diskLow"); }
         var inbound = settings.Agents.InboundLocal.Launch;
@@ -307,7 +313,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal GrantSubject RemoteSubject(GrantSubject s) => account() is { Length: > 0 } mine && s.Account == mine && s.SourceHost != device
         && s.SourceHost.Length == 32 && s.SourceHost.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')
         && !string.IsNullOrWhiteSpace(s.Session) && !string.IsNullOrWhiteSpace(s.Credential) && s.ProcessInstance.Pid > 0
-        ? s : throw new FleetLaunchDenied("policy");
+        ? s : throw new FleetLaunchDenied("policy", "the stated subject is not a session on another host of this host's account");
     // A local subject keeps the credential-store principal; a remote one is keyed by its own source host.
     string Principal(GrantSubject s) => s.SourceHost == device ? credentials.SessionPrincipal(s.Session)
         : AgentProtocol.Principal(s.SourceHost, s.Session);
