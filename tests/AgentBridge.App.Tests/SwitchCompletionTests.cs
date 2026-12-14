@@ -26,12 +26,13 @@ public sealed class SwitchCompletionTests : IDisposable
     }
     const string Txn = "0123456789abcdef0123456789abcdef";
     static readonly UpdateTransaction.Pair OldPair = new(100, 200, 101, 201);
-    static readonly (int Pid, long Started) NewHost = (300, 400);
+    static readonly UpdateTransaction.Pair NewPair = new(300, 400, 301, 401);
     static readonly SlotPointer.Target Next = new(new SlotPreparation.Prepared($"slots/0.2.0-{new string('a', 64)}", "0.2.0",
         new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
     static readonly TimeSpan Reserve = TimeSpan.FromSeconds(20);
     readonly HashSet<(int, long)> running = [(OldPair.HostPid, OldPair.HostStarted), (OldPair.LauncherPid, OldPair.LauncherStarted)];
-    bool newHostUp = true;
+    bool newHostUp = true, newLauncherUp = true;
+    Func<int, bool> stops = _ => true;
     readonly List<string> recovered = [];
 
     public void Dispose()
@@ -61,16 +62,18 @@ public sealed class SwitchCompletionTests : IDisposable
     }
 
     void Healthy(bool restored = true, int pid = 300) => SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile,
-        new SwitchHealthFiles.Result(Txn, 3, Next.Slot.RelativePath, pid, NewHost.Started, true, true, restored, true, [], []));
+        new SwitchHealthFiles.Result(Txn, 3, Next.Slot.RelativePath, pid, NewPair.HostStarted, true, true, restored, true, [], []));
 
     SwitchCompletion.Hosts Hosts(Action? onNewHostLook = null) => new(
         _ => { running.Clear(); return Task.CompletedTask; },
-        (pid, started) => running.Contains((pid, started)) || (newHostUp && (pid, started) == NewHost),
+        (pid, started) => running.Contains((pid, started)) || (newHostUp && (pid, started) == (NewPair.HostPid, NewPair.HostStarted))
+            || (newLauncherUp && (pid, started) == (NewPair.LauncherPid, NewPair.LauncherStarted)),
         () => { },
-        () => { onNewHostLook?.Invoke(); return newHostUp ? NewHost : null; });
+        () => { onNewHostLook?.Invoke(); return newHostUp ? NewPair : null; });
 
+    // stops says whether each stop attempt (1, 2, ...) proved the failed pair ended.
     UpdateReconciler.RecoveryActions Recovery() => new(
-        _ => { recovered.Add("stop"); return true; }, _ => { recovered.Add("start"); return true; }, _ => recovered.Add("account"));
+        _ => { recovered.Add("stop"); return stops(recovered.Count(r => r == "stop")); }, _ => { recovered.Add("start"); return true; }, _ => recovered.Add("account"));
 
     // Drives fake time one poll per wait the worker registers, until the run finishes; a real-time watchdog only
     // catches a hang. beforeAdvance sees the time the next step reaches.
@@ -154,6 +157,18 @@ public sealed class SwitchCompletionTests : IDisposable
         Assert.True(time.GetUtcNow() < record.UpdateDeadline - Reserve);
     }
 
+    // Its launcher counts too: a pair whose launcher ended before it passed has failed, result or not.
+    [Fact]
+    public async Task A_new_launcher_that_ends_before_passing_recovers_at_once()
+    {
+        var record = Published();
+        var looks = 0;
+
+        Assert.Equal("recovered", await Drive(Run(record, Hosts(() => { if (++looks == 2) { newLauncherUp = false; } }))));
+        Assert.Equal(["stop", "start", "account"], recovered);
+        Assert.True(time.GetUtcNow() < record.UpdateDeadline - Reserve);
+    }
+
     // An exit cutoff later than the health cutoff is held to it, so recovery keeps its reserve.
     [Theory]
     [InlineData(5)]
@@ -231,12 +246,12 @@ public sealed class SwitchCompletionTests : IDisposable
         var looks = 0;
         var hosts = Hosts() with
         {
-            NewHost = () =>
+            NewPair = () =>
             {
-                // Seen once, then another host (a relaunch) whose result passes.
-                if (++looks == 1) { return (299, 399); }
+                // Seen once, then another pair (a relaunch) whose result passes.
+                if (++looks == 1) { return new(299, 399, 298, 398); }
                 Healthy();
-                return NewHost;
+                return NewPair;
             },
         };
 
@@ -266,5 +281,140 @@ public sealed class SwitchCompletionTests : IDisposable
         // Taken by proving the registered helper (writer intent pid 10, start 20) exited.
         Assert.Contains((10, 20L), probed);
         GC.KeepAlive(abandoned);
+    }
+
+    // Holds the package lock on its own thread until released (a named mutex belongs to the thread that took it).
+    sealed class LockHolder : IDisposable
+    {
+        readonly ManualResetEventSlim holding = new(), release = new();
+        readonly Thread thread;
+        public LockHolder(string root, TimeProvider time)
+        {
+            thread = new Thread(() =>
+            {
+                using var held = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5));
+                holding.Set();
+                release.Wait(TimeSpan.FromSeconds(60));
+            }) { IsBackground = true };
+            thread.Start();
+            if (!holding.Wait(TimeSpan.FromSeconds(10))) { Dispose(); throw new TimeoutException("lock holder"); }
+        }
+        public bool Released => release.IsSet;
+        public void Release() { release.Set(); thread.Join(TimeSpan.FromSeconds(10)); }
+        public void Dispose() { Release(); holding.Dispose(); release.Dispose(); }
+    }
+
+    // The pair that passed must still run, both of it, when its pass is committed under the lock.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_new_pair_that_ends_while_its_commit_waits_for_the_lock_recovers(bool hostEnds)
+    {
+        var record = Published();
+        Healthy();
+        var looks = 0;
+        using var holder = new LockHolder(root, time);
+
+        // The pass is found at the first look; the commit then waits for the lock, and meanwhile one of the pair ends.
+        var outcome = await Drive(Run(record, Hosts(() => looks++)), _ =>
+        {
+            if (looks >= 1 && !holder.Released)
+            {
+                if (hostEnds) { newHostUp = false; } else { newLauncherUp = false; }
+                holder.Release();
+            }
+        });
+
+        Assert.Equal("recovered", outcome);
+        Assert.Equal(["stop", "start", "account"], recovered);
+    }
+
+    // Newer generation wins: a switch whose transaction was finished elsewhere and replaced by a newer one that is
+    // recovering neither commits, begins or continues recovery, nor clears anything.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_newer_transaction_is_never_recovered_or_cleared_by_an_older_switch(bool passes)
+    {
+        var a = Published();
+        Healthy(restored: passes);
+        const string TxnB = "fedcba9876543210fedcba9876543210";
+        UpdateTransaction.Record b;
+        using (var held = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)) ?? throw new TimeoutException())
+        {
+            Assert.Null(new UpdateTransaction(root, time).Clear(held, a));
+            var now = time.GetUtcNow();
+            var intent = new WriterIntent.Record(11, 21, TxnB, 5, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget);
+            File.WriteAllText(Path.Combine(root, "writer-intent.json"), JsonSerializer.Serialize(intent));
+            b = new UpdateTransaction.Record(TxnB, 5, UpdateTransaction.Phase.PendingHealth, "0.2.0", Next, null, OldPair, intent.UpdateDeadline);
+            new UpdateTransaction(root, time).Publish(held, intent, b);
+            File.WriteAllText(Path.Combine(root, "active-slot.json"),
+                $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":5}""");
+            Assert.Equal("recovering", new UpdateReconciler(root, time).BeginRecovery(held, Reserve, new(TxnB, 5)));
+        }
+        var bNow = TransactionNow;
+
+        Assert.Equal("superseded", await Drive(Run(a, Hosts())));
+        Assert.Empty(recovered);
+        Assert.Equal(bNow, TransactionNow);
+    }
+
+    [Fact]
+    public async Task A_recovery_step_not_yet_proven_is_retried()
+    {
+        var record = Published();
+        Healthy(restored: false);
+        stops = attempt => attempt > 1;
+
+        Assert.Equal("recovered", await Drive(Run(record, Hosts())));
+        Assert.Equal(["stop", "stop", "start", "account"], recovered);
+        Assert.Null(TransactionNow);
+    }
+
+    [Fact]
+    public async Task A_recovery_never_proven_ends_in_failed_recovery_at_the_deadline()
+    {
+        var record = Published();
+        Healthy(restored: false);
+        stops = _ => false;
+
+        Assert.Equal("failed-recovery", await Drive(Run(record, Hosts())));
+        Assert.Equal(UpdateTransaction.Phase.FailedRecovery, TransactionNow!.Phase);
+        Assert.Contains("account", recovered);
+        Assert.InRange(time.GetUtcNow(), record.UpdateDeadline, record.UpdateDeadline + Poll);
+    }
+
+    // An abandoned lock whose registered helper may still run stays quarantined: nothing is done under it.
+    [Fact]
+    public async Task A_lock_abandoned_by_a_helper_that_may_still_run_is_not_taken()
+    {
+        var record = Published();
+        Healthy(restored: false);
+        WriterIntent.PackageLock? abandoned = null;
+        var dying = new Thread(() => abandoned = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)));
+        dying.Start();
+        dying.Join();
+        var plain = Hosts();
+        var hosts = plain with { Alive = (pid, started) => (pid, started) == (10, 20L) || plain.Alive(pid, started) };
+
+        Assert.Equal("lock-abandoned", await Drive(Run(record, hosts)));
+        Assert.Empty(recovered);
+        Assert.Equal(record, TransactionNow);
+        GC.KeepAlive(abandoned);
+    }
+
+    // A health file that cannot be opened just now is looked at again, not taken as a failure.
+    [Fact]
+    public async Task A_health_file_that_cannot_be_opened_yet_is_read_again()
+    {
+        var record = Published();
+        var unopenable = Directory.CreateDirectory(Path.Combine(root, SwitchHealthFiles.ResultFile)).FullName;
+        var looks = 0;
+
+        Assert.Equal("committed", await Drive(Run(record, Hosts(() =>
+        {
+            if (++looks == 3) { Directory.Delete(unopenable); Healthy(); }
+        }))));
+        Assert.Empty(recovered);
     }
 }

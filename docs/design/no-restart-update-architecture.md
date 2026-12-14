@@ -234,9 +234,13 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    `SwitchHealth.Judge` (U4b) is that judgment: a result for another switch or host is ignored; a missing check, a
    baseline for another switch, or a live baseline session not listed once under its ids fails by name.
    `SwitchCompletion` (U4c) composes steps 3-7 after publication: exit, then the health gate until the cutoff
-   (update deadline less the rollback reserve; the exit cutoff is never later); a pass clears the transaction, and a
-   failed verdict, a damaged health file, an old pair still running at its cutoff, a new host that ended before passing,
-   or the cutoff itself starts recovery, carried to completion under the lock. No caller yet.
+   (update deadline less the rollback reserve; the exit cutoff is never later); a pass clears the transaction only
+   while, under the lock, the cutoff has not passed and the new pair that passed (host and launcher) still runs. A
+   failed verdict, a damaged health file, an old pair still running at its cutoff, a new pair that ended or was
+   replaced before its pass was committed, or the cutoff itself starts recovery, carried to completion under the lock.
+   It acts only on its own transaction: a newer generation is never recovered or cleared from it. No caller yet. Still
+   to come: recovery clears its transaction before any rollback health gate (U5), and a commit leaves the writer
+   intent and baseline handoff to the registry-writer handoff's cleanup.
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
    The **root alias** serializes recovery and commit with the same OS package-writer mutex.
    **Hung-owner takeover:** the pre-armed writer intent applies even before baseline persistence/
