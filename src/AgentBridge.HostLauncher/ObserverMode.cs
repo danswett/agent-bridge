@@ -169,12 +169,20 @@ internal static class ObserverMode
         var recovery = new ObserverRecovery(root, profileFolder, profile, install, control: ControlOf(self, new UpdateObserver(root).Read)) { Log = log };
         try
         {
-            new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log) { Self = self }
+            new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log) { Self = self, Halt = release => HaltOf(profileFolder, release) }
                 .RunAsync(adapters?.Invoke() ?? new(hosts.For, WriterIntent.Alive, recovery.Actions, install.LauncherPassesSwitch, WriterIntent.Alive), ct)
                 .GetAwaiter().GetResult();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         return 0;
+    }
+
+    // The halt gate on the policy as this machine's hosts last renewed it: the shared release-discovery file beside the
+    // profiles (the host's own ReleaseDiscovery folder), read with no request.
+    internal static string? HaltOf(string profileFolder, string release)
+    {
+        using var discovery = new AgentBridge.Host.Core.Updates.ReleaseDiscovery(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(profileFolder))!, "app"));
+        return AdmissionGates.Halt(discovery.CachedHaltPolicy(), release);
     }
 
     // The observer, from this same image, for the watchdog to keep running.
