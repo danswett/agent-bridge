@@ -48,16 +48,23 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
                 return "failed-recovery";
         }
         string found;
+        UpdateTransaction.Record? published = null;
         try
         {
             using var held = new WriterIntent(root, time).Recover(LockWait, adapters.Hosts.Alive);
             if (held is null) { return "lock-held"; }
             found = new UpdateReconciler(root, time, adapters.HelperRunning).Reconcile(held);
+            // The switch completed is the one reconciliation judged, read under the same hold, never the earlier look.
+            if (found == "published")
+            {
+                try { published = new UpdateTransaction(root, time).Read(); }
+                catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
+            }
         }
         // Quarantined for this process (its helper may still run): only a relaunched observer may prove otherwise.
         catch (InvalidOperationException e) when (e.Message == "package-lock-abandoned") { return "lock-abandoned"; }
-        if (found != "published" || transaction is not { Phase: UpdateTransaction.Phase.PendingHealth }) { return found; }
-        return await completion.RunAsync(transaction, adapters.LauncherPassesSwitch(transaction.OldPair), transaction.UpdateDeadline - RollbackReserve,
+        if (published is not { Phase: UpdateTransaction.Phase.PendingHealth }) { return found; }
+        return await completion.RunAsync(published, adapters.LauncherPassesSwitch(published.OldPair), published.UpdateDeadline - RollbackReserve,
             RollbackReserve, adapters.Hosts, adapters.Recovery, ct);
     }
 }

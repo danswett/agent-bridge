@@ -69,10 +69,11 @@ public sealed class UpdateObserverLoopTests : IDisposable
         new(_ => { acts.Add("stop"); return true; }, _ => { acts.Add("start"); return true; }, _ => acts.Add("account")),
         _ => false, (_, _) => helperRunning);
 
-    async Task<string> Step()
+    async Task<string> Step(TimeSpan? lockWait = null, Action? started = null)
     {
-        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve }
+        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve }
             .StepAsync(Adapters(), CancellationToken.None));
+        started?.Invoke();
         var (stepped, watchdog) = (0, System.Diagnostics.Stopwatch.StartNew());
         while (!run.IsCompleted && watchdog.Elapsed < TimeSpan.FromSeconds(60))
         {
@@ -160,5 +161,56 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.Equal("owner-live", await Step());
         Assert.Equal(record, TransactionNow);
         Assert.Empty(acts);
+    }
+
+    // The transaction can change while the look waits for the lock: what it completes is what it found under the lock.
+    [Fact]
+    public async Task A_switch_replaced_while_the_look_waits_for_the_lock_is_not_completed_for_the_old_one()
+    {
+        var a = Pending();
+        const string TxnB = "fedcba9876543210fedcba9876543210";
+        using var holding = new ManualResetEventSlim();
+        using var replace = new ManualResetEventSlim();
+        Exception? failed = null;
+        var holder = new Thread(() =>
+        {
+            using var held = Lock();
+            holding.Set();
+            replace.Wait(TimeSpan.FromSeconds(30));
+            try
+            {
+            // A finished elsewhere (its handoff gone while its record took over, then the record); B (generation 5)
+            // published, with its own baseline and a passing result.
+            var handoffs = new BaselineHandoff(root, time);
+            if (handoffs.Clear(held, handoffs.Read()!) is { } kept) { throw new InvalidOperationException(kept); }
+            if (new UpdateTransaction(root, time).Clear(held, a) is { } stays) { throw new InvalidOperationException(stays); }
+            var now = time.GetUtcNow();
+            var intent = new WriterIntent.Record(11, 21, TxnB, 5, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget);
+            File.WriteAllText(Path.Combine(root, "writer-intent.json"), JsonSerializer.Serialize(intent));
+            handoffs.Persist(held, intent, 11, 21, OldPair);
+            new UpdateTransaction(root, time).Publish(held, intent, new(TxnB, 5, UpdateTransaction.Phase.PendingHealth, "0.2.0", Next, null, OldPair, intent.UpdateDeadline));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":5}""");
+            SwitchHealthFiles.Write(root, SwitchHealthFiles.BaselineFile, new SwitchHealthFiles.Baseline(TxnB, 5, []));
+            SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile,
+                new SwitchHealthFiles.Result(TxnB, 5, Next.Slot.RelativePath, NewPair.HostPid, NewPair.HostStarted, true, true, true, true, [], []));
+            }
+            catch (Exception e) { failed = e; }
+        }) { IsBackground = true };
+        holder.Start();
+        Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+        try
+        {
+            // The look reads A at once, then waits for the lock; A is replaced by B before it gets it.
+            var outcome = await Step(TimeSpan.FromSeconds(10), () => { Thread.Sleep(300); replace.Set(); });
+
+            Assert.Null(failed);
+            Assert.Equal("committed", outcome);
+            Assert.Null(TransactionNow);
+        }
+        finally
+        {
+            replace.Set();
+            holder.Join(TimeSpan.FromSeconds(10));
+        }
     }
 }
