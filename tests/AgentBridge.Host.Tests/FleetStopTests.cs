@@ -1097,6 +1097,27 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Contains(OverrideRows(), r => r.Outcome == "refused" && r.Principal == credentials.PrincipalOf(caller) && r.Target == id);
         Assert.DoesNotContain(OverrideRows(), r => r.Outcome == "attempted");
     }
+    // Phase 1 is grantless (owner, Dec 13): the Chief, or the agent whose launch started this very process, ends a standing worker with no flag.
+    [Theory]
+    [InlineData("chief", true)]
+    [InlineData("launcher", true)]
+    [InlineData("launcher of another process", false)]
+    [InlineData("another agent's launch", false)]
+    public async Task The_chief_or_the_worker_s_own_launcher_ends_a_standing_worker_without_a_grant_or_flag(string who, bool ends)
+    {
+        ChiefRole();
+        if (who != "chief")
+        {
+            var op = Guid.NewGuid();
+            Assert.True(new AgentAuditLog(Folder).Append(new AgentAuditEntry("local", op.ToString(), who == "another agent's launch" ? "agent:other/9" : credentials.PrincipalOf(caller),
+                [], "session.launch", id, "started", Gate: new GateAuditMetadata(1, op, Guid.Empty, 0, "terminal", "local", "agent", op, "none",
+                    LaunchProcess: new(700, who == "launcher of another process" ? started.AddSeconds(5) : started)))));
+        }
+        var receipt = await EndByRecord(Caller(_ => who == "chief" ? "chief" : null));
+        Assert.Equal((ends ? "ended" : "refused", ends ? null : "standing", ends ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Equal(ends ? 1 : 0, OverrideRows().Count(r => r.Outcome == "attempted" && r.Target == id));
+    }
+
     [Fact]
     public async Task A_session_without_agent_launch_provenance_is_refused_as_before_whatever_its_standing()
     {

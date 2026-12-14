@@ -100,7 +100,7 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task Sharing_off_clears_the_roster_even_during_a_hold_but_sharing_on_never_claims_false_absence()
+    public async Task Sharing_off_clears_the_roster_even_during_a_hold_but_sharing_on_keeps_the_rows_and_never_claims_false_absence()
     {
         source.Held = new DiscoveryHeld("private reason", [AgentKind.Copilot]);
         var off = new FleetPublication(source, "machine", share: false, time: time);
@@ -110,7 +110,7 @@ public sealed partial class FleetPublisherTests
         var on = new FleetPublication(source, "machine", share: true, time: time);
         Assert.True(await on.PollAsync(Put));
         Assert.Equal("discovery-held", on.Status.Result);
-        Assert.Empty(sent[^1].GetProperty("sessions").EnumerateArray());
+        Assert.Equal(source.Sessions.Count, sent[^1].GetProperty("sessions").GetArrayLength());
         Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
         source.BeforeSnapshot = () => source.Held = null;
         Assert.True(await on.PollAsync(Put, force: true));
@@ -421,7 +421,7 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task A_hold_on_one_agent_keeps_the_heartbeat_health_and_healthy_rows_and_marks_the_record_partial()
+    public async Task A_hold_on_one_agent_keeps_the_heartbeat_health_and_every_row_findable_and_marks_the_record_partial()
     {
         var registry = new SessionRegistry(time);
         var claude = NewSession(4) with { Agent = AgentKind.Claude };
@@ -440,12 +440,13 @@ public sealed partial class FleetPublisherTests
         var machine = Assert.Single(await new Roster(registry).ReadAsync(default));
         Assert.True(machine.Online);
         Assert.True(machine.Truncated);
-        Assert.Equal(3, machine.Sessions.Count);
+        Assert.Equal(4, machine.Sessions.Count);
         var record = sent[^1];
         Assert.True(record.GetProperty("truncated").GetBoolean());
         Assert.False(record.TryGetProperty("total", out _));
         Assert.Equal("1.2.3", record.GetProperty("health").GetProperty("hostVersion").GetProperty("value").GetString());
-        Assert.DoesNotContain(Published(record), s => s.GetProperty("node").GetString() == HaContract.NodeId(claude.Id));
+        // The held kind's live session stays published, so an exact-ID find of it is found, not incomplete.
+        Assert.Contains(Published(record), s => s.GetProperty("node").GetString() == HaContract.NodeId(claude.Id));
         Assert.Equal("working", Published(record)[0].GetProperty("state").GetString());
     }
 

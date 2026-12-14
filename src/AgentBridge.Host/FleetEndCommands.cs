@@ -135,7 +135,8 @@ public static class FleetEndCommands
             else { Invalid(); }
         }
         values.TryGetValue("request", out var request);
-        values.TryGetValue("grant", out var grant);
+        // Phase 1 is grantless (#6381, owner Dec 13): no --grant is the all-zero grant, an end by the host's own launch record.
+        var grant = values.GetValueOrDefault("grant", Guid.Empty.ToString("D"));
         values.TryGetValue("session", out var session);
         values.TryGetValue("target", out var target);
         var batch = seen.Contains("--session-id") || seen.Contains("--session-ids-file");

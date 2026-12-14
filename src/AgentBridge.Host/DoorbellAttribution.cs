@@ -1,0 +1,48 @@
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
+
+namespace AgentBridge.Host;
+
+// Owner, Dec 13 (via Chief S53): the doorbell and probe lines the host types into a session are its own, never the person's words, so
+// the app and PWA must not draw them as the owner's bubble. As an agent's delivered send does (LiteDeliver's KeysGoing), each attempt
+// arms the session's driver right as its keys are allowed to go, with the line's exact words and a "Mailbox" label, so that turn is shown
+// as a mailbox line in agent colour. An attempt that typed nothing puts the arm it replaced back. Display attribution only: it changes no
+// key, fence or delivery outcome, and grants nothing. It arms and puts back quietly (no Changed): the fences run under the ringer's
+// mailbox lock, and a synchronous recommit from Changed could wait on that lock; the source attributes the turn when it observes it.
+internal sealed class AttributedDoorbellComposer(IDoorbellComposer inner, SessionDrivers drivers, TimeProvider time) : IDoorbellComposer
+{
+    internal const string Principal = "mailbox";
+
+    public bool CanType(string session, string text) => inner.CanType(session, text);
+
+    public bool? Fits(string session, string text) => inner.Fits(session, text);
+
+    public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
+    {
+        var arm = new Arm(drivers.For(session), time, text);
+        var keys = inner.Type(session, text, () => paste() && arm.Set(), enter);
+        if (keys == DoorbellKeys.NotTyped) { arm.Undo(); }
+        return keys;
+    }
+
+    public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter)
+    {
+        var arm = new Arm(drivers.For(session), time, text);
+        var sent = inner.SubmitOwnPrefix(session, text, () => enter() && arm.Set());
+        if (sent == false) { arm.Undo(); }
+        return sent;
+    }
+
+    // What the line reads as in the conversation ("From: Mailbox (3 messages)"): how many wait, or the host's ask for a first read.
+    internal static string Label(string text) => Doorbell.Parse(text) is { N: var n }
+        ? n == 1 ? "Mailbox (1 message)" : $"Mailbox ({n} messages)"
+        : "Mailbox (first read)";
+
+    // Armed once per attempt, however many fences ask (a paste is fenced before and after its fresh read).
+    sealed class Arm(SessionDriver driver, TimeProvider time, string text)
+    {
+        (SessionDriver.Saved Before, long Generation)? made;
+        public bool Set() { made ??= driver.ArmAgent(time.GetUtcNow(), Principal, text, Label(text), notify: false); return true; }
+        public void Undo() { if (made is { } m) { driver.Restore(m.Before, m.Generation, notify: false); } }
+    }
+}

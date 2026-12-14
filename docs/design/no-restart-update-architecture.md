@@ -37,8 +37,11 @@ and its machine `lastSeen` froze for 85 minutes (#6362, #6308; docs/protocol/ros
 `CoordinatorImage`, `CoordinatorHandoff`, `UpdateCoordinator`, `UpdateCoordinatorRequest` and
 `UpdateApplyRetry` (E, pre-commit only), all in src/AgentBridge.App.Core.
 `VersionSkewHeal` is live through `AutoUpdater.HealHostAsync` (AutoUpdater.cs:832-848).
-**Not on main:** `SlotPointer` (D1), stable-entry aliases (D2), `SlotMigration` (D3a), the slot
-locator/atomic migration (D3b/D3c), `SlotActivation`, or a headless updater (open #3810/#3938/#3948).
+**On main since U1-U3, mostly unwired:** `SlotPointer` (D1), the stable entries (`SlotEntry` and the root
+launcher's `StableEntryMode`, D2), `SlotMigration`'s bootstrap (D3a) and atomic publication,
+`SlotActivation`, and the U2 primitives `UpdateTransaction`, `UpdateCommitter`, `BaselineHandoff`,
+`UpdateObserver`, `UpdateWatchdog` and `UpdateReconciler`. **Not on main:** the slot locator
+`SlotVelopackLocator` (D3b), D3c's app and host cutover, or a headless updater (open #3810/#3938/#3948).
 
 **Host-only precedent:** `VersionSkewHeal` asks `host.restart`; exit 75 restarts from hostw's folder
 (docs/app-windows.md:832-848; HostLauncher/Program.cs:12, :43). Sessions survive while the roster

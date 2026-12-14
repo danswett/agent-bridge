@@ -314,6 +314,9 @@ static partial class MergeRuleCommand
         /// served from memory, only once <paramref name="settled"/> says the answer can no longer change (the runs in it are all completed). A read
         /// that failed is not kept. The body is a copy that outlives the response.
         /// </summary>
+        /// <summary>Keeps a body read once for this evaluation, settled or not, so a later RestOnce of the same path answers it unread.</summary>
+        public void Keep(string path, JsonElement body) => restBodies[path] = body;
+
         public JsonElement RestOnce(string path, Func<JsonElement, bool> settled)
         {
             if (restBodies.TryGetValue(path, out var known)) { return known; }
@@ -833,6 +836,11 @@ static partial class MergeRuleCommand
         var config = session.Config;
         try
         {
+            // A run still going, newer than main's newest finished run, counts once its own jobs make it green and its reliance is covered
+            // (owner P0, Dec 13 2026): every required job finished and passed, so a slow job that doesn't hold main (an Arm64 installer,
+            // publish) no longer leaves main judged by an older finished run. Judged as the walk below would judge it, against finished older
+            // runs only. Any other verdict passes it over, and the walk below, which never reads a run still going, decides as before.
+            if (RunningGreen(session) is { } running) { log = running.Log; return running.Fact; }
             var skipped = new List<long>();
             string? relied = null;
             using var evidence = CompletedMain(session, skipped).GetEnumerator();
@@ -906,6 +914,63 @@ static partial class MergeRuleCommand
             if (history.Current.Run.GetProperty("id").GetInt64() == id)
                 return history.Current.Usable ? Judge(session, history, [], out log) : throw new InvalidOperationException($"run {id} is not usable evidence");
         throw new InvalidOperationException($"run {id} is not in main's recent runs");
+    }
+
+    // The newest run still going that is green by its own jobs and covered by its reliance, if one is newer than every finished run.
+    // The runs list is the walk's own first read, so its failure is the walk's error. Anything after it that can't be read or judged
+    // (a run still going is read afresh, and the walk never reads one) leaves the decision to the walk.
+    static (MainFact Fact, string Log)? RunningGreen(Session session)
+    {
+        // Only when main's newest (not cancelled) run is still going: otherwise nothing more is read than the walk reads.
+        var config = session.Config;
+        var path = $"repos/{session.Slug}/actions/workflows/{Uri.EscapeDataString(config.MainGreen.Workflow)}/runs?branch={Uri.EscapeDataString(config.Base)}&event=push&per_page=20&page=1";
+        // The walk's own first page: kept when its runs are all finished, so then the walk doesn't read it again.
+        var page = session.RestOnce(path, RunsCompleted);
+        var newest = page.GetProperty("workflow_runs").EnumerateArray().OrderByDescending(r => r.GetProperty("id").GetInt64())
+            .Where(r => !Cancelled(r)).Cast<JsonElement?>().FirstOrDefault();
+        if (newest is not { } first || !Unfinished(first)) { return null; }
+        // Its own session: nothing it reads or fails to read (job lists, main_green reads) is left for the walk, which decides as before.
+        var probe = new Session(session.GitHub, config, session.Slug, session.Arm64Waiver)
+            { Now = session.Now, StartRead = session.StartRead, PostMerge = session.PostMerge, CodexWaiver = session.CodexWaiver };
+        probe.Keep(path, page);
+        try
+        {
+            foreach (var candidate in CompletedMain(probe, includeUnfinished: true))
+            {
+                if (!candidate.Usable) { continue; }
+                // Judged alone, reading no finished run: green only by its own jobs, and relying on no parent. One that would need an older run's
+                // result (a job with no real result here) or a parent's is passed over, and the walk decides.
+                var (parent, hold) = ReliedParent(probe, candidate.Run, candidate.Jobs, candidate.All);
+                if (parent is not null || hold is not null) { continue; }
+                using var alone = new OwnRunOnly(candidate);
+                alone.MoveNext();
+                var fact = Judge(probe, alone, [], out var log);
+                if (fact.State != "success" || alone.AskedForOlder) { continue; }
+                return (fact, log + $"\nMain: run {candidate.Run.GetProperty("id").GetInt64()} is still going; its required jobs all finished green.");
+            }
+        }
+        catch (Exception e) when (IsReadFailure(e)) { }
+        finally { session.AddCost(probe); }
+        return null;
+    }
+
+    // One run as the whole history: Judge asking for an older run (a job with no real result in it) is recorded, so a run still going is
+    // never green by what it can't see.
+    sealed class OwnRunOnly((JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable) run)
+        : IEnumerator<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)>
+    {
+        int at = -1;
+        public bool AskedForOlder { get; private set; }
+        public (JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable) Current => run;
+        object System.Collections.IEnumerator.Current => Current;
+        public bool MoveNext()
+        {
+            if (++at == 0) { return true; }
+            AskedForOlder = true;
+            return false;
+        }
+        public void Reset() => at = -1;
+        public void Dispose() { }
     }
 
     // A run, then the runs below it in main's history, which are read only if its judgement needs them.
@@ -1299,12 +1364,12 @@ static partial class MergeRuleCommand
     // them or found its answer first: nothing is read, counted or recorded once a caller has its verdict,
     // so what it then enumerates (the reads it made, the points it spent) is not written under it. A read
     // that was never reached and failed is nothing to say: it is only waited for.
-    static IEnumerable<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> CompletedMain(Session session, List<long>? skipped = null)
+    static IEnumerable<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> CompletedMain(Session session, List<long>? skipped = null, bool includeUnfinished = false)
     {
         var started = new List<Task>();
         try
         {
-            foreach (var evidence in CompletedMainCore(session, skipped, started))
+            foreach (var evidence in CompletedMainCore(session, skipped, started, includeUnfinished))
                 yield return evidence;
         }
         finally
@@ -1328,7 +1393,7 @@ static partial class MergeRuleCommand
         return "product";
     }
 
-    static IEnumerable<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> CompletedMainCore(Session session, List<long>? skipped, List<Task> started)
+    static IEnumerable<(JsonElement Run, Dictionary<string, JsonElement> Jobs, List<JsonElement> All, bool Usable)> CompletedMainCore(Session session, List<long>? skipped, List<Task> started, bool includeUnfinished)
     {
         var config = session.Config;
         var seen = 0;
@@ -1345,7 +1410,9 @@ static partial class MergeRuleCommand
             // so the answer is the one reading them one after another gave. A failed read of a run not yet
             // reached is raised when that run is, not before.
             var ordered = runs.EnumerateArray().OrderByDescending(r => r.GetProperty("id").GetInt64())
-                .Where(r => !UnfinishedOrCancelled(r)).Select(r => r.Clone()).ToList();
+                .Where(r => !Cancelled(r) && (includeUnfinished || !Unfinished(r))).Select(r => r.Clone()).ToList();
+            // RunningGreen's pass reads only the runs still going ahead of the newest finished one, never a finished run's jobs.
+            if (includeUnfinished) { ordered = ordered.TakeWhile(Unfinished).ToList(); }
             var ahead = new JobsRead?[ordered.Count];
             for (var at = 0; at < ordered.Count; at++)
             {
@@ -1406,6 +1473,8 @@ static partial class MergeRuleCommand
                     if (latest.Any(j => j.Key.StartsWith(placeholder.Key.Split(" (", StringSplitOptions.None)[0] + " (", StringComparison.Ordinal)
                         && j.Key != placeholder.Key && RunAttempt(j.Value) > RunAttempt(placeholder.Value)))
                         latest.Remove(placeholder.Key);
+                // A run still going (only ReadMain's walk reads one) with no plan yet, or below a jobless tip whose plan fallback must come from a finished run, is passed over.
+                if (Unfinished(run) && (missingPlan is not null || !latest.ContainsKey("plan"))) { continue; }
                 if (!latest.TryGetValue("plan", out var plan))
                     throw new InvalidOperationException("CI job list has no plan");
                 if (missingPlan is not null)
@@ -1428,6 +1497,8 @@ static partial class MergeRuleCommand
                     && !((j.Key.StartsWith("product (${{", StringComparison.Ordinal) && j.Key.EndsWith("}})", StringComparison.Ordinal))
                         && (Incomplete(j.Value) || j.Value.GetProperty("conclusion").GetString() == "skipped"))))
                     throw new InvalidOperationException("CI job list has an unknown product leg");
+                // A run still going may not have created its product jobs yet: passed over, not malformed.
+                if (Unfinished(run) && product.Count == 0) { continue; }
                 if (usable && product.Count == 0)
                     throw new InvalidOperationException("CI job list has no product family");
                 // A classification-skipped family passes over; a retry skipped after any instance ran
@@ -1443,6 +1514,7 @@ static partial class MergeRuleCommand
                 yielded = true;
                 yield return (run.Clone(), latest, jobs, usable);
             }
+            if (includeUnfinished) { yield break; }
             seen += runs.GetArrayLength();
             if (seen >= doc.GetProperty("total_count").GetInt32())
             {
@@ -1455,11 +1527,15 @@ static partial class MergeRuleCommand
     }
 
     // Ignore superseded runs before reading jobs, but leave unknown/malformed states to fail closed.
-    static bool UnfinishedOrCancelled(JsonElement run) =>
+    static bool UnfinishedOrCancelled(JsonElement run) => Unfinished(run) || Cancelled(run);
+
+    static bool Unfinished(JsonElement run) =>
         run.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String
-        && (status.GetString() is "queued" or "in_progress" or "waiting" or "pending" or "requested"
-            || (status.GetString() == "completed" && run.TryGetProperty("conclusion", out var conclusion)
-                && conclusion.ValueKind == JsonValueKind.String && conclusion.GetString() == "cancelled"));
+        && status.GetString() is "queued" or "in_progress" or "waiting" or "pending" or "requested";
+
+    static bool Cancelled(JsonElement run) =>
+        run.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String && status.GetString() == "completed"
+        && run.TryGetProperty("conclusion", out var conclusion) && conclusion.ValueKind == JsonValueKind.String && conclusion.GetString() == "cancelled";
 
     // A page of a run's jobs, the document disposed if its body turns out to have no jobs.
     static (JsonDocument Doc, JsonElement Jobs) ReadJobs(Session session, string path)

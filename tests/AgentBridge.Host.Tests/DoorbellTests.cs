@@ -42,11 +42,13 @@ public sealed class DoorbellTests : IDisposable
     DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], Append, _ => { },
         replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
 
-    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null, Action<string>? log = null)
+    sealed class Owned(Func<int, bool> owns) : IInputOwnership { int asked; public bool InboxOwns(string sessionId) => owns(++asked); }
+
+    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null, Action<string>? log = null, IInputOwnership? ownership = null)
     {
         var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
             blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
-        return (store, new(store, journal, composer, time, log ?? (_ => { }), new AgentBridge.Host.Delivery.DeliveryGate(time)));
+        return (store, new(store, journal, composer, time, log ?? (_ => { }), new AgentBridge.Host.Delivery.DeliveryGate(time), ownership: ownership));
     }
 
     string RingAndSettle(DoorbellRinger ringer)
@@ -57,6 +59,21 @@ public sealed class DoorbellTests : IDisposable
     }
 
     DoorbellLane Clear(DateTimeOffset since) => new(false, true, true, true, since);
+
+    // inbox-contract §2: an inbox-owned session has no console input, so mail for it is never rung, probed or entered there.
+    [Fact]
+    public void An_inbox_owned_session_gets_no_ring_probe_or_key_even_when_the_inbox_takes_it_mid_ring()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal, ownership: new Owned(_ => true));
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(Item(), "agent", "normal"));
+        Assert.Equal("inbox-owned", ringer.Ring(target, 1));
+        Assert.Null(ringer.Probe(S, "probe", () => true, () => true));
+        Assert.Empty(journal.Rings(S)); Assert.Empty(composer.Typed); Assert.Equal(0, composer.Asked);
+
+        var (_, flips) = Open(journal, ownership: new Owned(n => n > 1)); // owned from the key fence on
+        Assert.Equal("not-current", flips.Ring(target, 2));
+        Assert.Empty(journal.Rings(S)); Assert.Empty(composer.Typed);
+    }
 
     [Theory, InlineData(false), InlineData(true)]
     public void A_width_refusal_stays_logged_once_when_a_widened_attempt_is_fenced_before_the_ring(bool throws)
@@ -82,12 +99,14 @@ public sealed class DoorbellTests : IDisposable
     [Fact]
     public void The_formatter_types_ids_only_within_150_characters_and_refuses_anything_it_cannot_parse_back()
     {
-        Assert.Equal("[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id " + S + " --through m122]",
+        // The short id (#7078) keeps the line to 105 characters at most n and range so far, so it fits a ~120-column box; the full form still parses.
+        Assert.Equal("[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id " + FleetSessionId.Short(S) + " --through m122]",
             Doorbell.Format(new(1, 3, 120, 122, S)));
+        Assert.Equal(new DoorbellPointer(1, 3, 120, 122, S), Doorbell.Parse(Doorbell.Format(new(1, 3, 120, 122, S), full: true)!));
         var worst = Doorbell.Format(new(99, 999, 99_999_999, 99_999_999, S))!;
-        Assert.Equal(149, worst.Length);
+        Assert.Equal(129, worst.Length);
         Assert.All(worst, c => Assert.InRange(c, ' ', '~'));
-        Assert.Equal(new DoorbellPointer(99, 999, 99_999_999, 99_999_999, S), Doorbell.Parse(worst));
+        Assert.Equal(new DoorbellPointer(99, 999, 99_999_999, 99_999_999, FleetSessionId.Short(S)!), Doorbell.Parse(worst));
         Assert.All(new DoorbellPointer[] { new(1, 3, 1, 100_000_000, S), new(100, 3, 1, 2, S), new(1, 1000, 1, 2, S), new(1, 3, 5, 2, S),
             new(1, 3, 1, 2, S.ToUpperInvariant()), new(1, 3, 1, 2, "s1 --through m9") }, p => Assert.Null(Doorbell.Format(p)));
         Assert.Null(Doorbell.Parse(worst.Replace("--through m99999999", "--through m1")));
@@ -132,6 +151,20 @@ public sealed class DoorbellTests : IDisposable
         Assert.True(ringer.Sighted(target, text, 11));
         Assert.Equal("ring-settled", Assert.Single(journal.Rings(S)).State);
         Assert.Single(composer.Typed);
+    }
+
+    // A ring an earlier host typed with the full session id (before the short-id line) still settles when that line is consumed.
+    [Fact]
+    public void A_ring_typed_in_the_full_id_form_before_an_update_still_settles_when_consumed()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        Assert.Equal("rung", ringer.Ring(target, 10));
+        var ring = Assert.Single(journal.Rings(S));
+        var old = Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, S), full: true)!;
+        Assert.NotEqual(composer.Typed[0], old);
+        Assert.True(ringer.Sighted(target, old, 11));
+        Assert.Equal("ring-settled", Assert.Single(journal.Rings(S)).State);
     }
 
     [Fact]

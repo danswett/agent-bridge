@@ -20,13 +20,16 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     public const string Op = "fleet.end";
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
     internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session) => EndWhenIdleRequest(requests, session) is not null;
-    // The id of the session's latest launched request record when that record says end-when-idle; null otherwise or unreadable.
-    internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session)
+    // The id of the session's latest launched request record when that record says end-when-idle (or, below, display role reviewer);
+    // null otherwise or unreadable.
+    internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session) => Latest(requests, session) is { EndWhenIdle: true } r ? r.Id : null;
+    internal static string? ReviewerRequest(Core.Launch.LaunchRequestStore? requests, string session) => Latest(requests, session) is { DisplayRole: "reviewer" } r ? r.Id : null;
+    static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session)
     {
         try
         {
             return requests?.All().Where(r => r.State == Core.Launch.LaunchRequestState.Launched && string.Equals(r.Session, session, StringComparison.OrdinalIgnoreCase))
-                .MaxBy(r => r.ChangedAt) is { EndWhenIdle: true } record ? record.Id : null;
+                .MaxBy(r => r.ChangedAt);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return null; }
     }
@@ -88,6 +91,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         var recovery = false;
         // The Chief's standing override (#6860): denied to anyone else, used only when the final check needs it, audited once either way.
         bool chiefDenied = false, chiefOverride = false, chiefAudited = false;
+        var standingBy = "chief-override";
         FleetStopReceipt Receipt(string outcome, string? reason) =>
             new(input?.Request ?? Guid.Empty, input?.Grant ?? Guid.Empty, grant?.Generation ?? 0, outcome, reason, target?.Session);
         AgentAuditEntry Entry(string phase, string outcome, string reason) =>
@@ -221,6 +225,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 }
                 catch (InvalidOperationException) { return false; }
             }
+            // The caller's own launch started this exact process: its terminal session.launch row names the caller, the session and the process.
+            bool Launcher(StopTarget found) => rows.Any(r => r.Action == "session.launch" && r.Outcome == "started" && r.Principal == principal
+                && string.Equals(r.Target, found.Session, StringComparison.OrdinalIgnoreCase) && r.Gate is { Phase: "terminal", LaunchProcess: { } launched } && launched == found.ProcessInstance);
             // No grant: the launch record must show an agent started this exact process; no record, or one that cannot be read, refuses.
             string? ByRecord(bool rootExited = false)
             {
@@ -233,9 +240,15 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (Placed(found.Session, rootExited).Denied is { } placed) { return placed; }
                 try { if (!sessions.IsFleetWorker(found)) { return "scope"; } }
                 catch (InvalidOperationException) { return "scope"; }
-                // Only a person ends a standing worker (#6860), from the app, or the Chief with its explicit override.
+                // Phase 1 is grantless (owner, Dec 13): a standing worker (#6860) is ended by the agent whose launch started this very process,
+                // or by the Chief, with no flag; any other agent is refused. A lead is never a fleet worker, so only a person ends one.
                 if (input.ChiefOverride == true && !Chief()) { chiefDenied = true; return "person-required"; }
-                if ((chiefOverride = oneShot?.Invoke(found.Session) != true) && input.ChiefOverride != true) { return "standing"; }
+                if (chiefOverride = oneShot?.Invoke(found.Session) != true)
+                {
+                    if (input.ChiefOverride != true && Launcher(found)) { standingBy = "launcher"; }
+                    else if (input.ChiefOverride == true || Chief()) { standingBy = "chief-override"; }
+                    else { return "standing"; }
+                }
                 // Uncommitted or unpushed work in its folder is never ended over; an unreadable folder counts as pending.
                 return (source.GetForStop(found.Session) ?? (rootExited ? recoverySession : null))?.Cwd is { } cwd
                     && !(pending ??= (unpushed ?? UnpushedWork.Pending)(cwd)) ? null : "policy";
@@ -289,7 +302,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                     denial = byRecord ? ByRecord(rootExited) : Check(state!, rootExited);
                     if (denial is not null || target!.ProcessInstance != new ProcessInstance(pid, at)) { denial ??= "scope"; return (null, new(GrantStoreProblem.None)); }
                     if (chiefOverride && !chiefAudited && !(chiefAudited = audit.Append(new(caller.Path, input.Request.ToString(), principal, caller.Chain,
-                        "fleet.end.chief-override", target.Session, "attempted", "chief-override"))))
+                        "fleet.end.chief-override", target.Session, "attempted", standingBy))))
                     { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); }
                     if (intent is null)
                     {

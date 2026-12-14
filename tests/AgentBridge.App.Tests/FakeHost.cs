@@ -304,6 +304,9 @@ sealed class FakeTasks : ILogonTasks
         ended.Add(name);
     }
     public bool Exists(string name) => Registered.ContainsKey(name);
+    // Tasks a person disabled in Task Scheduler.
+    public HashSet<string> Disabled { get; } = [];
+    public bool IsEnabled(string name) => Exists(name) && !Disabled.Contains(name);
     // Task Scheduler that cannot be reached: asking whether a task runs fails.
     public bool Unavailable;
     public void Register(string name, string xml) => Registered[name] = xml;

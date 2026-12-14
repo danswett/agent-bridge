@@ -133,7 +133,12 @@ retains metadata, never prompt text; this does not implement protected pending i
 For waiting on a local record, see [`launch.watch`](local-pipe.md#launchwatch).
 
 Friendly names remain in the existing host-local `fleet-names.json`, never imported
-from a workspace title or `workspace.yaml`. A same-session resume retains that
+from a workspace title or `workspace.yaml`. A session with no friendly name is published
+under the title a person gave it, as they renamed it (owner, Dec 13 2026 19:05): Copilot's
+`workspace.yaml` `name` when `user_named: true`, or Claude's custom title, and only when that
+title is itself a valid name as above. A title the agent made from the conversation is never
+published, and a friendly name always wins. The published name follows a later rename; it
+grants no trust or routing authority. A same-session resume retains that
 stored label or absence; this is not cross-machine inheritance or roaming durability.
 A committed clear fences pending initials for this host lifetime; pending launch-name
 claims do not survive a host restart.
