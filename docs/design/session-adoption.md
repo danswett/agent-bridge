@@ -59,9 +59,14 @@ same-account check.
      holds **this** session id), quiet, and the absence of any person holder (raw lock and process evidence, Eng condition c) are
      proven again at that moment, as `EndWhenIdleService` rechecks at dispatch. After a
      host restart, the recheck is made again; nothing is terminated on an old proof.
-   - A person's own terminal is **not** terminated by the host: the person exits the runtime, and adoption admits the session
-     only once its holder is gone ("resume into Slipgates"). Ending a person's terminal for them would interrupt input the host
-     cannot fence.
+   - A person's own terminal is **not** terminated by the host. **The press comes first, on the live card** (owner, Dec 13 21:15:
+     closing the window first would remove the card): the press admits the session with its one live holder, records that holder's
+     exact pid and start time, and moves `inputOwner` to `adopting` (step 2), so new mail is held. The card shows
+     **Adopting: close the terminal to finish** with **Cancel**. The person then exits the runtime (closes the window or types
+     `/exit`); the host matches **that exact process's** exit as the adoption hand-off, not as a session end, and keeps the card.
+     **Cancel** before the exit moves `adopting -> legacy`, hands held items back to the lane, and the session goes on as before. Any
+     other holder appearing meanwhile, or the recorded process switching session (`/resume`), cancels the adoption the same way.
+     Ending a person's terminal for them would interrupt input the host cannot fence.
    Wait for **proof of exit**: the exact pid and start time are gone, and no other holder appeared. A process whose start time
    cannot be read cannot prove exit, so adoption is refused.
 4. **Load.** Recheck that no process holds the id, a person's included, from raw lock and process evidence (Eng, condition c). Start the keeper through the durable launch-once record (`HeadlessLaunch`:
@@ -92,7 +97,8 @@ into it, and a person retries or ends it. It never falls back to legacy input.
 - `not-copilot`: Claude and Codex wait for their headless adapters (inbox-contract §6 table).
 - `exit-unproven`: the old process could not be proven to have exited, or its start time is unreadable.
 - `holder-present`: more than one process holds the id, or one appeared before the load.
-- `person-holder`: a person's own terminal still holds the session; the person exits it, then adopts.
+- `person-holder`: a person's own terminal holds the session and the press did not come from that person, or the holder changed since
+  the press. For the person's own press on a live card, the holder is expected: adoption waits for its exit (step 3).
 - `already-owned`: the session is already inbox-owned, or another adoption or launch holds it.
 - `headless-off`: `agents.headless.copilot` is off on this host; the refusal names the setting (section 4). An adoption already
   in progress still completes.
@@ -132,14 +138,23 @@ The 7-day gate clock (section 9) covers the whole Copilot fleet (steps 1 to 5), 
 
 **Adopting the Chief: the owner's steps** (Eng Q2: the host never ends a person's terminal).
 
-1. Wait until the Chief is idle: no turn running, no question open.
-2. Close the Chief's Copilot terminal window yourself (or type `/exit` in it).
-3. In the Windows app or the PWA, on the Chief's session card, press **Adopt into Slipgates**. The host checks that no process still holds
-   the session, then starts its keeper and loads the same session id with its history.
-4. The card shows the Chief running again, now inbox-owned. If the load fails, it shows **Adopting failed** with **Retry** and **End**;
-   it never falls back to typing.
+The press comes first, on the live card (owner, Dec 13 21:15: closing the window first would remove the card):
 
-Mail sent to the Chief while it is down is not lost. Between closing the terminal and the press it waits in the legacy mailbox, which never types into a closed session. At the press, Quiesce (section 3, step 2) moves every queued item not yet handed off into the inbox, in order and under the same ids, instead of refusing as `pending-delivery`; only a handoff already in flight settles or is reconciled first (inbox-contract §6), and only that refuses. From then on mail queues in the inbox and is delivered after the load.
+1. Wait until the Chief is idle: no turn running, no question open.
+2. In the Windows app or the PWA, on the Chief's **running** session card, press **Adopt into Slipgates**. The card shows
+   **Adopting: close the terminal to finish**, with **Cancel**. From this moment new mail to the Chief is held for the inbox, never typed.
+3. Close the Chief's Copilot terminal window yourself (or type `/exit` in it). The host recognises that exact process's exit as the
+   hand-off, not a session end, and keeps the card.
+4. The host starts the keeper and loads the same session id with its history. The card shows the Chief running again, now inbox-owned.
+   If the load fails, it shows **Adopting failed** with **Retry** and **End**; it never falls back to typing.
+
+**Cancel** before step 3 puts everything back as it was: the session stays legacy and held mail is delivered as before. A session whose
+terminal already closed is offered **Adopt** in the recently ended sessions list (where Resume lives); that press goes straight to step 4.
+
+Mail is not lost. At the press, Quiesce (section 3, step 2) moves every queued item not yet handed off into the inbox, in order and under
+the same ids, instead of refusing as `pending-delivery`; only a handoff already in flight settles or is reconciled first (inbox-contract
+§6), and only that refuses. From then on mail queues in the inbox and is delivered after the load. For an ended session adopted from the
+list, mail queued in its legacy mailbox meanwhile (which never types into a closed session) moves into the inbox the same way.
 
 **Activation as a per-session choice** (agreed with MESSAGING, Dec 13 14:42; accepted by Eng, 14:43). `inputOwner` is the per-session flag
 that allows this order, and the legacy and inbox routes never both deliver to one session. r-t activates Copilot's headless
@@ -208,9 +223,12 @@ Inventory: console-input-retirement.md.
 
 - **A1** The adoption record and state machine in the inbox store (`legacy -> adopting -> inbox`, persisted step), with restart
   recovery.
-- **A2** Admission and refusals, and the person's press (app, PWA): `session.adopt`. The person-started path comes first (owner, Dec 13
-  20:21: the Chief is adopted right after the pilot): A2's press, A3's person-holder check and A4's load, before the agent-launched path.
-- **A3** Quiesce legacy and prove exit (no keys), reusing the stop path's tree end.
+- **A2** Admission and refusals, and the person's press (app, PWA): `session.adopt`, on a live card (the press comes first, owner Dec 13
+  21:15) and from the recently ended list. The adopting card state ("close the terminal to finish") and **Cancel** before the exit. The
+  person-started path comes first (owner, Dec 13 20:21: the Chief is adopted right after the pilot): A2's press, A3's exit match and A4's
+  load, before the agent-launched path.
+- **A3** Quiesce legacy (hold new mail), then the exact recorded process's exit matched as the hand-off, never a session end and never
+  a key or a kill for a person's terminal; for a legacy console launch, the stop path's tree end. A holder change or `/resume` cancels.
 - **A4** Keeper load: `KeeperLaunch` with `session/load` (MESSAGING: adapter `Load` and live qualification).
 - **A5** Fleet row and provenance as an adoption; a new credential.
 - **A5b** Continuous holder check from raw lock and process evidence; pause and reconcile on a second holder.
@@ -226,8 +244,9 @@ Accepted. Answers:
 
 1. **Q1, who adopts:** the Chief adopts only agent-launched fleet sessions, by the fleet-end rules (exact launch record, never a
    lead). A person-started session is adopted only by that person's press.
-2. **Q2, TUI holder:** wait. The host never ends a person's terminal; the person closes it, then adopts ("resume into
-   Slipgates").
+2. **Q2, TUI holder:** the host never ends a person's terminal. As ordered by the owner on Dec 13 21:15, the person presses Adopt on
+   the live card first (adoption pending, new mail held), then exits the runtime themselves; the host takes that exact process's exit as the
+   hand-off (section 3, step 3), never as a session end, and loads the session only once no holder remains.
 3. **Q3, Claude and Codex:** they adopt later through their headless adapters, only when the adapter loads the **same** session
    id with its history. Otherwise they are relaunched at idle under the section 4 proofs. Nothing is ended on a promise.
 4. **Q4, remote:** local press first (A2). Remote goes through the signed fleet path like `fleet end --target`, in A6, with the
