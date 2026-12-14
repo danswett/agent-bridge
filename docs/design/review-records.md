@@ -48,6 +48,14 @@ Quality or the Chief watcher arms or merges.
   reads own scope. Any other reader session (published by its host) sees its own record in full and other families only
   as `claimed` or `needed` until it has written its own verdict at that head, so the two reads stay independent. No
   holder device, scope key or seat ID is returned.
-- **S3**: the GitHub App webhook (pull_request opened, synchronize, ready_for_review) to the relay, HMAC-checked, delivery-id
-  deduplicated and replay-windowed; the payload is a hint only, confirmed by one GraphQL head read before any claim. No polling.
+- **S3** (Eng ruling Dec 14): a GitHub App webhook to the relay. **S3a** (`GitHubWebhook`,
+  `TableReviewRecordStore.SeenDeliveryAsync`): a delivery counts only with a valid `X-Hub-Signature-256` over the exact
+  body (constant-time), only for `pull_request` opened, synchronize or ready_for_review with a full lowercase head, and
+  once per `X-GitHub-Delivery` for 24 hours, durably (GitHub signs no time, so that is the replay window; the host's own
+  re-read makes later replays harmless). **S3b**: the endpoint; `Relay:GitHubWebhook:Installations` (SRE) maps
+  installation and repository to an account, and anything unmapped is acknowledged and dropped with no detail; an
+  expiring review-needed marker for repo#pr@head (never a claim, never satisfying S1 or the merge rule) and a
+  `review-head` hint frame (repository, pr, head only) to that account's hosts advertising it; rate caps per repository
+  and per source. The consuming host does one GraphQL read (current head, not draft) before any claim and drops a stale
+  hint. The relay holds no GitHub token and calls nothing.
 - Later: retention (pruning old heads).
