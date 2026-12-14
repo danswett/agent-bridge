@@ -14,7 +14,7 @@ public sealed class SwitchHealthTests
         new(100, 200, 101, 201), DateTimeOffset.UtcNow.AddMinutes(1));
     static readonly SwitchHealth.Baseline Baseline = new(Txn, 3, [new("s1", "i1", 500, 5000), new("s2", "i2", 501, 5001)]);
     static SwitchHealth.Result Result(params SwitchHealth.Listed[] sessions) =>
-        new(Txn, 3, Next.Slot.RelativePath, 300, 3000, true, true, true, true, sessions.Length == 0 ? [new("s1", "i1"), new("s2", "i2")] : sessions);
+        new(Txn, 3, Next.Slot.RelativePath, 300, 3000, true, true, true, true, sessions.Length == 0 ? [new("s1", "i1"), new("s2", "i2")] : sessions, []);
     static (V, string?) Judge(SwitchHealth.Result result, Func<int, long, bool>? alive = null, SwitchHealth.Baseline? baseline = null) =>
         SwitchHealth.Judge(Record, 300, 3000, baseline ?? Baseline, result, alive ?? ((_, _) => true));
 
@@ -75,5 +75,35 @@ public sealed class SwitchHealthTests
     public void A_baseline_for_another_switch_fails()
     {
         Assert.Equal(V.Failed, Judge(Result(), baseline: Baseline with { Generation = 2 }).Item1);
+    }
+
+    [Fact]
+    public void An_unresolved_re_adoption_or_discovery_fails_even_with_every_session_listed()
+    {
+        Assert.Equal((V.Failed, "unresolved: discovery of s9"), Judge(Result() with { Unresolved = ["discovery of s9"] }));
+    }
+
+    [Fact]
+    public void A_roster_with_an_unnamed_or_repeated_session_fails_even_outside_the_baseline()
+    {
+        Assert.Equal((V.Failed, "roster"), Judge(Result(new L("s1", "i1"), new L("s2", "i2"), new L("s3", ""))));
+        Assert.Equal((V.Failed, "roster"), Judge(Result(new L("s1", "i1"), new L("s2", "i2"), new L("s3", "a"), new L("s3", "b"))));
+        Assert.Equal(V.Pass, Judge(Result(new L("s1", "i1"), new L("s2", "i2"), new L("s3", "i3"))).Item1);
+    }
+
+    [Fact]
+    public void The_same_slot_named_with_the_other_separator_is_this_switch_and_another_slot_is_not()
+    {
+        Assert.Equal(V.Pass, Judge(Result() with { Slot = Next.Slot.RelativePath.Replace('/', '\\') }).Item1);
+        Assert.Equal(V.NotThisSwitch, Judge(Result() with { Slot = Next.Slot.RelativePath + "x" }).Item1);
+    }
+
+    [Fact]
+    public void Malformed_data_or_a_probe_that_cannot_tell_fails_rather_than_throwing()
+    {
+        Assert.Equal((V.Failed, "malformed"), Judge(Result() with { Sessions = null! }));
+        Assert.Equal((V.Failed, "malformed"), Judge(Result() with { Unresolved = [null!] }));
+        Assert.Equal(V.Failed, Judge(Result(new L("s1", "i1")), (_, _) => throw new System.ComponentModel.Win32Exception(5)).Item1);
+        Assert.Equal(V.Pass, Judge(Result(new L("s1", "i1"), new L("s2", "i2")), baseline: Baseline with { Sessions = [] }).Item1);
     }
 }

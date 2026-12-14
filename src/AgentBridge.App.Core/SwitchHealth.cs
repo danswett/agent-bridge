@@ -12,39 +12,56 @@ public static class SwitchHealth
     public sealed record Session(string SessionId, string InstanceId, int ConsolePid, long ConsoleStarted);
     public sealed record Baseline(string Transaction, long Generation, IReadOnlyList<Session> Sessions);
     public sealed record Listed(string SessionId, string InstanceId);
+    // Unresolved: each re-adoption or discovery the new host could not settle (failed, partial or unresolved); any fails health.
     public sealed record Result(string Transaction, long Generation, string Slot, int HostPid, long HostStarted,
-        bool PipeAnswered, bool RelayAccepted, bool Restored, bool Replayed, IReadOnlyList<Listed> Sessions);
+        bool PipeAnswered, bool RelayAccepted, bool Restored, bool Replayed, IReadOnlyList<Listed> Sessions, IReadOnlyList<string> Unresolved);
 
     public enum Verdict { Pass, NotThisSwitch, Failed }
 
-    // alive(pid, startTicks): whether that exact process runs now.
+    // alive(pid, startTicks): whether that exact process runs now; one that cannot be told leaves termination unverified.
     public static (Verdict Verdict, string? Why) Judge(UpdateTransaction.Record transaction, int newHostPid, long newHostStarted,
         Baseline baseline, Result result, Func<int, long, bool> alive)
     {
+        if (result is null || baseline is null) { return (Verdict.Failed, "malformed"); }
         if (result.Transaction != transaction.Transaction || result.Generation != transaction.Generation
-            || result.Slot != transaction.Next.Slot.RelativePath || result.HostPid != newHostPid || result.HostStarted != newHostStarted)
+            || !SameSlot(result.Slot, transaction.Next.Slot.RelativePath) || result.HostPid != newHostPid || result.HostStarted != newHostStarted)
         {
             return (Verdict.NotThisSwitch, "health result for another switch or host");
         }
-        if (baseline.Transaction != transaction.Transaction || baseline.Generation != transaction.Generation)
+        if (baseline.Transaction != transaction.Transaction || baseline.Generation != transaction.Generation) { return (Verdict.Failed, "baseline for another switch"); }
+        if (result.Sessions is null || result.Unresolved is null || baseline.Sessions is null
+            || result.Sessions.Any(s => s is null) || baseline.Sessions.Any(s => s is null) || result.Unresolved.Any(u => u is null))
         {
-            return (Verdict.Failed, "baseline for another switch");
+            return (Verdict.Failed, "malformed");
         }
         if (!result.PipeAnswered) { return (Verdict.Failed, "pipe"); }
         if (!result.RelayAccepted) { return (Verdict.Failed, "relay"); }
         if (!result.Restored) { return (Verdict.Failed, "restore"); }
         if (!result.Replayed) { return (Verdict.Failed, "replay"); }
-        var listed = result.Sessions.GroupBy(s => s.SessionId, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        if (result.Unresolved.Count > 0) { return (Verdict.Failed, $"unresolved: {result.Unresolved[0]}"); }
+        // The whole roster, not only the baseline's part: every listed session named once, with an instance id.
+        if (result.Sessions.Any(s => string.IsNullOrEmpty(s.SessionId) || string.IsNullOrEmpty(s.InstanceId))
+            || result.Sessions.Select(s => s.SessionId).Distinct(StringComparer.Ordinal).Count() != result.Sessions.Count)
+        {
+            return (Verdict.Failed, "roster");
+        }
+        var listed = result.Sessions.ToDictionary(s => s.SessionId, StringComparer.Ordinal);
         foreach (var session in baseline.Sessions)
         {
-            if (listed.TryGetValue(session.SessionId, out var rows))
+            if (listed.TryGetValue(session.SessionId, out var row))
             {
-                // Listed once, with the instance id it had: a changed or duplicated identity is not the same session re-adopted.
-                if (rows.Count != 1 || rows[0].InstanceId != session.InstanceId) { return (Verdict.Failed, $"session {session.SessionId} re-adopted with another identity"); }
+                if (row.InstanceId != session.InstanceId) { return (Verdict.Failed, $"session {session.SessionId} re-adopted with another identity"); }
                 continue;
             }
-            if (alive(session.ConsolePid, session.ConsoleStarted)) { return (Verdict.Failed, $"session {session.SessionId} still runs but is not listed"); }
+            bool running;
+            try { running = alive(session.ConsolePid, session.ConsoleStarted); }
+            catch (Exception e) when (e is not OutOfMemoryException) { return (Verdict.Failed, $"session {session.SessionId}: termination unverified ({e.GetType().Name})"); }
+            if (running) { return (Verdict.Failed, $"session {session.SessionId} still runs but is not listed"); }
         }
         return (Verdict.Pass, null);
     }
+
+    // The same slot whichever separator names it; case as the platform's paths have it.
+    static bool SameSlot(string? a, string b) => a is not null && string.Equals(a.Replace('\\', '/'), b.Replace('\\', '/'),
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 }
