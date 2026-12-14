@@ -284,12 +284,32 @@ public sealed class UpdateObserverLoopTests : IDisposable
         helperRunning = true;
         var blocked = Directory.CreateDirectory(Path.Combine(root, UpdateAcknowledgment.FileName)).FullName;
 
-        Assert.Equal("owner-live", await Step());
+        // Tried again shortly, then this look ends at once: no wait on the lock the committer holds.
+        using (var holder = new LockHolderThread(root, time))
+        {
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            Assert.Equal("ack-pending", await Step(lockWait: TimeSpan.FromSeconds(10)));
+            Assert.True(started.Elapsed < TimeSpan.FromSeconds(5));
+        }
         Assert.False(new UpdateAcknowledgment(root, time).Acknowledged(record));
 
         Directory.Delete(blocked);
         Assert.Equal("owner-live", await Step());
         Assert.True(new UpdateAcknowledgment(root, time).Acknowledged(record));
+    }
+
+    // The committer's package lock, held on a thread of its own until disposed.
+    sealed class LockHolderThread : IDisposable
+    {
+        readonly ManualResetEventSlim holding = new(), release = new();
+        readonly Thread thread;
+        public LockHolderThread(string root, TimeProvider time)
+        {
+            thread = new Thread(() => { using var held = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)); holding.Set(); release.Wait(TimeSpan.FromSeconds(60)); }) { IsBackground = true };
+            thread.Start();
+            holding.Wait(TimeSpan.FromSeconds(10));
+        }
+        public void Dispose() { release.Set(); thread.Join(TimeSpan.FromSeconds(10)); holding.Dispose(); release.Dispose(); }
     }
 }
 
