@@ -27,7 +27,9 @@ public static class SwitchHealth
         }
         if (baseline.Transaction != transaction.Transaction || baseline.Generation != transaction.Generation) { return (Verdict.Failed, "baseline for another switch"); }
         if (result.Sessions is null || result.Unresolved is null || baseline.Sessions is null
-            || result.Sessions.Any(s => s is null) || baseline.Sessions.Any(s => s is null || string.IsNullOrEmpty(s.SessionId))
+            || result.Sessions.Any(s => s is null)
+            // A baseline session's console is a real process (pid and start): absence is verified only against one.
+            || baseline.Sessions.Any(s => s is null || string.IsNullOrEmpty(s.SessionId) || s.ConsolePid <= 0 || s.ConsoleStarted <= 0)
             || result.Unresolved.Any(u => u is null))
         {
             return (Verdict.Failed, "malformed");
