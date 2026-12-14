@@ -651,6 +651,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // all when push.enabled is off (the shadow host beside agent-ha-bridge, which already notifies
     // the phones): no subscription is taken and nothing is sent.
     var agentAudit = new AgentAuditLog(identity.Folder, log: Log) { DeviceKey = identity.Key };
+    // The full audit verify runs now and in the background; a launch checks only what was appended since (Eng audit-cost slice B).
+    agentAudit.StartVerification(stop.Token);
     // A temporary fleet raise starts its 4 hours at the host's first read of it, and its lapse is recorded, with no launch needed (#2768).
     _ = LimitRaise.WatchAsync(identity.Folder, LimitRaise.ReadEvery, TimeProvider.System, agentAudit, Log, stop.Token);
     await using var phoneNotices = new PhoneNoticeRecorder(agentAudit, Log);

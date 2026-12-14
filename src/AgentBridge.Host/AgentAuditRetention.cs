@@ -75,7 +75,7 @@ public sealed partial class AgentAuditLog
     void Compact(string folder, DateTimeOffset now, long required)
     {
         if (DeviceKey is null || ReadHead(folder, false) is not { Fault: "none" } head ||
-            VerifyProfile(profile, false, log, key: DeviceKey) is not (true, false)) { return; }
+            VerifyProfile(profile, false, log, key: DeviceKey, memo: true) is not (true, false)) { return; }
         var emptyAdoption = head.Adopted && head.AdoptedGatedRows == 0 && head.AdoptedPrefix is { } adopted &&
             TryCountAdoptedRows(folder, false, adopted, out var count) && count == 0;
         var files = Files(folder, false).ToArray();
@@ -168,5 +168,6 @@ public sealed partial class AgentAuditLog
             StringComparer.Ordinal.Compare(Path.GetFileName(f), plan.File) < 0).ToArray()) { File.Delete(file); }
         CompactionStep?.Invoke(3);
         File.Delete(CompactionFile(folder));
+        Rewritten();
     }
 }

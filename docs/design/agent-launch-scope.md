@@ -566,6 +566,19 @@ proven byte prefix and checks the entering chain state. Warm-append chain-row
 counts exclude retention: an eligible old day held by an unsealed run can still
 make `ScanRuns` reparse both streams under the append lock on every append.
 
+Full verification (each stream from its first byte, with the device key's coverage
+and rotation-genesis checks, its head and markers) runs at host start, every 10
+minutes (1 minute after a failure) and after a retention, compaction or rotation,
+on a pool thread (Eng audit-cost slice B). Its verdict is kept per stream and device
+key. A launch, role accounting, grant-store read or reaper scan never runs it: it
+needs that verdict intact and then the same full verify again from a key-bound memo,
+which re-hashes every day's proven prefix and parses and key-checks only the bytes
+after it, so a changed earlier byte, a forged coverage proof in the new tail or a
+changed retired stream behind a remembered genesis still refuses, with the same
+texts as before. With no verdict yet the action runs the full verify once and keeps
+the result; a failed verdict refuses every such action until a later full verify
+passes.
+
 Readers never hold the audit lock while they hash or parse (Eng audit-cost slice
 B). Under the shared lock they open each day file (sharing read, write and
 delete), note its length and copy the heads and markers; then they release the

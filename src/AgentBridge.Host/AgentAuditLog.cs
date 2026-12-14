@@ -323,7 +323,10 @@ public sealed partial class AgentAuditLog
     // proved at the file's last LF, bound to the SHA-256 of those bytes and to the state entering the file. A later check
     // hashes that prefix and parses only the rows after it; changed bytes, a different entering state or a shorter file
     // parse the file from its first byte as before. Only proven states are kept, so the verdict is unchanged.
-    readonly record struct ChainState(string? Previous, bool Chained, bool Legacy, bool Gated, int Index, bool Fragment);
+    // A full verify keeps its own memo, bound also to the device key: its coverage proofs were checked with that key against
+    // the root in the state, and a rotation genesis, which also vouches for a retired file outside these bytes, is checked
+    // again whenever it is taken from the memo (Eng audit-cost slice B).
+    readonly record struct ChainState(string? Previous, bool Chained, bool Legacy, bool Gated, int Index, bool Fragment, string? Root, bool Genesis);
     sealed record ChainMemo(ChainState Entry, long Boundary, byte[] Sha256, ChainState State);
     static readonly Dictionary<string, Dictionary<bool, ImmutableDictionary<string, ChainMemo>>> Proven = new(StringComparer.Ordinal);
     static readonly Queue<string> ProvenOrder = new();
@@ -365,7 +368,7 @@ public sealed partial class AgentAuditLog
     }
 
     static (bool Intact, bool LegacyPrefix) VerifyProfile(string profile, bool launch, Action<string> log,
-        bool synchronize = false, bool chainOnly = false, P256KeyPair? key = null)
+        bool synchronize = false, bool chainOnly = false, P256KeyPair? key = null, bool memo = false)
     {
         var legacy = false;
         try
@@ -381,9 +384,10 @@ public sealed partial class AgentAuditLog
                 var index = 0;
                 var fragment = false;
                 string? rootHash = null;
-                var memoKey = Path.GetFullPath(folder);
+                bool genesis = false, genesisChecked = false;
+                var memoKey = Path.GetFullPath(folder) + (chainOnly ? "" : "\n" + KeyId(key));
                 var known = ImmutableDictionary<string, ChainMemo>.Empty;
-                if (chainOnly)
+                if (chainOnly || memo)
                 {
                     lock (Proven)
                     {
@@ -391,7 +395,7 @@ public sealed partial class AgentAuditLog
                     }
                 }
                 var proven = ImmutableDictionary.CreateBuilder<string, ChainMemo>(StringComparer.Ordinal);
-                ChainState State() => new(previous, chained, legacy, gated, index, fragment);
+                ChainState State() => new(previous, chained, legacy, gated, index, fragment, rootHash, genesis);
                 bool Row(string raw)
                 {
                     ChainRowsRead++;
@@ -408,8 +412,11 @@ public sealed partial class AgentAuditLog
                             !chainOnly && (key is null || !CoverageValid(proof, previous, rootHash, key))) { return false; }
                     }
                     // A genesis is only ever the stream's first record, and a full verify needs its signature.
-                    if (root.TryGetProperty("rotation", out _) && (previous is not null
-                        || !chainOnly && (key is null || GenesisOf(folder, launch, key, retired: true) is null))) { return false; }
+                    if (root.TryGetProperty("rotation", out _))
+                    {
+                        if (previous is not null || !chainOnly && (key is null || GenesisOf(folder, launch, key, retired: true) is null)) { return false; }
+                        (genesis, genesisChecked) = (true, !chainOnly);
+                    }
                     if (root.TryGetProperty("gate", out var metadata) && metadata.ValueKind != JsonValueKind.Null) { gated = true; }
                     if (!root.TryGetProperty("v", out var version))
                     {
@@ -447,12 +454,12 @@ public sealed partial class AgentAuditLog
                     var entry = State();
                     using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                     var from = 0L;
-                    if (known.TryGetValue(name, out var memo) && memo.Entry == entry && memo.Boundary <= boundary)
+                    if (known.TryGetValue(name, out var held) && held.Entry == entry && held.Boundary <= boundary)
                     {
                         stream.Position = 0;
-                        new Window(stream, memo.Boundary, sha).CopyTo(Stream.Null);
-                        if (sha.GetCurrentHash().AsSpan().SequenceEqual(memo.Sha256))
-                        { (previous, chained, legacy, gated, index, fragment) = memo.State; from = memo.Boundary; }
+                        new Window(stream, held.Boundary, sha).CopyTo(Stream.Null);
+                        if (sha.GetCurrentHash().AsSpan().SequenceEqual(held.Sha256))
+                        { (previous, chained, legacy, gated, index, fragment, rootHash, genesis) = held.State; from = held.Boundary; }
                         else { sha.GetHashAndReset(); }
                     }
                     foreach (var raw in Lines(stream, from, boundary, sha)) { if (!Row(raw)) { return false; } }
@@ -466,25 +473,24 @@ public sealed partial class AgentAuditLog
                     index = 0;
                     fragment = false;
                     rootHash ??= Hash(Encoding.UTF8.GetBytes(ReadLines(file).First()));
-                    if (!(chainOnly ? Incremental(file) : Whole(file)) || index == 0 || fragment) { return (false, legacy); }
+                    if (!Incremental(file) || index == 0 || fragment) { return (false, legacy); }
                 }
-                if (chainOnly)
+                if (!chainOnly && genesis && !genesisChecked && (key is null || GenesisOf(folder, launch, key, retired: true) is null)) { return (false, legacy); }
+                lock (Proven)
                 {
-                    lock (Proven)
+                    if (!Proven.TryGetValue(memoKey, out var streams))
                     {
-                        if (!Proven.TryGetValue(memoKey, out var streams))
-                        {
-                            if (Proven.Count >= 64) { Proven.Remove(ProvenOrder.Dequeue()); }
-                            Proven[memoKey] = streams = [];
-                            ProvenOrder.Enqueue(memoKey);
-                        }
-                        streams[launch] = proven.ToImmutable();
+                        if (Proven.Count >= 64) { Proven.Remove(ProvenOrder.Dequeue()); }
+                        Proven[memoKey] = streams = [];
+                        ProvenOrder.Enqueue(memoKey);
                     }
+                    streams[launch] = proven.ToImmutable();
                 }
                 return ((chainOnly || !gated || ReadHead(folder, launch) is { Sequence: > 0 }) && (chainOnly || HeadFault(folder, launch) == "none"), legacy);
             }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        // A device-key failure is a failed verification, never an escape from a pool callback.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or CryptographicException)
         { log($"agent audit chain could not be verified: {e.GetType().Name}"); return (false, legacy); }
     }
 
@@ -955,6 +961,7 @@ public sealed partial class AgentAuditLog
             total -= size;
             count++;
         }
+        if (count > 0) { Rewritten(); }
         return count;
     }
 }
