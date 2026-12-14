@@ -26,7 +26,9 @@ public sealed partial class InboxStore
 
     // L3 (keeper.session): the registered keeper of a request names its session. In one transaction the session's input becomes inbox-owned
     // (the r-0 sessions gate) and the launch row records the session, so the same keeper naming the same session again, after a host restart
-    // too, is acked again, and nothing else may claim it.
+    // too, is acked again while the session is still inbox-owned, and nothing else may claim it. A session one launch named stays that
+    // launch's, also once its ownership is released (an end, or a move back to the console): a late replay is refused, never re-owned, and
+    // no other launch names it, so LaunchOf finds one launch at most.
     public string? NameSession(Guid requestId, string keeper, string session)
     {
         if (!Guid.TryParseExact(session, "D", out var id) || id.ToString("D") != session) { return "bad-session"; }
@@ -37,8 +39,9 @@ public sealed partial class InboxStore
             if (Launch(requestId) is not { } row) { return "unknown-request"; }
             if (row.Keeper is not { } registered) { return "not-registered"; }
             if (registered != keeper) { return "wrong-keeper"; }
-            if (row.Session is { } named) { return named == session ? null : "session-named"; }
+            if (row.Session is { } named) { return named != session ? "session-named" : OwnerOf(session) == InputOwner.Inbox ? null : "session-released"; }
             if (OwnerOf(session) == InputOwner.Inbox) { return "session-owned"; }
+            if (Scalar<long>("SELECT count(*) FROM launches WHERE keeper LIKE '% ' || $0", session) > 0) { return "session-named-elsewhere"; }
             if (Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
             Exec("INSERT INTO sessions VALUES($0, $1)", session, clock().UtcTicks);
             Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper = $2", requestId, $"{keeper} {session}", keeper);
