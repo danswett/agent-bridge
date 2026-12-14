@@ -259,5 +259,54 @@ public sealed class ReviewNeedTests : IDisposable
         Assert.All(File.ReadAllLines(Path.Combine(root, "shadow", "compared.tsv")), l => Assert.StartsWith("danswett/agent-bridge|7205|", l, StringComparison.Ordinal));
     }
 
+    string ShadowRelay(FakeRelay relay)
+    {
+        using var output = new StringWriter();
+        ReviewNeed.RunShadow(["--repo", "danswett/agent-bridge", "--verdicts", root, "--relay"], output, _ => relay);
+        return output.ToString();
+    }
+
+    // A head whose families all have a final verdict in the folder is read once from the relay, and each family's state must
+    // match; until then it is never read. A relay that cannot answer records nothing, so the head is tried again.
+    [Fact]
+    public void The_relay_is_read_once_per_finished_head_and_must_match_the_folder()
+    {
+        ClaimAt("gpt", TimeSpan.FromHours(3));
+        ClaimAt("sonnet", TimeSpan.FromHours(3));
+        Age(Write("processed", Head[..8], "gpt", $"VERDICT agent-bridge#7205 {Head} gpt-6.1-sol FULL CLEAN"), TimeSpan.FromHours(2));
+        var unread = Relay();
+        Assert.Contains("relay: compared now: 0 heads", ShadowRelay(unread), StringComparison.Ordinal);
+        Assert.Equal(0, unread.Reads);
+
+        Age(Write("processed", Head[..8], "sonnet", $"VERDICT agent-bridge#7205 {Head} claude-sonnet-5.5 NOT CLEAN"), TimeSpan.FromHours(2));
+        Assert.Contains("stopped, the relay could not answer: unavailable", ShadowRelay(new FakeRelay(new(null, "unavailable"))), StringComparison.Ordinal);
+        var disagree = ShadowRelay(Relay(new { family = "gpt", state = "final", verdict = "CLEAN", model = "gpt-6.1-sol" }, new { family = "claude", state = "claimed" }));
+        Assert.Contains("relay: compared now: 1 heads (1 disagree)", disagree, StringComparison.Ordinal);
+        Assert.Contains("sonnet files=not-clean relay=claimed", disagree, StringComparison.Ordinal);
+        Assert.DoesNotContain("gpt files=", disagree, StringComparison.Ordinal);
+        var again = Relay();
+        Assert.Contains("relay: compared now: 0 heads", ShadowRelay(again), StringComparison.Ordinal);
+        Assert.Equal(0, again.Reads);
+        Assert.Single(Directory.GetFiles(Path.Combine(root, "shadow"), "relay-*.txt"));
+    }
+
+    [Fact]
+    public void A_relay_that_matches_the_folder_agrees()
+    {
+        ClaimAt("gpt", TimeSpan.FromHours(3));
+        ClaimAt("sonnet", TimeSpan.FromHours(3));
+        Age(Write("processed", Head[..8], "gpt", $"VERDICT agent-bridge#7205 {Head} gpt-6.1-sol FULL CLEAN"), TimeSpan.FromHours(2));
+        Age(Write("processed", Head[..8], "sonnet", $"VERDICT agent-bridge#7205 {Head} claude-sonnet-5.5 NOT CLEAN"), TimeSpan.FromHours(2));
+        var relay = Relay(new { family = "gpt", state = "final", verdict = "CLEAN", model = "gpt-6.1-sol" },
+            new { family = "claude", state = "final", verdict = "NOT CLEAN", model = "claude-sonnet-5.5" });
+        // A run for gpt alone records gpt; a later run that also requires sonnet reads the head again for it.
+        ReviewNeed.RunShadow(["--repo", "danswett/agent-bridge", "--verdicts", root, "--relay", "--families", "gpt"], TextWriter.Null, _ => relay);
+        var text = ShadowRelay(relay);
+        Assert.Equal(2, relay.Reads);
+        Assert.Contains("relay: compared now: 1 heads (0 disagree); all: 1 heads (0 disagree); agreeing heads in a row: 1", text, StringComparison.Ordinal);
+        Assert.Equal(2, File.ReadAllLines(Path.Combine(root, "shadow", "relay.tsv")).Length);
+        Assert.Contains("only read with --relay", Assert.Throws<ArgumentException>(() => Program.Run(["review-shadow", "--repo", "danswett/agent-bridge", "--verdicts", root, "--host", "x"], TextWriter.Null)).Message, StringComparison.Ordinal);
+    }
+
     public void Dispose() => Directory.Delete(root, recursive: true);
 }
