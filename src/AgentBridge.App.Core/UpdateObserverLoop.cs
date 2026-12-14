@@ -31,6 +31,18 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
     public sealed record Adapters(Func<UpdateTransaction.Record, SwitchCompletion.Hosts> HostsFor, Func<int, long, bool> Alive,
         UpdateReconciler.RecoveryActions Recovery, Func<UpdateTransaction.Pair, bool> LauncherPassesSwitch, Func<int, long, bool> HelperRunning);
 
+    // Whether this record's own committer still holds custody: its handoff, alive (exact start) and inside its writer deadline.
+    bool OwnerWaiting(UpdateTransaction.Record record, Func<int, long, bool> running)
+    {
+        try
+        {
+            return new BaselineHandoff(root, time).Read() is { Phase: BaselineHandoff.Phase.Handoff } handoff
+                && handoff.Transaction == record.Transaction && handoff.Generation == record.Generation
+                && time.GetUtcNow() < handoff.WriterDeadline && running(handoff.HelperPid, handoff.HelperStarted);
+        }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return false; }
+    }
+
     public async Task RunAsync(Adapters adapters, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -64,7 +76,7 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
             try { pointer = new SlotPointer(root).Generation(); }
             catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { pointer = pending.Generation; }
             var acks = new UpdateAcknowledgment(root, time);
-            if (pointer != pending.Generation && !acks.Acknowledged(pending))
+            if (pointer != pending.Generation && !acks.Acknowledged(pending, self))
             {
                 // One that cannot be written just now (the committer reading it) is tried again shortly; still failing, this
                 // look ends without waiting on the lock the committer holds, so the next one comes inside its writer budget.
@@ -78,7 +90,14 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
                     }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                     {
-                        if (attempt >= 3) { log($"update observer: not acknowledged yet: {e.Message}"); return "ack-pending"; }
+                        if (attempt >= 3)
+                        {
+                            log($"update observer: not acknowledged yet: {e.Message}");
+                            // Only a live owner inside its writer deadline is waiting on it; a dead or expired one is
+                            // reconciliation's (an abort), which this look goes on to.
+                            if (OwnerWaiting(pending, adapters.HelperRunning)) { return "ack-pending"; }
+                            break;
+                        }
                     }
                     await Task.Delay(TimeSpan.FromMilliseconds(50), time, ct);
                 }
