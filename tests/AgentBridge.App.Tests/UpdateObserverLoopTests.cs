@@ -64,8 +64,9 @@ public sealed class UpdateObserverLoopTests : IDisposable
         new SwitchHealthFiles.Result(Txn, 3, Next.Slot.RelativePath, NewPair.HostPid, NewPair.HostStarted, true, true, restored, true, [], []));
 
     UpdateObserverLoop.Adapters Adapters() => new(
-        new(_ => { acts.Add("ask"); running.Remove((OldPair.HostPid, OldPair.HostStarted)); running.Remove((OldPair.LauncherPid, OldPair.LauncherStarted)); return Task.CompletedTask; },
+        _ => new(_ => { acts.Add("ask"); running.Remove((OldPair.HostPid, OldPair.HostStarted)); running.Remove((OldPair.LauncherPid, OldPair.LauncherStarted)); return Task.CompletedTask; },
             (pid, started) => running.Contains((pid, started)), () => acts.Add("root-alias"), () => NewPair),
+        (pid, started) => running.Contains((pid, started)),
         new(_ => { acts.Add("stop"); return true; }, _ => { acts.Add("start"); return true; }, _ => acts.Add("account")),
         _ => false, (_, _) => helperRunning);
 

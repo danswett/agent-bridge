@@ -20,10 +20,11 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
     // Called after each look's first read of the transaction, before the lock (diagnostics and tests).
     public Action? Looked { get; init; }
 
-    // LauncherPassesSwitch: the recorded old launcher is a slot hostw the root alias started (from its image and start),
-    // so it passes 75 up as Switch; HelperRunning: whether the registered committer helper still runs.
-    public sealed record Adapters(SwitchCompletion.Hosts Hosts, UpdateReconciler.RecoveryActions Recovery,
-        Func<UpdateTransaction.Pair, bool> LauncherPassesSwitch, Func<int, long, bool> HelperRunning);
+    // HostsFor: how one switch's processes are asked, found and started (ObserverHosts); Alive: whether that exact
+    // process may still run (unreadable is running); LauncherPassesSwitch: the recorded old launcher is a slot hostw the
+    // root alias started, so it passes 75 up as Switch; HelperRunning: whether the registered committer helper still runs.
+    public sealed record Adapters(Func<UpdateTransaction.Record, SwitchCompletion.Hosts> HostsFor, Func<int, long, bool> Alive,
+        UpdateReconciler.RecoveryActions Recovery, Func<UpdateTransaction.Pair, bool> LauncherPassesSwitch, Func<int, long, bool> HelperRunning);
 
     public async Task RunAsync(Adapters adapters, CancellationToken ct)
     {
@@ -46,7 +47,7 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
         switch (transaction?.Phase)
         {
             case UpdateTransaction.Phase.Recovering:
-                return await completion.ResumeRecoveryAsync(transaction, RollbackReserve, adapters.Hosts, adapters.Recovery, ct);
+                return await completion.ResumeRecoveryAsync(transaction, RollbackReserve, adapters.HostsFor(transaction), adapters.Recovery, ct);
             case UpdateTransaction.Phase.FailedRecovery:
                 return "failed-recovery";
         }
@@ -54,7 +55,7 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
         UpdateTransaction.Record? published = null;
         try
         {
-            using var held = new WriterIntent(root, time).Recover(LockWait, adapters.Hosts.Alive);
+            using var held = new WriterIntent(root, time).Recover(LockWait, adapters.Alive);
             if (held is null) { return "lock-held"; }
             found = new UpdateReconciler(root, time, adapters.HelperRunning).Reconcile(held);
             // The switch completed is the one reconciliation judged, read under the same hold, never the earlier look.
@@ -68,6 +69,6 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
         catch (InvalidOperationException e) when (e.Message == "package-lock-abandoned") { return "lock-abandoned"; }
         if (published is not { Phase: UpdateTransaction.Phase.PendingHealth }) { return found; }
         return await completion.RunAsync(published, adapters.LauncherPassesSwitch(published.OldPair), published.UpdateDeadline - RollbackReserve,
-            RollbackReserve, adapters.Hosts, adapters.Recovery, ct);
+            RollbackReserve, adapters.HostsFor(published), adapters.Recovery, ct);
     }
 }
