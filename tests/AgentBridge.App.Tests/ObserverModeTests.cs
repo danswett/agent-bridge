@@ -153,4 +153,38 @@ public sealed class ObserverModeTests : IDisposable
         var modes = program.IndexOf("if (ObserverMode.Requested(args)) { return await ObserverMode.RunAsync(args); }", StringComparison.Ordinal);
         Assert.InRange(modes, 0, program.IndexOf("StableEntryMode.RunGuardedAsync", StringComparison.Ordinal));
     }
+
+    // One watchdog per user root: a second leaves at once, starting no observer.
+    [Fact]
+    public async Task A_second_watchdog_leaves_at_once()
+    {
+        using var release = new ManualResetEventSlim();
+        using var holding = new ManualResetEventSlim();
+        var holder = new Thread(() => { using var held = new UpdateObserver(root).TakeWatchdog(TimeSpan.Zero); holding.Set(); release.Wait(TimeSpan.FromSeconds(30)); }) { IsBackground = true };
+        holder.Start();
+        Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+        var starts = 0;
+        try
+        {
+            Assert.Equal(0, await ObserverMode.WatchAsync(root, _ => { }, CancellationToken.None, () => { starts++; throw new InvalidOperationException(); })
+                .WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Equal(0, starts);
+        }
+        finally { release.Set(); holder.Join(TimeSpan.FromSeconds(10)); }
+    }
+
+    [Fact]
+    public async Task The_watchdog_holds_its_singleton_while_it_watches()
+    {
+        using var stop = new CancellationTokenSource();
+        var starting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = ObserverMode.WatchAsync(root, _ => { }, stop.Token, () => { starting.TrySetResult(); throw new InvalidOperationException("no observer here"); });
+        await starting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var other = Task.Run(() => { var taken = new UpdateObserver(root).TakeWatchdog(TimeSpan.Zero); taken?.Dispose(); return taken; });
+        Assert.Null(await other.WaitAsync(TimeSpan.FromSeconds(10)));
+        stop.Cancel();
+        Assert.Equal(0, await run.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
 }
+
