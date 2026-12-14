@@ -15,10 +15,36 @@ namespace AgentBridge.Host;
 //   crash between them finds this same message in the inbox (same session and payload) and only closes the entry, never appending twice;
 // - only the payload the journal authenticated for the acceptance, of the adopting account, is handed over;
 // - mail the inbox cannot take (an identity conflict, an invalid envelope), a message already partly read and one on a page a legacy read
-//   served stay in the mailbox and are reported, never typed; a later hand-over takes what is then free. The lane's queued items are slice 2.
+//   served stay in the mailbox and are reported, never typed; a later hand-over takes what is then free. HandOverAll adds the lane's queued
+//   items (slice 2, DeliveryLaneScheduler.HandOverToInbox).
 internal static class InboxAdoption
 {
-    internal sealed record Result(int Moved, IReadOnlyList<(Guid Id, string Reason)> Left);
+    internal sealed record Result(int Moved, IReadOnlyList<(Guid Id, string Reason)> Left, bool Pending = false);
+
+    // The one call the adoption path makes (NATIVE, A3 Quiesce): unread mailbox mail, then the lane's queued items, each exactly once; a rerun
+    // after a crash moves only what is left. Pending: a handoff is still in flight in the lane, so the caller retries once it settles.
+    internal static Result HandOverAll(string session, string account, InboxStore inbox, MailboxStore mailbox, DeliveryJournal journal,
+        DeliveryLaneScheduler lane, Func<Guid, DeliveryQueueItem?> load, DateTimeOffset now)
+    {
+        var mail = HandOver(session, account, inbox, mailbox, journal, load, now);
+        var (moved, left, pending) = lane.HandOverToInbox(session, load, item => Admit(session, account, inbox, item, item.Sender.Owner, now));
+        return new(mail.Moved + moved, [.. mail.Left, .. left], pending);
+    }
+
+    // Null once the inbox holds this message: newly admitted, or already there from a run a crash cut short (same session and payload).
+    static string? Admit(string session, string account, InboxStore inbox, DeliveryQueueItem item, bool owner, DateTimeOffset now)
+    {
+        if (item.Account != account) { return "account-changed"; }
+        var envelope = Envelope(account, session, item.Request, item, owner, now);
+        if (inbox.Load(item.Request) is { } existing)
+        {
+            return existing.Fields.Destination.LogicalSessionId == session && existing.Fields.PayloadDigest == envelope.Fields.PayloadDigest
+                ? null : "identity-conflict";
+        }
+        if (InboxEnvelope.Validate(envelope, account, now) is { } invalid) { return invalid; }
+        var (receipt, refused) = inbox.Admit(envelope);
+        return receipt is null || receipt.State == ReceiptState.IdentityConflict ? refused ?? "identity-conflict" : null;
+    }
 
     internal static Result HandOver(string session, string account, InboxStore inbox, MailboxStore mailbox, DeliveryJournal journal,
         Func<Guid, DeliveryQueueItem?> load, DateTimeOffset now)
@@ -38,20 +64,7 @@ internal static class InboxAdoption
                 if (current.Accepted.Mailbox?.Account != account) { left.Add((entry.Id, "account-changed")); continue; }
                 // Only the payload the journal authenticated for this acceptance (request, binding, sender, body) is handed over.
                 if (load(entry.Id) is not { } item || journal.SameOffer(item, current.Class) != true) { left.Add((entry.Id, "payload-unavailable")); continue; }
-                var envelope = Envelope(account, session, current, item, now);
-                if (inbox.Load(entry.Id) is { } existing)
-                {
-                    // A rerun after a crash: the inbox already holds this very message (same session and payload; only its creation time
-                    // differs), so it is closed without a second append. Anything else under the id is not this message.
-                    if (existing.Fields.Destination.LogicalSessionId != session || existing.Fields.PayloadDigest != envelope.Fields.PayloadDigest)
-                    { left.Add((entry.Id, "identity-conflict")); continue; }
-                }
-                else
-                {
-                    if (InboxEnvelope.Validate(envelope, account, now) is { } invalid) { left.Add((entry.Id, invalid)); continue; }
-                    var (receipt, refused) = inbox.Admit(envelope);
-                    if (receipt is null || receipt.State == ReceiptState.IdentityConflict) { left.Add((entry.Id, refused ?? "identity-conflict")); continue; }
-                }
+                if (Admit(session, account, inbox, item, current.Class == "owner", now) is { } refused) { left.Add((entry.Id, refused)); continue; }
                 mailbox.Commit(session, [new MailboxChange(entry.Id, "dropped", "inbox")]);
                 moved++;
             }
@@ -60,13 +73,12 @@ internal static class InboxAdoption
     }
 
     // The body names its sender as the mailbox reader would, since the runtime's prompt carries no sender of its own; owner words stay bare.
-    static InboxEnvelope Envelope(string account, string session, MailboxEntry entry, DeliveryQueueItem item, DateTimeOffset now)
+    static InboxEnvelope Envelope(string account, string session, Guid id, DeliveryQueueItem item, bool owner, DateTimeOffset now)
     {
-        var owner = entry.Class == "owner";
-        var bytes = Encoding.UTF8.GetBytes(owner ? item.Body : $"[ab:from={item.Sender.Id}|id={entry.Id:D}]\n{item.Body}");
+        var bytes = Encoding.UTF8.GetBytes(owner ? item.Body : $"[ab:from={item.Sender.Id}|id={id:D}]\n{item.Body}");
         var origin = owner ? new Origin(OriginKind.Person, "local", null) : new Origin(OriginKind.Agent, "local", item.Sender.Id);
-        return InboxEnvelope.Create(new(1, entry.Id, account, new(session, AddressMode.SuccessorAllowed, null), entry.Id, 1, 1, Verb.Append,
+        return InboxEnvelope.Create(new(1, id, account, new(session, AddressMode.SuccessorAllowed, null), id, 1, 1, Verb.Append,
             MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
-            bytes, now, null, entry.Id.ToString("D"), null, null), origin);
+            bytes, now, null, id.ToString("D"), null, null), origin);
     }
 }

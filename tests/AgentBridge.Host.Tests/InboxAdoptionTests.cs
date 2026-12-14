@@ -113,4 +113,40 @@ public sealed class InboxAdoptionTests : IDisposable
         Assert.Equal(rows, inbox.Outbox(0).Count);
         Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(Session)).State);
     }
+
+    // Slice 2: the lane's queued items, owner words included, move too, in dispatch order, each once; their senders see them queued. A
+    // handoff still in flight (here a pending doorbell ring) is the one refusal: nothing moves and the caller retries.
+    [WindowsFact("the inbox store and the delivery queue are DPAPI-sealed")]
+    public void Lane_queued_items_including_owner_words_move_once_in_dispatch_order_and_a_handoff_in_flight_is_pending()
+    {
+        using var journal = Journal();
+        var mailbox = Mailbox(journal);
+        var queue = new DeliveryQueueStore(Path.Combine(root, "queue"));
+        var lane = new DeliveryLaneScheduler(journal, new AgentBridge.Host.Delivery.DeliveryGate(time), _ => (true, true),
+            (_, _, _) => throw new InvalidOperationException("never typed"), _ => { }, time)
+        { QueueStore = queue, Dispatch = (_, _) => Task.FromResult(new AgentBridge.Protocol.ReplyResult(AgentBridge.Protocol.AnswerOutcome.Refused, "never typed")) };
+        var (agent, owner) = (Item("agent words"), Item("owner words", owner: true));
+        foreach (var item in new[] { agent, owner }) { var st = lane.Offer(item.Request, Session, item.Sender, item.Body, () => true, durable: item); Assert.True(st.State is DeliveryOfferState.Pending or DeliveryOfferState.Queued, $"{st.State} {st.Code} {st.Reason}"); }
+        using var inbox = Inbox();
+        InboxAdoption.Result Run() => InboxAdoption.HandOverAll(Session, "account", inbox, mailbox, journal, lane, queue.TryLoad, time.GetUtcNow());
+
+        var ring = journal.Ring(Session, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, time.GetUtcNow().AddHours(-1).UtcTicks, default));
+        Assert.Equal((0, true), Run() is var held ? (held.Moved, held.Pending) : default);
+        Assert.Empty(inbox.Outbox(0));
+        journal.CloseRing(Session, journal.Rings(Session).Single(), "ring-retired", "not-typed");
+
+        Assert.Equal((2, 0, false), Run() is var r ? (r.Moved, r.Left.Count, r.Pending) : default);
+        Assert.Equal([owner.Request, agent.Request], inbox.Outbox(0).Select(o => o.Op).Distinct()); // owner words lead the lane
+        Assert.Equal("owner words", System.Text.Encoding.UTF8.GetString(inbox.Load(owner.Request)!.Fields.Payload.Span));
+        Assert.Equal(DeliveryOfferState.Queued, lane.Query(agent.Request, Session, agent.Sender).State);
+        Assert.False(lane.HasPending(Session));
+        Assert.Equal(0, Run().Moved);
+        Assert.Equal(2, inbox.Outbox(0).Count);
+        // After a host restart the replayed record still says queued, and nothing is restored to the lane.
+        using var replayed = Journal(lines.ToArray());
+        var restarted = new DeliveryLaneScheduler(replayed, new AgentBridge.Host.Delivery.DeliveryGate(time), _ => (true, true),
+            (_, _, _) => throw new InvalidOperationException("never typed"), _ => { }, time) { QueueStore = queue };
+        Assert.Equal(DeliveryOfferState.Queued, restarted.Query(agent.Request, Session, agent.Sender).State);
+        Assert.False(restarted.HasPending(Session));
+    }
 }
