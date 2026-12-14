@@ -74,6 +74,13 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
         return (Status.Busy, default);
     }
 
+    // The account kill on this table's fence, for another store's writes to honour (review records): unreadable is killed.
+    internal async Task<bool> KilledAsync(string account, CancellationToken ct)
+    {
+        try { return (await table.GetAsync(Partition(account), FenceRow, ct)).Row?.GetBoolean("killed") ?? false; }
+        catch (Exception e) when (e is RequestFailedException or TimeoutException) { return true; }
+    }
+
     async Task<Snapshot> ReadAsync(string partition, IReadOnlyList<string> prefixes, CancellationToken ct)
     {
         // F first, with the store's own time; every row the decision writes is then bound to its own ETag as well.

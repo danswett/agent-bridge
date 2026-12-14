@@ -18,6 +18,9 @@ namespace AgentBridge.Relay;
 // a caller's admission or hosting that a revocation committed first is seen before anything commits.
 internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
 {
+    // The account kill, for review-record writes (review-records.md); unreadable counts as killed.
+    internal Task<bool> KilledAsync(string account, CancellationToken ct = default) => fence.KilledAsync(account, ct);
+
     internal const int MaxSeats = 64;
     // Expired bindings committed per transaction: bounded so a read stays one small write, whatever the account holds.
     internal const int MaxExpiriesPerWrite = 8;

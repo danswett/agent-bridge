@@ -37,10 +37,12 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account) || !Valid(key) || !Text(holder, 256) || !Text(readerSession, 128) || !Text(model, 128)) { return Refused("bad-request"); }
-        return Change(account, key, authorized, ct, (now, current) =>
+        return Change(account, key, authorized, ct, (now, current, head) =>
         {
             if (current?.Final == true) { return new("final", current); }
             if (current is not null && current.Claimed(now) && current.Holder != holder) { return new("held", current); }
+            // Two families' reads stay independent: a reader that holds or wrote another family at this head may not take this one.
+            if (head.Any(r => r.Key.Family != key.Family && (r.Writer == holder || r.Claimed(now) && r.Holder == holder))) { return new("conflict"); }
             return new(null, new ReviewRecord(key, (current?.Revision ?? 0) + 1, holder, now + Lease, readerSession, model));
         });
     }
@@ -48,7 +50,7 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
     public Task<ReviewResult> ReleaseAsync(string account, Key key, string holder, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account) || !Valid(key) || !Text(holder, 256)) { return Refused("bad-request"); }
-        return Change(account, key, authorized, ct, (now, current) => current is not null && current.Claimed(now) && current.Holder == holder
+        return Change(account, key, authorized, ct, (now, current, _) => current is not null && current.Claimed(now) && current.Holder == holder
             ? new(null, current with { Revision = current.Revision + 1, Holder = null, LeaseEnds = null }) : new("stale", current));
     }
 
@@ -57,7 +59,7 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account) || !Valid(key) || !Text(holder, 256) || !Verdicts.Contains(verdict) || summary is not null && !Summary(summary)) { return Refused("bad-request"); }
-        return Change(account, key, authorized, ct, (now, current) =>
+        return Change(account, key, authorized, ct, (now, current, _) =>
             current?.Final == true ? new("final", current)
             : current is null || !current.Claimed(now) || current.Holder != holder ? new("stale", current)
             : new(null, current with { Revision = current.Revision + 1, Holder = null, LeaseEnds = null, Verdict = verdict, Summary = summary, Writer = holder, WrittenAt = now }));
@@ -80,7 +82,7 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         return Map(status, result);
     }
 
-    delegate ReviewResult Decide(DateTimeOffset now, ReviewRecord? current);
+    delegate ReviewResult Decide(DateTimeOffset now, ReviewRecord? current, IReadOnlyCollection<ReviewRecord> head);
 
     async Task<ReviewResult> Change(string account, Key key, Func<CancellationToken, Task<bool>>? authorized, CancellationToken ct, Decide decide)
     {
@@ -91,7 +93,7 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
             try { foreach (var e in s.Rows.Values) { records[e.RowKey] = (Read(e), e.ETag); } }
             catch (Exception e) when (e is RequestFailedException or FormatException or InvalidOperationException) { return new Decision<ReviewResult>(new("unavailable"), []); }
             records.TryGetValue(row, out var current);
-            var answer = decide(s.Now, current.Record);
+            var answer = decide(s.Now, current.Record, records.Values.Select(r => r.Record).ToList());
             if (answer.Error is not null || answer.Record is not { } next)
             { return new Decision<ReviewResult>(answer with { At = s.Now }, [], ExpirySeen(s, records.Values.Select(r => r.Record)) ? s.Fence : null); }
             if (current.Record is null && records.Count >= MaxFamilies) { return new Decision<ReviewResult>(new("too-many"), []); }

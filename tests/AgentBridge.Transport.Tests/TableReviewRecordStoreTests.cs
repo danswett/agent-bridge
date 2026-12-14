@@ -61,6 +61,16 @@ public sealed class TableReviewRecordStoreTests
         Assert.Equal("stale", (await store.WriteVerdictAsync(Account, Gpt, A, "CLEAN", null)).Error);
     }
 
+    // The two families' reads stay independent: a reader holding one family at a head cannot claim the other.
+    [Fact]
+    public async Task A_reader_holding_one_family_cannot_claim_the_other_at_that_head()
+    {
+        Assert.Null((await Claim(Gpt, A)).Error);
+        Assert.Equal("conflict", (await Claim(Claude, A)).Error);
+        Assert.Null((await Claim(Claude with { Head = Next }, A)).Error); // another head is another review
+        Assert.Null((await Claim(Claude, B)).Error);
+    }
+
     [Fact]
     public async Task A_release_frees_the_claim_and_bad_input_or_a_refused_caller_writes_nothing()
     {
@@ -82,10 +92,10 @@ public sealed class TableReviewRecordStoreTests
     [Fact]
     public async Task A_head_takes_a_bounded_number_of_families_and_an_unreadable_record_is_unavailable()
     {
-        for (var i = 0; i < MaxFamilies; i++) { Assert.Null((await Claim(Gpt with { Family = $"f{i}" }, A)).Error); }
+        for (var i = 0; i < MaxFamilies; i++) { Assert.Null((await Claim(Gpt with { Family = $"f{i}" }, $"device/reader-{i}")).Error); }
         Assert.Equal("too-many", (await Claim(Gpt, A)).Error);
         // A final record whose verdict is outside the vocabulary.
-        Assert.Null((await store.WriteVerdictAsync(Account, Gpt with { Family = "f0" }, A, "CLEAN", null)).Error);
+        Assert.Null((await store.WriteVerdictAsync(Account, Gpt with { Family = "f0" }, "device/reader-0", "CLEAN", null)).Error);
         var row = table.Rows.Single(r => r.Value.GetString("verdict") is not null).Value;
         row["verdict"] = "MAYBE";
         Assert.Equal("unavailable", (await store.ReadAsync(Account, Repo, 7278, Head)).Error);

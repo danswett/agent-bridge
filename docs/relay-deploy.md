@@ -669,7 +669,10 @@ Off until an app sets `roleSeats: true` in `regions/westus2.bicepparam` (it need
 * Environment for the app: `Relay__RoleSeats__Enabled=true`, `Relay__RoleSeats__TableEndpoint`,
   `Relay__RoleSeats__TableName`, `Relay__RoleSeats__ManagedIdentityClientId`. No key or secret.
   With them the relay advertises `roleSeatsV1` and answers seat messages, so hosts can open, claim
-  and renew seats.
+  and renew seats. Review records ([design](design/review-records.md)) use their own table, `reviewrecords`, with the
+  same role assignment on it and `Relay__ReviewRecords__Enabled=true`, `Relay__ReviewRecords__TableEndpoint`,
+  `Relay__ReviewRecords__TableName` and `Relay__ReviewRecords__ManagedIdentityClientId`; the relay then advertises
+  `reviewRecordsV1`. Off by default.
 
 Turn it on as for the roster: staging first (what-if shows only the table service, the table, the
 one role assignment and the four variables), then production with a person's approval. The

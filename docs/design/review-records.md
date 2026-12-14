@@ -28,8 +28,14 @@ Quality or the Chief watcher arms or merges.
 ## Slices
 
 - **S2a** `TableReviewRecordStore`: the store above.
-- **S2b**: the relay messages and options (`Relay:ReviewRecords`), the principal and family derivation, the kill and
-  admission wiring, and the read op CI's S1 command is a thin client of. Read access: the Quality and Chief principals read
+- **S2b-1** (`ReviewRecordIngress`, `Relay:ReviewRecords`, advertised `reviewRecordsV1`): `review-claim {repository, pr,
+  head, family, readerSession, model}`, `review-release` and `review-verdict {..., verdict, summary?}`, each answered by a
+  `review-result` carrying only the caller's own record (never the holder's device). From an admitted host only, for a reader
+  session that host publishes; the holder is `<device>/<readerSession>`; the family is `gpt` or `claude`. One holder never
+  holds or writes two families at one head (`conflict`), so the two reads stay independent even if a host misstates a family.
+  The account kill (the seat fence; unreadable is killed, so review records need `Relay:RoleSeats`) and the device's admission
+  are checked inside every fenced attempt.
+- **S2b-2**: the read op CI's S1 command is a thin client of. Read access: the Quality and Chief principals read
   every family at a head; a reader reads only its own claim and never another family's verdict before writing its own, so
   the two reads stay independent.
 - **S3**: the GitHub App webhook (pull_request opened, synchronize, ready_for_review) to the relay, HMAC-checked, delivery-id

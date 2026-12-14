@@ -119,6 +119,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         public int RosterInFlight;
         // Seat messages this socket has running.
         public int SeatsInFlight;
+        public int ReviewsInFlight;
         // Enforce only: the key is not in the roster. No control messages, no presence; it answers only a device that sent to it first.
         public volatile bool Pending;
         public readonly ConcurrentDictionary<string, byte> HeardFrom = new();
@@ -290,9 +291,10 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         conn.RegistryOffered = RegistryFitsReader(conn);
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, FleetLaunchOffers.SeatRolesCapability, MachineHealth.RelayCapability,
-                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RelayMessageIngress.RoleSendCapability }
+                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RelayMessageIngress.RoleSendCapability, ReviewRecordIngress.RelayCapability }
                 .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered)
                 .Where(c => c != RoleSeatIngress.RelayCapability || seatBackend.Store is not null)
+                .Where(c => c != ReviewRecordIngress.RelayCapability || seatBackend.Reviews is not null)
                 .Where(c => c != RelayMessageIngress.RoleSendCapability || seatBackend.Store is not null && options.Messages.Enabled) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
@@ -431,6 +433,13 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 if (seatBackend.Store is { } seats && m.TryGetProperty("t", out var seatType) && seatType.GetString() is { } seatOp && seatOp.StartsWith("seat-", StringComparison.Ordinal))
                 {
                     SeatMessage(conn, seats, m.Clone());
+                    continue;
+                }
+                // reviewRecordsV1 (review-records.md): dark unless Relay:ReviewRecords is configured.
+                if (seatBackend.Reviews is { } reviews && m.TryGetProperty("t", out var reviewType) && reviewType.GetString() is { } reviewOp
+                    && reviewOp.StartsWith("review-", StringComparison.Ordinal))
+                {
+                    ReviewMessage(conn, reviews, m.Clone());
                     continue;
                 }
                 // A pending device (enforce) gets no push, blobs, feedback, roster, forget or registry.
@@ -875,6 +884,35 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         {
             if ((await seats.RevokeHostAsync(account, host)).Error is { } failed) { log.LogWarning("seat revocation for a removed host: {Outcome}", failed); }
         }
+    }
+
+    // Review-record writes, with their own in-flight cap so they never crowd out seat renewals.
+    void ReviewMessage(Connection c, TableReviewRecordStore store, JsonElement message)
+    {
+        var id = message.TryGetProperty("id", out var ip) && ip.ValueKind == JsonValueKind.Number && ip.TryGetInt64(out var n) && n > 0 ? n : 0;
+        object Unavailable() => new { t = "review-result", id, error = "unavailable" };
+        if (Interlocked.Increment(ref c.ReviewsInFlight) > MaxRosterInFlight)
+        {
+            Interlocked.Decrement(ref c.ReviewsInFlight);
+            _ = Task.Run(async () => { try { await c.SendJsonAsync(Unavailable()); } catch (Exception) { } });
+            return;
+        }
+        _ = Task.Run(async () =>
+        {
+            object reply;
+            try
+            {
+                reply = await new ReviewRecordIngress(store, registry.HostsSession, (account, device, _) => SeatAdmittedAsync(c, account, device),
+                    (account, ct) => seatBackend.Store?.KilledAsync(account, ct) ?? Task.FromResult(true)).HandleAsync(c.Account.Id, c.DeviceId, c.Kind, c.Pending, message);
+            }
+            catch (Exception e)
+            {
+                log.LogWarning(e, "review message failed");
+                reply = Unavailable();
+            }
+            finally { Interlocked.Decrement(ref c.ReviewsInFlight); }
+            try { await c.SendJsonAsync(reply); } catch (Exception) { }
+        });
     }
 
     void SeatMessage(Connection c, TableRoleSeatStore store, JsonElement message)
