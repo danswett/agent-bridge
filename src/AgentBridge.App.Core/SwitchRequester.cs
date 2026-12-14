@@ -9,7 +9,7 @@ namespace AgentBridge.App.Core;
 // every one used, the pointer's current generation as the old one); then the root observer is asked to admit it
 // (UpdateRequest, naming the helper's pid and exact start). The helper's exit says whether the pointer moved; the observer
 // completes the switch from there (exit, health gate, commit or recovery). Null when the pointer moved; otherwise why not.
-// No caller yet.
+// The launcher's --update-switch-v1 calls it (ObserverMode.SwitchAsync).
 public sealed class SwitchRequester(string root, string profile, Func<ProcessStartInfo, SwitchRequester.Started> start, TimeProvider? time = null)
 {
     // A process this requester started: its identity, its exit code once it has ended, and Release, which lets go of its
