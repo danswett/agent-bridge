@@ -9,15 +9,13 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-// L3c-2 of headless launch (inbox-contract §6 and §7.6; Eng's L5 ruling, Dec 13): the host's headless path, composed. A settled launch
-// (LaunchService.HeadlessAsync) starts one keeper, `agent-bridge-host keeper`, with nothing inherited and the session's environment, the
-// launch's account in it. The keeper registers (KeeperRegistration admits only the process spawned here for that request and nonce), starts
-// Copilot over ACP, and names its session (keeper.session); the session is inbox-owned before the launch answers started with it. Admitted
-// only while the person's agents.headless.copilot is on, and the refusal names it. The store is the signed-in account's (HostInbox.OrCreate,
-// MESSAGING's L5 seam); input ownership is HostInbox's, read whatever this switch says.
+// L3c-2 of headless launch (inbox-contract §6, §7.6; Eng's L5 ruling): a settled launch starts one keeper with nothing inherited but the
+// session's environment. Only the process spawned for that request and nonce registers; it names its session (keeper.session), inbox-owned
+// before the launch answers Started. Only while agents.headless.copilot is on; the store is the signed-in account's (HostInbox.OrCreate).
 public sealed class HeadlessLauncher : IHeadlessLauncher
 {
     public const string Off = "agents.headless.copilot is off on this host";
+    public const string NotComposed = "this host cannot yet deliver a headless session's first prompt, so no headless session was started";
 
     readonly Func<bool> enabled;
     readonly Func<InboxStore?> store;
@@ -54,6 +52,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: nothing is held.
     public Action<Guid, string, string>? HoldFirstPrompt { get; set; }
     public Func<Guid, string, CancellationToken, Task>? DeliverFirstPrompt { get; set; }
+    public bool Composed => HoldFirstPrompt is not null && DeliverFirstPrompt is not null;
 
     // store: the signed-in account's store, opened on demand; copilot: the Copilot CLI this host launches; startKeeper: starts
     // `agent-bridge-host keeper <arguments>` for a launch and returns the process it started (KeeperProcesses.Start); alive: whether that
@@ -91,16 +90,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 
-    // The store, made on demand only while the switch is on. Off, the keeper ops and the channels read a store a launch already made (a keeper
-    // admitted before the switch went off still registers and names its session), and a host that never ran the pilot gets none: dark is dark.
+    // Made on demand only while the switch is on; off, only a store a launch already made is read. A host that never ran the pilot gets none.
     InboxStore? Existing() =>
         enabled() || account() is { Length: > 0 } signedIn && File.Exists(InboxStore.FileOf(root, signedIn)) ? store() : null;
 
     public HeadlessLaunch? Launch() => Compose()?.Launch;
     public KeeperRegistration? Registration() => Compose()?.Registration;
 
-    // What a registered keeper is told: the account, the store and the Copilot CLI it runs (none of it secret). Known after a host restart,
-    // so a keeper that outlived it registers again.
+    // What a registered keeper is told (none of it secret), known after a host restart so a keeper that outlived it registers again.
     public KeeperHostDetails? Details() =>
         account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
 
@@ -129,9 +126,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
         if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
-        // A replay of a launch whose keeper had already named its session (after a host restart, say) answers with it and hands nothing over
-        // again. Read before anything is started, so a keeper of this attempt naming its session early is never taken for one.
+        // A replay of a launch whose keeper already named its session answers with it, read before anything of this attempt is started.
         if (store()?.Launch(start.Key) is { Session: { } named }) { return new(LaunchOutcome.Started) { Session = named }; }
+        // A new launch's first prompt would be dropped while the inbox side is unbound: refused before anything is held or started.
+        if (!Composed) { return new(LaunchOutcome.Refused, NotComposed); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }

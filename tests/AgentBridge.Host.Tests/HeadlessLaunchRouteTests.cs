@@ -16,6 +16,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     sealed class Taken : IHeadlessLauncher
     {
         public readonly List<HeadlessStart> Seen = [];
+        public bool Composed => true;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
             Seen.Add(start);
