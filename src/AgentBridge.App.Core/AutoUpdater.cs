@@ -1955,7 +1955,7 @@ public sealed class AutoUpdater
                 log($"update now: pressed on {by ?? "another device"}, going over {(accept is null ? "nothing busy" : $"{accept.Working} with a turn running and {accept.Waiting} with a question or approval waiting{(accept.Unknown == true ? ", with sessions not yet reported" : "")}")}");
                 // The host left for this press: it is the one installed and answered, even should
                 // another have replaced it while the host was asked.
-                await InstallAsync(because, (request, true), fileBudget: fileBudget, beforeHandoff: beforeHandoff);
+                await InstallAsync(because, (request, true), fileBudget: fileBudget, beforeHandoff: beforeHandoff, keepHost: left.Outcome == UpdateDepartOutcome.Cleared);
                 return;
             case UpdateDepartOutcome.Waiting:
                 var code = UpdateProtocol.IsCode(left.Code) ? left.Code : UpdateWaitingCode.Unknown;
@@ -2036,13 +2036,16 @@ public sealed class AutoUpdater
     // not, still on this version with the host back. answers: the press this install answers, as
     // the tick decided it, and whether the host departed for it (an Update now), which it then
     // answers whatever press has come since; else the one being carried out now.
-    async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null, Action? beforeHandoff = null, LocalInstall? consent = null)
+    async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null, Action? beforeHandoff = null, LocalInstall? consent = null, bool? keepHost = null)
     {
         var to = consent?.Release ?? Pending!;
         var source = consent?.Source ?? updater.Source;
         var sourceKey = updater.SourceKey;
         var request = answers is { } pinned ? pinned.Request : Asked(UpdateAskKind.Install);
         var departed = answers is { Departed: true } ? request : null;
+        // D3c: the hosts stay for a slot install, automatic or Cleared (#7234); a departure the host committed is stopped as
+        // ever, even by the slot updater (an older host that ignored KeepRunning), so it is never left fenced.
+        var keep = keepHost ?? (departed is null && updater.KeepsHostRunning);
         var local = answers is null;
         var asked = !local && request is not null;
         if (consent is not null) { consent.Request ??= request; }
@@ -2073,9 +2076,9 @@ public sealed class AutoUpdater
                     if (vetted.Why is { } since) { throw new InstallRefusedException(since, vetted.Code); }
                 }
                 fileBudget.ExcludeSince(nonFileWork);
-                if (!updater.KeepsHostRunning) { await manager.CheckInstallationFilesAsync(preflight, fileBudget, fresh: true); }
+                if (!keep) { await manager.CheckInstallationFilesAsync(preflight, fileBudget, fresh: true); }
             }
-            else if (!updater.KeepsHostRunning) { await manager.CheckInstallationFilesAsync(preflight, fileBudget ??= new InstallationFiles.Budget(time), fresh: true); }
+            else if (!keep) { await manager.CheckInstallationFilesAsync(preflight, fileBudget ??= new InstallationFiles.Budget(time), fresh: true); }
             Validate();
             updatingIn = open ? to : null;
             installingAt = null;
@@ -2102,7 +2105,7 @@ public sealed class AutoUpdater
                 beforeHandoff?.Invoke();
                 save(prefs() with { UpdateDeliveryRetry = null });
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
-            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: updater.KeepsHostRunning);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What
@@ -2193,7 +2196,9 @@ public sealed class AutoUpdater
         catch (Exception e) when (InternalCancellation(e) && !prefs().UpdateHandedOver)
         {
             installing = false;
-            lock (asks) { if (departed is not null && installRequest == departed) { (interruptedDeparture, idleSince) = (departed, null); } }
+            lock (asks) { if (departed is not null && !keep && installRequest == departed) { (interruptedDeparture, idleSince) = (departed, null); } }
+            // A Cleared press is spent on the host with nothing departed to go on again: it ends here, interrupted.
+            if (departed is not null && keep) { End(UpdateOutcome.Refused, Interrupted, InterruptionCode); }
             save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
             RetryInterrupted(e);
             return Interrupted;

@@ -5622,6 +5622,40 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     static readonly UpdateBusy OneTurn = new() { Working = 1, Sessions = [new UpdateBusySession("s1", UpdateBusyState.Working)] };
 
+    // An older host ignores KeepRunning and departs: it is stopped for the install as ever, never left fenced.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_slot_install_whose_host_departed_anyway_stops_it_as_a_legacy_install_does()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = true;
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(Committed);
+
+        await NowAsync(accept: OneTurn);
+
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    // A Cleared press is spent on the host: an install interrupted after it ends interrupted, never departing again on it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_interrupted_cleared_slot_install_ends_its_press_interrupted()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = true;
+        updater.ApplyFails = new OperationCanceledException("interrupted inside the updater");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(new UpdateDepartResult(UpdateDepartOutcome.Cleared));
+
+        await NowAsync(accept: OneTurn);
+
+        var last = auto.State.Last!;
+        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.InterruptionCode, Press), (last.Outcome, last.Code, last.Request));
+        Assert.Single(Departed());
+    }
+
     List<bool> KeptRunning() => [.. host.Sent(HostOps.UpdateDepart).Select(d => d.Deserialize<UpdateDepartRequest>(ProtocolJson.Options)!.KeepRunning)];
 
     // D3c (#7234): a slot install asks the host for the departure's checks without leaving, and installs on Cleared without
