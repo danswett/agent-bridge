@@ -36,6 +36,8 @@ static class SwitchHealthReport
             var listed = new List<SwitchHealthFiles.Listed>();
             var unresolved = new List<string>();
             if (pass is null) { unresolved.Add("discovery has no complete pass"); }
+            // Every input of a session's instance id must be known: none is listed without one.
+            else if (string.IsNullOrWhiteSpace(machine)) { unresolved.Add("no machine name"); }
             else
             {
                 if (pass.Held is { } held) { unresolved.Add($"discovery held: {held.Reason}"); }

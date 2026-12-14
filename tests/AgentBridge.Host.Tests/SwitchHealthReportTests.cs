@@ -109,6 +109,18 @@ public sealed class SwitchHealthReportTests : IDisposable
     }
 
     [Fact]
+    public async Task Without_a_machine_name_no_session_is_listed_and_it_is_unresolved()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Baseline();
+
+        await Drive(SwitchHealthReport.RunAsync(Slot, 300, 400, "", sessions, _ => Task.FromResult(pipe), () => relay, time, _ => { }, TimeSpan.FromSeconds(20), CancellationToken.None));
+
+        Assert.Equal(["no machine name"], Written!.Unresolved);
+        Assert.Empty(Written.Sessions);
+    }
+
+    [Fact]
     public async Task A_session_whose_transcript_was_not_read_in_full_is_unresolved_but_listed()
     {
         sessions.Live["s1"] = new(4242, Now);
