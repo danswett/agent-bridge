@@ -106,7 +106,7 @@ public sealed partial class MainWindow : Window
             s.PropertyChanged += (_, _) => DrawSettingsDot(s);
             DrawSettingsDot(s);
             // The first launch with no agent set up opens on Get started (#384).
-            s.GuideWanted += () => DispatcherQueue.TryEnqueue(() => ShowPage("settings"));
+            s.GuideWanted += () => DispatcherQueue.TryEnqueueGuarded(() => ShowPage("settings"));
         }
         SessionsView.ViewModel = viewModel;
         SessionsView.Launch = launch;
@@ -145,7 +145,7 @@ public sealed partial class MainWindow : Window
     void AnnounceUpdate() => AnnounceLive(UpdateReady);
 
     void AnnounceLive(UIElement region) =>
-        DispatcherQueue.TryEnqueue(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(region)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
+        DispatcherQueue.TryEnqueueGuarded(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(region)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
 
     // The Updating screen (#1167) takes the window's content: the rail and the pages under it are
     // collapsed, out of reach of Tab and a screen reader as well as the pointer, and search is
@@ -361,7 +361,7 @@ public sealed partial class MainWindow : Window
         };
         System.ComponentModel.PropertyChangedEventHandler withdrawn = (_, _) =>
         {
-            if (prompt.Cancelled) { DispatcherQueue.TryEnqueue(dialog.Hide); }
+            if (prompt.Cancelled) { DispatcherQueue.TryEnqueueGuarded(dialog.Hide); }
         };
         prompt.PropertyChanged += withdrawn;
         try { return !prompt.Cancelled && await dialog.ShowAsync() == ContentDialogResult.Primary; }
@@ -493,7 +493,7 @@ public sealed partial class MainWindow : Window
     // in dcomp.dll: an access violation on x64, a CFG fail fast on Arm64, with no managed
     // exception. With the theme left Legacy, that handler paints nothing.
     void OnColorValuesChanged(Windows.UI.ViewManagement.UISettings sender, object args) =>
-        ui.TryEnqueue(PaintCaptionButtons);
+        ui.TryEnqueueGuarded(PaintCaptionButtons);
 
     internal void PaintCaptionButtons()
     {
@@ -552,7 +552,7 @@ public sealed partial class MainWindow : Window
     {
         if (placedAfterCycle || placementFile is null) { return; }
         placedAfterCycle = true;
-        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
+        DispatcherQueue.TryEnqueueGuarded(DispatcherQueuePriority.Low, () =>
         {
             // Never shown or restored for this: a hidden or minimised window waits for a later cycle.
             if (!AppWindow.IsVisible || AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })
@@ -563,7 +563,7 @@ public sealed partial class MainWindow : Window
             if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized } p) { p.Restore(activateWindow: false); }
             Place(null);
             AppLog.Write("layout cycle: the window was placed at its first start's size");
-        }));
+        });
     }
 
     void Place() => Place(WindowPlacement.Load(placementFile));
@@ -610,7 +610,7 @@ public sealed partial class MainWindow : Window
         saveSoon.Start();
     }
 
-    void OnSaveSoon(DispatcherQueueTimer sender, object args) => SavePlacement();
+    void OnSaveSoon(DispatcherQueueTimer sender, object args) => UiCallbacks.Guard.Run(SavePlacement);
 
     // Also on hiding to the tray and on quitting.
     internal void SavePlacement()

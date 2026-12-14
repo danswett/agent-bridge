@@ -43,7 +43,7 @@ public sealed class FleetFlagsView : UserControl
         refresh.Click += (_, _) => Draw(reset: true);
         // Hosts' rows follow their hellos and connections while shown; the switches keep an unset choice.
         var redraw = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-        redraw.Tick += (_, _) => Draw(reset: false);
+        redraw.Tick += UiCallbacks.TimerTicks((_, _) => Draw(reset: false));
         Loaded += (_, _) => redraw.Start();
         Unloaded += (_, _) => redraw.Stop();
     }

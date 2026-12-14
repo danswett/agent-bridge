@@ -1,0 +1,38 @@
+using System.Text.RegularExpressions;
+using Xunit;
+
+namespace AgentBridge.App.Tests;
+
+// HOME P0 (Dec 14): a layout cycle raised inside a queued callback the app had not guarded ended the process in CoreMessagingXP
+// (0xC000027B), though App.UnhandledException had marked it handled. Every callback the app queues, and every timer tick, runs
+// inside UiCallbacks' guard; the self-test, which survives nothing, is exempt.
+public sealed class UiCallbacksSourceTests
+{
+    static IEnumerable<(string File, int Line, string Text)> AppLines()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !Directory.Exists(Path.Combine(root.FullName, "src", "AgentBridge.App"))) { root = root.Parent; }
+        Assert.NotNull(root);
+        foreach (var file in Directory.EnumerateFiles(Path.Combine(root.FullName, "src", "AgentBridge.App"), "*.cs", SearchOption.AllDirectories))
+        {
+            var name = Path.GetFileName(file);
+            if (name.StartsWith("SelfTest", StringComparison.Ordinal) || name == "UiCallbacks.cs") { continue; }
+            var lines = File.ReadAllLines(file);
+            for (var i = 0; i < lines.Length; i++) { yield return (name, i + 1, lines[i]); }
+        }
+    }
+
+    [Fact]
+    public void Every_queued_callback_and_timer_tick_runs_inside_the_guard()
+    {
+        var all = AppLines().ToList();
+        // The quit's close and the update's quit are the exceptions: a quit that fails midway must still end the process.
+        var raw = all.Where(l => l.Text.Contains(".TryEnqueue(", StringComparison.Ordinal) && !l.Text.Contains("Guarded(", StringComparison.Ordinal)
+            && !l.Text.Contains("closing.DispatcherQueue.TryEnqueue(", StringComparison.Ordinal) && !l.Text.Contains("queue.TryEnqueue(AnswerUpdateQuit)", StringComparison.Ordinal));
+        var ticks = all.Where(l => Regex.IsMatch(l.Text, @"\.Tick \+= (?!UiCallbacks\.(Timer)?Ticks\()") && !l.Text.Contains("Tick += OnSaveSoon;", StringComparison.Ordinal));
+        Assert.Empty(raw.Concat(ticks).Select(l => $"{l.File}:{l.Line}: {l.Text.Trim()}"));
+        // The one tick handler kept by name (it is removed and added again) guards its own body.
+        Assert.Contains(all, l => l.Text.Contains("void OnSaveSoon(DispatcherQueueTimer sender, object args) => UiCallbacks.Guard.Run(", StringComparison.Ordinal));
+        Assert.True(all.Count(l => l.Text.Contains("TryEnqueueGuarded(", StringComparison.Ordinal)) > 40);
+    }
+}

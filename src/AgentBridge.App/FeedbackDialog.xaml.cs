@@ -43,7 +43,7 @@ public sealed partial class FeedbackDialog : ContentDialog
             review.PropertyChanged += Changed;
             send.PropertyChanged += Changed;
         }
-        clock.Tick += (_, _) => send?.RefreshRetry();
+        clock.Tick += UiCallbacks.TimerTicks((_, _) => send?.RefreshRetry());
         Opened += (_, _) =>
         {
             if (GetTemplateChild("CloseButton") is Button close)
