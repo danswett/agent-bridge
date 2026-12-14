@@ -129,6 +129,31 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(held);
     }
 
+    // Keeper reconnect (Dec 14): at host start a launch the restart left starting (its keeper never registered) is given up once the grace
+    // passes, never replaced: its request answers host-restarted and a late original is refused. Recover composes without a new launch.
+    [Fact]
+    public async Task After_a_restart_a_launch_left_starting_is_given_up_once_the_grace_passes()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var key = Guid.NewGuid();
+        _ = Open().LaunchAsync(Start(key), CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => spawned.Count == 1, TimeSpan.FromSeconds(5)));
+        var nonce = Guid.Parse(Value(spawned[0].Arguments, "--nonce"));
+        store!.Dispose();
+        store = null;
+
+        var now = DateTimeOffset.UtcNow;
+        var restarted = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now) { SweepAfter = TimeSpan.FromMilliseconds(300) };
+        restarted.Recover();
+        now += AgentBridge.Inbox.Launch.HeadlessLaunch.RegistrationGrace;
+
+        Assert.True(SpinWait.SpinUntil(() => Store()!.Launch(key) is { GivenUp: true }, TimeSpan.FromSeconds(10)));
+        Assert.Equal((AgentBridge.Inbox.Launch.LaunchStatus.Refused, "host-restarted"), (restarted.Launch()!.Status(key).Status, restarted.Launch()!.Status(key).Refused));
+        Assert.Equal(AgentBridge.Inbox.Store.LaunchRow.GiveUpCode, await restarted.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Single(spawned);
+    }
+
     // After a host restart no launch has run yet, but a keeper that outlived it is told the same details when it registers again.
     [Fact]
     public void A_keeper_after_a_host_restart_is_told_the_hosts_details_with_no_new_launch()

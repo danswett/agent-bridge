@@ -664,6 +664,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 start.Environment, start.Directory);
             return keeper.Process;
         }, log: Log);
+    // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
+    headless.Recover();
     var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership, headless);
     using var attachmentsLifetime = attachments;
     // Notifications: the account's phones hear of questions and finished turns even with the
