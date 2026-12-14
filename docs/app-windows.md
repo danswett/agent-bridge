@@ -197,7 +197,7 @@ An exception leaving any other `DispatcherQueue` callback ends the process the s
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
 posted through the UI thread's synchronization context, host and peer events the app posts to its UI thread, and every
 callback the app queues itself (`TryEnqueueGuarded`) and every timer tick (`UiCallbacks.Ticks`, `TimerTicks`) run inside
-`UiCallbackGuard`; a source test keeps raw `TryEnqueue` and unguarded ticks out of the app (DSWETT-HOME P0, Dec 14: a host
+`UiCallbackGuard`; a source test keeps raw `TryEnqueue` and unguarded ticks out of the app (the owner's desktop P0, Dec 14: a host
 leaving while the reply box had focus raised a cycle in an unguarded callback, which ended the app though
 `App.UnhandledException` had handled it). The two quit paths stay unguarded, so a quit that fails midway still ends the
 process. The guard writes each exception to `crash.log` and survives at most three
