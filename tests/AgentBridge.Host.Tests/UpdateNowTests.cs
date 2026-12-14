@@ -877,8 +877,10 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Equal(Shared - 1, (await ManageStateAsync(ch)).Restarts.Left);
     }
 
-    [Fact]
-    public async Task A_remote_restart_committed_while_an_Update_now_downloads_taking_the_last_shared_slot_with_the_own_slot_spent_leaves_the_Update_now_refused_restart_cap()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_remote_restart_committed_while_an_Update_now_downloads_taking_the_last_shared_slot_with_the_own_slot_spent_leaves_the_Update_now_refused_restart_cap(bool keepRunning)
     {
         var (phone, ch) = await OpenAsync();
         await UpdateNowAsync(phone, ch);
@@ -890,7 +892,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
         // While the app downloads, a remote restart takes the last shared slot; the host comes back.
         time.Advance(TimeSpan.FromMinutes(1));
         await RemoteRestartAsync(phone, ch);
-        var departure = await updates.DepartAsync(RequestOf(press));
+        var departure = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
 
         Assert.Equal((UpdateDepartureOutcome.Refused, UpdateCode.RestartCap), Outcome(departure));
         Assert.Equal(0, (await ManageStateAsync(ch)).Restarts.Left);

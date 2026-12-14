@@ -733,6 +733,7 @@ public sealed class UpdateService
                 if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var stillBusy and not UpdateBusyView.Cover.Covered) { return UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(stillBusy)); }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (PolicyCode(protection, press.Release, press.Batch, press.Unchecked) is { } changedPolicy) { return UpdateDeparture.Refused(changedPolicy); }
+                if (!parts.Manage.UpdateNowSlotLeft()) { return UpdateDeparture.Refused(UpdateCode.RestartCap); }
                 // Last, as the commit does: the lease still held and the machine still quiet, refused with the commit's codes.
                 if (parts.Lifecycle.CheckQuiet(held) is { } notQuiet)
                 {

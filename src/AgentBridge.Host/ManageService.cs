@@ -521,6 +521,17 @@ public sealed class ManageService
         }
     }
 
+    // D3c, a slot install: whether CommitUpdateNow would find a slot (its own or the shared cap's), spending none, so a slot
+    // install is refused restart-cap exactly when a departure would be.
+    internal bool UpdateNowSlotLeft()
+    {
+        lock (gate)
+        {
+            var now = time.GetUtcNow();
+            return UpdateNowLeft(now).Left > 0 || RestartsLeft(now).Left > 0;
+        }
+    }
+
     // permissions.remoteManage, and #800's sign-in, as Update now reads them for canUpdateNow.
     internal bool RemoteManageOn => Enabled();
     internal bool SignInPending => Eligibility?.SignInPending == true;
