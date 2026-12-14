@@ -344,7 +344,8 @@ public sealed class UpdateObserverLoopTests : IDisposable
     [InlineData("pointer-moved", "pointer-changed")]
     [InlineData("not-newer", "generation-not-newer")]
     [InlineData("slot-missing", "slot-missing")]
-    [InlineData("no-watchdog", "")]
+    [InlineData("no-watchdog", "watchdog-not-ready")]
+    [InlineData("intent-exists", "writer-intent-exists")]
     public async Task A_request_whose_gates_fail_is_refused_and_consumed(string gap, string why)
     {
         if (gap != "no-watchdog") { new UpdateObserver(root).Ready(Me(), Me()); }
@@ -355,6 +356,12 @@ public sealed class UpdateObserverLoopTests : IDisposable
             "pointer-moved" => Asked(oldGeneration: 2),
             _ => Asked(),
         });
+        if (gap == "intent-exists")
+        {
+            // Admitted before and not yet handed off: neither a handoff nor a transaction, so reconciliation is idle.
+            using (var held = Lock()) { new WriterIntent(root, time).Register(held, Me().Pid, Me().Started, "0123456789abcdef0123456789abcdef", 2, () => null); }
+            new UpdateRequest(root).Write(Asked());
+        }
         if (gap == "not-newer")
         {
             File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":1}""");
@@ -363,8 +370,8 @@ public sealed class UpdateObserverLoopTests : IDisposable
 
         var outcome = await Step();
 
-        Assert.StartsWith("request-refused: " + why, outcome);
-        Assert.Null(new WriterIntent(root, time).Read());
+        Assert.Equal("request-refused: " + why, outcome);
+        Assert.Equal(gap == "intent-exists" ? 2 : null, new WriterIntent(root, time).Read()?.Generation);
         Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
     }
 
@@ -378,6 +385,43 @@ public sealed class UpdateObserverLoopTests : IDisposable
 
         Assert.Equal("owner-live", await Step());
         Assert.True(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    // A request written while another is being taken waits for the next look: only the one read is consumed.
+    [Fact]
+    public void A_request_written_while_one_is_taken_is_kept()
+    {
+        var requests = new UpdateRequest(root, claimed: () => new UpdateRequest(root).Write(Asked(generation: 9)));
+        new UpdateRequest(root).Write(Asked(generation: 3));
+
+        Assert.Equal(3, requests.Take()!.Generation);
+        Assert.Equal(9, new UpdateRequest(root).Take()!.Generation);
+    }
+
+    // A slot reference that is not one (no slot, no path, outside slots/) is consumed as damage, never dereferenced.
+    [Theory]
+    [InlineData("""{"Slot":null,"Package":"packages/0.2.0.nupkg"}""")]
+    [InlineData("""{"Slot":{"RelativePath":null,"Version":"0.2.0","Digest":{"Algorithm":"sha256","Hex":"aa"},"ManifestIdentity":"i"},"Package":"packages/0.2.0.nupkg"}""")]
+    [InlineData("""{"Slot":{"RelativePath":"../../elsewhere","Version":"0.2.0","Digest":{"Algorithm":"sha256","Hex":"aa"},"ManifestIdentity":"i"},"Package":"packages/0.2.0.nupkg"}""")]
+    public void A_request_with_a_damaged_slot_reference_is_consumed_as_damage(string next)
+    {
+        File.WriteAllText(Path.Combine(root, UpdateRequest.FileName),
+            $$"""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":3,"OldGeneration":null,"Next":{{next}},"HelperPid":1,"HelperStarted":1}""");
+
+        Assert.Null(new UpdateRequest(root).Take());
+        Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    // A legacy restoration's mark counts: a generation at or under it is not newer.
+    [Fact]
+    public async Task A_generation_under_the_legacy_mark_is_refused()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        File.WriteAllText(Path.Combine(root, "slot-generation.json"), """{"Generation":10}""");
+        new UpdateRequest(root).Write(Asked(generation: 3));
+
+        Assert.Equal("request-refused: generation-not-newer", await Step());
     }
 }
 

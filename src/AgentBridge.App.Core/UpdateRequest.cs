@@ -7,8 +7,11 @@ namespace AgentBridge.App.Core;
 // that the root observer admit one inert committer helper for one transaction. The requester has staged the slot and
 // started the helper, which waits; the observer, under the package lock, rechecks the gates and durably registers the
 // helper's writer intent (WriterIntent.Register), and only then is the helper admitted: it finds itself named there.
-// The request is consumed either way. update-request.json, written whole and read strictly. No caller yet.
-public sealed class UpdateRequest(string root)
+// The request is consumed either way: claimed by a rename before it is read, so one written meanwhile waits for the
+// next look rather than being lost. update-request.json, written whole and read strictly (its slot reference too).
+// Not yet among the gates (a later slice, before production admission): the halt and kill-switch policy and the
+// trigger's eligibility. No caller yet.
+public sealed class UpdateRequest(string root, Action? claimed = null)
 {
     public const string FileName = "update-request.json";
     public sealed record Request(string Transaction, long Generation, long? OldGeneration, SlotPointer.Target Next, int HelperPid, long HelperStarted);
@@ -32,19 +35,25 @@ public sealed class UpdateRequest(string root)
         finally { File.Delete(staging); }
     }
 
-    // Null when absent; a damaged one is consumed (it can name no helper) and reads as absent.
+    // Null when absent; a damaged one is consumed (it can name no helper) and reads as absent. The file is claimed first
+    // (renamed aside), so only the request read is ever removed.
     public Request? Take()
     {
-        if (!File.Exists(RequestFile)) { return null; }
-        Request? request = null;
+        var claim = RequestFile + ".claimed-" + Guid.NewGuid().ToString("N");
+        try { File.Move(RequestFile, claim); }
+        catch (FileNotFoundException) { return null; }
+        claimed?.Invoke();
         try
         {
-            request = JsonSerializer.Deserialize<Request>(File.ReadAllBytes(RequestFile), Json) is { Transaction.Length: > 0, Generation: > 0, Next: not null, HelperPid: > 0, HelperStarted: > 0 } read
-                ? read : null;
+            if (JsonSerializer.Deserialize<Request>(File.ReadAllBytes(claim), Json) is not { Transaction.Length: > 0, Generation: > 0, Next: { } next, HelperPid: > 0, HelperStarted: > 0 } read)
+            {
+                return null;
+            }
+            SlotPointer.CheckReference(next);
+            return read;
         }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { }
-        File.Delete(RequestFile);
-        return request;
+        catch (Exception e) when (e is JsonException or InvalidDataException or IOException or UnauthorizedAccessException) { return null; }
+        finally { File.Delete(claim); }
     }
 
     // Under the package lock: the request's gates, then the helper's durable intent. Null when admitted; otherwise why not.
@@ -53,11 +62,12 @@ public sealed class UpdateRequest(string root)
         string? Gates()
         {
             if (!running(request.HelperPid, request.HelperStarted)) { return "helper-not-running"; }
-            long? pointer;
-            try { pointer = new SlotPointer(root).Generation(); }
+            long? pointer, mark;
+            try { (pointer, mark) = (new SlotPointer(root).Generation(), new SlotPointer(root).HighWater()); }
             catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "pointer-unreadable"; }
             if (request.OldGeneration != pointer) { return "pointer-changed"; }
-            if (request.Generation <= (pointer ?? 0)) { return "generation-not-newer"; }
+            // Newer than every generation used, a legacy restoration's durable mark included.
+            if (request.Generation <= Math.Max(pointer ?? 0, mark ?? 0)) { return "generation-not-newer"; }
             if (!Directory.Exists(Path.Combine(root, request.Next.Slot.RelativePath))) { return "slot-missing"; }
             return null;
         }
