@@ -27,6 +27,20 @@ public sealed class InstallProcessesTests
         Assert.Equal(new UpdateTransaction.Pair(100, T.AddMinutes(2).UtcTicks, 101, T.AddMinutes(1).UtcTicks), Install.PairIn("current"));
     }
 
+    // Agents' sessions run the host's image as helpers (an MCP server under node, a session console under conhost):
+    // their parents are no launcher, so they are neither the pair nor doubt.
+    [Fact]
+    public void Helpers_running_the_hosts_image_do_not_hide_the_pair()
+    {
+        Pair(300, 301, Slot);
+        chains[400] = [P(400, In(Slot, "agent-bridge-host"), 3), P(401, Path.Combine(Root, "node", Exe("node")), 2)];
+        chains[410] = [P(410, In(Slot, "agent-bridge-host"), 3), P(411, Path.Combine(Root, Exe("conhost")), 2)];
+
+        Assert.Equal(new UpdateTransaction.Pair(300, T.AddMinutes(2).UtcTicks, 301, T.AddMinutes(1).UtcTicks), Install.PairIn(Slot));
+    }
+
+    static string Exe(string name) => name + (OperatingSystem.IsWindows() ? ".exe" : "");
+
     [Theory]
     [InlineData("other-launcher")]
     [InlineData("two-pairs")]
@@ -36,6 +50,9 @@ public sealed class InstallProcessesTests
     [InlineData("bare-name")]
     [InlineData("another-host-unknown")]
     [InlineData("second-pair-without-start")]
+    [InlineData("helper-parent-unreadable")]
+    [InlineData("helper-without-parent")]
+    [InlineData("chain-of-another-process")]
     public void Anything_it_cannot_tell_names_no_pair(string gap)
     {
         Pair(300, 301, Slot);
@@ -51,6 +68,9 @@ public sealed class InstallProcessesTests
             case "bare-name": chains[300] = [P(300, In(Slot, "agent-bridge-host"), 2), P(301, Path.GetFileName(In(Slot, "agent-bridge-hostw")), 1)]; break;
             // Another host whose image cannot be read might be this folder's.
             case "another-host-unknown": chains[320] = [P(320, null, 2)]; break;
+            case "helper-parent-unreadable": chains[400] = [P(400, In(Slot, "agent-bridge-host"), 3), P(401, null, 2)]; break;
+            case "helper-without-parent": chains[400] = [P(400, In(Slot, "agent-bridge-host"), 3)]; break;
+            case "chain-of-another-process": chains[300] = [P(999, In(Slot, "agent-bridge-host"), 2), P(301, In(Slot, "agent-bridge-hostw"), 1)]; break;
             case "second-pair-without-start": chains[310] = [P(310, In(Slot, "agent-bridge-host"), 2), new(311, null, In(Slot, "agent-bridge-hostw"))]; break;
         }
 
@@ -63,6 +83,7 @@ public sealed class InstallProcessesTests
     [InlineData("slot-from-task", false)]
     [InlineData("other-start", false)]
     [InlineData("bare-root", false)]
+    [InlineData("another-process", false)]
     public void Only_a_slot_launcher_the_root_alias_started_passes_the_switch_up(string launcher, bool passes)
     {
         var pair = new UpdateTransaction.Pair(300, T.AddMinutes(2).UtcTicks, 301, T.AddMinutes(1).UtcTicks);
@@ -71,6 +92,7 @@ public sealed class InstallProcessesTests
             "legacy" => [P(301, In("current", "agent-bridge-hostw"), 1), P(300, In("", "agent-bridge-hostw"))],
             "slot-from-task" => [P(301, In(Slot, "agent-bridge-hostw"), 1), P(300, Path.Combine(Root, "svchost.exe"))],
             "other-start" => [P(301, In(Slot, "agent-bridge-hostw"), 5), P(300, In("", "agent-bridge-hostw"))],
+            "another-process" => [P(399, In(Slot, "agent-bridge-hostw"), 1), P(300, In("", "agent-bridge-hostw"))],
             "bare-root" => [P(301, In(Slot, "agent-bridge-hostw"), 1), P(300, Path.GetFileName(In("", "agent-bridge-hostw")))],
             _ => [P(301, In(Slot, "agent-bridge-hostw"), 1), P(300, In("", "agent-bridge-hostw"))],
         };
