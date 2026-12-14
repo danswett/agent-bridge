@@ -241,6 +241,33 @@ public sealed class SwitchBaselineTests : IDisposable
         Assert.Equal(reaches, restarted);
     }
 
+    // Nothing else: the observer cannot launch a session, stop the host or read its settings.
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(LaunchProtocol.Launch)]
+    [InlineData(HostOps.Stop)]
+    [InlineData(HostOps.Settings)]
+    public async Task The_update_observer_may_do_nothing_else(string op)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
+        var observer = Path.Combine(root, "agent-bridge-hostw.exe");
+        var control = new HostControl(new HostControlOptions
+        {
+            Profile = "test", Folder = folder, Version = "0.1.0", Machine = new MachineInfo("test", "Test", "windows", "0.1.0"),
+            Running = new HostSettingsView(true),
+            SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => throw new NotSupportedException(),
+            Stop = () => throw new InvalidOperationException("stopped"), Restart = () => throw new InvalidOperationException("restarted"),
+        }, _ => { });
+        IReadOnlyList<PeerProcess> chain = [new(4100, Now, observer), new(3900, Now, Path.Combine(root, "explorer.exe"))];
+        var guard = new CallerGuard(() => [], null, ancestryOf: _ => new ProcessAncestry(chain, true), observerImage: observer);
+        await using var server = LocalServer.Start(LocalEndpoint.For(folder), LocalApi.Handler(null!, control, guard, _ => { }, audit: new AgentAuditLog(folder)));
+        await using var ch = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
+        using var body = JsonDocument.Parse("{}");
+
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(op, body.RootElement));
+        Assert.Contains(op == LaunchProtocol.Launch ? "untraceableCaller" : "this installation's update observer", refused.Message);
+    }
+
     [Fact]
     public void The_host_knows_its_installations_observer_image()
     {
