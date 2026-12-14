@@ -2176,7 +2176,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   `repositoryCommitEvidence` (a URL in that repository) and a notice source under
   `<repositoryUrl>/blob/<commit>/`; archive and notice hashes stay mandatory. Optional
   `additionalNotices` (`file`, `sourceUrl`, `sha256`) bundle further pinned upstream notices the
-  licence requires, such as an Apache-2.0 `NOTICE`. The four SQLitePCLRaw 2.1.14 packages
+  licence requires, such as an Apache-2.0 `NOTICE`. The SQLitePCLRaw 2.1.14 packages
   (Apache-2.0, built from the untagged `maint_21` commit `a8975063`) supply `LICENSE.TXT` and
   `NOTICE.TXT` this way. A package declaring only a
   licence URL may instead pin the material obtained through that exact declared URL:
