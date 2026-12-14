@@ -22,29 +22,53 @@ public static class KeeperServe
     // Exit codes besides the runtime's own and KeeperMain.Refused.
     public const int NoSession = 4, Drained = 5, StartFailed = 8;
 
-    // failed: a drain pass that threw (a wake's or the start's); the keeper keeps serving, as the timer's own failures do.
+    // failed: a drain pass that threw (a wake's, the timer's or the start's, the start's being fatal); the keeper keeps serving otherwise.
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,
         Func<string, CancellationToken, Task<string?>> nameSession, Func<string, KeeperDrainHandle?> openDrain, ChannelReader<string> hostEvents,
         Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null)
     {
-        await negotiate(ct);
-        if (sessionId() is not { } session) { await endRuntime(); return NoSession; }
-        if (await nameSession(session, ct) is not null) { await endRuntime(); return KeeperMain.Refused; }
-        if (openDrain(session) is not { } drain) { await endRuntime(); return Drained; }
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // The host's end is heard from the first moment, including while negotiation or a pass waits on the runtime. Wakes before the drain
+        // runs are dropped: its start drains anyway.
+        Action? wake = null;
         var passes = new List<Task>();
+        var ended = Listen(hostEvents, () => Volatile.Read(ref wake)?.Invoke(), stop.Token);
+        passes.Add(ended);
+        KeeperDrainHandle? drain = null;
         try
         {
-            // The host's end is heard at once, even while a pass waits on the runtime: passes run beside the listener, never in it.
-            // A failed start is fatal: the drain's host would stay Starting and never deliver, so the runtime is ended rather than left alive.
-            var started = Begin(() => drain.Start(stop.Token));
+            // A step before the drain runs, raced against the host's end and the runtime's exit; false when either stopped it.
+            async Task<bool> Step(Func<CancellationToken, Task> step)
+            {
+                using var halt = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                var work = Begin(() => step(halt.Token));
+                var first = await Task.WhenAny(work, exited, ended);
+                if (first == work) { await work; return true; }
+                halt.Cancel();
+                await Quietly(work);
+                if (first == ended && await ended) { await endRuntime(); }
+                return false;
+            }
+            if (!await Step(negotiate)) { return await exited; }
+            if (sessionId() is not { } session) { await endRuntime(); return NoSession; }
+            string? refused = null;
+            if (!await Step(async c => refused = await nameSession(session, c))) { return await exited; }
+            if (refused is not null) { await endRuntime(); return KeeperMain.Refused; }
+            if ((drain = openDrain(session)) is not { } open) { await endRuntime(); return Drained; }
+
+            // A failed start is fatal: the drain's host would stay Starting and never deliver. Fails is its one reporter; the timer and wakes
+            // drain only after a start that succeeded.
+            var started = Begin(() => open.Start(stop.Token));
             var startFailed = Fails(started, failed, stop.Token);
-            passes.Add(startFailed);
-            var timer = drain.Timer(stop.Token);
-            passes.Add(timer);
-            var ended = Listen(hostEvents, () => { lock (passes) { passes.Add(Pass(async () => { await started; await drain.Drain(stop.Token); }, failed)); } },
-                stop.Token);
-            lock (passes) { passes.Add(ended); }
+            lock (passes)
+            {
+                passes.Add(startFailed);
+                passes.Add(Pass(async () => { if (await Succeeded(started)) { await open.Timer(stop.Token); } }, failed));
+            }
+            Volatile.Write(ref wake, () =>
+            {
+                lock (passes) { passes.Add(Pass(async () => { if (await Succeeded(started)) { await open.Drain(stop.Token); } }, failed)); }
+            });
             var first = await Task.WhenAny(exited, ended, startFailed);
             if (first == startFailed && startFailed.IsCompletedSuccessfully) { await endRuntime(); await exited; return StartFailed; }
             if (first == ended && await ended) { await endRuntime(); }
@@ -57,10 +81,15 @@ public static class KeeperServe
             Task[] workers;
             lock (passes) { workers = [.. passes]; }
             foreach (var task in workers) { await Quietly(task); }
-            drain.Owner.Dispose();
+            drain?.Owner.Dispose();
         }
     }
 
+    static async Task<bool> Succeeded(Task started)
+    {
+        try { await started; return true; }
+        catch (Exception) { return false; }
+    }
     // True when the host asked the keeper to end; false never (a closed connection leaves the keeper running until cancelled).
     static async Task<bool> Listen(ChannelReader<string> events, Action wake, CancellationToken ct)
     {

@@ -30,8 +30,10 @@ public sealed class KeeperServeTests
         ct => { timerToken = ct; return Task.Delay(Timeout.Infinite, ct); },
         new Owner(steps, () => timerCancelledBeforeDispose = timerToken.IsCancellationRequested));
 
+    Func<CancellationToken, Task> negotiation = _ => Task.CompletedTask;
+
     Task<int> Serve(string? session = Session, string? refused = null, bool drainable = true) => KeeperServe.RunAsync(
-        _ => { steps.Add("negotiate"); return Task.CompletedTask; },
+        ct => { lock (steps) { steps.Add("negotiate"); } return negotiation(ct); },
         () => session,
         exited.Task,
         (s, _) => { steps.Add($"name {s}"); return Task.FromResult(refused); },
@@ -51,6 +53,36 @@ public sealed class KeeperServeTests
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Contains("end", steps);
         Assert.Equal("dispose", steps[^1]);
+    }
+
+    // Self-review round 3: the host's end is heard while negotiation waits on a runtime that never answers.
+    [Fact]
+    public async Task The_hosts_end_is_heard_during_negotiation()
+    {
+        negotiation = ct => Task.Delay(Timeout.Infinite, ct);
+        var serving = Serve();
+        await events.Writer.WriteAsync(KeeperServe.End);
+
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["negotiate", "end"], steps);
+    }
+
+    // Self-review round 3: a failed start is reported once, however many wakes are waiting on it, and no wake drains.
+    [Fact]
+    public async Task A_failed_start_is_reported_once_and_no_wake_drains()
+    {
+        var gate = new TaskCompletionSource();
+        start = async _ => { await gate.Task; throw new IOException("store unavailable"); };
+        var serving = Serve();
+        await WaitFor(() => { lock (steps) { return steps.Contains("start"); } });
+        await events.Writer.WriteAsync(KeeperServe.Wake);
+        await events.Writer.WriteAsync(KeeperServe.Wake);
+        await Task.Delay(100);
+        gate.SetResult();
+
+        Assert.Equal(KeeperServe.StartFailed, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Single(failures);
+        Assert.Equal(0, drains);
     }
 
     // Self-review round 2: a failed start is fatal (the drain's host would stay Starting and never deliver): reported, runtime ended.
