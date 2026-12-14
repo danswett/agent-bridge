@@ -1188,7 +1188,7 @@ async Task<int> ServeAsync(HostHandover handover)
         var slotResponder = new AgentBridge.Host.Lite.LaunchSlotResponder(grantCredentials, liteMode, hostSigner);
         service.LaunchSlotResponder = slotResponder;
         remoteLaunch = new AgentBridge.Host.Lite.FleetRemoteLaunchSender(liteLink, grantCredentials, liteMode, hostSigner, audit: agentAudit)
-            { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder };
+            { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder, Log = Log };
         var (grantRequests, grantRequestsProblem) = homeAssistant is { } ha ? (ha.LaunchRequests, ha.LaunchRequestsProblem)
             : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, TimeProvider.System);
         grantPipe = new AgentPipeLaunch(identity.Folder, grantCredentials, service, agentAudit, grantRequests, grantRequestsProblem,

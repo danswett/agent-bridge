@@ -806,7 +806,9 @@ An agent reaches this pipe through `agent-bridge-host mcp` (.NET) or the legacy
 `mcp/src/server.mjs` (Node), an MCP server it starts as a stdio child of its own session,
 so its ancestry includes the credential's root process. Both keep agent-ha-bridge's read
 and launch tool names: `list_agent_sessions` maps to `sessions.list`, `read_agent_session`
-to `session.get`, `launch_agent_session` to `session.launch`, `read_launch_result` reads
+to `session.get`, `launch_agent_session` to `session.launch` (in the .NET server an optional
+exact device-id `machine` becomes the launch `target`, the grantless remote route of
+`fleet launch --target`), `read_launch_result` reads
 the server's launch ledger, and `get_launch_options` maps to `launch.options`;
 `end_agent_session` maps to `fleet.end` with no grant (mcp/README.md). The .NET
 server no longer lists or dispatches `reply_to_agent_session` (#6401): agents message only through
@@ -819,6 +821,9 @@ server also derives tools from the accepted session principal and scope: `read`,
 and `read+reply+launch` expose `read_inbox`, `get_launch_options`, `list_fleet_sessions`
 and `find_fleet_session`; only `read+reply+launch` additionally exposes `launch_agent_session`,
 `end_agent_session`, `read_launch_result`, `resume_agent_session` and `wait_for_launch`.
+`find_fleet_session` with `name` (and optionally `machine`, nothing else) is the
+`sessions find --name` lookup: every `fleet.list` page of one snapshot, exact native names,
+live current rows only, answering `found`, `ambiguous` or `notFound`; names never route.
 A script or malformed principal, or missing, unknown or `none` scope, adds none of these tools.
 This discovery changes neither plain `hello` nor the host's per-operation authorization.
 Both servers list none when no host answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
