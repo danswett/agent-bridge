@@ -19,10 +19,32 @@ public class CiRunnerPoolTests
     static List<YamlMappingNode> Steps() => ((YamlSequenceNode)Pool()["steps"]).Children.Cast<YamlMappingNode>().ToList();
     static string Text(YamlMappingNode node, string key) => node.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : "";
     static YamlMappingNode Step(string id) => Steps().Single(s => Text(s, "id") == id);
-    static object Runner(string pool, string status = "online", bool busy = false, bool rotated = false)
-        => new { status, busy, labels = (pool == "ab-ci-linux"
+    static object Runner(string pool, string status = "online", bool busy = false, bool rotated = false, string? name = null)
+        => new { name, status, busy, labels = (pool == "ab-ci-linux"
             ? new[] { "self-hosted", "Linux", "X64", rotated ? "removed" : pool }
-            : new[] { "self-hosted", "Windows", "X64", rotated ? "removed" : "ab-ci", pool }).Select(name => new { name }) };
+            : new[] { "self-hosted", "Windows", "X64", rotated ? "removed" : "ab-ci", pool }).Select(label => new { name = label }) };
+
+    // Over about 3 CI jobs on one VM a shard takes about twice as long (Dec 14): a push admits at most the cap minus the VM's busy
+    // runners (any pool, its Linux ones too) of each VM's idle ab-ci-main runners, and still keeps one back for the next plan.
+    [Theory]
+    [InlineData(null, "[1,2,3,4]", "per-VM cap (3)")]
+    [InlineData("5", "[1,2,3,4,5,6,7,8]", "per-VM cap (5)")]
+    [InlineData("0", "[1,2,3,4]", "per-VM cap (3)")]
+    [InlineData("x", "[1,2,3,4]", "per-VM cap (3)")]
+    [InlineData("16", "[1,2,3,4,5,6,7,8,9]", "none")]
+    public void A_push_admits_at_most_the_per_vm_cap_minus_each_vms_busy_runners(string? cap, string expected, string reason)
+    {
+        // vm3: 6 idle, 2 busy (one ab-ci-pr). vm7: 4 idle, 1 busy Linux runner. One idle runner whose name names no VM.
+        var runners = Enumerable.Range(1, 6).Select(i => Runner("ab-ci-main", name: $"ab-ci-vm3-{i}"))
+            .Concat([Runner("ab-ci-main", busy: true, name: "ab-ci-vm3-7"), Runner("ab-ci-pr", busy: true, name: "ab-ci-vm3-8")])
+            .Concat(Enumerable.Range(1, 4).Select(i => Runner("ab-ci-main", name: $"ab-ci-vm7-{i}")))
+            .Concat([Runner("ab-ci-linux", busy: true, name: "ab-ci-linux-vm7-1"), Runner("ab-ci-main", name: "spare")]).ToArray();
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
+        var result = RunPool("push", pages, scenario: cap is null ? null : new Dictionary<string, string> { ["PER_VM_CAP"] = cap });
+        // Default cap 3: vm3 admits 1 (3 - 2 busy), vm7 2 (3 - 1), the unnamed spare 1 = 4, under 11 idle - 1 kept.
+        Assert.Equal(expected, result.Shards);
+        Assert.Equal($"Runner pool: ab-ci-main=11; ab-ci-pr=0; hosted fallback reason: {reason}", result.Summary);
+    }
 
     [Theory]
     [InlineData(0, "[]")]

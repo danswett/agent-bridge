@@ -416,6 +416,7 @@ jobs:
           GH_TOKEN: ${{ steps.pool-token.outputs.token }}
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
+          PER_VM_CAP: ${{ vars.AB_CI_PER_VM_CAP }}
         run: |
           $shards = @()
           $ubuntu = @()
@@ -442,8 +443,24 @@ jobs:
             $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
             $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4, 5, 6, 7, 8, 9) } else { @(8, 9) }
             $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
-            $shards = @($eligible | Select-Object -First ([Math]::Max(0, $counts[$pool] - $kept)))
-            $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
+            # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
+            # most the cap minus the VM's busy runners (any pool, Linux included) of its idle ones (ab-ci-vmN-* or ab-ci-linux-vmN-*),
+            # and route the rest hosted. A runner whose name names no VM is not capped. GitHub picks which idle runner takes a job, so
+            # the cap per VM is approximate; the total admitted is exact.
+            $cap = if ($env:PER_VM_CAP -match '^\d{1,2}$' -and [int]$env:PER_VM_CAP -ge 1 -and [int]$env:PER_VM_CAP -le 16) { [int]$env:PER_VM_CAP } else { 3 }
+            $idle = @($pages.runners | Where-Object {
+              $labels = @($_.labels.name)
+              $_.status -eq 'online' -and $_.busy -eq $false -and
+                @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0
+            })
+            $admitted = @($idle | Where-Object { "$($_.name)" -notmatch '^ab-ci-(?:linux-)?vm\d+-' }).Count
+            foreach ($vm in @($idle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-(?:linux-)?(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
+              $busy = @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-(?:linux-)?$vm-" }).Count
+              $free = @($idle | Where-Object { "$($_.name)" -match "^ab-ci-(?:linux-)?$vm-" }).Count
+              $admitted += [Math]::Min($free, [Math]::Max(0, $cap - $busy))
+            }
+            $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
+            $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
           } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
           "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT
