@@ -99,6 +99,10 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         public bool ReleaseHint => releaseHint;
         // A host that asked for review-head hints in hello ("reviewHead": true; review-records.md S3).
         public bool ReviewHead { get; init; }
+        // A host that takes owner notices ("reviewNotice": true; review-records.md S5b, dark).
+        public bool ReviewNotice { get; init; }
+        // S5b replay: 0 to do, 1 running, 2 done (a pass found every one of its notices' sessions published); at most three attempts.
+        public int NoticeReplay, NoticeReplayAttempts;
         // The largest registry frame this device said it takes in hello (RosterFields.ReaderFrameMax).
         public int RegistryFrameMax => registryFrameMax;
         public bool RegistryStaleAware => registryStaleAware;
@@ -205,6 +209,20 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
 
         public Task SendJsonAsync(object message, JsonSerializerOptions? json = null) => SendAsync(JsonSerializer.SerializeToUtf8Bytes(message, json), WebSocketMessageType.Text);
+
+        // Sent only if still() holds once this connection's send slot is held, so what it checks is judged right before the write (S5b).
+        public async Task<bool> SendJsonIfAsync(object message, Func<Task<bool>> still)
+        {
+            var data = JsonSerializer.SerializeToUtf8Bytes(message);
+            await sendLock.WaitAsync();
+            try
+            {
+                if (!await still()) { return false; }
+                await SendLockedAsync(data, WebSocketMessageType.Text);
+                return true;
+            }
+            finally { sendLock.Release(); }
+        }
 
         public async Task CloseAsync(int code, string reason)
         {
@@ -369,7 +387,10 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             return null;
         }
         return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello))
-        { ReviewHead = kind == "host" && hello.ValueKind == JsonValueKind.Object && hello.TryGetProperty("reviewHead", out var rh) && rh.ValueKind == JsonValueKind.True };
+        {
+            ReviewHead = kind == "host" && hello.ValueKind == JsonValueKind.Object && hello.TryGetProperty("reviewHead", out var rh) && rh.ValueKind == JsonValueKind.True,
+            ReviewNotice = kind == "host" && hello.ValueKind == JsonValueKind.Object && hello.TryGetProperty("reviewNotice", out var rn) && rn.ValueKind == JsonValueKind.True,
+        };
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, RelayMessageSocket messageSocket, CancellationToken aborted)
@@ -608,6 +629,20 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                         }
                     }
                     else if (committed > 0) { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = rec }); }
+                    // S5b: a host that takes owner notices gets its outstanding ones again after a committed put has republished its
+                    // sessions; tried again on later commits while a pass still finds an owner session unpublished, at most three times.
+                    if (committed > 0 && conn.ReviewNotice && !conn.Pending && Volatile.Read(ref conn.NoticeReplayAttempts) < 3
+                        && Interlocked.CompareExchange(ref conn.NoticeReplay, 1, 0) == 0 && NoticePush() is { } replay)
+                    {
+                        Interlocked.Increment(ref conn.NoticeReplayAttempts);
+                        _ = Task.Run(async () =>
+                        {
+                            var done = false;
+                            try { done = (await replay.PushAsync(account, device: conn.DeviceId)).Done; }
+                            catch (Exception e) { log.LogWarning(e, "review notice replay failed"); }
+                            Volatile.Write(ref conn.NoticeReplay, done ? 2 : 0);
+                        });
+                    }
                 }
             }
             // Only the outcome is logged, never the record.
@@ -931,8 +966,22 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             }
             finally { Interlocked.Decrement(ref c.ReviewsInFlight); }
             try { await c.SendJsonAsync(reply); } catch (Exception) { }
+            // S5b: a NOT CLEAN verdict, or a bind, makes that PR's outstanding notices go to its owner's host now.
+            if (reply is JsonElement { ValueKind: JsonValueKind.Object } done && done.TryGetProperty("error", out var outcome) && outcome.ValueKind == JsonValueKind.Null
+                && (RoleSeatIngress.Text(message, "t") == "review-owner" || RoleSeatIngress.Text(message, "t") == "review-verdict" && RoleSeatIngress.Text(message, "verdict") == "NOT CLEAN")
+                && NoticePush() is { } push)
+            { _ = push.TriggerAsync(c.Account.Id); }
         });
     }
+
+    // One pusher for the relay, so its per-account coalescing bounds all notice work.
+    ReviewNoticePush? noticePush;
+    ReviewNoticePush? NoticePush() => seatBackend.Reviews is not { } reviews ? null : LazyInitializer.EnsureInitialized(ref noticePush, () => new(reviews,
+        account => accounts.TryGetValue(account, out var devices)
+            ? devices.Values.Where(c => c.ReviewNotice && !c.Pending)
+                .Select(c => new ReviewNoticePush.Target(c.DeviceId, ct => SeatAdmittedAsync(c, account, c.DeviceId).WaitAsync(ct), c.SendJsonIfAsync))
+            : [],
+        registry.HostsSession, (account, ct) => seatBackend.Store?.KilledAsync(account, ct) ?? Task.FromResult(true)));
 
     void SeatMessage(Connection c, TableRoleSeatStore store, JsonElement message)
     {

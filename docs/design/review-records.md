@@ -106,6 +106,15 @@ a pull request: every PR is authored by the one stored login, and branch names a
 claim, handover and verdict reads it in the same transaction, refuses a past or present owner and records a new reader; an
 unreadable owner row fails the claim. A bind reads every record of the account (records are keyed by head, not PR), so a
 session that holds or wrote any of the PR's records is refused even where no owner row existed yet; a pending
-coordinator claim is not a read. Refused claims commit an owner expiry they saw, as owner refusals do. Notices (S5b) and the host's verb and delivery (S5c) follow.
+coordinator claim is not a read. Refused claims commit an owner expiry they saw, as owner refusals do. **S5b** (`NoticesAsync`, `AckNoticeAsync`, `ReviewNoticePush`;
+`review-notice-ack {notice, outcome}`; the `reviewNotice` hello flag): the owner row keeps the notice ids acknowledged under
+its generation (a new generation starts with none, at most 64); the relay pushes a PR's outstanding notices after a `NOT
+CLEAN` verdict or a bind (one pass per account at a time, a trigger meanwhile folding into one more), and replays a device's
+after a committed registry put has republished its sessions (again on later commits while an owner session was unpublished,
+at most three times per connection, and again after a pass the store could not complete). Admission, publication, the
+kill and the notice still being outstanding to that very holder are judged once the connection's send slot is held, within
+five seconds, moments before the write: a notice reaches only a session that was the PR's owner at that last check (a
+release in the instant before the write can still let it through), and an owner is never one of the PR's readers. Each pass reads every owner
+row and record of the account. The host's verb and delivery (S5c) follow.
 
 **Engineering's ruling (Dec 14).** A, built in order (#7336, S5a #7351, S5b #7357, then S5c, the host verb and delivery), dark and sensitive. Bind: only the owning session itself (first bind wins); release by the holder; a read-all principal only when the holder is gone. The 14-day expiry stands; closed-clears is best effort. The push carries identity only, and the owner reads the summary through its owner view. Alternative B (Quality relays by message, nothing built) was not taken.

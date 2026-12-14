@@ -38,6 +38,8 @@ public sealed class ReviewRecordIngress
         // S5a (dark): the pull request's owner binding, for the owning session itself.
         ["review-owner"] = ["t", "id", "repository", "pr", "readerSession"],
         ["review-owner-release"] = ["t", "id", "repository", "pr", "readerSession"],
+        // S5b (dark): the owner's host acknowledges a notice it delivered, or found its session gone.
+        ["review-notice-ack"] = ["t", "id", "notice", "outcome"],
     };
 
     public async Task<JsonElement> HandleAsync(string account, string device, string kind, bool pending, JsonElement message, CancellationToken ct = default)
@@ -52,6 +54,12 @@ public sealed class ReviewRecordIngress
         if (op == "review-read") { return await ReadAsync(account, device, kind, id, message, ct); }
         if (kind != "host") { return Reply(id, "not-allowed"); }
         if (op is "review-owner" or "review-owner-release") { return await OwnerAsync(account, device, id, op, message, ct); }
+        if (op == "review-notice-ack")
+        {
+            if (RoleSeatIngress.Text(message, "notice") is not { } notice || RoleSeatIngress.Text(message, "outcome") is not ("delivered" or "ended")) { return Reply(id, "bad-request"); }
+            async Task<bool> Acker(CancellationToken t) => await admitted(account, device, t) && !await killed(account, t);
+            return JsonSerializer.SerializeToElement(new { t = "review-result", id, error = await store.AckNoticeAsync(account, device, notice, Acker, ct) }, Json);
+        }
         string? Text(string name) => RoleSeatIngress.Text(message, name);
         if (Text("repository") is not { } repository || RoleSeatIngress.Long(message, "pr") is not { } pr || pr is < 1 or > int.MaxValue || Text("head") is not { } head
             || Text("family") is not ("gpt" or "claude") || Text("readerSession") is not { Length: > 0 and <= 128 } session || session.Contains('/')

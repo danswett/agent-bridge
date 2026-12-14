@@ -193,12 +193,14 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
     // bind wins while it is live; the holder renews or releases it, and a read-all seat holder may release it); a new holder takes a
     // new generation. History (every holder ever) and readers (every live reader ever) are kept with it, so no session is ever both.
     internal static readonly TimeSpan OwnerFor = TimeSpan.FromDays(14);
-    internal const int MaxOwnerHistory = 16, MaxReaders = 32;
+    internal const int MaxOwnerHistory = 16, MaxReaders = 32, MaxAcked = 64;
     const string OwnerPrefix = "O~";
 
     internal sealed record Owner(string Repository, int Pr, string? Holder, long Generation, DateTimeOffset? ExpiresAt, IReadOnlyList<string> History, IReadOnlyList<string> Readers)
     {
         public bool Bound(DateTimeOffset now) => Holder is not null && now < ExpiresAt;
+        // S5b: the notices acknowledged under the current generation; a new holder's generation starts with none.
+        public IReadOnlyList<string> Acked { get; init; } = [];
     }
 
     public sealed record OwnerResult(string? Error, Owner? Owner = null);
@@ -215,6 +217,7 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
             {
                 Holder = holder, ExpiresAt = now + OwnerFor,
                 Generation = owner.Bound(now) && owner.Holder == holder ? owner.Generation : owner.Generation + 1,
+                Acked = owner.Bound(now) && owner.Holder == holder ? owner.Acked : [],
                 History = owner.History.Contains(holder) ? owner.History : [.. owner.History, holder],
             }));
 
@@ -256,6 +259,62 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         };
     }
 
+    // S5b (dark): an outstanding owner notice is a final NOT CLEAN record of a bound PR not yet acknowledged under the binding's current
+    // generation; its opaque id names the record, its revision and that generation, so a rebind re-queues every one.
+    public sealed record Notice(string Id, ReviewRecord Record, string Holder);
+
+    static string NoticeId(ReviewRecord r, long generation) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{RowKey(r.Key)}|{r.Revision}|{generation}")))[..32];
+
+    static IEnumerable<Notice> Outstanding(Owner o, IEnumerable<ReviewRecord> records, DateTimeOffset now) => !o.Bound(now) ? []
+        : records.Where(r => r.Final && r.Verdict == "NOT CLEAN" && r.Key.Pr == o.Pr && string.Equals(r.Key.Repository, o.Repository, StringComparison.OrdinalIgnoreCase))
+            .Select(r => new Notice(NoticeId(r, o.Generation), r, o.Holder!)).Where(n => !o.Acked.Contains(n.Id));
+
+    // Every outstanding notice of the account, or only of bindings held on one device, as one consistent view (it reads every owner row
+    // and record of the account: notices are rare, and records are keyed by head). Null when the store cannot answer.
+    public async Task<IReadOnlyList<Notice>?> NoticesAsync(string account, string? device = null, CancellationToken ct = default)
+    {
+        if (Bad(account)) { return null; }
+        var (status, result) = await fence.RunAsync(account, [OwnerPrefix, Prefix], s =>
+        {
+            try
+            {
+                var (owners, records) = OwnersAndRecords(s);
+                return new Decision<IReadOnlyList<Notice>?>([.. owners.Values.Select(o => o.Owner)
+                    .Where(o => device is null || o.Holder?.StartsWith(device + "/", StringComparison.Ordinal) == true)
+                    .SelectMany(o => Outstanding(o, records, s.Now))], [], owners.Values.Any(o => OwnerExpirySeen(s, o.Owner)) ? s.Fence : null);
+            }
+            catch (Exception e) when (e is RequestFailedException or FormatException or InvalidOperationException) { return new Decision<IReadOnlyList<Notice>?>(null, []); }
+        }, ct);
+        return status is Status.Committed or Status.ReadOnly ? result : null;
+    }
+
+    // Acknowledged only by the bound device, only for a notice outstanding under the current generation: anything else is "stale".
+    public async Task<string?> AckNoticeAsync(string account, string device, string notice, Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
+    {
+        if (Bad(account) || !Text(device, 128) || notice is not { Length: 32 } || !notice.All(char.IsAsciiHexDigitLower)) { return "bad-request"; }
+        var (status, result) = await fence.RunAsync(account, [OwnerPrefix, Prefix], s =>
+        {
+            try
+            {
+                var (owners, records) = OwnersAndRecords(s);
+                foreach (var (row, (o, entity)) in owners)
+                {
+                    if (o.Holder?.StartsWith(device + "/", StringComparison.Ordinal) != true || !Outstanding(o, records, s.Now).Any(n => n.Id == notice)) { continue; }
+                    return o.Acked.Count >= MaxAcked ? new Decision<string?>("too-many", [])
+                        : new Decision<string?>(null, [OwnerWrite(row, o with { Acked = [.. o.Acked, notice] }, entity)]);
+                }
+                return new Decision<string?>("stale", [], owners.Values.Any(o => OwnerExpirySeen(s, o.Owner)) ? s.Fence : null);
+            }
+            catch (Exception e) when (e is RequestFailedException or FormatException or InvalidOperationException) { return new Decision<string?>("unavailable", []); }
+        }, ct, authorized);
+        return status switch { Status.Committed or Status.ReadOnly => result, Status.Busy => "busy", Status.NotAllowed => "not-allowed", Status.Unknown => "unknown", _ => "unavailable" };
+    }
+
+    static (Dictionary<string, (Owner Owner, TableEntity Entity)> Owners, List<ReviewRecord> Records) OwnersAndRecords(Snapshot s) => (
+        s.Rows.Values.Where(e => e.RowKey.StartsWith(OwnerPrefix, StringComparison.Ordinal)).ToDictionary(e => e.RowKey, e => (ReadOwner(e), e), StringComparer.Ordinal),
+        [.. s.Rows.Values.Where(e => e.RowKey.StartsWith(Prefix, StringComparison.Ordinal)).Select(Read)]);
+
     static bool OwnerExpirySeen(Snapshot s, Owner? owner) => owner?.ExpiresAt is { } ends && ends <= s.Now && s.Fence.SeenAt < ends;
 
     static string OwnerRow(string repository, int pr) =>
@@ -266,7 +325,7 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         var entity = new TableEntity("", row)
         {
             ["repository"] = o.Repository, ["pr"] = o.Pr, ["holder"] = o.Holder, ["generation"] = o.Generation, ["expiresAt"] = o.ExpiresAt,
-            ["history"] = string.Join('\n', o.History), ["readers"] = string.Join('\n', o.Readers),
+            ["history"] = string.Join('\n', o.History), ["readers"] = string.Join('\n', o.Readers), ["acked"] = string.Join('\n', o.Acked),
         };
         return current is null ? new(TableTransactionActionType.Add, entity) : new(TableTransactionActionType.UpdateReplace, entity, current.ETag);
     }
@@ -276,10 +335,10 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
     {
         static string[] List(string? s) => (s ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries);
         var o = new Owner(e.GetString("repository") ?? "", e.GetInt32("pr") ?? 0, e.GetString("holder"), e.GetInt64("generation") ?? -1,
-            e.GetDateTimeOffset("expiresAt"), List(e.GetString("history")), List(e.GetString("readers")));
+            e.GetDateTimeOffset("expiresAt"), List(e.GetString("history")), List(e.GetString("readers"))) { Acked = List(e.GetString("acked")) };
         return Valid(new Key(o.Repository, o.Pr, new string('0', 40), "x")) && e.RowKey == OwnerRow(o.Repository, o.Pr) && o.Generation >= 0
             && (o.Holder is null) == (o.ExpiresAt is null) && (o.Holder is null || o.History.Contains(o.Holder))
-            && o.History.Count <= MaxOwnerHistory && o.Readers.Count <= MaxReaders && !o.History.Intersect(o.Readers).Any()
+            && o.History.Count <= MaxOwnerHistory && o.Readers.Count <= MaxReaders && o.Acked.Count <= MaxAcked && !o.History.Intersect(o.Readers).Any()
             ? o : throw new RequestFailedException("Unreadable owner row.");
     }
 
