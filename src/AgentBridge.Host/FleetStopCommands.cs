@@ -20,7 +20,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     public const string Op = "fleet.end";
     // Owner, Dec 13 (Phase 1 is grantless): an end by launch record whose --target is another host of this account is sent there (G10).
     internal Func<string?, bool>? IsRemote { get; init; }
-    internal Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? RemoteEnd { get; init; }
+    internal Func<AgentCredential, FleetStopInput, Func<bool>, Task<FleetStopReceipt>>? RemoteEnd { get; init; }
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
     internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session) => EndWhenIdleRequest(requests, session) is not null;
     // The id of the session's latest launched request record when that record says end-when-idle (or, below, display role reviewer);
@@ -132,7 +132,8 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (input.Grant != Guid.Empty) { return Refused("scope"); }
                 var chief = Chief();
                 if (input.ChiefOverride == true && !chief) { chiefDenied = true; return Refused("person-required"); }
-                return await remoteEnd(sender, input with { ChiefOverride = chief ? true : null });
+                // The sender reads the role again after its signer, which can wait: a role withdrawn meanwhile is never attested.
+                return await remoteEnd(sender, input with { ChiefOverride = chief ? true : null }, Chief);
             }
             if (!ownsLeases)
             {

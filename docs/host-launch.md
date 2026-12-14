@@ -189,7 +189,8 @@ fleet route. A person-started session, no record, an unfinished or unreadable re
 or unknown id, a held host, a kill switch or an excluded workspace refuses (`scope`, `policy`,
 `kill-switch`) before anything is typed. The same gates apply as for a grant: one press, never
 `person-required` confirmation, audited under the agent's principal. The plain `session.stop` stays
-person-only.
+person-only. A no-grant end naming another host (`--target`) is sent by this host with the caller's signed
+subject, and the target applies these same rules to its own launch record ([fleet-grants.md](design/fleet-grants.md), G10).
 
 Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0
 and not adopted (the same subject check as a granted launch). Any such session may end any agent-launched

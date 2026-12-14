@@ -187,6 +187,8 @@ public sealed partial class FleetStopTests : IDisposable
     [InlineData(true, null, true, "ended")]
     [InlineData(false, null, true, "ended")]
     [InlineData(false, true, false, "ended")]
+    // Sonnet reader on c7aa4de9: a standing worker another host's non-launcher, non-Chief agent names is out of its scope.
+    [InlineData(false, null, false, "scope")]
     public async Task A_remote_end_without_a_grant_ends_only_a_worker_its_caller_launched_or_for_an_attested_chief(bool oneShot, bool? chief, bool launched, string outcome)
     {
         var subject = RemoteSubject;
@@ -211,22 +213,83 @@ public sealed partial class FleetStopTests : IDisposable
     {
         ChiefRole();
         FleetStopInput? sent = null;
+        bool? chiefNow = null;
         var handler = Provenance((_, _) => true, oneShot: _ => false, launcher: new Worker((_, process) => process is { Id: 700 })
             { Role = s => s == caller.Session ? role : null, SessionRole = s => s == caller.Session ? "lead" : null },
-            remote: (_, input) => { sent = input; return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 0, "ended", null)); });
+            remote: (_, input, chief) => { sent = input; chiefNow = chief(); return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 0, "ended", null)); });
         var receipt = await handler.HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, Peer, asked), ProtocolJson.Options));
         if (asked == true) { Assert.Equal(("refused", "person-required", null), (receipt.Outcome, receipt.Reason, sent)); }
-        else { Assert.Equal(("ended", attested), (receipt.Outcome, sent!.ChiefOverride)); }
+        // The sender is handed a live re-read of this host's Chief role, not the admission-time answer.
+        else { Assert.Equal(("ended", attested, attested == true), (receipt.Outcome, sent!.ChiefOverride, chiefNow)); }
         Assert.Equal(0, injector.Calls);
     }
 
-    sealed class EndLink(string self, string target, Func<JsonElement, Task<JsonElement>> serve) : IFleetLaunchLink
+    sealed class EndLink(string self, string target, Func<JsonElement, CancellationToken, Task<JsonElement>> serve) : IFleetLaunchLink
     {
         public string Self => self;
         public string Account => "123";
         public IReadOnlyList<PresenceEntry> Presence => [new(target, "target", "host", DateTimeOffset.UnixEpoch)];
         public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct)
-        { Assert.Equal((target, FleetRemoteEnd.Op), (peerId, op)); return serve(request); }
+        { Assert.Equal((target, FleetRemoteEnd.Op), (peerId, op)); return serve(request, ct); }
+    }
+
+    FleetRemoteLaunchSender EndSender(Func<JsonElement, CancellationToken, Task<JsonElement>> serve, LiteGate gate, Action? signing = null, AgentAuditLog? audit = null)
+    {
+        var q = peerSign.ExportParameters(false).Q;
+        return new(new EndLink(Peer, Device, serve), credentials, gate, () => { signing?.Invoke(); return (new EcdsaEnvelopeSigner(peerSign), [4, .. q.X!, .. q.Y!]); },
+            audit: audit, watchEvery: TimeSpan.FromMilliseconds(10));
+    }
+    static Task<JsonElement> Ended(FleetStopInput input) =>
+        Task.FromResult(JsonSerializer.SerializeToElement(new FleetStopReceipt(input.Request, input.Grant, 0, "ended", null), ProtocolJson.Options));
+
+    // Gpt reader on c7aa4de9: a lite kill while the relay opens or the answer is awaited cancels the end, which is then unconfirmed, never ended;
+    // gpt self-review: so is one the link completes anyway after the kill.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_lite_kill_while_a_remote_end_is_in_flight_cancels_it_and_never_reports_it_ended(bool waits)
+    {
+        var gate = new LiteGate(true);
+        var input = new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]);
+        var cancelled = false;
+        var receipt = await EndSender(async (_, ct) =>
+        {
+            gate.On = false;
+            if (!waits) { return await Ended(input); }
+            try { await Task.Delay(TimeSpan.FromSeconds(5), ct); }
+            catch (OperationCanceledException) { cancelled = true; throw; }
+            return await Ended(input);
+        }, gate).SendEndAsync(caller, input, null, default);
+        Assert.Equal(("unconfirmed", "unavailable", waits), (receipt.Outcome, receipt.Reason, cancelled));
+    }
+
+    // Gpt reader on c7aa4de9: the signer can wait on its key's file lock; a Chief role withdrawn meanwhile is never attested to the target.
+    // Gpt self-review: one withdrawn while the relay opens cancels the end, unconfirmed.
+    [Theory]
+    [InlineData("signing", "refused", "person-required", 0)]
+    [InlineData("relay", "unconfirmed", "unavailable", 1)]
+    [InlineData(null, "ended", null, 1)]
+    public async Task A_chief_role_withdrawn_while_the_end_is_signed_or_relayed_is_never_attested_as_held(string? withdrawn, string outcome, string? reason, int sends)
+    {
+        var chief = true;
+        var sent = 0;
+        var input = new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16], true);
+        var receipt = await EndSender((_, _) => { sent++; chief = withdrawn != "relay"; return Ended(input); }, new LiteGate(true),
+            signing: () => chief = withdrawn != "signing").SendEndAsync(caller, input, () => chief, default);
+        Assert.Equal((outcome, reason, sends), (receipt.Outcome, receipt.Reason, sent));
+    }
+
+    // Gpt and sonnet readers on c7aa4de9: a refusal before anything is sent is this host's own refused use, audited here like a launch's.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_remote_end_refused_before_it_is_sent_is_audited_on_the_source_or_refused_as_audit_unavailable(bool writable)
+    {
+        var before = RefusedRows().Length;
+        var receipt = await EndSender((_, _) => throw new InvalidOperationException("nothing is sent"), new LiteGate(false),
+            audit: writable ? new AgentAuditLog(Folder) : new AgentAuditLog(Folder, maxBytes: 0))
+            .SendEndAsync(caller, new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]), null, default);
+        Assert.Equal(writable ? ("kill-switch", before + 1) : ("audit-unavailable", before), (receipt.Reason, RefusedRows().Length));
     }
 
     // The whole route: the source host seals a grantless end with the caller's stated subject; the target believes only that signed subject.
@@ -238,7 +301,7 @@ public sealed partial class FleetStopTests : IDisposable
         var receiver = new FleetRemoteEnd(Provenance((_, process) => process is { Id: 700 }), new GrantStore(Folder, key, new(Folder), new([], [], [], [], [], [], [], [])),
             new LiteGate(true), startedAt: DateTimeOffset.UtcNow.AddMinutes(-10));
         var q = peerSign.ExportParameters(false).Q;
-        var sender = new FleetRemoteLaunchSender(new EndLink(Peer, Device, async request =>
+        var sender = new FleetRemoteLaunchSender(new EndLink(Peer, Device, async (request, _) =>
         {
             var node = System.Text.Json.Nodes.JsonNode.Parse(request.GetRawText())!;
             if (!honest) { node["subject"]!["session"] = Guid.NewGuid().ToString(); }
@@ -248,7 +311,7 @@ public sealed partial class FleetStopTests : IDisposable
         var op = Guid.NewGuid();
         Assert.True(new AgentAuditLog(Folder).Append(new AgentAuditEntry("relay", op.ToString(), AgentProtocol.Principal(Peer, caller.Session),
             [], "session.launch", id, "started", Gate: new GateAuditMetadata(1, op, Guid.Empty, 0, "terminal", "relay", "agent", op, "none", LaunchProcess: new(700, started)))));
-        var receipt = await sender.SendEndAsync(caller, new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]), default);
+        var receipt = await sender.SendEndAsync(caller, new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id, "agent_bridge_" + Device[..16]), null, default);
         Assert.Equal(honest ? ("ended", null, 1) : ("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
     }
 
@@ -1076,7 +1139,7 @@ public sealed partial class FleetStopTests : IDisposable
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     int pendingReads;
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
-        StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null) => new(Folder, key, () => "123", Device, credentials,
+        StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Func<bool>, Task<FleetStopReceipt>>? remote = null) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
         unpushed: _ => { pendingReads++; return pending; }, stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null, oneShot: oneShot ?? (_ => true))
