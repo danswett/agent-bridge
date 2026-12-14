@@ -17,6 +17,8 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
     public TimeSpan SwitchPoll { get; init; } = TimeSpan.FromMilliseconds(250);
     // Recovery's share of the update deadline (rollback, shutdown, reap and the watchdog's relaunch); U5 measures it.
     public TimeSpan RollbackReserve { get; init; } = TimeSpan.FromSeconds(20);
+    // Called after each look's first read of the transaction, before the lock (diagnostics and tests).
+    public Action? Looked { get; init; }
 
     // LauncherPassesSwitch: the recorded old launcher is a slot hostw the root alias started (from its image and start),
     // so it passes 75 up as Switch; HelperRunning: whether the registered committer helper still runs.
@@ -39,6 +41,7 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
         UpdateTransaction.Record? transaction;
         try { transaction = new UpdateTransaction(root, time).Read(); }
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
+        Looked?.Invoke();
         var completion = new SwitchCompletion(root, profileFolder, time, log) { Poll = SwitchPoll, LockWait = LockWait };
         switch (transaction?.Phase)
         {

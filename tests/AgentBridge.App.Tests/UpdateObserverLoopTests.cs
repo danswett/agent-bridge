@@ -69,11 +69,10 @@ public sealed class UpdateObserverLoopTests : IDisposable
         new(_ => { acts.Add("stop"); return true; }, _ => { acts.Add("start"); return true; }, _ => acts.Add("account")),
         _ => false, (_, _) => helperRunning);
 
-    async Task<string> Step(TimeSpan? lockWait = null, Action? started = null)
+    async Task<string> Step(TimeSpan? lockWait = null, Action? looked = null)
     {
-        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve }
+        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked }
             .StepAsync(Adapters(), CancellationToken.None));
-        started?.Invoke();
         var (stepped, watchdog) = (0, System.Diagnostics.Stopwatch.StartNew());
         while (!run.IsCompleted && watchdog.Elapsed < TimeSpan.FromSeconds(60))
         {
@@ -200,8 +199,9 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
         try
         {
-            // The look reads A at once, then waits for the lock; A is replaced by B before it gets it.
-            var outcome = await Step(TimeSpan.FromSeconds(10), () => { Thread.Sleep(300); replace.Set(); });
+            // The look has read A (only then is the replacement let go), then waits for the lock; A is replaced by B
+            // before it gets it.
+            var outcome = await Step(TimeSpan.FromSeconds(10), () => { Assert.Equal(a, TransactionNow); replace.Set(); });
 
             Assert.Null(failed);
             Assert.Equal("committed", outcome);
