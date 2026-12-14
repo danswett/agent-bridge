@@ -193,9 +193,10 @@ internal sealed partial class DeliveryLaneScheduler
             }
             if (found is not { } record || !SameSender(record, target, sender))
             {
-                // A mailbox-owned UUID with no authentic acceptance here is still the mailbox's: a page may have been read (S13).
+                // A mailbox-owned UUID with no authentic acceptance here, or any while mailbox history is damaged (it may have lost the
+                // UUID's own record), is still the mailbox's: a page may have been read, so it is never proof that nothing was sent (S13).
                 return new(DeliveryOfferState.Refused, $"Target {target}: unknown UUID or different sender/target.", found is null ? "unknownRequest" : "requestReused")
-                { Mailbox = found is null && journal.MailboxOwns(request) };
+                { Mailbox = found is null && (journal.MailboxOwns(request) || journal.MailboxDamaged) };
             }
             // A migrated UUID's typed history is left behind; held or unproven mailbox state waits, never a restart drop.
             if (journal.MailboxOwns(request))

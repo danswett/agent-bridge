@@ -629,6 +629,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.True(rig.Lane.Query(id, S, new("other")).Mailbox);
         Assert.Equal(DeliveryOfferState.Refused, rig.Lane.Query(id, S, new("peer", Owner: true)).State);
         if (!damaged) { return; }
+        // Damage that lost a UUID's own record leaves nothing to show it was never mailed: still the mailbox's, never no-send proof.
+        Assert.True(rig.Lane.Query(other, S, new("peer")).Mailbox);
         var lines = rig.Lines.Count;
         var fresh = Offer(rig);
         // #5930 supersedes the F5 code: one damage refusal path, named mailbox-damaged, and owner words are not refused.

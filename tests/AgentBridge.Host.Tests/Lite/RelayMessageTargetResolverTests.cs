@@ -52,6 +52,21 @@ public sealed class RelayMessageTargetResolverTests : IDisposable
         Assert.True(resolver.Ended(source, "s"));
     }
 
+    // A removal published while the pass is still running is kept, and recorded once a stable pass follows, unless the session is back.
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_removal_seen_mid_pass_is_recorded_after_a_stable_pass(bool back)
+    {
+        var resolver = Resolver();
+        source.Up("s", Incarnation);
+        source.Generation = null;
+        source.Down("s");
+        Assert.False(resolver.Recorded("s"));
+        if (back) { source.Up("s", Incarnation with { Id = 43 }); }
+        source.Generation = 7;
+        source.Up("t", Incarnation with { Id = 44 });
+        Assert.Equal(!back, resolver.Recorded("s"));
+    }
+
     [Theory]
     [InlineData("held")]
     [InlineData("no-stable-pass")]

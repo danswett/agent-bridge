@@ -25,6 +25,9 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
         else if (Read(FileOf(request)) is { Ended: true } owed) { Save(owed with { Ended = false }); }
     }
 
+    // S13: whether this request is owed failed target-ended. Such a request is never handed to the lane, so no reoffer can race the report.
+    internal bool OwesEnded(Guid request) => File.Exists(FileOf(request)) && Read(FileOf(request)) is { Ended: true };
+
     // S13: a delivery the lane could not take because its exact target session has ended (RelayMessageTargetResolver).
     internal void TrackEnded(Guid request, string session, string principal)
     {

@@ -164,6 +164,8 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         finally { CryptographicOperations.ZeroMemory(plain); }
         if (body is null) { parts.Log($"relay message {id}: sender evidence not verified (O1: {refusal}); left queued at the relay"); return null; }
         var sender = new DeliverySender(d.Principal);
+        // S13: owed failed target-ended, it stays queued at the relay and is never offered, even once its session is back.
+        if (outcomes?.OwesEnded(d.Request) == true) { parts.Log($"relay message {id}: owed target-ended; left queued at the relay"); return null; }
         var durable = parts.ProcessOf(d.Session) is { } process
             ? new DeliveryQueueItem(d.Request, d.Session, d.Session, sender, body, account, process, parts.Time.GetUtcNow()) : null;
         // S13: with no live target the lane refuses it and it stays queued; an ended target is owed a visible failure instead.

@@ -20,6 +20,8 @@ internal sealed class RelayMessageTargetResolver(string folder, Action<string> l
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string root = PrivateFolder.Ensure(Path.Combine(folder, "ended-sessions"), "the ended-sessions record", "no relay message reads its target as ended");
     readonly Dictionary<string, SessionProcess> seen = [];
+    // Removals published before their pass completed: settled by the next stable pass, unless the session is back by then.
+    readonly Dictionary<string, SessionProcess> removed = [];
     readonly Lock gate = new();
 
     internal void Seen(string session, SessionProcess process)
@@ -31,8 +33,28 @@ internal sealed class RelayMessageTargetResolver(string folder, Action<string> l
     internal void Removed(string session, bool stable)
     {
         SessionProcess? known;
-        lock (gate) { seen.Remove(session, out known); }
-        if (!stable || known is not { StartedAt: { } started }) { return; }
+        lock (gate)
+        {
+            if (!seen.Remove(session, out known)) { return; }
+            if (!stable) { removed[session] = known; return; }
+        }
+        Write(session, known);
+    }
+
+    // On a stable pass, the removals it now confirms: sessions still gone.
+    internal void Settle(ISessionSource source)
+    {
+        KeyValuePair<string, SessionProcess>[] pending;
+        lock (gate) { pending = [.. removed]; removed.Clear(); }
+        foreach (var (session, known) in pending)
+        {
+            if (source.ProcessOf(session) is null && source.Get(session) is null) { Write(session, known); }
+        }
+    }
+
+    void Write(string session, SessionProcess known)
+    {
+        if (known is not { StartedAt: { } started }) { return; }
         try
         {
             DeviceMacFile.Write(FileOf(session), JsonSerializer.SerializeToUtf8Bytes(new EndedRecord(session, known.Id, started, clock.GetUtcNow())), log);
@@ -65,8 +87,10 @@ internal sealed class RelayMessageTargetResolver(string folder, Action<string> l
     {
         source.Changed += (_, change) =>
         {
+            var stable = source.Held is null && source.StopSafetyGeneration is not null;
             if (change.Kind == SessionChangeKind.Upserted && source.ProcessOf(change.Id) is { } process) { resolver.Seen(change.Id, process); }
-            else if (change.Kind == SessionChangeKind.Removed) { resolver.Removed(change.Id, source.Held is null && source.StopSafetyGeneration is not null); }
+            else if (change.Kind == SessionChangeKind.Removed) { resolver.Removed(change.Id, stable); }
+            if (stable) { resolver.Settle(source); }
         };
         return resolver;
     }
