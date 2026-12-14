@@ -9,8 +9,7 @@ public interface IHeadlessLauncher
 {
     Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct);
 
-    // Whether the inbox side that holds and delivers a launch's first prompt is bound. Until it is, a headless launch is refused, never
-    // answered Started with its prompt dropped, and is not advertised.
+    // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
     bool Composed { get; }
 }
 
