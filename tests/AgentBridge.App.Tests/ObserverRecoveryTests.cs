@@ -217,6 +217,7 @@ public sealed class ObserverRecoveryTests : IDisposable
     [InlineData("{}")]
     [InlineData("""{"HistoryLost":false,"Failures":null}""")]
     [InlineData("""{"HistoryLost":false,"Failures":[null]}""")]
+    [InlineData("""{"Failures":[]}""")]
     [InlineData("""{"HistoryLost":false,"Failures":[{"Generation":2}]}""")]
     public void A_damaged_journal_is_kept_aside_and_its_loss_recorded(string damaged)
     {
@@ -241,4 +242,19 @@ public sealed class ObserverRecoveryTests : IDisposable
 
         Assert.True(Journal.HistoryLost);
     }
+
+    // The update's own watchdog and observer run the root image: they are no root alias, so the previous pair is started
+    // once, while they stay alive.
+    [Fact]
+    public void The_updates_own_processes_on_the_root_image_do_not_hold_the_start()
+    {
+        table[7] = [new(7, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        table[8] = [new(8, T.AddMinutes(1), Path.Combine(root, Exe("agent-bridge-hostw")))];
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (_, _) => true, starts.Add, control: (pid, started) => (pid, started) == (7, T.UtcTicks) || (pid, started) == (8, T.AddMinutes(1).UtcTicks)).Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+    }
 }
+

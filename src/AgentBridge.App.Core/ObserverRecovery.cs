@@ -20,12 +20,15 @@ namespace AgentBridge.App.Core;
 // durably; a damaged, incomplete or missing journal beside damaged evidence says its history was lost (the damaged bytes
 // are kept), so activation can be held rather than forget. No caller yet.
 public sealed class ObserverRecovery(string root, string profileFolder, string profile, InstallProcesses install,
-    Func<int, long, bool>? end = null, Action<ProcessStartInfo>? start = null, Func<int, long, bool>? alive = null)
+    Func<int, long, bool>? end = null, Action<ProcessStartInfo>? start = null, Func<int, long, bool>? alive = null,
+    Func<int, long, bool>? control = null)
 {
     public const string FailuresFile = "switch-failures.json";
     public sealed record Failure(string Release, long Generation, DateTimeOffset At);
     // HistoryLost: an earlier journal was damaged, so failures before these are unknown.
     public sealed record Journal(bool HistoryLost, List<Failure> Failures);
+    // Every member present: one missing (HistoryLost too) is damage, never a healthy empty history.
+    static readonly JsonSerializerOptions JournalJson = new() { RespectRequiredConstructorParameters = true };
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Action<string> Log { get; init; } = _ => { };
 
@@ -100,7 +103,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     {
         var previous = record.Previous?.Slot.RelativePath ?? "current";
         if (install.PairIn(previous) is not null) { return true; }
-        if (install.RootAliasMayRun()) { return false; }
+        // The update's own watchdog and observer run the root image too: they are no root alias.
+        if (install.RootAliasMayRun(control)) { return false; }
         using var held = HostLauncherContract.LockStopMarker(profileFolder, TimeSpan.FromSeconds(2));
         if (held is null) { return false; }
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
@@ -125,7 +129,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         {
             // Absent: a fresh history, unless damaged evidence says one was lost (a crash after it was set aside).
             journal = !File.Exists(path) ? new(Directory.EnumerateFiles(root, "switch-failures.damaged-*.json").Any(), [])
-                : JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path)) is { Failures: { } failures } read
+                : JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path), JournalJson) is { Failures: { } failures } read
                     && failures.All(f => f is { Release.Length: > 0, Generation: > 0 } && f.At != default) ? read
                 : throw new JsonException("incomplete");
         }

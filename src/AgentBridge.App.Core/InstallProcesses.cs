@@ -96,8 +96,11 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
     public PeerProcess? RootAliasAbove(int launcher) =>
         chain(launcher) is [{ } self, { StartedAt: not null } parent, ..] && self.Id == launcher && Is(parent.Image, root, Launcher) ? parent : null;
 
-    // Whether the root alias (root\agent-bridge-hostw) runs, or might: a process that cannot be told counts.
-    public bool RootAliasMayRun() => hosts().Any(pid => chain(pid) is not [var self, ..] || self.Id != pid || !Full(self.Image) || Is(self.Image, root, Launcher));
+    // Whether the root alias (root\agent-bridge-hostw) runs, or might: a process that cannot be told counts. control names
+    // the update's own processes that run the root image too (the watchdog, the observer), by pid and exact start: no alias.
+    public bool RootAliasMayRun(Func<int, long, bool>? control = null) => hosts().Any(pid =>
+        chain(pid) is not [var self, ..] || self.Id != pid || !Full(self.Image)
+        || (Is(self.Image, root, Launcher) && !(self.StartedAt is { } started && control?.Invoke(self.Id, started.UtcTicks) == true)));
 
     // Whether the recorded launcher, that exact process, is a slot hostw started by the root alias.
     public bool LauncherPassesSwitch(UpdateTransaction.Pair pair) =>
