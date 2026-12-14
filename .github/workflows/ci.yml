@@ -849,8 +849,10 @@ jobs:
   product-complete:
     needs: [plan, product]
     if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # main_green waits on this job, a minute of work that queued 8-14 min for a hosted runner behind the shards and app jobs
+    # (Dec 14). A push to main runs it on main's own pool, as plan does; everything else stays hosted.
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
       PRODUCT_RESULT: ${{ needs.product.result }}
@@ -861,6 +863,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.product.result != 'skipped'
         with:
@@ -869,14 +878,20 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.404'
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
-          restore-keys: ${{ github.event_name == 'pull_request' && format('nuget-{0}-{1}-{2}-', github.job, runner.os, runner.arch) || '' }}
+      - name: Main runner NuGet mirror
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
       - run: dotnet build tools/AgentBridge.Quality -c Release
       - shell: bash
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-shard-gate --results "$RUNNER_TEMP/product-results"
+      - name: Stop this job's build servers
+        if: always()
+        run: dotnet build-server shutdown
   relay-image-sarif:
     # The relay image's scan to code scanning (the Security tab), from main only. A pull request's
     # results would be compared with main's last upload, so a vulnerability published since then
