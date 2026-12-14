@@ -292,7 +292,7 @@ public sealed class McpServerTests
     [InlineData("find_fleet_session", """{"name":"SG Lead","fresh":true}""")]
     [InlineData("find_fleet_session", """{"name":"SG Lead","machine":"HOST2"}""")]
     [InlineData("find_fleet_session", """{"name":""}""")]
-    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","machine":"DSWETT-DEV-VM5"}""")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","machine":"EXAMPLE-HOST-2"}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
         var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage", "fleet.list");
