@@ -13,13 +13,16 @@ public sealed class KeeperChannelsTests
     sealed class Chan : IProtocolChannel
     {
         public readonly List<string> Sent = [];
-        public readonly TaskCompletionSource Closing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Continuations run inline on close, so the forgetting is done when SetResult returns (no sleeps).
+        public readonly TaskCompletionSource Closing = new();
+        public Exception? Fails;
         public string PeerId => "keeper";
         public string PeerName => "keeper";
         public string PeerKind => "keeper";
         public bool IsOpen => !Closing.Task.IsCompleted;
         public Task Closed => Closing.Task;
-        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) { Sent.Add(name); return Task.FromResult(0L); }
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Fails is { } e ? Task.FromException<long>(e) : Send(name);
+        Task<long> Send(string name) { Sent.Add(name); return Task.FromResult(0L); }
     }
 
     KeeperChannels Channels() => new(s => s == Session ? request : null);
@@ -47,7 +50,6 @@ public sealed class KeeperChannelsTests
         Assert.False(await channels.EndAsync("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", default));
 
         keeper.Closing.SetResult();
-        await Task.Delay(50);
         Assert.False(await channels.EndAsync(Session, default));
         Assert.Empty(keeper.Sent);
     }
@@ -61,10 +63,19 @@ public sealed class KeeperChannelsTests
         channels.Registered(request, before);
         channels.Registered(request, after);
         before.Closing.SetResult();
-        await Task.Delay(50);
 
         Assert.True(await channels.EndAsync(Session, default));
         Assert.Empty(before.Sent);
         Assert.Equal(["keeper.end"], after.Sent);
+    }
+
+    // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.
+    [Fact]
+    public async Task A_send_on_a_broken_connection_is_answered_false()
+    {
+        var channels = Channels();
+        channels.Registered(request, new Chan { Fails = new IOException("pipe broken") });
+        Assert.False(await channels.EndAsync(Session, default));
+        Assert.False(await channels.WakeAsync(Session, default));
     }
 }

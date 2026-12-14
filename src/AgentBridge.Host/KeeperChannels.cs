@@ -15,7 +15,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public void Registered(Guid request, IProtocolChannel channel)
     {
         channels[request] = channel;
-        _ = channel.Closed.ContinueWith(_ => channels.TryRemove(new(request, channel)), TaskScheduler.Default);
+        _ = channel.Closed.ContinueWith(_ => channels.TryRemove(new(request, channel)), CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.
@@ -27,7 +28,9 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     async Task<bool> SendAsync(string session, string name, CancellationToken ct)
     {
         if (launchOf(session) is not { } request || !channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return false; }
-        await channel.SendEventAsync(name, null, ct);
+        // The connection can break between the open check and the send; that is the same as no keeper (the stop then terminates it).
+        try { await channel.SendEventAsync(name, null, ct); }
+        catch (Exception e) when (e is IOException or ObjectDisposedException) { return false; }
         return true;
     }
 }
