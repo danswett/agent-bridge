@@ -102,6 +102,8 @@ public sealed class RoleSeatOptions
     // https://<account>.table.core.windows.net, and the table, for the Azure Table backend.
     public string? TableEndpoint { get; set; }
     public string TableName { get; set; } = "roleseats";
+    // The launch-request index on the same table (launchIndexV1, roster-launch-request-index.md); needs Enabled.
+    public bool LaunchIndex { get; set; }
     // The user-assigned identity to sign in as. Unset: DefaultAzureCredential (a dev machine).
     public string? ManagedIdentityClientId { get; set; }
     // Test only: an in-memory table in place of Azure.

@@ -168,6 +168,17 @@ changes and a row never changes its source alias. `Q.expiresAt` is `changedAt` +
 `changedAt`, an expiry once seen is committed, and kill and admission fence every write. Each write carries one
 observation (`observedAt`, `source`); a field it leaves null is unknown.
 
+L1b (`LaunchIndexIngress.cs`, `Relay:RoleSeats:LaunchIndex`, advertised as `launchIndexV1`) takes three messages from
+an admitted host only (person devices are out in Phase 1), each answered by a `launch-index-result`:
+`launch-index-open {machine, requestId, principal?}` (another machine than the sender's; the sender is the caller),
+`launch-index-put {machine, callerDevice, principal?, requestId, revision, outcome, sessionId?, activationId?,
+permissions?, registered?, sourceRequestId?}` (`machine` must be the sender's own device, else `not-allowed`) and
+`launch-index-get {machine, requestId | sourceRequestId, principal?}` (the sender's own scope). The scope key is
+HMAC under a key derived from the relay's token key of the account, the caller device and the principal; it is never
+returned. A get answers `answer`, `view {generation, revision, complete}` (complete only for `found` or `none`) and the
+`request` with one `observations` entry per `Q.` path (`observedAt`, `revision`, `source`, `quality`, `expiresAt` 60
+seconds on). A wrong caller, principal or request answers exactly as no row.
+
 ## Acceptance cases for the later implementation
 
 Use bounded fakes, not live hosts or load tests:
