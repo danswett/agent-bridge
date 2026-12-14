@@ -124,7 +124,12 @@ public sealed class AutoUpdater
     // link to a live host and sat on an old release for ~20 h, logging nothing (#800).
     public const string SwitchedOff = "Download updates automatically is off";
     public const string DevelopmentCopy = "this is a development copy";
-    public const string HostGone = "the host is not running, so whether its sessions are busy cannot be told";
+    // The app's link to its host is not up: the host may not run, or the link may still be being made (DSWETT-HOME, Dec 14:
+    // "not running" while its host served).
+    public const string HostGone = "the app is not connected to its host, so whether its sessions are busy cannot be told";
+    // How long a link still being made is left to finish before it is ended and made again (#800's stuck link still is).
+    public static readonly TimeSpan ConnectingGrace = TimeSpan.FromSeconds(30);
+    DateTimeOffset? connectingSeen;
     public const string SessionsUnread = "the host's sessions are not yet read in full, so whether they are busy cannot be told";
     // A refusal still in force is logged again this often, not only when it changes.
     public static readonly TimeSpan SayAgainAfter = TimeSpan.FromHours(1);
@@ -1621,6 +1626,8 @@ public sealed class AutoUpdater
     async Task ReattachAsync()
     {
         var now = time.GetUtcNow();
+        if (host.State != LinkState.Connecting) { connectingSeen = null; }
+        else { connectingSeen ??= now; }
         if (reattachAt is { } at && now < at) { return; }
         reattachAt = now + reattachWait;
         reattachWait = reattachWait * 2 < ReattachAtMost ? reattachWait * 2 : ReattachAtMost;
@@ -1636,7 +1643,17 @@ public sealed class AutoUpdater
             var link = $"{host.State}{(host.StateDetail is { } d ? $" ({d})" : "")}";
             if (await manager.IsRunningAsync(bound.Token))
             {
+                // A link still being made (the app's own start, or after a drop) is left its grace: ended at once, it cut
+                // the app's start short and every reply under way with it (DSWETT-HOME, Dec 14). Asked again at once.
+                if (host.State == LinkState.Connecting && connectingSeen is { } seen && now - seen < ConnectingGrace)
+                {
+                    (reattachAt, reattachWait) = (null, ReattachFirst);
+                    SayReattach("waiting", "the app's link to the host is still being made; left to finish before it is made again", now);
+                    return;
+                }
                 host.Reconnect();
+                // The new attempt has its own grace.
+                connectingSeen = null;
                 SayReattach("reconnect", $"the host answers on its pipe, but the app's link to it is {link}; ended the link's attempt under way and started a new one", now);
                 return;
             }

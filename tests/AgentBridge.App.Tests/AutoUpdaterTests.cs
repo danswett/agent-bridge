@@ -3616,11 +3616,48 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         host.Start();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected && Volatile.Read(ref hang) == 0, "the link's attempt hung", TimeSpan.FromSeconds(30));
 
+        // Left its grace first, then made again.
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.ConnectingGrace);
         await auto.TickAsync();
 
         Assert.Contains(log, l => l.Contains("the host answers on its pipe", StringComparison.Ordinal) && l.Contains("ended the link's attempt under way and started a new one", StringComparison.Ordinal));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made again", TimeSpan.FromSeconds(30));
         Assert.Empty(processes.Started);
+    }
+
+    // DSWETT-HOME, Dec 14: the app's own start found its link still being made and ended it at once, cutting the start
+    // short (its update report's reply with it). A link still being made is left its grace; past it, a stuck one is made again.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_link_still_being_made_is_left_its_grace_before_it_is_made_again()
+    {
+        var hang = 0;
+        linkConnect = async ct =>
+        {
+            if (Interlocked.Exchange(ref hang, 0) == 1) { await Task.Delay(Timeout.Infinite, ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        // Its link dropped and its next attempt still under way, as at the app's own start.
+        Volatile.Write(ref hang, 1);
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connecting && Volatile.Read(ref hang) == 0, "the link's attempt under way", TimeSpan.FromSeconds(30));
+
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.ConnectingGrace - TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("still being made; left to finish", StringComparison.Ordinal));
+        Assert.Equal(LinkState.Connecting, connection.State);
+        Assert.Contains(log, l => l.Contains(AutoUpdater.HostGone, StringComparison.Ordinal) && !l.Contains("not running, so", StringComparison.Ordinal));
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Contains(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the stuck link made again", TimeSpan.FromSeconds(30));
     }
 
     sealed class TpmChannel : IClientChannel
