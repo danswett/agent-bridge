@@ -182,8 +182,9 @@ public sealed partial class RelayMessageQueue(IRosterStore store, ILogger<RelayM
                 // evidence. It reads only version 2: a document holding evidence is written, and stays, version 3,
                 // so an old replica's in-flight write misses its ETag and its retry or a rollback fails closed.
                 if (document.Entries.Any(e => e.Evidence is not null)) { document = document with { Version = Math.Max(document.Version, FencedVersion) }; }
-                // Outcome fields fence the same way one version on (O3): a version 2 or 3 replica cannot read, so cannot drop, them.
-                if (document.Entries.Any(e => e.OutcomeAt is not null)) { document = document with { Version = OutcomeVersion }; }
+                // Outcome fields, and an admission's outcome reserve, fence the same way one version on (O3): a version 2 or 3
+                // replica cannot read the document, so can neither drop the fields nor admit into the reserved room.
+                if (admission || document.Entries.Any(e => e.OutcomeAt is not null)) { document = document with { Version = OutcomeVersion }; }
                 var bytes = JsonSerializer.SerializeToUtf8Bytes(document);
                 // Reserve 31 bytes for null becoming a maximum-length JSON terminal timestamp.
                 var retirementBytes = document.Entries.Where(e => e.State == Queued).Sum(e =>
