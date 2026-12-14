@@ -56,7 +56,7 @@ public sealed class ObserverRecoveryTests : IDisposable
     {
         Pair(300, 301, Next.Slot.RelativePath);
         var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
-            (pid, _) => { acts.Add($"end {pid}"); if (pid != 1) { table.Remove(pid); } return pid != 1; }, starts.Add, (pid, _) => table.ContainsKey(pid) || pid == 1).Actions;
+            (pid, _) => { acts.Add($"end {pid}"); if (pid != 1) { table.Remove(pid); } return pid != 1; }, starts.Add, (pid, _) => table.ContainsKey(pid) || pid == 1) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
 
         Assert.False(actions.StopFailedPair(Record));
         Assert.Equal(["end 1"], acts);
@@ -91,7 +91,7 @@ public sealed class ObserverRecoveryTests : IDisposable
                 if (pid == 300 && refusals-- > 0) { return false; }
                 table.Remove(pid);
                 return true;
-            }, starts.Add, (pid, _) => table.ContainsKey(pid)).Actions;
+            }, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
 
         Assert.False(actions.StopFailedPair(Record));
         table[300] = [table[300][0]];
@@ -113,7 +113,7 @@ public sealed class ObserverRecoveryTests : IDisposable
         Pair(300, 301, Next.Slot.RelativePath);
         var refusals = 1;
         var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
-            (pid, _) => { if (pid == 300 && refusals-- > 0) { return false; } table.Remove(pid); return true; }, starts.Add, (pid, _) => table.ContainsKey(pid)).Actions;
+            (pid, _) => { if (pid == 300 && refusals-- > 0) { return false; } table.Remove(pid); return true; }, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
         Assert.False(actions.StopFailedPair(Record));
         table[300] = reparented ? [table[300][0], new(5, T, Path.Combine(root, Exe("explorer")))] : [table[300][0]];
         File.WriteAllText(Path.Combine(root, ObserverRecovery.FailedPairFile), damaged);
@@ -333,6 +333,34 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.False(actions.StopFailedPair(Record));
         Assert.DoesNotContain("end 301", acts);
         Assert.DoesNotContain("end 300", acts);
+    }
+
+    // Stops begun near the deadline: none is begun past it (here each end takes five seconds), so recovery terminalizes on
+    // time instead of ending processes after its budget.
+    [Fact]
+    public void No_stop_is_begun_past_the_deadline()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T.AddSeconds(59));
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { acts.Add($"end {pid}"); table.Remove(pid); aliasUp = aliasUp && pid != 1; time.Advance(TimeSpan.FromSeconds(5)); return true; }, starts.Add,
+            (pid, _) => table.ContainsKey(pid) || (pid == 1 && aliasUp)) { Time = time }.Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Equal(["end 1"], acts);
+    }
+
+    // A launcher named in another case is still one on Windows: its root alias is ended first and proven gone.
+    [Fact]
+    public void A_launcher_image_in_another_case_is_still_a_launcher_on_windows()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[301] = [new(301, T.AddMinutes(1), Path.Combine(root, Next.Slot.RelativePath, "AGENT-BRIDGE-HOSTW.EXE")), table[301][1]];
+        table[300] = [table[300][0], table[301][0]];
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.Equal(["end 1", "end 301", "end 300"], acts);
     }
 }
 

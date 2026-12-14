@@ -58,16 +58,28 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
             .Distinct().Where(p => !known.Contains(p)).ToList();
         if (found.Count > 0 || !File.Exists(path)) { known = [.. known, .. found]; Write(path, new FailedPair(record.Generation, known, lost)); }
         var live = (alive ?? WriterIntent.Alive);
+        // Every stop is an effect of its own: none is begun past the transaction's deadline, and the real one waits no longer
+        // than what is left of it, so recovery reaches its terminal state on time.
+        TimeSpan Left() => record.UpdateDeadline - Time.GetUtcNow();
+        var ending = end ?? ((pid, started) => End(pid, started, Left));
+        bool Stop(Process p)
+        {
+            if (Left() <= TimeSpan.Zero) { return false; }
+            ending(p.Id, p.Started);
+            return true;
+        }
         // Root aliases first, and the rest only once those are gone (none restarts another; an alias is tried again).
         var aliases = known.Where(p => p.Kind == "alias").ToList();
-        foreach (var a in aliases) { (end ?? End)(a.Id, a.Started); }
+        foreach (var a in aliases) { if (!Stop(a)) { return false; } }
         if (doubt || aliases.Any(a => live(a.Id, a.Started))) { return false; }
         var launchers = known.Where(p => p.Kind == "launcher").ToList();
         // A census that cannot be read may hide a kept launcher's alias: no launcher is ended then, and the hosts only once
         // none of those runs (a host whose launcher has gone is still ended).
-        if (running is not null) { foreach (var l in launchers) { (end ?? End)(l.Id, l.Started); } }
+        if (running is not null) { foreach (var l in launchers) { if (!Stop(l)) { return false; } } }
         else if (launchers.Any(l => live(l.Id, l.Started))) { return false; }
-        foreach (var p in known.Where(p => p.Kind == "host")) { (end ?? End)(p.Id, p.Started); }
+        foreach (var p in known.Where(p => p.Kind == "host")) { if (!Stop(p)) { return false; } }
+        // Nor is the proof's census begun past it.
+        if (Left() <= TimeSpan.Zero) { return false; }
         return !lost && !known.Any(p => live(p.Id, p.Started)) && install.In(record.Next.Slot.RelativePath) is [];
     }
 
@@ -108,7 +120,9 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         finally { File.Delete(staging); }
     }
 
-    static bool IsLauncher(PeerProcess p) => Path.GetFileNameWithoutExtension(p.Image) == "agent-bridge-hostw";
+    // As InstallProcesses names it: on Windows, file names in any case.
+    static bool IsLauncher(PeerProcess p) => string.Equals(Path.GetFileNameWithoutExtension(p.Image), "agent-bridge-hostw",
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     bool StartPreviousPair(UpdateTransaction.Record record)
     {
@@ -131,9 +145,11 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
                 if (!running) { Log("switch recovery: the host was stopped by a person; the previous pair is not started"); }
                 return running;
             }
+            if (Time.GetUtcNow() >= record.UpdateDeadline) { return false; }
             File.Delete(marker);
         }
         if (running) { return true; }
+        if (Time.GetUtcNow() >= record.UpdateDeadline) { return false; }
         (start ?? ObserverHosts.Start)(ObserverHosts.RootAliasStart(root, profile)); // started while the lock is held
         return false;
     }
@@ -164,14 +180,17 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     }
 
     // Ends that exact process; true once it has (or another process now has its id).
-    static bool End(int pid, long started)
+    // left: what remains of the deadline, asked again before each effect and wait.
+    static bool End(int pid, long started, Func<TimeSpan> left)
     {
         try
         {
             using var process = System.Diagnostics.Process.GetProcessById(pid);
             if (process.StartTime.ToUniversalTime().Ticks != started) { return true; }
+            if (left() <= TimeSpan.Zero) { return false; }
             process.Kill(entireProcessTree: false);
-            return process.WaitForExit(TimeSpan.FromSeconds(5));
+            var wait = left();
+            return wait > TimeSpan.Zero && process.WaitForExit(wait < TimeSpan.FromSeconds(5) ? wait : TimeSpan.FromSeconds(5));
         }
         catch (ArgumentException) { return true; }
         catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }

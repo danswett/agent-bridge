@@ -58,6 +58,16 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
             using var held = new WriterIntent(root, time).Recover(LockWait, adapters.Alive);
             if (held is null) { return "lock-held"; }
             found = new UpdateReconciler(root, time, adapters.HelperRunning).Reconcile(held);
+            if (found == "idle")
+            {
+                // An admitted helper that has not handed off yet: while it runs it has its turn; once it has provably
+                // ended, its intent goes (no-handoff reconciliation), so it never blocks the next update.
+                var intents = new WriterIntent(root, time);
+                WriterIntent.Record? admitted;
+                try { admitted = intents.Read(); }
+                catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
+                if (admitted is not null) { return intents.Clear(held, admitted, adapters.HelperRunning) is null ? "intent-cleared" : "helper-admitted"; }
+            }
             // The switch completed is the one reconciliation judged, read under the same hold, never the earlier look.
             if (found == "published")
             {
