@@ -10,6 +10,11 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
+// S3 row 3: a slot proof's answer. Refusal null lets the launch go on; StillFresh, when given, is asked once more immediately before
+// the process starts, under the launcher's lock, so it should be short (a kill-gate read and the clock): null while the evidence
+// holds, else the fixed refusal code (say `kill-switch`, or `unavailable` once its window has passed), and nothing starts.
+public sealed record SlotProof(string? Refusal, Func<string?>? StillFresh = null);
+
 // launch.options and session.launch for a host: what hello offers, the options, and one launch.
 public interface ISessionLauncher
 {
@@ -27,7 +32,7 @@ public interface ISessionLauncher
     // S3 row 3 (native-launcher-remote-slot.md): a proof the launch with this request id must pass once at its start slot, after
     // every awaited preparation and just before the process starts (a remote source's signed revalidation). False: this launcher
     // cannot run one, and the caller refuses rather than launching without it.
-    bool RequireSlotProof(Guid request, Func<CancellationToken, Task<string?>> proof) => false;
+    bool RequireSlotProof(Guid request, Func<CancellationToken, Task<SlotProof>> proof) => false;
     void ForgetSlotProof(Guid request) { }
 
     Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
@@ -951,8 +956,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public Task<LaunchResult> LaunchWorkerAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
         Func<string?> dispatch, CancellationToken cancellationToken = default) => LaunchOnceAsync(request, peer, prepare, dispatch: dispatch, worker: true);
 
-    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Func<CancellationToken, Task<string?>>> slotProofs = new();
-    public bool RequireSlotProof(Guid request, Func<CancellationToken, Task<string?>> proof) => slotProofs.TryAdd(request, proof);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Func<CancellationToken, Task<SlotProof>>> slotProofs = new();
+    public bool RequireSlotProof(Guid request, Func<CancellationToken, Task<SlotProof>> proof) => slotProofs.TryAdd(request, proof);
     public void ForgetSlotProof(Guid request) => slotProofs.TryRemove(request, out _);
 
     Task<LaunchResult> LaunchOnceAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?>? prepare, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
@@ -1340,13 +1345,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // started. A person's launch takes the slot alone and is still told busy. Returns holding `starting` unless it returns an outcome.
     // S3: while it waits, queued or holding its turn, dispatch is asked again every PollInterval; a refusal (grant revoked, credential
     // ended, policy, kill switch) settles it refused at once and gives up its place, nothing started.
-    async Task<(LaunchStartQueue.Turn? Turn, LaunchResult? Outcome)> TakeTurnAsync(Plan plan, Guid key, bool agent, Func<string?>? dispatch, CancellationToken ct)
+    async Task<(LaunchStartQueue.Turn? Turn, LaunchResult? Outcome)> TakeTurnAsync(Plan plan, Guid key, bool agent, Func<string?>? dispatch, CancellationToken ct,
+        StrongBox<Func<TimeSpan>?>? budget = null)
     {
         if (!agent) { await starting.WaitAsync(ct); return (null, null); }
         var began = options.Time.GetTimestamp();
         var until = options.Time.GetUtcNow() + Config.QueueWait;
         // The sooner of the wall-clock deadline and the budget by elapsed time, so a clock set back never lengthens the wait.
         TimeSpan Left() { var (wall, spent) = (until - options.Time.GetUtcNow(), Config.QueueWait - options.Time.GetElapsedTime(began)); return wall < spent ? wall : spent; }
+        // S3 row 3: the slot proof (StartAsync) is bounded by what is left of this deadline, which wins over the proof.
+        if (budget is not null) { budget.Value = Left; }
         var timedOut = new LaunchResult(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
         // A check that throws is refused as the slot's own throw is (RunAsync), but here as a proven no-start that gives up its place.
         LaunchResult? Lost()
@@ -1441,7 +1449,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending follow = null!;
         Pending? preparing = null;
         LaunchedWith launched;
-        var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct);
+        var queueLeft = new StrongBox<Func<TimeSpan>?>();
+        var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct, queueLeft);
         // queue-full, queue-timeout or refused while waiting: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
         if (early is not null) { RequestNotStarted?.Invoke(key); return early; }
         string? reservation = null, reserved = null;
@@ -1468,7 +1477,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // The one exception (#4318): a fleet worker resumed in place keeps its own worktree. FleetResume is the only caller
             // that sets restoring and fleet together, and it has checked the session is one the host's record shows a fleet launch.
             var fleetResume = fleet && restoring && plan.Resume is not null && plan.Transfer is null;
-            if (agentPrincipal is not null && !fleetResume && (plan.Isolated is null || plan.Resume is not null || plan.Transfer is not null))
+            // Owner, Dec 13 16:24 (Phase 1): an ungranted fleet worker may start new in an approved plain workspace, as a person's launch does.
+            // No worktree is made there, so none is checked; a grant's and every other agent launch still needs a fresh isolated worktree.
+            var plainWorker = worker && plan.Isolated is null && plan.Resume is null && plan.Transfer is null;
+            if (agentPrincipal is not null && !fleetResume && !plainWorker && (plan.Isolated is null || plan.Resume is not null || plan.Transfer is not null))
             {
                 return RefuseAgentWorktree(key, agentPrincipal, "Agent launches require a fresh isolated worktree; existing sessions and trees cannot be reused.");
             }
@@ -1492,11 +1504,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
             // Before a worktree or a process exists (#1518): a Copilot session spends the account of the
             // token it is handed, so one that is missing, rejected or the wrong account is refused here and
-            // never falls back to a stored login. Only the direct copilot launcher: Agency signs in by the
-            // selected profile's own login (owner P0, Dec 13), so the user-level token is neither checked
-            // against nor handed to it.
+            // never falls back to a stored login. Agency wraps the Copilot CLI and gets the same account; a profile
+            // is not an account and never picks or implies one (owner P0, Dec 13 19:33).
             string? copilotToken = null;
-            if (plan.Launcher.Kind == AgentKind.Copilot && !plan.Launcher.TakesProfile)
+            if (plan.Launcher.Kind == AgentKind.Copilot)
             {
                 var account = await CheckAccount(key, ct);
                 if (account.Refusal is { } why) { return Refused(why); }
@@ -1610,8 +1621,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // GH_TOKEN and GITHUB_TOKEN are left alone: the CLI prefers this one, and the session's
             // own gh work needs them.
             if (copilotToken is not null) { environment[CopilotLaunchAccount.Variable] = copilotToken; }
-            // Agency: cleared, so a token the host inherited never overrides the profile's own sign-in.
-            else if (plan.Launcher.Kind == AgentKind.Copilot) { environment[CopilotLaunchAccount.Variable] = null; }
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {
@@ -1652,18 +1661,27 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
                 Transfer = fetched is null ? null : new LaunchedTransfer { From = fetched.From, Session = plan.Transfer!.Session, Bytes = fetched.About.Size },
             };
-            // S3 row 3: a slot proof runs here, once, after every awaited step above; only synchronous steps follow before the start,
-            // so no wait can outlive it, and the discovery hold below is checked after it. A refusal or a throw starts nothing; an agent's is audited.
+            // S3 row 3: a slot proof runs here, once, after every awaited step above, bounded by what is left of the queue deadline,
+            // which wins: a deadline that passes during it is queue-timeout, nothing started. Its freshness is checked again just
+            // before the process starts (StillFresh), and the discovery hold below is checked after it. A refusal or a throw starts
+            // nothing; an agent's is audited.
+            Func<string?>? proofFresh = null;
             if (slotProofs.TryRemove(key, out var proof))
             {
-                string? unproven;
-                try { unproven = await proof(ct); }
+                var left = queueLeft.Value?.Invoke();
+                if (left <= TimeSpan.Zero) { RequestNotStarted?.Invoke(key); return QueueTimedOut; }
+                using var queueDeadline = left is { } budget ? new CancellationTokenSource(budget, options.Time) : new CancellationTokenSource();
+                using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct, queueDeadline.Token);
+                SlotProof proved;
+                try { proved = await proof(bounded.Token); }
                 catch (Exception e) when (e is not OutOfMemoryException)
                 {
                     log($"launch {Short(key)}: the slot proof failed: {e.GetType().Name}");
-                    unproven = "unavailable";
+                    proved = new("unavailable");
                 }
-                if (unproven is not null) { return agentPrincipal is null ? Refused(unproven) : RefuseAudited(key, agentPrincipal, unproven, "the slot proof refusal"); }
+                if (queueLeft.Value?.Invoke() <= TimeSpan.Zero) { RequestNotStarted?.Invoke(key); return QueueTimedOut; }
+                if (proved.Refusal is { } unproven) { return agentPrincipal is null ? Refused(unproven) : RefuseAudited(key, agentPrincipal, unproven, "the slot proof refusal"); }
+                proofFresh = proved.StillFresh;
             }
             // And again last thing: preparing a worktree takes seconds, in which a hold can begin.
             // The reservation and any staged attachments are released below.
@@ -1719,12 +1737,33 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // with no worker credential, whatever permissions it asks.
             if (agentPrincipal is not null && plan.Launcher.Kind == AgentKind.Codex && !credentialIssued)
             { provenance.Abandon(key); return Refused("a Codex worker credential could not be issued"); }
+            // S3 row 3: the slot proof's evidence and then the queue deadline, once more, under the same lock as the last step before
+            // the process starts, so nothing that can wait sits between this look and the starter. The deadline, read last, wins.
+            // The starter asks again (StartSpec.StillFresh) after its own waits, with the agent created but not yet resumed.
+            LaunchResult? lapsed = null;
             Started started;
+            string? Stale() => proofFresh is null ? null : proofFresh() is var fresh && queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh;
+            LaunchResult Lapsed(string stale) { log($"launch {Short(key)}: the slot proof lapsed before the start: {stale}"); return stale == "queue-timeout" ? QueueTimedOut : new(LaunchOutcome.Refused, stale); }
+            LaunchResult Settle(LaunchResult result)
+            {
+                if (result.Outcome == LaunchOutcome.Failed) { RequestNotStarted?.Invoke(key); return result; }
+                return agentPrincipal is null ? result : RefuseAudited(key, agentPrincipal, result.Reason!, "the slot proof refusal");
+            }
             try
             {
-                lock (pendingGate) { creatingConsole = plan.Launcher.Kind == AgentKind.Copilot ? new(sessionId, 0, options.Time.GetUtcNow(), DateTimeOffset.MaxValue) : null; }
+                lock (pendingGate)
+                {
+                    if (Stale() is { } stale) { lapsed = Lapsed(stale); }
+                    else { creatingConsole = plan.Launcher.Kind == AgentKind.Copilot ? new(sessionId, 0, options.Time.GetUtcNow(), DateTimeOffset.MaxValue) : null; }
+                }
+                if (lapsed is not null)
+                {
+                    if (credentialIssued) { credentials!.Abandon(launchId); }
+                    provenance.Abandon(key);
+                    return Settle(lapsed);
+                }
                 // The bootstrap waits for registration before resuming the suspended client.
-                started = await starter.StartAsync(spec, identity =>
+                started = await starter.StartAsync(proofFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } } }, identity =>
                 {
                     lock (pendingGate)
                     {
@@ -1742,6 +1781,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (credentialIssued) { credentials!.Abandon(launchId); }
                 provenance.Abandon(key);
                 if (e is SessionConsoleUnavailableException) { throw; }
+                // Lapsed during the starter's own waits: the agent never ran, and it settles as above.
+                if (e is StartLapsedException late) { return Settle(Lapsed(late.Message)); }
                 var (code, detail) = e switch
                 {
                     Win32Exception { NativeErrorCode: 2 } or FileNotFoundException =>
@@ -2744,6 +2785,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     static string Short(string id) => id.Length > 8 ? id[..8] : id;
 
     static LaunchResult Refused(string reason) => new(LaunchOutcome.Refused, reason);
+    static LaunchResult QueueTimedOut => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
 
     // Needs-you text: Set up registers the hook; Codex then asks once for its hooks to be trusted, which
     // the host cannot read, so that is only a hint here and never a refusal.
