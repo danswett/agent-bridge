@@ -49,6 +49,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     long cursor, turns;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
+    // The agent's session id from session/new; null until negotiated. The keeper reports it to the host (keeper.session) before any prompt.
+    public string? SessionId { get { lock (gate) { return sessionId; } } }
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
         lock (gate) { negotiation ??= NegotiateOnceAsync(); }

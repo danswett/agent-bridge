@@ -59,7 +59,9 @@ public sealed class CopilotAcpAdapterTests
     [Fact]
     public async Task Negotiation_initializes_creates_a_session_and_declares_steer_unsupported()
     {
+        Assert.Null(adapter.SessionId);
         var n = await Ready();
+        Assert.Equal("sess_1", adapter.SessionId);
         var caps = n.Capabilities.Declared;
         Assert.Equal((Support.Unsupported, "acp:one-prompt-per-turn"), (caps[Cap.Steer].Level, caps[Cap.Steer].Reason));
         Assert.Equal((Support.Qualified, "session", "cancel-unknown-only"), (caps[Cap.CancelScope].Level, caps[Cap.CancelScope].Reason, caps[Cap.CancelTurn].Reason));
