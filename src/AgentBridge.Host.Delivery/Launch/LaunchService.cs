@@ -1232,7 +1232,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // the keeper names the session and the follower binds it to the session's process (NameLaunched).
         if (credentials is not null)
         {
-            try { environment[Launchers.TokenVariable] = credentials.Prepare(key.ToString("D"), Guid.NewGuid().ToString("N"), agentPrincipal is not null ? 1 : 0); }
+            try { environment[Launchers.TokenVariable] = credentials.Prepare(Provisional(key), Guid.NewGuid().ToString("N"), agentPrincipal is not null ? 1 : 0); }
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: no agent credential was issued: {e.GetType().Name}"); }
         }
@@ -1316,10 +1316,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // H2: the provisional session an unnamed headless credential is issued under. Made from the launch's key but never a session id an
+    // agent gives (those are dashed UUIDs), so a caller choosing its request id cannot make Prepare's one-per-session rule revoke a live
+    // session's credential.
+    internal static string Provisional(Guid key) => "h" + key.ToString("N");
+
     // A headless launch given up: its unnamed credential (H2) is dead too.
     void DropCredential(Guid key)
     {
-        try { credentials?.AbandonUnnamed(key.ToString("D")); }
+        try { credentials?.AbandonUnnamed(Provisional(key)); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: the unnamed agent credential could not be given up: {e.GetType().Name}"); }
     }
@@ -1355,7 +1360,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (!provenance.BindUnfinished(key, session, bound)) { return Settled(); }
         try
         {
-            if (credentials?.NameLaunched(key.ToString("D"), session, bound.Id, bound.StartedAt!.Value) == false)
+            if (credentials?.NameLaunched(Provisional(key), session, bound.Id, bound.StartedAt!.Value) == false)
             { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name"); }
         }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)

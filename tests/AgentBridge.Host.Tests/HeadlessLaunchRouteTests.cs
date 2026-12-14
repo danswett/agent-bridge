@@ -178,7 +178,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var playing = how == "started" ? new Playing(f) : new Playing(f) { Answer = LaunchOutcome.Refused };
         var issued = new Issued();
         var request = Request();
-        var key = request.Request;
+        var key = LaunchService.Provisional(Guid.Parse(request.Request));
         await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
         Assert.Equal("issued-token", Assert.Single(playing.Seen).Environment[Launchers.TokenVariable]);
         Assert.Equal(how == "started" ? [$"prepare {key} 1", $"name {key} {Session} 7100"] : [$"prepare {key} 1", $"unnamed {key}"], issued.Calls);
