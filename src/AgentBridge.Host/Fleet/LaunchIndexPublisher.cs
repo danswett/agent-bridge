@@ -24,7 +24,7 @@ public sealed class LaunchIndexPublisher : IDisposable
     readonly Func<string?> self;
     readonly TimeProvider time;
     readonly Action<string>? log;
-    readonly ITimer timer;
+    readonly ITimer? timer;
     // Test seam: answers a request in place of the relay connection.
     readonly Func<Func<long, object>, CancellationToken, Task<JsonElement?>>? send;
     readonly ConcurrentDictionary<string, Sent> sent = new(StringComparer.Ordinal);
@@ -38,7 +38,8 @@ public sealed class LaunchIndexPublisher : IDisposable
         Func<Func<long, object>, CancellationToken, Task<JsonElement?>>? send)
     {
         (this.read, this.self, this.time, this.log, this.send) = (read, self, time ?? TimeProvider.System, log, send);
-        timer = this.time.CreateTimer(_ => _ = PublishAsync(), null, Tick, Tick);
+        // With the test seam, tests drive PublishAsync themselves; a timer firing as they advance the clock would race them.
+        timer = send is null ? this.time.CreateTimer(_ => _ = PublishAsync(), null, Tick, Tick) : null;
     }
 
     public void Attach(RelayClient? connection) => Volatile.Write(ref relay, connection);
@@ -125,5 +126,5 @@ public sealed class LaunchIndexPublisher : IDisposable
     static string? Error(JsonElement? reply) => reply is not { ValueKind: JsonValueKind.Object } r || !r.TryGetProperty("error", out var e) ? "unavailable"
         : e.ValueKind switch { JsonValueKind.Null => null, JsonValueKind.String => e.GetString(), _ => "unavailable" };
 
-    public void Dispose() => timer.Dispose();
+    public void Dispose() => timer?.Dispose();
 }
