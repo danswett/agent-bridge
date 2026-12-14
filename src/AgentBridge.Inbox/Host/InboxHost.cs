@@ -54,7 +54,8 @@ public sealed class InboxHost : IDisposable
     internal InboxStore Store => store;
     public HostPhase Phase { get { lock (gate) { return phase; } } }
 
-    // §7.5 reattach: mark the previous incarnation's claims, reconcile them where the adapter can answer, then dispatch never-handed-off work.
+    // §7.5 reattach: mark the previous incarnation's claims, reconcile them where the adapter can answer, then dispatch never-handed-off work
+    // (an unscoped host only; a session-scoped one leaves that to its keeper's ordered pass).
     // Runs once; external dispatch is refused until it finishes, and a claim in this incarnation's live set is never treated as foreign.
     public async Task StartAsync(CancellationToken ct = default)
     {
@@ -71,7 +72,9 @@ public sealed class InboxHost : IDisposable
         if (await Negotiate(ct) is { } n)
         {
             if (n.Capabilities.Allows(Cap.DurableIngestionQuery)) { foreach (var id in ops) { await ReconcileAsync(id, ct); } }
-            foreach (var id in ops) { await Dispatch(id, ct); }
+            // A session-scoped host leaves the first dispatch to its keeper's ordered pass (KeeperDrain), whose retry barrier keeps later mail
+            // from overtaking an operation that is still queued for a retry.
+            if (session is null) { foreach (var id in ops) { await Dispatch(id, ct); } }
         }
         lock (gate) { if (phase == HostPhase.Starting) { (phase, phaseAt) = (HostPhase.Running, clock()); } }
     }
