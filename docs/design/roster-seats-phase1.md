@@ -23,7 +23,7 @@ partition). Rows:
 | RowKey | Holds |
 |---|---|
 | `F` | The account **fence**: `generation` (n64, only rises), `killed` (bool) and `killEpochs` (per host device, the highest kill epoch applied from that host; each only rises). |
-| `S~<roleId>` | One seat: `roleClass`, `state`, `holderEpoch`, and the binding (`holderSessionId`, `activationId`, `hostDevice`, `expiresAt`) or none. |
+| `S~<roleId>` | One seat: `roleClass`, `state`, `holderEpoch`, and the binding (`holderSessionId`, `activationId`, `hostDevice`, `expiresAt`) or none, and a pending binding (`pendingSessionId`, `pendingActivationId`, `pendingEpoch`, `pendingExpiresAt`, `pendingHostDevice`, `pendingQuiesced`) or none ([Succession](#succession)). |
 | `C~<roleClass>~<subject key>` | One custody record: `subject`, `roleId`, `state`, `revision`, `expiresAt`. |
 
 **Every mutation is one transaction that also rewrites `F` with `If-Match` on the `F` ETag read
@@ -42,7 +42,8 @@ answer is unknown (HOLD), not a guess. A replica never writes an `expiresAt` ear
 `expiresAt` it read.
 
 **Expiry is durable.** A replica that reads a binding past its `expiresAt` (by store time) first
-commits that seat's epoch + 1 with no holder (and the same for an expired custody's `state`),
+commits that seat's epoch + 1 with no holder, keeping the lapsed binding as pending
+([Succession](#succession)) (and an expired custody record's first observation commits `F`),
 and only then reports no holder. So no other replica can renew it afterwards, whatever its clock,
 and expiry advances the epoch like every other holder-removing transition.
 
@@ -50,6 +51,32 @@ and expiry advances the epoch like every other holder-removing transition.
 below fits one 100-action group (64 seats + `F`). Over a bound the request is refused
 (`too-many`); nothing is evicted. Records are never deleted, so a released custody or closed seat
 can never be resurrected.
+
+## Succession
+
+Owner, Dec 13 2026 19:27, with Eng's rules the same evening: a lapsed lease is not proof the holder
+stopped. A binding that expires, or that a person quiesces (`seat-quiesce`), becomes **pending**:
+its epoch advances, so the old holder's renewals, releases and custody changes are `stale`; it
+routes to no one and is admitted nothing; readers see its binding `quiescing` (holder session,
+activation and epoch, never the host). Until the stop is proven, another holder's claim is `held`.
+After a mere lapse the same holder, from the host that claimed it, may claim the seat again;
+after a quiesce it may not.
+
+The stop proof is the host that claimed the binding confirming that exact binding ended
+(`seat-end` with its holder session, activation and epoch; the host's own end record for that
+launch), (a `seat-release` proves nothing), or a person vacating it (`seat-vacate` naming the quiescing session, activation and epoch they saw: a holder that will never report, because its host
+is gone or it was started by hand). Removing the host from the device roster settles its pending
+bindings too; the account kill vacates held seats as before. Nothing is inferred from silence or a
+timeout. Once a confirmed end (or vacate) stands **and** the binding's lease has expired by store time,
+a successor claims at a strictly higher epoch, and the seat keeps its custody, which the successor
+may renew as the seat's current holder; until then even the ended holder cannot take it back. No
+grants, permissions or approvals transfer. A vacated binding still reads `quiescing` until then.
+
+The host's seat client takes a merely lapsed binding back once for the same session (never after
+that session's end was asked for). The session's end reads the seat from the relay and sends
+`seat-end` for whatever binding the relay holds for that session, active or quiescing, with the
+relay's epoch and activation, so a take-back whose reply was lost, a kill or a lapse cannot leave it
+ending a binding the relay no longer has; an end the relay did not confirm is kept and sent again.
 
 ## Kill linearization (OPEN 3)
 
@@ -64,7 +91,8 @@ loses its `If-Match` and must re-decide against the new state.
 | Holder's session ends | The host sends `seat-end` with the exact holder session, activation and epoch; seat: epoch + 1, no holder | Only an exact match commits; an old report never ends a newer holder. |
 | Host revoked (relay roster revocation, `RelayHub.cs` revocation path) | After the roster revocation is persisted: `generation` + 1, and every seat bound to that host device: epoch + 1, no holder | A claim that captured `F` before this transaction fails its `If-Match`; one that captures `F` after it sees the persisted revocation in its admission check and is refused. Either way the revoked host cannot claim. |
 | Account kill (`seat-kill` with kill epoch `k` from host device `h`) | Only if `k` > `killEpochs[h]`: `generation` + 1, `killed = true`, `killEpochs[h] = k`, every held seat: epoch + 1, no holder | One transaction, committed before the kill is acknowledged. A claim racing it, **including on an empty seat**, fails on `F`; while `killed`, every claim and renew is refused (`killed`). Clearing `killed` is a person action (`seat-unkill`), which keeps `killEpochs`, so a delayed or retried `seat-kill` of an epoch already recorded for that host is a no-op and cannot undo the unkill (a kill not yet recorded still applies; see below). |
-| Lease lapses | Durable expiry, as above | First observation commits the epoch advance. |
+| Lease lapses | Durable expiry, as above: epoch + 1, the binding kept as pending | First observation commits the epoch advance; the seat waits for the stop proof ([Succession](#succession)). |
+| Person quiesces (`seat-quiesce`) | Seat: epoch + 1, the active binding kept as pending, quiesced | Routing and admission close at once; the quiesced holder cannot take the seat back. |
 
 The fleet kill switch is host-side today (`src/AgentBridge.Host/Lite/LiteKill.cs`, whose kill epochs
 already make equal or older kills no-ops on that host): the host that issues a kill (`agents lite
@@ -131,6 +159,7 @@ or `{kind: lane, namespace, key}`, exactly those members.
 | `seat-open` | Person device (`PersonKinds`) or host (owner, Dec 12: hosts open catalog seats at launch) | `roleId`, `roleClass` |
 | `seat-close` | Person device | `roleId`, `final` (boolean) |
 | `seat-unkill` | Person device | none |
+| `seat-quiesce`, `seat-vacate` | Person device | `roleId` ([Succession](#succession)) |
 
 Device kind is the connection's; where the account's signed device roster is enforced, it must
 also match the device's signed kind. A `seat-result` carries `error`: null on success, or a code

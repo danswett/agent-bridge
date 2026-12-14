@@ -135,7 +135,11 @@ public sealed class RoleSeatClientTests
     {
         public readonly Queue<string?> Renewals = new(), Ends = new();
         public readonly List<string> Sent = [];
-        public string? RenewDefault, FirstUnheld, EndReply;
+        public string? RenewDefault, FirstUnheld, EndReply, ClaimError;
+        public readonly List<int> EndEpochs = [];
+        // The relay's own record of the binding, as seat-read shows it (succession: EndAsync ends what the relay holds).
+        public readonly Dictionary<string, int> Epochs = [];
+        public readonly Dictionary<string, (string Session, string Activation)> Holders = [];
         public Task? HoldRenew;
         public bool RenewUnanswered;
         public int RenewsDone;
@@ -152,11 +156,24 @@ public sealed class RoleSeatClientTests
                 Interlocked.Increment(ref RenewsDone);
                 if (RenewUnanswered) { return null; }
             }
+            if (t == "seat-end") { EndEpochs.Add(m.GetProperty("epoch").GetInt32()); }
             if (t == "seat-end" && EndReply is { } raw) { return JsonDocument.Parse(raw).RootElement; }
+            if (t == "seat-claim" && ClaimError is { } refused) { return JsonSerializer.SerializeToElement(new { error = refused }); }
+            var role = m.TryGetProperty("roleId", out var r) ? r.GetString()! : "";
+            var epoch = Epochs.GetValueOrDefault(role);
+            if (t == "seat-claim") { Epochs[role] = ++epoch; Holders[role] = (m.GetProperty("holderSessionId").GetString()!, m.GetProperty("activationId").GetString()!); }
+            if (t == "seat-read" && Holders.TryGetValue(role, out var h))
+            { return JsonSerializer.SerializeToElement(new { error = (string?)null, seat = new { holderEpoch = epoch, binding = new { state = "active", holderSessionId = h.Session, activationId = h.Activation } } }); }
+            if (t == "seat-end")
+            {
+                var ended = Ends.Count > 0 ? Ends.Dequeue() : null;
+                if (ended is null) { Holders.Remove(role); }
+                return JsonSerializer.SerializeToElement(new { error = ended });
+            }
             return JsonSerializer.SerializeToElement<object>(t switch
             {
-                "seat-read" => new { error = (string?)null, seat = new { holderEpoch = 0, binding = new { state = "noHolder" } } },
-                "seat-claim" => new { error = (string?)null, seat = new { holderEpoch = 1 } },
+                "seat-read" => new { error = (string?)null, seat = new { holderEpoch = epoch, binding = new { state = "noHolder" } } },
+                "seat-claim" => new { error = (string?)null, seat = new { holderEpoch = epoch } },
                 "seat-renew" => new { error = Renewals.Count > 0 ? Renewals.Dequeue() : RenewDefault },
                 "seat-end" => new { error = Ends.Count > 0 ? Ends.Dequeue() : null },
                 _ => new { error = (string?)null },
@@ -194,19 +211,88 @@ public sealed class RoleSeatClientTests
         var kept = Renews();
         await client.RenewAllAsync();
         Assert.Equal(kept + 1, Renews());
+        // Every take-back starts by opening the seat (seat-open), whichever way it then binds.
+        int Claims() => relay.Sent.Count(t => t == "seat-open");
+        var claims = Claims();
         time.Advance(TimeSpan.FromSeconds(21));
         await client.RenewAllAsync();
-        var dropped = Renews();
-        await client.RenewAllAsync();
-        Assert.Equal(dropped, Renews());
+        // Succession: a lapsed binding is pending at the relay, not gone, so the client takes it back once for the same session.
+        Assert.Equal(claims + 1, Claims());
 
         relay.RenewDefault = null;
         Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
         relay.Renewals.Enqueue("stale");
+        claims = Claims();
         await client.RenewAllAsync();
-        var stale = Renews();
+        Assert.Equal(claims + 1, Claims());
+    }
+
+    // Succession: a binding the client cannot take back (a person quiesced it, so the relay answers held) is kept only for its end,
+    // whose seat-end with that binding's epoch is the stop proof a successor waits for.
+    [Fact]
+    public async Task A_binding_it_cannot_take_back_is_ended_with_its_own_epoch_as_the_stop_proof()
+    {
+        var (time, relay, client) = Fake();
+        using var _ = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.Renewals.Enqueue("stale");
+        relay.ClaimError = "held";
         await client.RenewAllAsync();
-        Assert.Equal(stale, Renews());
+
+        Assert.Null(await client.EndAsync(Role, Session));
+        Assert.Equal(1, relay.EndEpochs.Single());
+        Assert.Equal("stale", await client.EndAsync(Role, Session));
+    }
+
+    // Self-review: once a session's end was asked for, a late renewal refusal never takes its seat back.
+    [Fact]
+    public async Task An_ended_session_is_never_taken_back_by_a_late_renewal_refusal()
+    {
+        var (_, relay, client) = Fake();
+        using var _client = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        var release = new TaskCompletionSource();
+        relay.HoldRenew = release.Task;
+        relay.Renewals.Enqueue("stale");
+        var renewing = client.RenewAllAsync();
+        relay.Ends.Enqueue("busy");
+        Assert.Equal("busy", await client.EndAsync(Role, Session));
+        int Claims() => relay.Sent.Count(t => t == "seat-claim");
+        var claims = Claims();
+        release.SetResult();
+        await renewing;
+        Assert.Equal(claims, Claims());
+    }
+
+    // Re-review: an end ends the relay's own record of the session's binding, not this host's memory of it, which a take-back whose
+    // reply was lost (or a kill, or a lapse) can leave behind; a binding the relay no longer holds for the session is stale.
+    [Fact]
+    public async Task An_end_ends_the_binding_the_relay_holds_for_the_session_at_the_relays_epoch()
+    {
+        var (_, relay, client) = Fake();
+        using var _client = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.Epochs[RoleSeatId.For(Role)] = 3;
+
+        Assert.Null(await client.EndAsync(Role, Session));
+        Assert.Equal([3], relay.EndEpochs);
+        Assert.Equal("stale", await client.EndAsync(Role, Session));
+        Assert.Equal([3], relay.EndEpochs);
+    }
+
+    // Self-review: an end the relay could not confirm before the lease passed is kept, so the next EndAsync still sends it.
+    [Fact]
+    public async Task An_unconfirmed_end_is_kept_past_its_lease_and_sent_again()
+    {
+        var (time, relay, client) = Fake();
+        using var _client = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.Ends.Enqueue("busy");
+        Assert.Equal("busy", await client.EndAsync(Role, Session));
+        time.Advance(RoleSeatClient.Lease);
+        await client.RenewAllAsync();
+        Assert.Null(await client.EndAsync(Role, Session));
+        Assert.Equal([1, 1], relay.EndEpochs);
     }
 
     // An end the relay did not confirm keeps the binding, unrenewed, so a retry re-sends seat-end.

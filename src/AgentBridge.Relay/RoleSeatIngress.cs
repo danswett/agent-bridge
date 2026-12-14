@@ -45,6 +45,8 @@ public sealed class RoleSeatIngress
         ["seat-open"] = ["t", "id", "roleId", "roleClass"],
         ["seat-close"] = ["t", "id", "roleId", "final"],
         ["seat-unkill"] = ["t", "id"],
+        ["seat-quiesce"] = ["t", "id", "roleId"],
+        ["seat-vacate"] = ["t", "id", "roleId", "epoch", "holderSessionId", "activationId"],
         ["custody-read"] = ["t", "id", "roleClass", "subject"],
         ["custody-list"] = ["t", "id", "roleClass"],
         ["custody-assign"] = CustodyChange,
@@ -94,7 +96,7 @@ public sealed class RoleSeatIngress
                 {
                     "seat-claim" => await store.ClaimAsync(account, roleId, e, holder, activation, device, Hosting, ct),
                     "seat-renew" => await store.RenewAsync(account, roleId, e, holder, activation, Hosting, ct, device),
-                    _ => await store.ReleaseAsync(account, roleId, e, holder, activation, Hosting, ct, device),
+                    _ => await store.ReleaseAsync(account, roleId, e, holder, activation, Hosting, ct, device, ended: op == "seat-end"),
                 });
             case "seat-kill":
                 if (!host) { return Reply(id, "not-allowed"); }
@@ -106,6 +108,14 @@ public sealed class RoleSeatIngress
                 if (!person) { return Reply(id, "not-allowed"); }
                 return roleId is null || !message.TryGetProperty("final", out var final) || final.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
                     ? Reply(id, "bad-request") : Reply(id, await store.CloseAsync(account, roleId, final.GetBoolean(), Admitted, ct));
+            // Succession (owner, Dec 13 19:27): a person quiesces a holder for a handoff, or confirms a pending holder stopped.
+            case "seat-quiesce" or "seat-vacate":
+                if (!person) { return Reply(id, "not-allowed"); }
+                if (roleId is null) { return Reply(id, "bad-request"); }
+                if (op == "seat-quiesce") { return Reply(id, await store.QuiesceAsync(account, roleId, Admitted, ct)); }
+                // A vacate names the quiescing binding the person saw (session, activation, epoch).
+                return holder is null || activation is null || epoch is not { } v ? Reply(id, "bad-request")
+                    : Reply(id, await store.VacateAsync(account, roleId, v, holder, activation, Admitted, ct));
             default:
                 return person ? Reply(id, await store.UnkillAsync(account, Admitted, ct)) : Reply(id, "not-allowed");
         }
@@ -191,6 +201,8 @@ public sealed class RoleSeatIngress
         roleId = seat.RoleId, roleClass = seat.RoleClass, state = seat.State.ToString().ToLowerInvariant(), holderEpoch = seat.HolderEpoch,
         binding = seat.Holder is { } h
             ? (object)new { state = "active", holderSessionId = h.HolderSessionId, activationId = h.ActivationId, expiresAt = h.ExpiresAt }
+            // Pending stop proof (succession): it routes to no one; the seat waits for its host's seat-end or a person's vacate.
+            : seat.Pending is { } p ? new { state = "quiescing", holderSessionId = p.HolderSessionId, activationId = p.ActivationId, epoch = p.HolderEpoch }
             : new { state = "noHolder" },
         load = loads?.GetValueOrDefault(seat.RoleId) is { } assigned ? new { assignedSubjects = assigned } : null,
     };

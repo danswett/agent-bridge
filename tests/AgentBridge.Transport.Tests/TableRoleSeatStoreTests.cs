@@ -49,7 +49,96 @@ public sealed class TableRoleSeatStoreTests
         table.Now -= TimeSpan.FromSeconds(30);
         Assert.Null((await store.ActiveHolderAsync(Account, Seat)).Holder);
         Assert.Equal("stale", (await store.RenewAsync(Account, Seat, 1, A, ActA)).Error);
+        // Succession: the lapse is no stop proof, so another holder waits until A's host confirms A ended.
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
+        Assert.Null((await store.ReleaseAsync(Account, Seat, 1, A, ActA, hostDevice: "host-a", ended: true)).Error);
         Assert.Null((await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
+    }
+
+    // Succession (owner, Dec 13 19:27; Eng's rules): a lapse is no stop proof. The lapsed holder from its own host may take the seat
+    // back; anyone else waits until that host confirms the exact binding ended, then claims at a higher epoch, and the seat's
+    // custody stays with it. The old holder's writes are refused by the epoch throughout.
+    [Fact]
+    public async Task A_lapsed_holder_keeps_the_seat_until_its_host_confirms_it_ended_and_the_successor_keeps_the_custody()
+    {
+        await Open();
+        Assert.Null((await store.ClaimAsync(Account, Seat, 0, A, ActA, "host-a")).Error);
+        var pr = SubjectCustodyRegistry.Subject.Work("pr", "github", "danswett/agent-bridge", 6865)!;
+        Assert.Null((await store.AssignCustodyAsync(Account, "builder", pr, Seat, 1, A, ActA, 0)).Error);
+        table.Now += RoleSeatRegistry.Lease;
+
+        var lapsed = Assert.Single((await store.ReadAsync(Account)).Seats!);
+        Assert.Equal((2, (string?)null, A), (lapsed.HolderEpoch, lapsed.Holder?.HolderSessionId, lapsed.Pending!.HolderSessionId));
+        Assert.Equal("stale", (await store.RenewAsync(Account, Seat, 1, A, ActA)).Error);
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 2, A, ActA, "host-b")).Error);
+        Assert.Equal("no-holder", (await store.AdmitAsync(Account, Seat)).Error);
+
+        // The same holder, from its own host, takes it back after a mere lapse.
+        Assert.Null((await store.ClaimAsync(Account, Seat, 2, A, ActA, "host-a")).Error);
+        table.Now += RoleSeatRegistry.Lease;
+        Assert.NotNull(Assert.Single((await store.ReadAsync(Account)).Seats!).Pending);
+        // Its host confirms that exact binding ended (another host cannot): the successor claims at a higher epoch.
+        Assert.Equal("stale", (await store.ReleaseAsync(Account, Seat, 3, A, ActA, hostDevice: "host-b", ended: true)).Error);
+        // A release is no stop proof (re-review): only the end is.
+        Assert.Equal("stale", (await store.ReleaseAsync(Account, Seat, 3, A, ActA, hostDevice: "host-a")).Error);
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 4, B, ActB, "host-b")).Error);
+        Assert.Null((await store.ReleaseAsync(Account, Seat, 3, A, ActA, hostDevice: "host-a", ended: true)).Error);
+        Assert.Null((await store.ClaimAsync(Account, Seat, 4, B, ActB, "host-b")).Error);
+        Assert.Equal(5, Assert.Single((await store.ReadAsync(Account)).Seats!).HolderEpoch);
+        var kept = await store.ResolveCustodyAsync(Account, "builder", pr);
+        Assert.Equal((SubjectCustodyRegistry.Outcome.Unknown, Seat), (kept.Outcome, kept.Custody!.RoleId)); // expired with A, never moved
+        Assert.Null((await store.AssignCustodyAsync(Account, "builder", pr, Seat, 5, B, ActB, 1)).Error);
+        Assert.Equal("stale", (await store.RenewCustodyAsync(Account, "builder", pr, Seat, 1, A, ActA, 2)).Error);
+    }
+
+    // A person's handoff: quiesce closes routing and admission at once, and the quiesced holder may not take the seat back; its
+    // host's end, or the person's vacate (a holder that will never say so itself), lets the successor in. A removed host's pending
+    // bindings are settled by that removal.
+    [Fact]
+    public async Task A_quiesced_holder_cannot_take_the_seat_back_and_a_vacate_or_host_removal_lets_a_successor_in()
+    {
+        await Open();
+        Assert.Null((await store.ClaimAsync(Account, Seat, 0, A, ActA, "host-a")).Error);
+        Assert.Null((await store.QuiesceAsync(Account, Seat)).Error);
+        Assert.Equal("no-holder", (await store.AdmitAsync(Account, Seat)).Error);
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 2, A, ActA, "host-a")).Error);
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
+        // A vacate names the binding the person saw; any other is stale, so a retry after a conflict cannot confirm another.
+        Assert.Equal("stale", (await store.VacateAsync(Account, Seat, 2, A, ActA)).Error);
+        Assert.Equal("stale", (await store.VacateAsync(Account, Seat, 1, B, ActB)).Error);
+        Assert.Null((await store.VacateAsync(Account, Seat, 1, A, ActA)).Error);
+        // The stop proof stands with the lease: until A's lease has expired by store time, B still waits.
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
+        table.Now += RoleSeatRegistry.Lease;
+        Assert.Null((await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
+
+        Assert.Null((await store.QuiesceAsync(Account, Seat)).Error);
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 4, A, ActA, "host-a")).Error);
+        Assert.Null((await store.RevokeHostAsync(Account, "host-b")).Error);
+        Assert.Null((await store.ClaimAsync(Account, Seat, 4, A, ActA, "host-a")).Error);
+    }
+
+    // Self-review: a binding already pending after a lapse is quiesced too (its holder cannot take it back), and a host's end that
+    // comes before the lease expires waits for it.
+    [Fact]
+    public async Task Quiescing_a_lapsed_binding_stops_its_take_back_and_an_early_end_waits_for_the_lease()
+    {
+        await Open();
+        Assert.Null((await store.ClaimAsync(Account, Seat, 0, A, ActA, "host-a")).Error);
+        table.Now += RoleSeatRegistry.Lease;
+        Assert.Null((await store.QuiesceAsync(Account, Seat)).Error);
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 2, A, ActA, "host-a")).Error);
+        Assert.Null((await store.VacateAsync(Account, Seat, 1, A, ActA)).Error);
+        Assert.Null((await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
+
+        Assert.Null((await store.QuiesceAsync(Account, Seat)).Error);
+        Assert.Null((await store.ReleaseAsync(Account, Seat, 3, B, ActB, hostDevice: "host-b", ended: true)).Error);
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 4, A, ActA, "host-a")).Error);
+        table.Now += RoleSeatRegistry.Lease;
+        // The ended holder itself never takes it back, even after its lease (re-review); a successor does.
+        Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 4, B, ActB, "host-b")).Error);
+        Assert.Null((await store.ClaimAsync(Account, Seat, 4, A, ActA, "host-a")).Error);
     }
 
     [Fact]

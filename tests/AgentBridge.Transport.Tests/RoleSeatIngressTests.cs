@@ -173,6 +173,40 @@ public sealed class RoleSeatIngressTests
         Assert.False(reply.TryGetProperty("seat", out var seat) && seat.ValueKind != JsonValueKind.Null);
     }
 
+    // Succession: a person quiesces a holder or vacates a pending one; a reader sees it quiescing, with no host.
+    [Fact]
+    public async Task Only_a_person_quiesces_or_vacates_and_readers_see_a_quiescing_binding()
+    {
+        Assert.Null(Error(await Send("host", Message("seat-open", new { roleId = Seat, roleClass = "builder" }))));
+        Assert.Null(Error(await Send("host", Claim(0))));
+        Assert.Equal("not-allowed", Error(await Send("host", Message("seat-quiesce", new { roleId = Seat }))));
+        Assert.Equal("bad-request", Error(await Send("pwa", Message("seat-quiesce"), device: "phone-1")));
+        Assert.Null(Error(await Send("pwa", Message("seat-quiesce", new { roleId = Seat }), device: "phone-1")));
+
+        var binding = (await Send("app", Message("seat-read", new { roleId = Seat }), device: "laptop")).GetProperty("seat").GetProperty("binding");
+        Assert.Equal(("quiescing", A, 1), (binding.GetProperty("state").GetString(), binding.GetProperty("holderSessionId").GetString(), binding.GetProperty("epoch").GetInt32()));
+        Assert.DoesNotContain("host-a", binding.GetRawText());
+
+        var vacate = Message("seat-vacate", new { roleId = Seat, epoch = 1, holderSessionId = A, activationId = ActA });
+        Assert.Equal("not-allowed", Error(await Send("host", vacate)));
+        Assert.Equal("bad-request", Error(await Send("app", Message("seat-vacate", new { roleId = Seat }), device: "laptop")));
+        Assert.Null(Error(await Send("app", vacate, device: "laptop")));
+        // Vacated: still shown quiescing until a successor claims it after the lease, never routed meanwhile.
+        Assert.Equal("quiescing", (await Send("app", Message("seat-read", new { roleId = Seat }), device: "laptop")).GetProperty("seat").GetProperty("binding").GetProperty("state").GetString());
+    }
+
+    // Re-review: only the claiming host's seat-end proves a pending binding stopped; a seat-release of one is stale.
+    [Fact]
+    public async Task Only_an_end_proves_a_pending_binding_stopped()
+    {
+        Assert.Null(Error(await Send("host", Message("seat-open", new { roleId = Seat, roleClass = "builder" }))));
+        Assert.Null(Error(await Send("host", Claim(0))));
+        Assert.Null(Error(await Send("pwa", Message("seat-quiesce", new { roleId = Seat }), device: "phone-1")));
+        var binding = new { roleId = Seat, epoch = 1, holderSessionId = A, activationId = ActA };
+        Assert.Equal("stale", Error(await Send("host", Message("seat-release", binding))));
+        Assert.Null(Error(await Send("host", Message("seat-end", binding))));
+    }
+
     // #6865 slice 3: the custody messages. Reads are any admitted device's; changes are the publishing host's, for the seat's
     // current binding, and every reply (refusals included) is a custody-result carrying custody state only.
     static readonly object Pr = new { kind = "pr", provider = "github", repository = "danswett/agent-bridge", number = 6865 };
