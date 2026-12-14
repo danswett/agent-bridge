@@ -1302,6 +1302,8 @@ public sealed class SendCommandsTests
                 {
                     Assert.Equal(machine, json.GetProperty("machine").GetString());
                     Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
+                    // #7151: the checked full id travels beside the node, so a held agent's session still resolves at the receiver.
+                    Assert.Equal(FleetSessionId.IsCanonical(id) ? id : null, json.TryGetProperty("sessionId", out var full) && full.ValueKind == JsonValueKind.String ? full.GetString() : null);
                     Assert.Equal("hello", json.GetProperty("text").GetString());
                     if (outcome == "lost") { throw new IOException("private transport detail"); }
                 }

@@ -37,8 +37,11 @@ and its machine `lastSeen` froze for 85 minutes (#6362, #6308; docs/protocol/ros
 `CoordinatorImage`, `CoordinatorHandoff`, `UpdateCoordinator`, `UpdateCoordinatorRequest` and
 `UpdateApplyRetry` (E, pre-commit only), all in src/AgentBridge.App.Core.
 `VersionSkewHeal` is live through `AutoUpdater.HealHostAsync` (AutoUpdater.cs:832-848).
-**Not on main:** `SlotPointer` (D1), stable-entry aliases (D2), `SlotMigration` (D3a), the slot
-locator/atomic migration (D3b/D3c), `SlotActivation`, or a headless updater (open #3810/#3938/#3948).
+**On main since U1-U3, mostly unwired:** `SlotPointer` (D1), the stable entries (`SlotEntry` and the root
+launcher's `StableEntryMode`, D2), `SlotMigration`'s bootstrap (D3a) and atomic publication,
+`SlotActivation`, and the U2 primitives `UpdateTransaction`, `UpdateCommitter`, `BaselineHandoff`,
+`UpdateObserver`, `UpdateWatchdog` and `UpdateReconciler`. **Not on main:** the slot locator
+`SlotVelopackLocator` (D3b), D3c's app and host cutover, or a headless updater (open #3810/#3938/#3948).
 
 **Host-only precedent:** `VersionSkewHeal` asks `host.restart`; exit 75 restarts from hostw's folder
 (docs/app-windows.md:832-848; HostLauncher/Program.cs:12, :43). Sessions survive while the roster
@@ -228,6 +231,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
 
    The new host's **health result file** binds transaction generation/slot and its own pid/start.
    The root alias ignores any result that does not match all of these.
+   `SwitchHealth.Judge` (U4b) is that judgment: a result for another switch or host is ignored; a missing check, a
+   baseline for another switch, or a live baseline session not listed once under its ids fails by name.
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
    The **root alias** serializes recovery and commit with the same OS package-writer mutex.
    **Hung-owner takeover:** the pre-armed writer intent applies even before baseline persistence/

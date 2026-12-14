@@ -17,11 +17,21 @@ public sealed class PublishPendingCommandTests
         var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
         var invoke = steps[^1];
         Assert.Equal("bash", invoke["shell"].ToString());
-        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository \"$REPOSITORY\"",
+        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository \"$REPOSITORY\" --wait-minutes \"$WAIT_MINUTES\"",
             invoke["run"].ToString());
         var env = (YamlMappingNode)invoke["env"];
         Assert.Equal("${{ github.token }}", env["GH_TOKEN"].ToString());
         Assert.Equal("${{ github.repository }}", env["REPOSITORY"].ToString());
+        // Woken by main's CI it waits for the window; the schedule and a run by hand check once.
+        Assert.Equal("${{ github.event_name == 'workflow_run' && '16' || '0' }}", env["WAIT_MINUTES"].ToString());
+        var on = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["on"];
+        Assert.Equal(["schedule", "workflow_run", "workflow_dispatch"], on.Children.Keys.Select(k => k.ToString()));
+        var ciRun = (YamlMappingNode)on["workflow_run"];
+        Assert.Equal(["CI"], ((YamlSequenceNode)ciRun["workflows"]).Children.Select(c => c.ToString()));
+        Assert.Equal(["completed"], ((YamlSequenceNode)ciRun["types"]).Children.Select(c => c.ToString()));
+        Assert.Equal(["main"], ((YamlSequenceNode)ciRun["branches"]).Children.Select(c => c.ToString()));
+        Assert.Contains("github.event.workflow_run.event == 'push'", job["if"].ToString(), StringComparison.Ordinal);
+        Assert.True(int.Parse(job["timeout-minutes"].ToString(), CultureInfo.InvariantCulture) > 16 + 5);
         var build = Array.FindIndex(steps, s => s.Children.TryGetValue("run", out var run) &&
             run.ToString() == "dotnet build tools/AgentBridge.Quality -c Release -m:1");
         var setup = Array.FindIndex(steps, s => s.Children.TryGetValue("uses", out var uses) &&
@@ -60,6 +70,15 @@ public sealed class PublishPendingCommandTests
             using var output = new StringWriter(CultureInfo.InvariantCulture);
             Assert.Equal(0, PublishPendingCommand.Run(args.Length == 0 ? ["--repository", "o/r"] : args, output, Exec, Now));
             return output.ToString().TrimEnd('\r', '\n');
+        }
+        // With a clock that the sleep moves on; returns the output and every sleep asked for.
+        public (string Output, List<TimeSpan> Sleeps) CheckWaiting(params string[] args)
+        {
+            var now = Now;
+            var sleeps = new List<TimeSpan>();
+            using var output = new StringWriter(CultureInfo.InvariantCulture);
+            Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", .. args], output, Exec, () => now, d => { sleeps.Add(d); now += d; }));
+            return (output.ToString().TrimEnd('\r', '\n'), sleeps);
         }
         (int, string) Exec(IReadOnlyList<string> args)
         {
@@ -156,6 +175,47 @@ public sealed class PublishPendingCommandTests
     [InlineData("2026-12-01T20:01:00Z", "other's publication time 2026-12-01T20:01:00.0000000+00:00 is in the future")]
     public void Invalid_or_future_publication_times_warn(string at, string message) =>
         new Fixture { Releases = Release("other", at: at) }.Refuses($"::warning::nothing re-run this time: {message}; the next check tries again");
+    // Woken by CI, a deferred publish is waited for until its window opens (a few seconds past it), then checked once more.
+    [Fact]
+    public void A_deferred_publish_inside_the_wait_is_waited_for_then_re_run()
+    {
+        var f = new Fixture { Releases = Release() + "\n" + Release("other", 3) };
+        var (output, sleeps) = f.CheckWaiting("--wait-minutes", "16");
+
+        Assert.Equal(TimeSpan.FromMinutes(12) + TimeSpan.FromSeconds(5), Assert.Single(sleeps));
+        Assert.Equal(["v0.1.20 waits: other was published 3.0 minutes ago", "re-ran run 20's publish job for v0.1.20"], output.Split('\n').Select(l => l.TrimEnd('\r')));
+        Assert.Single(f.Calls, c => c.Contains("POST"));
+    }
+    [Theory]
+    [InlineData("0", 3)]     // the schedule and a run by hand: one check
+    [InlineData("11", 3)]    // the window opens after the wait would end
+    public void A_window_that_opens_after_the_wait_is_not_waited_for(string minutes, double published)
+    {
+        var f = new Fixture { Releases = Release() + "\n" + Release("other", published) };
+        var (output, sleeps) = f.CheckWaiting("--wait-minutes", minutes);
+
+        Assert.Empty(sleeps);
+        Assert.Equal($"v0.1.20 waits: other was published {published:N1} minutes ago", output);
+        f.NoPost();
+    }
+    [Fact]
+    public void A_release_that_lands_while_waiting_ends_the_wait_without_a_second_sleep()
+    {
+        var f = new Fixture { Releases = Release() + "\n" + Release("other", 10) };
+        var reads = 0;
+        f.JobsFor = _ => { if (++reads > 1) f.Releases = Release("v0.1.21", 0); return Jobs(); };
+        var (output, sleeps) = f.CheckWaiting("--wait-minutes", "16");
+
+        Assert.Single(sleeps);
+        Assert.EndsWith("v0.1.20, main's newest green run's, is released or behind v0.1.21", output, StringComparison.Ordinal);
+        f.NoPost();
+    }
+    [Theory]
+    [InlineData("17")]
+    [InlineData("-1")]
+    [InlineData("x")]
+    public void A_wait_outside_0_to_16_minutes_warns(string minutes) =>
+        Assert.Equal("::warning::nothing re-run this time: --wait-minutes takes 0 to 16; the next check tries again", new Fixture().Check("--repository", "o/r", "--wait-minutes", minutes));
     [Theory]
     [InlineData("/workflows/")]
     [InlineData("/jobs?")]
