@@ -113,7 +113,6 @@ public sealed class RoleSeatIngress
                 if (!person) { return Reply(id, "not-allowed"); }
                 if (roleId is null) { return Reply(id, "bad-request"); }
                 if (op == "seat-quiesce") { return Reply(id, await store.QuiesceAsync(account, roleId, Admitted, ct)); }
-                // A vacate names the quiescing binding the person saw (session, activation, epoch).
                 return holder is null || activation is null || epoch is not { } v ? Reply(id, "bad-request")
                     : Reply(id, await store.VacateAsync(account, roleId, v, holder, activation, Admitted, ct));
             default:

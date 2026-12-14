@@ -72,11 +72,8 @@ a successor claims at a strictly higher epoch, and the seat keeps its custody, w
 may renew as the seat's current holder; until then even the ended holder cannot take it back. No
 grants, permissions or approvals transfer. A vacated binding still reads `quiescing` until then.
 
-The host's seat client takes a merely lapsed binding back once for the same session (never after
-that session's end was asked for). The session's end reads the seat from the relay and sends
-`seat-end` for whatever binding the relay holds for that session, active or quiescing, with the
-relay's epoch and activation, so a take-back whose reply was lost, a kill or a lapse cannot leave it
-ending a binding the relay no longer has; an end the relay did not confirm is kept and sent again.
+The host's seat client retakes a merely lapsed binding once (never after the session's end was asked for). The session's
+end sends `seat-end` for the binding the relay holds for that session, at the relay's epoch, and resends until confirmed.
 
 ## Kill linearization (OPEN 3)
 

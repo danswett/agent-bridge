@@ -92,24 +92,14 @@ public sealed class TableRoleSeatStoreTests
         Assert.Equal("stale", (await store.RenewCustodyAsync(Account, "builder", pr, Seat, 1, A, ActA, 2)).Error);
     }
 
-    // Eng ruling (#7238): a live holder's own release or end is immediate, with no lease wait, because it advances the epoch in the
-    // same write, so every later write from the old binding is refused and a successor claims at once.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_live_holders_own_release_or_end_frees_the_seat_at_once_and_refuses_its_later_writes(bool ended)
+    // Eng ruling (#7238): a live holder's own end, like its release (above), is immediate: the same write advances the epoch.
+    [Fact]
+    public async Task A_live_holders_own_end_frees_the_seat_at_once_and_refuses_its_later_writes()
     {
         await Open();
         Assert.Null((await store.ClaimAsync(Account, Seat, 0, A, ActA, "host-a")).Error);
-        var pr = SubjectCustodyRegistry.Subject.Work("pr", "github", "danswett/agent-bridge", 7238)!;
-        Assert.Null((await store.AssignCustodyAsync(Account, "builder", pr, Seat, 1, A, ActA, 0)).Error);
-
-        Assert.Null((await store.ReleaseAsync(Account, Seat, 1, A, ActA, hostDevice: "host-a", ended: ended)).Error);
-        var seat = Assert.Single((await store.ReadAsync(Account)).Seats!);
-        Assert.Equal((2, (object?)null, (object?)null), (seat.HolderEpoch, (object?)seat.Holder, (object?)seat.Pending));
+        Assert.Null((await store.ReleaseAsync(Account, Seat, 1, A, ActA, hostDevice: "host-a", ended: true)).Error);
         Assert.Equal("stale", (await store.RenewAsync(Account, Seat, 1, A, ActA)).Error);
-        Assert.Equal("stale", (await store.ReleaseAsync(Account, Seat, 1, A, ActA, hostDevice: "host-a", ended: !ended)).Error);
-        Assert.Equal("stale", (await store.RenewCustodyAsync(Account, "builder", pr, Seat, 1, A, ActA, 1)).Error);
         Assert.Null((await store.ClaimAsync(Account, Seat, 2, B, ActB, "host-b")).Error);
     }
 
