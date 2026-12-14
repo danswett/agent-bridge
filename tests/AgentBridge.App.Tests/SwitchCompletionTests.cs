@@ -205,9 +205,9 @@ public sealed class SwitchCompletionTests : IDisposable
             release.Wait(TimeSpan.FromSeconds(60));
         }) { IsBackground = true };
         holder.Start();
-        Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
         try
         {
+            Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
             // Released just before the step that crosses the cutoff: the next attempt gets the lock past it.
             var outcome = await Drive(Run(record, Hosts()), next =>
             {
