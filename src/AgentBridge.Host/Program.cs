@@ -1218,8 +1218,36 @@ async Task<int> ServeAsync(HostHandover handover)
         if (reviewHeads is not null && settings.Review.Workspace is { } reviewWorkspace)
         {
             var reviewPipe = grantPipe;
+            // The reader's hard limit (Eng, Dec 14): an untyped end, audited under the host's own principal like the idle end, and only
+            // while that reader request's own launch binds the session's current process (never a resume or another session).
+            // Unknown while a launch is unfinished (provenance throws): never ended then, and tried again next round.
+            bool Bound(Guid request, string session) { try { return reviewPipe.ReviewerBound(request, session); } catch (InvalidOperationException) { return false; } }
+            Func<Guid, string, CancellationToken, Task<bool>>? endReader = stops is not StopService readerStopper ? null : async (request, session, ct) =>
+            {
+                if (!Bound(request, session)) { return false; }
+                var key = Guid.NewGuid().ToString("D");
+                AgentAuditEntry Entry(string outcome, string reason) =>
+                    new("local", key, AgentBridge.Host.Fleet.ReviewReaderLaunch.Session, [], Ops.SessionStop, session, outcome, reason);
+                var attempted = false;
+                // Written before anything is terminated: an end the audit cannot record does not happen.
+                bool Dispatch(int pid, DateTimeOffset at) => source.Held is null && Bound(request, session)
+                    && (attempted || (attempted = agentAudit.Append(Entry("attempted", "time-limit"))));
+                var result = await readerStopper.StopAuditedAsync(new StopRequest { Id = session, Request = key }, Dispatch, ct,
+                    principal: AgentBridge.Host.Fleet.ReviewReaderLaunch.Session, personConfirmation: false, hostLimit: true);
+                var outcome = result.Outcome switch { StopOutcome.Ended => "ended", StopOutcome.Failed => "unconfirmed", _ => "refused" };
+                if (attempted) { agentAudit.Append(Entry(outcome, result.Reason ?? "")); }
+                Log($"review readers: reader {session[..Math.Min(8, session.Length)]} at its time limit: {outcome}{(result.Reason is { } why ? $" ({why})" : "")}");
+                return result.Outcome == StopOutcome.Ended;
+            };
             var readerLaunch = new AgentBridge.Host.Fleet.ReviewReaderLaunch(reviewPipe.LaunchReviewerAsync, reviewPipe.ReviewerSessionAsync,
-                () => roleSeats.HeldSession("chief"), reviewWorkspace, settings.Review.Models, log: Log);
+                () => roleSeats.HeldSession("chief"), reviewWorkspace, settings.Review.Models, log: Log,
+                ledger: Path.Combine(identity.Folder, AgentBridge.Host.Fleet.ReviewReaderLaunch.LedgerFile),
+                // Absence counts only from a whole, unheld discovery pass; otherwise unknown, and the start is kept.
+                readerOf: request => source.CaptureStopSafety() is { Held: null } pass
+                    ? pass.Sessions.FirstOrDefault(s => reviewPipe.ReviewerBound(request, s.Session.Id))?.Session.Id
+                    : throw new InvalidOperationException("discovery has not accounted for every session"),
+                end: endReader);
+            _ = readerLaunch.RunAsync(stop.Token);
             service.ReviewReaders = reviewReaders = new(roleSeats.ReviewRequestAsync, readerLaunch.LaunchAsync, id => source.Get(id) is not null,
                 settings.Review.Models, log: Log, profile: profileName);
         }

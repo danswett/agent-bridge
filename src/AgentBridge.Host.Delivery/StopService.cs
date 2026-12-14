@@ -151,12 +151,15 @@ public sealed class StopService : ISessionStopper
     public Task<StopResult> StopAuditedAsync(StopRequest request, Func<int, DateTimeOffset, bool>? beforeDispatch,
         CancellationToken cancellationToken = default, string? principal = null, Action? onConflict = null,
         Action? onReplay = null, bool personConfirmation = true, bool fleetRecovery = false,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Action? voidDispatch = null)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Action? voidDispatch = null, bool hostLimit = false)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
         if (!personConfirmation && request.Confirm is not null) { return Task.FromResult(Refused("person-required")); }
         if (fleetRecovery && (personConfirmation || beforeDispatch is null)) { return Task.FromResult(Refused("person-required")); }
-        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch), result =>
+        // hostLimit: the host's own hard limit on a session it started (a review reader, review-records.md S4b-3). It is ended untyped
+        // whether it is working or asking, but only through beforeDispatch and every process, hold and probe check an agent's end has.
+        if (hostLimit && (personConfirmation || fleetRecovery || beforeDispatch is null)) { return Task.FromResult(Refused("person-required")); }
+        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, hostLimit), result =>
             log($"end {key.ToString()[..8]} for {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Forced == true ? " (terminated)" : "")}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
             owner: (principal, request.Id), foreign: () =>
             {
@@ -166,7 +169,7 @@ public sealed class StopService : ISessionStopper
     }
 
     async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool hostLimit)
     {
         Session session;
         int processId;
@@ -208,7 +211,7 @@ public sealed class StopService : ISessionStopper
                 { return new(StopOutcome.Confirm, "person-required"); }
                 session = recovery;
             }
-            if (ConfirmationHint(session, unaged: !personConfirmation, recovery: fleetRecovery) is { } doing)
+            if (!hostLimit && ConfirmationHint(session, unaged: !personConfirmation, recovery: fleetRecovery) is { } doing)
             {
                 if (!personConfirmation) { return new(StopOutcome.Confirm, "person-required"); }
                 if (!Confirms(session.Id, request.Confirm, processId, startedAt, out var why))
@@ -230,7 +233,7 @@ public sealed class StopService : ISessionStopper
         StopResult result;
         try
         {
-            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch); }
+            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, hostLimit); }
             catch (Exception e)
             {
                 log($"end of {Short(session.Id)} (pid {processId}) failed part way: {e.Message}");
@@ -268,7 +271,7 @@ public sealed class StopService : ISessionStopper
     // be a while if another session is being typed into: a session that has started working
     // or asking meanwhile needs a second press like any other.
     async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool hostLimit)
     {
         StopResult? CheckAgent(bool rootExited = false, bool authorizeDispatch = true)
         {
@@ -280,9 +283,9 @@ public sealed class StopService : ISessionStopper
             // A saved session's lane error is a cached copy: once the row has left discovery,
             // only Error or NotResponding attention can still back recovery of its tree.
             if (source.Held is not null || current is null
-                || (fleetRecovery ? !Recoverable(current, lane: row is not null) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
+                || !hostLimit && (fleetRecovery ? !Recoverable(current, lane: row is not null) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
             { return new(StopOutcome.Confirm, "person-required"); }
-            if (ConfirmationHint(current, unaged: true, recovery: fleetRecovery) is not null) { return new(StopOutcome.Confirm, "person-required"); }
+            if (!hostLimit && ConfirmationHint(current, unaged: true, recovery: fleetRecovery) is not null) { return new(StopOutcome.Confirm, "person-required"); }
             var instance = source.ProcessOf(session.Id);
             var live = processes.GetAgentProcesses(current.Agent).FirstOrDefault(p => p.Id == pid);
             if (instance is null ? !rootExited : instance.Id != pid || instance.StartedAt is not { } bound || !Same(bound, startedAt))
@@ -329,7 +332,7 @@ public sealed class StopService : ISessionStopper
                 // asking anything, or whose launch here has not seen its window ready, is
                 // terminated without them.
                 var asking = MayBeAsking(now, out var notReady);
-                if (!confirmed && ConfirmationHint(now, asking, unaged: !personConfirmation, recovery: fleetRecovery) is { } doing)
+                if (!confirmed && !hostLimit && ConfirmationHint(now, asking, unaged: !personConfirmation, recovery: fleetRecovery) is { } doing)
                 {
                     if (!personConfirmation) { return new(StopOutcome.Confirm, "person-required"); }
                     if (beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
@@ -341,7 +344,7 @@ public sealed class StopService : ISessionStopper
                 { log($"end of {Short(session.Id)} could not bind its tree: {capture.Diagnostic}"); return Failed("still-running"); }
                 if (!personConfirmation && CheckAgent() is { } agentRefusal) { return agentRefusal; }
                 var parked = fleetRecovery && now.QueueDeferral?.LaneError is not null;
-                if (ownsTyping && !asking && !parked)
+                if (ownsTyping && !asking && !parked && !hostLimit)
                 {
                     InjectionResult typing;
                     StopResult? fenceRefusal = null;
@@ -398,7 +401,9 @@ public sealed class StopService : ISessionStopper
                 }
                 else if (ownsTyping)
                 {
-                    log(parked
+                    log(hostLimit
+                        ? $"{Short(session.Id)} (pid {pid}) is past the host's time limit for it, so /exit is not typed"
+                        : parked
                         ? $"{Short(session.Id)} (pid {pid}) has a parked lane, so /exit is not typed"
                         : notReady is not null
                         ? $"{Short(session.Id)} (pid {pid}) has not been seen ready since it was started here, so /exit is not typed"

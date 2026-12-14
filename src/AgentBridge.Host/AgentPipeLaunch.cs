@@ -108,6 +108,9 @@ public sealed class AgentPipeLaunch
         await store.WatchAsync(key, until, ct);
         return store.Get(key) is { State: LaunchRequestState.Launched, Session: { } session } ? session : null;
     }
+    // Whether session's current process is still the one that reviewer request launched (its provenance), so a resumed session is not.
+    internal bool ReviewerBound(Guid request, string session) =>
+        sessions.LaunchedBy(LaunchId(credentials.SessionPrincipal(Fleet.ReviewReaderLaunch.Session), request.ToString("D")), session);
     // #4170: a refusal the receiver makes after the envelope verified. The caller is the authenticated peer device; its subject is not
     // known to be named by any grant, so the principal says only the device. Uses the same limiter as every other refused launch.
     internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
