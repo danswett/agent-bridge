@@ -3414,6 +3414,23 @@ public partial class MergeRuleTests
         Assert.DoesNotContain("skipped unreadable run 7", posted, StringComparison.Ordinal);
     }
 
+    // The first pass over runs still going is optional: a running run whose jobs can't be read leaves the decision to the walk, which
+    // never reads one, so a main the walk finds green stays green.
+    [Fact]
+    public void A_running_run_whose_jobs_cannot_be_read_leaves_a_green_main_green()
+    {
+        var runs = MainRunsAged(MainNow, (7, "in_progress", null, 1, 4), (6, "completed", "success", 1, 80));
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: runs, unreadableRuns: new Dictionary<long, string> { [7] = "404" },
+            unreadableTimes: new Dictionary<long, int> { [7] = 10 });
+        var config = WriteConfig();
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain, utcNow: () => MainNow);
+            Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
     // #4704: only a read an earlier walk left is thrown away. One the walk had just started could finish before the walk looked at it, as on
     // a busy runner, and was then read again: an unreadable run that answered the third time was not skipped, and a fresh run's failure was
     // lost. Here every read has finished by the time it is looked at.
@@ -4561,19 +4578,23 @@ public partial class MergeRuleTests
     }
 
     [Fact]
-    public void Main_skips_unfinished_and_cancelled_runs_without_using_their_jobs()
+    public void Main_skips_cancelled_runs_without_reading_them_and_a_running_one_whose_plan_is_not_done()
     {
-        var github = new FakeGitHub(GraphQLPullRequest(Head),
-            mainRuns: MainRuns((9, "in_progress", null, 1), (8, "completed", "cancelled", 1), (5, "completed", "success", 1)));
-        var config = WriteConfig();
-        try
+        foreach (var running in new[] { "in_progress", "completed" })
         {
-            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
-            Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
-            Assert.DoesNotContain(github.RestPaths, p => p.Contains("/actions/runs/8/jobs?", StringComparison.Ordinal)
-                || p.Contains("/actions/runs/9/jobs?", StringComparison.Ordinal));
+            // A running run whose plan finished but whose product jobs aren't created yet is passed over, not malformed.
+            var github = new FakeGitHub(GraphQLPullRequest(Head),
+                mainRuns: MainRuns((9, "in_progress", null, 1), (8, "completed", "cancelled", 1), (5, "completed", "success", 1)),
+                jobsByRun: new Dictionary<long, string> { [9] = $$"""{"total_count":1,"jobs":[{"id":1,"name":"plan","status":"{{running}}","conclusion":{{(running == "completed" ? "\"success\"" : "null")}},"run_attempt":1}]}""" });
+            var config = WriteConfig();
+            try
+            {
+                MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+                Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+                Assert.DoesNotContain(github.RestPaths, p => p.Contains("/actions/runs/8/jobs?", StringComparison.Ordinal));
+            }
+            finally { File.Delete(config); }
         }
-        finally { File.Delete(config); }
     }
 
     [Theory]
@@ -4639,22 +4660,54 @@ public partial class MergeRuleTests
     [InlineData("pending", null)]
     [InlineData("requested", null)]
     [InlineData("completed", "cancelled")]
-    public void Main_never_uses_unfinished_or_cancelled_product_evidence(string status, string? conclusion)
+    public void Main_never_uses_cancelled_product_evidence_nor_a_running_run_whose_named_jobs_are_not_all_finished(string status, string? conclusion)
     {
-        var greenJobs = """
+        // app (win-arm64), a named job, is still running: the run is passed over for the older, finished one.
+        var unfinishedJobs = """
             {"total_count":5,"jobs":[
             {"id":1,"name":"plan","status":"completed","conclusion":"success","run_attempt":1},
             {"id":2,"name":"product (ubuntu-latest)","status":"completed","conclusion":"success","run_attempt":1},
             {"id":3,"name":"light","status":"completed","conclusion":"success","run_attempt":1},
             {"id":4,"name":"app (win-x64)","status":"completed","conclusion":"success","run_attempt":1},
-            {"id":5,"name":"app (win-arm64)","status":"completed","conclusion":"success","run_attempt":1}]}
+            {"id":5,"name":"app (win-arm64)","status":"in_progress","conclusion":null,"run_attempt":1}]}
             """;
+        var jobs = conclusion == "cancelled" ? GreenMainJobs : unfinishedJobs;
         var (posted, _) = JudgeMain(MainRuns((6, status, conclusion, 1), (5, "completed", "failure", 1)), new Dictionary<long, string>(),
-            jobsByRun: new Dictionary<long, string> { [6] = greenJobs });
+            jobsByRun: new Dictionary<long, string> { [6] = jobs });
         Assert.Contains("Main is red (CI c500000)", posted, StringComparison.Ordinal);
         var (none, _) = JudgeMain(MainRuns((6, status, conclusion, 1)), new Dictionary<long, string>(),
-            jobsByRun: new Dictionary<long, string> { [6] = greenJobs });
+            jobsByRun: new Dictionary<long, string> { [6] = jobs });
         Assert.Contains("No completed CI product evidence", none, StringComparison.Ordinal);
+    }
+
+    const string GreenMainJobs = """
+        {"total_count":5,"jobs":[
+        {"id":1,"name":"plan","status":"completed","conclusion":"success","run_attempt":1},
+        {"id":2,"name":"product (ubuntu-latest)","status":"completed","conclusion":"success","run_attempt":1},
+        {"id":3,"name":"light","status":"completed","conclusion":"success","run_attempt":1},
+        {"id":4,"name":"app (win-x64)","status":"completed","conclusion":"success","run_attempt":1},
+        {"id":5,"name":"app (win-arm64)","status":"completed","conclusion":"success","run_attempt":1}]}
+        """;
+
+    // Owner P0, Dec 13 2026: a run still going (a slow job main_green doesn't name, such as an Arm64 installer) is judged once its plan
+    // and every named job have finished, not left behind an older finished run until the whole run ends.
+    [Theory]
+    [InlineData("queued")]
+    [InlineData("in_progress")]
+    [InlineData("waiting")]
+    public void A_running_main_run_whose_named_jobs_all_finished_green_is_judged_over_an_older_red_one(string status)
+    {
+        var withInstaller = GreenMainJobs.Replace("\"total_count\":5", "\"total_count\":6", StringComparison.Ordinal).Replace("}]}",
+            "},\n{\"id\":6,\"name\":\"app-installer (win-arm64)\",\"status\":\"in_progress\",\"conclusion\":null,\"run_attempt\":1}]}", StringComparison.Ordinal);
+        var (posted, _) = JudgeMain(MainRuns((6, status, null, 1), (5, "completed", "failure", 1)), new Dictionary<long, string>(),
+            jobsByRun: new Dictionary<long, string> { [6] = withInstaller });
+        Assert.DoesNotContain("Main is red", posted, StringComparison.Ordinal);
+        Assert.DoesNotContain("No completed CI product evidence", posted, StringComparison.Ordinal);
+        // Only green counts from a run still going: a required job that failed in it passes it over for the older run, as before, until it ends.
+        var red = withInstaller.Replace("\"name\":\"light\",\"status\":\"completed\",\"conclusion\":\"success\"", "\"name\":\"light\",\"status\":\"completed\",\"conclusion\":\"failure\"", StringComparison.Ordinal);
+        var (older, _) = JudgeMain(MainRuns((6, status, null, 1), (5, "completed", "failure", 1)), new Dictionary<long, string>(),
+            jobsByRun: new Dictionary<long, string> { [6] = red });
+        Assert.Contains("Main is red (CI c500000)", older, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -4773,6 +4826,23 @@ public partial class MergeRuleTests
     // repository's real merge-rule.yml and catalog.yml, so the required and post-merge job names are the real ones.
     static Dictionary<string, string?> ProductRun() => new[] { "plan", "product (ubuntu-latest)", "product (windows-latest)", "product-complete", "ha-integration",
         "light-node", "light-dotnet", "light-pwa", "app-pack (win-x64)", "app-pack (win-arm64)", "app (win-x64)", "app (win-arm64)", "app-installer (win-x64)" }.ToDictionary(n => n, _ => (string?)"success");
+
+    // Owner P0, Dec 13 2026, with the real merge-rule.yml: a run still going whose required jobs all passed decides over an older red run
+    // even while an installer runs; one whose light-node failed infra-only needs an older run's result, which the running pass never reads,
+    // so it is passed over and the older real failure holds.
+    [Theory]
+    [InlineData("success", "success")]
+    [InlineData("infra", "failure")]
+    public void A_running_main_run_is_green_only_by_its_own_real_results(string lightNode, string state)
+    {
+        var runs = new Dictionary<long, Dictionary<string, string?>>
+        {
+            [7] = With(With(ProductRun(), "light-node", lightNode), "app-installer (win-arm64)", "running"),
+            [6] = With(ProductRun(), "light-node", "failure"),
+        };
+        var (posted, _) = JudgeRealMain(runs, going: 7);
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+    }
 
     [Theory]
     [InlineData("success", "success")]
@@ -5414,6 +5484,31 @@ public partial class MergeRuleTests
             tier: postmerge
             tier_jobs: [light]
         """;
+
+    // Owner P0, Dec 13 2026: in a run still going, a post-merge job still running (app (win-arm64) here) holds nothing; a running bare
+    // family instance the catalog doesn't name exactly (product (ubuntu-latest)) still does, and the run is passed over.
+    [Theory]
+    [InlineData("app (win-arm64)", "success")]
+    [InlineData("product (ubuntu-latest)", "failure")]
+    public void A_running_main_run_is_judged_once_its_blocking_jobs_finished_and_post_merge_ones_need_not(string running, string state)
+    {
+        var jobs = new[] { "plan", "light", "app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)" }
+            .Select((name, id) => new { id, name, status = name == running ? "in_progress" : "completed",
+                conclusion = name == running ? null : "success", run_attempt = 1 }).ToArray();
+        var github = new FakeGitHub(GraphQLPullRequest(Head),
+            mainRuns: MainRuns((6, "in_progress", null, 1), (5, "completed", "failure", 1)),
+            jobsByRun: new Dictionary<long, string> { [6] = JsonSerializer.Serialize(new { total_count = jobs.Length, jobs }) });
+        var folder = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"tier-{Guid.NewGuid():N}")).FullName;
+        var config = Path.Combine(folder, "merge-rule.yml");
+        File.Move(WriteConfig(), config);
+        File.WriteAllText(Path.Combine(folder, "catalog.yml"), TierCatalog);
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+            Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
 
     [Theory]
     [InlineData("app (win-arm64)", "failure", true, "success")]
