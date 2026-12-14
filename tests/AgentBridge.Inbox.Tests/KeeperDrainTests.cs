@@ -104,6 +104,30 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal([a, a, b, d], runtime.Order); // held c is skipped, never sent, and d is delivered
     }
 
+    // Mail queued before the keeper starts gets the same barrier: startup's first dispatch is the keeper's ordered pass.
+    [Fact]
+    public async Task Mail_queued_before_start_is_not_overtaken_by_a_retry_or_a_failed_negotiation()
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, E()), Admit(host, E()));
+        runtime.RefuseOnce.Add(a);
+        using (var drain = Drain(Store())!)
+        {
+            await drain.StartAsync();
+            Assert.Equal([a], runtime.Order); // a stays queued for its retry, and b waits behind it
+            await drain.DrainAsync();
+            Assert.Equal([a, a, b], runtime.Order);
+        }
+
+        var (c, d) = (Admit(host, E()), Admit(host, E()));
+        runtime.FailNegotiations = 2; // the host's start and the keeper's first pass
+        using var next = Drain(Store())!;
+        await next.StartAsync();
+        Assert.Equal([a, a, b], runtime.Order); // c could not be offered, so d is not either
+        await next.DrainAsync();
+        Assert.Equal([a, a, b, c, d], runtime.Order);
+    }
+
     [Fact]
     public async Task A_failed_pass_does_not_stop_the_timer()
     {
@@ -151,8 +175,11 @@ public sealed class KeeperDrainTests : IDisposable
         public TaskCompletionSource<AdapterResult>? Hold;
         public readonly HashSet<Guid> RefuseOnce = [];
         public TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int FailNegotiations;
         public int Sends(Guid id) { lock (sends) { return sends.GetValueOrDefault(id); } }
-        public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
+        public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Interlocked.Decrement(ref FailNegotiations) >= 0
+            ? Task.FromException<Negotiation>(new IOException("runtime not ready"))
+            : Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
             .Where(c => c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
