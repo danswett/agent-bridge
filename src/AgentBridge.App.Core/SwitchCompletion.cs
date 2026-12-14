@@ -33,6 +33,18 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(rollbackReserve, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(rollbackReserve, WriterIntent.UpdateBudget);
         var cutoff = record.UpdateDeadline - rollbackReserve;
+        // Fenced before any effect (a stop marker, an ask, a root alias start): the durable transaction must still be this
+        // record, pending health. Once it is, nothing else can replace it while this observer holds the singleton: a new
+        // commit is refused while it is pending, and only an observer clears it.
+        string fence;
+        while ((fence = Locked(hosts, held => Ours(new UpdateTransaction(root, time), record, pendingHealth: true) ?? "ours")) == "lock-held"
+            && time.GetUtcNow() < cutoff)
+        {
+            await Task.Delay(Poll, time, ct);
+        }
+        // Held past the cutoff: no exit any more, but recovery keeps its reserve (and takes the lock until the deadline).
+        if (fence == "lock-held") { return await RecoverAsync(record, rollbackReserve, Expired, hosts, recovery, ct); }
+        if (fence != "ours") { return fence; }
         // An old pair already gone left for this switch before (an observer relaunched after the exit): nothing is asked
         // again, and the root alias is never started a second time.
         var gone = !hosts.Alive(record.OldPair.HostPid, record.OldPair.HostStarted) && !hosts.Alive(record.OldPair.LauncherPid, record.OldPair.LauncherStarted);
@@ -43,8 +55,10 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         {
             // Inside the lock as well: a pass is only this switch's while the cutoff has not passed and the pair that
             // passed still runs, both of it.
+            // The cutoff again after the pair's probes, which take time too: the clear is the decision.
             var committed = Locked(hosts, held => time.GetUtcNow() >= cutoff ? "past-cutoff"
                 : !Serving(hosts, passed!) ? "candidate-gone"
+                : time.GetUtcNow() >= cutoff ? "past-cutoff"
                 : new UpdateTransaction(root, time).Clear(held, record) ?? "committed");
             if (committed == "lock-held" && time.GetUtcNow() < cutoff) { await Task.Delay(Poll, time, ct); continue; }
             if (committed == "candidate-gone") { failed = "the new pair ended or was replaced before its pass was committed"; break; }
@@ -135,15 +149,17 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         }
     }
 
-    // Null when the durable transaction is this switch's (same id, generation and deadline); otherwise why not.
-    string? Ours(UpdateTransaction transactions, UpdateTransaction.Record current)
+    // Null when the durable transaction is this switch's (same id, generation and deadline, and still pending health when
+    // asked); otherwise why not. One read.
+    static string? Ours(UpdateTransaction transactions, UpdateTransaction.Record current, bool pendingHealth = false)
     {
         UpdateTransaction.Record? now;
         try { now = transactions.Read(); }
         catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
         return now is null ? "idle"
-            : now.Transaction == current.Transaction && now.Generation == current.Generation && now.UpdateDeadline == current.UpdateDeadline ? null
-            : "superseded";
+            : now.Transaction != current.Transaction || now.Generation != current.Generation || now.UpdateDeadline != current.UpdateDeadline ? "superseded"
+            : pendingHealth && now.Phase != UpdateTransaction.Phase.PendingHealth ? "not-pending-health"
+            : null;
     }
 
     // Recovery's lock (section 5 step 7), for the commit too: an abandoned mutex is taken once its registered helper has
