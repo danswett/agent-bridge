@@ -67,7 +67,9 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         if (!File.Exists(path)) { return new(generation, [], Directory.EnumerateFiles(root, aside + "*.json").Any()); }
         try
         {
-            if (JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path)) is { Processes: not null } read)
+            // Whole or damaged: a generation, and every process named by pid, start and kind.
+            if (JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path)) is { Generation: > 0, Processes: { } processes } read
+                && processes.All(p => p is { Id: > 0, Started: > 0, Kind: "alias" or "launcher" or "host" }))
             {
                 return read.Generation == generation ? read : new(generation, []);
             }

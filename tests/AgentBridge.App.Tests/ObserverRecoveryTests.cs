@@ -103,9 +103,11 @@ public sealed class ObserverRecoveryTests : IDisposable
     // A kept record damaged after a partial stop: the host whose launcher has gone can no longer be told, so the stop is
     // never proven from ancestry (even where the host was reparented to an ordinary program), and recovery ends terminal.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void A_damaged_kept_record_never_proves_the_stop(bool reparented)
+    [InlineData(false, "{damaged")]
+    [InlineData(true, "{damaged")]
+    [InlineData(true, """{"Processes":[{"Id":300,"Started":1,"Kind":"host"}]}""")]
+    [InlineData(true, """{"Generation":3,"Processes":[{"Id":300}]}""")]
+    public void A_damaged_kept_record_never_proves_the_stop(bool reparented, string damaged)
     {
         Pair(300, 301, Next.Slot.RelativePath);
         var refusals = 1;
@@ -113,7 +115,7 @@ public sealed class ObserverRecoveryTests : IDisposable
             (pid, _) => { if (pid == 300 && refusals-- > 0) { return false; } table.Remove(pid); return true; }, starts.Add, (pid, _) => table.ContainsKey(pid)).Actions;
         Assert.False(actions.StopFailedPair(Record));
         table[300] = reparented ? [table[300][0], new(5, T, Path.Combine(root, Exe("explorer")))] : [table[300][0]];
-        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailedPairFile), "{damaged");
+        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailedPairFile), damaged);
 
         Assert.False(actions.StopFailedPair(Record));
         table.Remove(300);
