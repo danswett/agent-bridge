@@ -27,8 +27,10 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
     internal sealed record Key(string Repository, int Pr, string Head, string Family);
 
     // Holder: the live claim's principal and its lease end; Verdict, once written, makes the record final.
+    // PendingHandover: a coordinator's claim (S4a, Eng ruling Dec 14), held until review-handover moves it to the reader; its
+    // holder may renew or release it but never write the verdict.
     internal sealed record ReviewRecord(Key Key, long Revision, string? Holder, DateTimeOffset? LeaseEnds, string? ReaderSession, string? Model,
-        string? Verdict = null, string? Summary = null, string? Writer = null, DateTimeOffset? WrittenAt = null)
+        string? Verdict = null, string? Summary = null, string? Writer = null, DateTimeOffset? WrittenAt = null, bool PendingHandover = false)
     {
         public bool Final => Verdict is not null;
         public bool Claimed(DateTimeOffset now) => !Final && Holder is not null && now < LeaseEnds;
@@ -38,7 +40,7 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
 
     // A new claim, or the holder's renewal; another reader's live claim is held, a final record is final.
     public Task<ReviewResult> ClaimAsync(string account, Key key, string holder, string readerSession, string model,
-        Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
+        Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default, bool coordinator = false)
     {
         if (Bad(account) || !Valid(key) || !Text(holder, 256) || !Text(readerSession, 128) || !Text(model, 128)) { return Refused("bad-request"); }
         return Change(account, key, authorized, ct, (now, current, head) =>
@@ -47,7 +49,9 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
             if (current is not null && current.Claimed(now) && current.Holder != holder) { return new("held", current); }
             // Two families' reads stay independent: a reader that holds or wrote another family at this head may not take this one.
             if (head.Any(r => r.Key.Family != key.Family && (r.Writer == holder || r.Claimed(now) && r.Holder == holder))) { return new("conflict"); }
-            return new(null, new ReviewRecord(key, (current?.Revision ?? 0) + 1, holder, now + Lease, readerSession, model));
+            // The holder's renewal keeps whether it awaits handover; a new claim is a coordinator's only when it says so.
+            var pending = current is not null && current.Claimed(now) && current.Holder == holder ? current.PendingHandover : coordinator;
+            return new(null, new ReviewRecord(key, (current?.Revision ?? 0) + 1, holder, now + Lease, readerSession, model, PendingHandover: pending));
         });
     }
 
@@ -55,7 +59,7 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
     {
         if (Bad(account) || !Valid(key) || !Text(holder, 256)) { return Refused("bad-request"); }
         return Change(account, key, authorized, ct, (now, current, _) => current is not null && current.Claimed(now) && current.Holder == holder
-            ? new(null, current with { Revision = current.Revision + 1, Holder = null, LeaseEnds = null }) : new("stale", current));
+            ? new(null, current with { Revision = current.Revision + 1, Holder = null, LeaseEnds = null, PendingHandover = false }) : new("stale", current));
     }
 
     // The verdict, by the live claim's holder only, at that exact head; written once.
@@ -66,7 +70,22 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
         return Change(account, key, authorized, ct, (now, current, _) =>
             current?.Final == true ? new("final", current)
             : current is null || !current.Claimed(now) || current.Holder != holder ? new("stale", current)
+            : current.PendingHandover ? new("handover-pending", current)
             : new(null, current with { Revision = current.Revision + 1, Holder = null, LeaseEnds = null, Verdict = verdict, Summary = summary, Writer = holder, WrittenAt = now }));
+    }
+
+    // The coordinator's live claim, once, to a reader session on the same host: the lease is never extended, and afterwards only
+    // the reader renews, releases or writes. The reader must not hold or have written another family at this head.
+    public Task<ReviewResult> HandoverAsync(string account, Key key, string from, string to, string readerSession,
+        Func<CancellationToken, Task<bool>>? authorized = null, CancellationToken ct = default)
+    {
+        if (Bad(account) || !Valid(key) || !Text(from, 256) || !Text(to, 256) || !Text(readerSession, 128) || from == to
+            || from.Split('/')[0] != to.Split('/')[0]) { return Refused("bad-request"); }
+        return Change(account, key, authorized, ct, (now, current, head) =>
+            current?.Final == true ? new("final", current)
+            : current is null || !current.Claimed(now) || current.Holder != from || !current.PendingHandover ? new("stale", current)
+            : head.Any(r => r.Key.Family != key.Family && (r.Writer == to || r.Claimed(now) && r.Holder == to)) ? new("conflict")
+            : new(null, current with { Revision = current.Revision + 1, Holder = to, ReaderSession = readerSession, PendingHandover = false }));
     }
 
     // Every family's record at one exact head, in family order: what CI's review-need read (S1) consumes.
@@ -187,7 +206,7 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
     {
         ["repository"] = r.Key.Repository, ["pr"] = r.Key.Pr, ["head"] = r.Key.Head, ["family"] = r.Key.Family, ["revision"] = r.Revision,
         ["holder"] = r.Holder, ["leaseEnds"] = r.LeaseEnds, ["readerSession"] = r.ReaderSession, ["model"] = r.Model,
-        ["verdict"] = r.Verdict, ["summary"] = r.Summary, ["writer"] = r.Writer, ["writtenAt"] = r.WrittenAt,
+        ["verdict"] = r.Verdict, ["summary"] = r.Summary, ["writer"] = r.Writer, ["writtenAt"] = r.WrittenAt, ["pendingHandover"] = r.PendingHandover,
     };
 
     // A row this relay cannot read fails the operation (unavailable); it is never read as no record.
@@ -195,8 +214,9 @@ internal sealed class TableReviewRecordStore(RoleSeatFence fence)
     {
         var key = new Key(e.GetString("repository") ?? "", e.GetInt32("pr") ?? 0, e.GetString("head") ?? "", e.GetString("family") ?? "");
         var r = new ReviewRecord(key, e.GetInt64("revision") ?? 0, e.GetString("holder"), e.GetDateTimeOffset("leaseEnds"), e.GetString("readerSession"),
-            e.GetString("model"), e.GetString("verdict"), e.GetString("summary"), e.GetString("writer"), e.GetDateTimeOffset("writtenAt"));
-        return Valid(key) && e.RowKey == RowKey(key) && r.Revision >= 1 && (r.Holder is null) == (r.LeaseEnds is null)
+            e.GetString("model"), e.GetString("verdict"), e.GetString("summary"), e.GetString("writer"), e.GetDateTimeOffset("writtenAt"),
+            e.GetBoolean("pendingHandover") ?? false);
+        return Valid(key) && e.RowKey == RowKey(key) && r.Revision >= 1 && (r.Holder is null) == (r.LeaseEnds is null) && (!r.PendingHandover || r.Holder is not null)
             && (r.Verdict is null ? r.WrittenAt is null && r.Writer is null : Verdicts.Contains(r.Verdict) && r.WrittenAt is not null && r.Writer is not null && r.Holder is null)
             ? r : throw new RequestFailedException("Unreadable review record.");
     }
