@@ -244,6 +244,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    `UpdateObserverLoop` (U4) is the root observer's loop around it: each look carries on a recovery already
    begun, leaves terminal failed recovery, and otherwise reconciles under the lock, completing a published switch
    pending health. A relaunched observer finds the old pair gone and does not exit it again. No caller yet.
+   `InstallProcesses` (U4) finds this installation's pairs by image and parent: a host whose parent is the
+   launcher beside it, never the same image run as an agent's helper; any doubt names no pair, so the switch
+   fails safe through its health gate. Only a slot launcher the root alias started passes 75 up as Switch.
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
    The **root alias** serializes recovery and commit with the same OS package-writer mutex.
    **Hung-owner takeover:** the pre-armed writer intent applies even before baseline persistence/
