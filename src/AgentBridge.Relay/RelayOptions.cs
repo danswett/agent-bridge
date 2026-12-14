@@ -80,6 +80,7 @@ public sealed class RelayOptions
     // Role seats (roleSeatsV1, docs/design/roster-seats-phase1.md): off unless enabled; then advertised and served.
     public RoleSeatOptions RoleSeats { get; set; } = new();
     public ReviewRecordOptions ReviewRecords { get; set; } = new();
+    public GitHubWebhookOptions GitHubWebhook { get; set; } = new();
 
     // Test hooks. Tap observes every forwarded payload; Route lets a test play a hostile
     // relay that redirects or forges routing.
@@ -95,6 +96,14 @@ public sealed class RelayMessageOptions
     public string? ManagedIdentityClientId { get; set; }
     // Test only: shared conditional storage without Azure or a listening relay.
     public IRosterStore? Store { get; set; }
+}
+
+// The GitHub App webhook (review-records.md S3): off unless Secret is set (SRE, from Key Vault; never logged). Installations
+// maps "installationId:owner/name=accountId" entries, separated by ';'; anything unmapped is acknowledged and dropped.
+public sealed class GitHubWebhookOptions
+{
+    public string? Secret { get; set; }
+    public string? Installations { get; set; }
 }
 
 // Durable review records (docs/design/review-records.md), in their own table; off unless Enabled.

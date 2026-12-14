@@ -192,6 +192,29 @@ public static class RelayApp
         }
         else { app.MapGet("/", () => Results.Text("Slipgates relay. It serves no app code; the PWA is published separately.")); }
 
+        // S3 (review-records.md): the GitHub App webhook, only with a secret and review records configured. A hint only.
+        if (!string.IsNullOrEmpty(options.GitHubWebhook.Secret) && app.Services.GetRequiredService<RoleSeatBackend>().Reviews is { } reviews)
+        {
+            var hubForHints = app.Services.GetRequiredService<RelayHub>();
+            var receiver = new GitHubWebhookReceiver(options.GitHubWebhook.Secret, options.GitHubWebhook.Installations, reviews, hubForHints.PushReviewHeadAsync);
+            app.MapPost("/v1/github/webhook", async (HttpContext ctx) =>
+            {
+                // The server's general body limit is far smaller than a pull-request delivery; this endpoint keeps its own cap.
+                if (ctx.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+                { limit.MaxRequestBodySize = GitHubWebhook.MaxBody + 1; }
+                if (ctx.Request.ContentLength > GitHubWebhook.MaxBody) { return Results.StatusCode(StatusCodes.Status413PayloadTooLarge); }
+                using var body = new MemoryStream();
+                var buffer = new byte[16384];
+                for (int read; (read = await ctx.Request.Body.ReadAsync(buffer, ctx.RequestAborted)) > 0;)
+                {
+                    if (body.Length + read > GitHubWebhook.MaxBody) { return Results.StatusCode(StatusCodes.Status413PayloadTooLarge); }
+                    body.Write(buffer, 0, read);
+                }
+                var h = ctx.Request.Headers;
+                return Results.StatusCode(await receiver.ReceiveAsync(h["X-GitHub-Event"], h["X-GitHub-Delivery"], h["X-Hub-Signature-256"], body.ToArray(), ctx.RequestAborted));
+            });
+        }
+
         // Liveness: the process answers. Version lets a deploy check which build is serving.
         app.MapGet("/healthz", (RelayHub hub) => Results.Ok(new { ok = true, online = hub.Online, version = options.Version, sockets = hub.OnlineByKind().Select(s => new { site = s.Site, kind = s.Kind, count = s.Count }) }));
         // Readiness: false once draining, so the platform stops sending new sockets here.

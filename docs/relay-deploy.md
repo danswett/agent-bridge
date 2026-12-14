@@ -674,6 +674,11 @@ Off until an app sets `roleSeats: true` in `regions/westus2.bicepparam` (it need
   `Relay__ReviewRecords__TableName` and `Relay__ReviewRecords__ManagedIdentityClientId`; the relay then advertises
   `reviewRecordsV1`. Off by default. `Relay__ReviewRecords__ReadAllRoles` (comma-separated) names the roles whose seat holder
   reads every family: absent is `chief,quality`; empty, or any malformed entry, grants nobody.
+* The GitHub App webhook ([review records S3](design/review-records.md)): `Relay__GitHubWebhook__Secret` (the App's
+  webhook secret, from Key Vault; never logged) and `Relay__GitHubWebhook__Installations`
+  (`installationId:owner/name=accountId` entries separated by `;`) turn on `POST /v1/github/webhook` when review
+  records are on. Point the App's webhook there for `pull_request` events. A bad signature answers 401; everything
+  else 202, and only verified, new, mapped, rate-allowed heads mark a review needed and hint hosts that ask.
 
 Turn it on as for the roster: staging first (what-if shows only the table service, the table, the
 one role assignment and the four variables), then production with a person's approval. The
