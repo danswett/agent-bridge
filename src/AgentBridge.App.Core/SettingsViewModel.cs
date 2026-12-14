@@ -28,6 +28,9 @@ public interface IUpdater
     PackageDigest? PendingDigest => null;
     Task DownloadAsync(Action<int> progress);
     bool ReportsDownloadFacts => false;
+    // D3c (update-coordinator.md C3): the install goes through the slots and leaves the hosts running. False unless the
+    // activation setting is on (C2); every legacy gate then applies as before.
+    bool KeepsHostRunning => false;
     Task DownloadAsync(Action<int> progress, Action<long, long?> bytes) => DownloadAsync(progress);
     // The release downloaded and ready to apply: the one the last check found, once downloaded.
     // Null when a later check (or a change of feed) has found another since, or none.
