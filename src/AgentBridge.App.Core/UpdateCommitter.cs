@@ -73,9 +73,11 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
         var record = new UpdateTransaction.Record(request.Transaction, request.Generation, UpdateTransaction.Phase.PendingHealth,
             request.Next.Slot.Version, request.Next, previous, handoff.OldPair, intent.UpdateDeadline);
         if (transactions.Read() is not null) { return "transaction-pending"; }
-        // Waiting for the lock and verifying the old slot spend the helper's budget too: an expired handoff publishes nothing.
-        if (time.GetUtcNow() >= intent.WriterDeadline) { return "writer-deadline-passed"; }
         if (Gate(gates) is { } closed) { return closed; }
+        // Waiting for the lock, verifying the old slot and asking the gates spend the helper's budget too: an expired
+        // handoff publishes nothing.
+        if (time.GetUtcNow() >= intent.UpdateDeadline) { return "update-deadline-passed"; }
+        if (time.GetUtcNow() >= intent.WriterDeadline) { return "writer-deadline-passed"; }
         transactions.Publish(held, intent, record);
 
         string? Abort(string why)
@@ -95,6 +97,8 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
         if (observer is null) { return Abort("observer-not-acknowledged"); }
         void AtCommitPoint()
         {
+            // The gates first: their reads take time, which the deadlines below are then checked after.
+            if (Gate(gates) is { } closed) { throw new Refused(closed); }
             var now = time.GetUtcNow();
             if (now >= intent.UpdateDeadline) { throw new Refused("update-deadline-passed"); }
             if (now >= intent.WriterDeadline) { throw new Refused("writer-deadline-passed"); }
@@ -102,7 +106,6 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
             try { alive = running(observer.Pid, observer.Started); }
             catch (Exception e) when (e is not Refused) { throw new Refused("observer-unverifiable"); }
             if (!alive) { throw new Refused("observer-gone"); }
-            if (Gate(gates) is { } closed) { throw new Refused(closed); }
         }
         try { pointer.Publish(request.Next, AtCommitPoint, request.Generation); }
         catch (Refused why) { return Abort(why.Message); }
