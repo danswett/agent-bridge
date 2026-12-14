@@ -9,6 +9,7 @@ public sealed class SwitchRequesterTests : IDisposable
 {
     readonly string root = Directory.CreateTempSubdirectory("switch-requester-").FullName;
     readonly List<ProcessStartInfo> started = [];
+    readonly List<string> released = [];
     static readonly SlotPointer.Target Next = new(new SlotPreparation.Prepared($"slots/0.2.0-{new string('a', 64)}", "0.2.0",
         new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
     int helperExit;
@@ -26,11 +27,12 @@ public sealed class SwitchRequesterTests : IDisposable
     {
         started.Add(info);
         if (info.ArgumentList[0] == "--update-watchdog-v1" && watchdogReadies) { new UpdateObserver(root).Ready(Me(), Me()); }
-        return new(700 + started.Count, 7000 + started.Count, async ct =>
+        var n = started.Count;
+        return new(700 + n, 7000 + n, async ct =>
         {
             if (!helperEnds) { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
             return helperExit;
-        });
+        }, () => released.Add(info.ArgumentList[0]));
     }
 
     SwitchRequester Requester => new(root, "work", Start) { ReadinessWait = TimeSpan.FromMilliseconds(500), Poll = TimeSpan.FromMilliseconds(20), HelperWait = TimeSpan.FromSeconds(2) };
@@ -73,6 +75,8 @@ public sealed class SwitchRequesterTests : IDisposable
 
         Assert.Equal(["--update-watchdog-v1", "--update-commit-v1"], started.Select(s => s.ArgumentList[0]));
         Assert.Equal(["--update-watchdog-v1", "--profile", "work"], started[0].ArgumentList);
+        // Its handle let go at once: the watchdog is never waited for.
+        Assert.Equal(["--update-watchdog-v1"], released);
     }
 
     [Fact]
