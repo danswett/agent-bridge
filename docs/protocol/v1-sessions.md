@@ -1675,6 +1675,20 @@ anything else is an error and changes nothing. Result: `{ "applied": bool, "vers
 Applied only when newer (higher `version`, then greater `origin`); never forwarded as such, and never lifts a kill
 ([fleet-flags.md](../design/fleet-flags.md#propagation-slice-1b)).
 
+### `agent.mailbox.flag` (stuck mailbox flag to the Chief, HOLD plan B1a; dark)
+
+Built but not wired: nothing constructs the receiver yet, so a host answers it as an unknown op until B1b
+([doorbell-mailbox-delivery.md](../design/doorbell-mailbox-delivery.md), "The stuck flag across hosts").
+Host to host only, one hop, never forwarded. Request `data`, exactly these fields, each once:
+`{ "v": 1, "session": "<full id>", "reason": "reader-unproven"|"probe-unfit"|"mailbox-unfiled", "held": 1-10000,
+"since": "<UTC, not more than 5 minutes ahead>", "chief": "<session id>", "roleId": "<seat id>", "epoch": N }`.
+Result: `{ "applied": bool, "code" }`. Codes, checked in this order: `off` (FleetMode off or read-only), `untrusted` (the
+`agent.lite.kill` channel rule), `malformed`, `limited` (one per sending machine and session per hour, 20 per sending machine
+per hour, at most 64 sending machines tracked at once, all before any read), `not-chief` (`roleId` is not this host's `agents.chiefRole` seat), `not-yours` (the registry does
+not list `session` on the sending machine), `not-holder` (a fresh seat read does not show `chief` at `epoch`, or `chief` is not
+live here), `unavailable` (a read or the offer failed), else `applied` (`off` again if the switch went off during the reads): the Chief is offered the stuck line plus
+`on host <sending machine id>`, written by the receiver, as `agent-bridge-host` mail. It changes no delivery state.
+
 ### Managing a machine
 
 #### Remote lane-delivery configuration: contract only

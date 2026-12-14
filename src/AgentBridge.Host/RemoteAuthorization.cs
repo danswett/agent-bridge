@@ -9,6 +9,8 @@ public sealed class RemoteAuthorization : IDisposable
 {
     static readonly HashSet<string> Reads = [Ops.Hello, Ops.SessionsList, Ops.SessionGet, Ops.SessionsSubscribe];
     static readonly HashSet<string> HostOperations = [Ops.Hello, UsageProtocol.Get, TransferProtocol.Op, Lite.LiteReceiver.Op, Lite.LiteKill.Op, Lite.FleetFlags.PeerOp,
+        // HOLD plan B1a: a host of this account flagging its own stuck session to this host's Chief; the receiver judges the channel rule.
+        Lite.MailboxFlagReceiver.Op,
         // #5551 S3 row 2: a target host revalidating, at its start slot, a launch this host forwarded; the same channel rule as the kill.
         Lite.LaunchSlotResponder.Op,
         // G9: a host of this account launching under a grant; the receiver judges the same channel rule and its own grant.

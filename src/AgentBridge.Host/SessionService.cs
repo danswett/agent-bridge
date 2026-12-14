@@ -270,6 +270,7 @@ public sealed class SessionService
     // #5551 S3 row 2: answers a target host's start-slot revalidation for a launch this host forwarded; set where the credential store exists.
     public Lite.LaunchSlotResponder? LaunchSlotResponder { get; set; }
     public Lite.FleetFlags? FleetFlags { get; init; } // fleet.flags.set (#6873), LocalApi admits only the person; agent.fleet.flags from peers
+    public Lite.MailboxFlagReceiver? MailboxFlags { get; init; } // agent.mailbox.flag from peers (HOLD plan B1a); dark: nothing sets it until B1b
     public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
     // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
     // null until the mailbox is activated (#5865), as on the pipe.
@@ -397,6 +398,8 @@ public sealed class SessionService
                 return LaunchSlotResponder.Answer(Lite.LiteChannel.Of(secure), data);
             case Lite.FleetFlags.PeerOp when FleetFlags is not null && channel is SecureChannel secure:
                 return FleetFlags.HandlePeer(Lite.LiteChannel.Of(secure), data);
+            case Lite.MailboxFlagReceiver.Op when MailboxFlags is not null && channel is SecureChannel secure:
+                return await MailboxFlags.ReceiveAsync(Lite.LiteChannel.Of(secure), data, CancellationToken.None);
             // A person's device through the relay, with a command it signed. Never this machine's
             // pipe, which agents and the MCP server reach, nor the Home Assistant connector.
             case TrustProtocol.Answer when TrustAnswers is not null && channel is SecureChannel secure:

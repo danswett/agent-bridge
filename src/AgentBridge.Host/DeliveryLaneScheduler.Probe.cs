@@ -97,9 +97,13 @@ internal sealed partial class DeliveryLaneScheduler
     {
         if (Flag is null || flagged.TryGetValue(session, out var last) && now - last < FlagEvery) { return; }
         flagged[session] = now;
-        flags.Add((session, $"agent-bridge-host: mailbox stuck: session {session} reason {reason}, {count} held since {since:O}. " +
-            $"Nothing is typed; it is probed again every {Reprobe.TotalMinutes:0} minutes."));
+        flags.Add((session, StuckText(session, reason, count, since)));
     }
+
+    // The flag's one text, written by the host offering it: its own hold, or a checked agent.mailbox.flag naming the sending machine's id.
+    internal static string StuckText(string session, string reason, int count, DateTimeOffset since, string? host = null) =>
+        $"agent-bridge-host: mailbox stuck: session {session}{(host is null ? "" : " on host " + host)} reason {reason}, {count} held since {since:O}. " +
+        $"Nothing is typed; it is probed again every {Reprobe.TotalMinutes:0} minutes.";
 
     // Outside the scheduler lock, at the start of a dispatch pass. A flag that cannot be offered is logged, never thrown into the pass.
     void SendFlags()
