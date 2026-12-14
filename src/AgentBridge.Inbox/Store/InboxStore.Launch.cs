@@ -1,7 +1,15 @@
 namespace AgentBridge.Inbox.Store;
 
-// Starting while Keeper is null; registered once an authenticated keeper identity is committed for the row's current nonce.
-public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset StartedAt) { public bool Registered => Keeper is not null; }
+// Starting while Keeper is null; registered once an authenticated keeper identity is committed for the row's current nonce. Session: the
+// session that keeper named (keeper.session, L3), once named. Both live in the keeper column as "<identity> <session>", inside its
+// MaxNameBytes bound, so no schema change and no new rows (BootstrapDb unchanged); an identity never holds a space.
+public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset StartedAt, string? Session = null)
+{
+    public bool Registered => Keeper is not null;
+
+    internal static LaunchRow Read(Guid nonce, string? column, DateTimeOffset started) => column?.Split(' ', 2) is [var keeper, var session]
+        ? new(nonce, keeper, started, session) : new(nonce, column, started);
+}
 
 // f2 launch-once rows (§7.6, `launches`): one per request ID, never a second start. Rows are kept (no GC yet); MaxLaunches bounds them and
 // BootstrapDb charges them.
@@ -10,7 +18,34 @@ public sealed partial class InboxStore
     internal const int MaxLaunches = 128;
 
     public LaunchRow? Launch(Guid requestId) => Rows("SELECT nonce, keeper, started FROM launches WHERE request = $0",
-        r => new LaunchRow(r.GetGuid(0), r.IsDBNull(1) ? null : r.GetString(1), new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero)), requestId).SingleOrDefault();
+        r => LaunchRow.Read(r.GetGuid(0), r.IsDBNull(1) ? null : r.GetString(1), new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero)), requestId).SingleOrDefault();
+
+    // The launch whose keeper named this session, if any.
+    public Guid? LaunchOf(string session) => Guid.TryParseExact(session, "D", out var id) && id.ToString("D") == session
+        ? Rows("SELECT request FROM launches WHERE keeper LIKE '% ' || $0", r => (Guid?)r.GetGuid(0), session).SingleOrDefault() : null;
+
+    // L3 (keeper.session): the registered keeper of a request names its session. In one transaction the session's input becomes inbox-owned
+    // (the r-0 sessions gate) and the launch row records the session, so the same keeper naming the same session again, after a host restart
+    // too, is acked again, and nothing else may claim it.
+    public string? NameSession(Guid requestId, string keeper, string session)
+    {
+        if (!Guid.TryParseExact(session, "D", out var id) || id.ToString("D") != session) { return "bad-session"; }
+        if (keeper.Contains(' ') || !Fits($"{keeper} {session}", MaxNameBytes)) { return "invalid-keeper"; }
+        return Progress(() =>
+        {
+            using var t = Begin();
+            if (Launch(requestId) is not { } row) { return "unknown-request"; }
+            if (row.Keeper is not { } registered) { return "not-registered"; }
+            if (registered != keeper) { return "wrong-keeper"; }
+            if (row.Session is { } named) { return named == session ? null : "session-named"; }
+            if (OwnerOf(session) == InputOwner.Inbox) { return "session-owned"; }
+            if (Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
+            Exec("INSERT INTO sessions VALUES($0, $1)", session, clock().UtcTicks);
+            Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper = $2", requestId, $"{keeper} {session}", keeper);
+            Commit();
+            return (string?)null;
+        });
+    }
 
     public IReadOnlyList<(Guid Request, LaunchRow Row)> StartingLaunches() => Rows("SELECT request, nonce, started FROM launches WHERE keeper IS NULL",
         r => (r.GetGuid(0), new LaunchRow(r.GetGuid(1), null, new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero))));

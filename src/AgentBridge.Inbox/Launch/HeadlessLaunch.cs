@@ -16,14 +16,12 @@ public sealed record LaunchReply(LaunchStatus Status, string? Refused = null);
 // - Reattach runs before this incarnation launches anything and snapshots the rows still starting, each with its replacement nonce; from
 //   RegistrationGrace later the sweep works through that snapshot only, so neither a replacement still starting (the §7 budget allows it
 //   15 s) nor a launch of this incarnation is replaced. A candidate leaves it only once handled, so a failed sweep resumes on the next call.
-// - (L3, keeper.session) which launch named a session is kept in memory only, not in the store (no schema change: BootstrapDb is pinned).
-//   A retry after a host restart, in the window between the owner commit and its ack, is refused "session-owned"; the keeper ends its
-//   runtime and the inbox-owned session is recovered like any whose keeper is gone.
+
 public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Func<DateTimeOffset> clock)
 {
     public static readonly TimeSpan RegistrationGrace = TimeSpan.FromSeconds(10);
     readonly Lock gate = new();
-    readonly Dictionary<Guid, string> named = [];
+
     readonly Queue<(Guid Request, Guid Old, Guid Fresh)> candidates = [];
     DateTimeOffset? reattachedAt;
     bool sweeping;
@@ -43,22 +41,8 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
 
     // L3 (keeper.session, agreed with MESSAGING Dec 13 17:57): after ACP session/new the registered keeper of a request names its session, and
     // the session's input is inbox-owned from then on, persisted before anything is published or any prompt goes in. The caller acks only on
-    // null; the same keeper naming the same session again in this incarnation is acked again.
-    public string? CommitSession(Guid requestId, string keeper, string session)
-    {
-        if (!Guid.TryParseExact(session, "D", out var id) || id.ToString("D") != session) { return "bad-session"; }
-        if (store.Launch(requestId) is not { } row) { return "unknown-request"; }
-        if (row.Keeper is not { } registered) { return "not-registered"; }
-        if (registered != keeper) { return "wrong-keeper"; }
-        lock (gate)
-        {
-            if (named.TryGetValue(requestId, out var earlier)) { return earlier == session ? null : "session-named"; }
-            if (store.SetOwner(session, InputOwner.Legacy, InputOwner.Inbox) is { } refused)
-            { return refused == "stale-owner" ? "session-owned" : refused; }
-            named[requestId] = session;
-            return null;
-        }
-    }
+    // null; the same keeper naming the same session again (a retry after a lost ack, or a reattach after a host restart) is acked again.
+    public string? CommitSession(Guid requestId, string keeper, string session) => store.NameSession(requestId, keeper, session);
 
     public LaunchReply Status(Guid requestId) => store.Launch(requestId) switch
     {

@@ -68,17 +68,21 @@ public sealed class KeeperSessionTests : IDisposable
         Assert.Equal("session-owned", launch.CommitSession(request, Keeper, Session));
     }
 
-    // Which launch named a session is known only to the host incarnation that committed it (no schema change; BootstrapDb is pinned). A retry
-    // after a host restart, in the window between the commit and its ack, is refused; the keeper ends its runtime and recovery takes over.
+    // The launch row records the named session, so a live keeper reattaching after a host restart re-asserts its session and is acked again,
+    // its registration replay still matches, and the session is found by its launch; another session for the launch is refused.
     [Fact]
-    public async Task After_a_host_restart_a_retry_for_a_committed_session_is_refused()
+    public async Task After_a_host_restart_the_keeper_re_asserts_its_session_and_its_registration_still_replays()
     {
-        await Registered();
+        var nonce = await Registered();
         Assert.Null(launch.CommitSession(request, Keeper, Session));
 
         var restarted = new HeadlessLaunch(store, new Spawner(), () => now);
-        Assert.Equal("session-owned", restarted.CommitSession(request, Keeper, Session));
-        Assert.Equal(InputOwner.Inbox, store.OwnerOf(Session));
+        Assert.Null(restarted.Register(request, nonce, Keeper));
+        Assert.Null(restarted.CommitSession(request, Keeper, Session));
+        Assert.Equal("session-named", restarted.CommitSession(request, Keeper, "0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d"));
+        Assert.Equal((Keeper, Session), (store.Launch(request)!.Keeper, store.Launch(request)!.Session));
+        Assert.Equal(request, store.LaunchOf(Session));
+        Assert.Null(store.LaunchOf("%"));
     }
 
     [Theory]

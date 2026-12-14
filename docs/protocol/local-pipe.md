@@ -804,9 +804,9 @@ The host takes it only from the keeper registered for that request, identified b
 session's input as inbox-owned before it acks; the first prompt is then an ordinary inbox append, never typed. The reply is
 `{ "result": "committed" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `headless-off`, `unavailable`, `bad-argument`,
 `keeper-not-spawned` (the client process could not be read), `unknown-request`, `not-registered`, `wrong-keeper`, `bad-session`,
-`session-named` (this launch already named another session), `session-owned` (the session is already inbox-owned and this host incarnation
-did not commit it for this launch, including a retry after a host restart), and the sessions gate's `backpressure: sessions`. On a refusal
-the keeper ends its runtime. Windows only.
+`session-named` (this launch already named another session), `session-owned` (the session is already inbox-owned by something else), and the
+sessions gate's `backpressure: sessions`. The launch row records the named session in the same transaction, so the same keeper naming the
+same session again, after a lost ack or a host restart (reattach), is acked again. On a refusal the keeper ends its runtime. Windows only.
 
 ### `inbox.register` (#6156)
 
