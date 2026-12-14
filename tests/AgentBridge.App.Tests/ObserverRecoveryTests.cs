@@ -241,4 +241,18 @@ public sealed class ObserverRecoveryTests : IDisposable
 
         Assert.True(Journal.HistoryLost);
     }
+
+    // The update's own watchdog and observer run the root image: they are no root alias, so the previous pair is started.
+    [Fact]
+    public void The_updates_own_processes_on_the_root_image_do_not_hold_the_start()
+    {
+        table[7] = [new(7, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        table[8] = [new(8, T.AddMinutes(1), Path.Combine(root, Exe("agent-bridge-hostw")))];
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (_, _) => true, starts.Add, control: (pid, started) => (pid, started) == (7, T.UtcTicks) || (pid, started) == (8, T.AddMinutes(1).UtcTicks)).Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+    }
 }
+

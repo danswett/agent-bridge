@@ -20,7 +20,8 @@ namespace AgentBridge.App.Core;
 // durably; a damaged, incomplete or missing journal beside damaged evidence says its history was lost (the damaged bytes
 // are kept), so activation can be held rather than forget. No caller yet.
 public sealed class ObserverRecovery(string root, string profileFolder, string profile, InstallProcesses install,
-    Func<int, long, bool>? end = null, Action<ProcessStartInfo>? start = null, Func<int, long, bool>? alive = null)
+    Func<int, long, bool>? end = null, Action<ProcessStartInfo>? start = null, Func<int, long, bool>? alive = null,
+    Func<int, long, bool>? control = null)
 {
     public const string FailuresFile = "switch-failures.json";
     public sealed record Failure(string Release, long Generation, DateTimeOffset At);
@@ -100,7 +101,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     {
         var previous = record.Previous?.Slot.RelativePath ?? "current";
         if (install.PairIn(previous) is not null) { return true; }
-        if (install.RootAliasMayRun()) { return false; }
+        // The update's own watchdog and observer run the root image too: they are no root alias.
+        if (install.RootAliasMayRun(control)) { return false; }
         using var held = HostLauncherContract.LockStopMarker(profileFolder, TimeSpan.FromSeconds(2));
         if (held is null) { return false; }
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);

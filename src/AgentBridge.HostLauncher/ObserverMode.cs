@@ -17,14 +17,14 @@ internal static class ObserverMode
 
     internal static bool Requested(string[] args) => args is [Watchdog or Observer, ..];
 
-    // The installation and profile, or null: exactly [mode, --profile, name] with a name the host accepts, from an image
-    // in an installation (its root, or one of its slots or legacy current).
+    // The installation and profile, or null: exactly [mode, --profile, name] with a name the host accepts, from the
+    // installation's root image only (beside Update.exe): never a slot's or legacy current's, whose processes a switch or
+    // its recovery may end.
     internal static (string Root, string Profile)? Parse(string[] args, string imageFolder)
     {
         if (args is not [Watchdog or Observer, "--profile", var profile] || !ProfileFolders.IsValidProfile(profile)) { return null; }
         var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(imageFolder));
-        var root = SlotEntry.RootForPayload(folder) ?? (File.Exists(Path.Combine(folder, "Update.exe")) ? folder : null);
-        return root is null ? null : (root, profile);
+        return File.Exists(Path.Combine(folder, "Update.exe")) && SlotEntry.RootForPayload(folder) is null ? (folder, profile) : null;
     }
 
     internal static async Task<int> RunAsync(string[] args)
@@ -65,7 +65,13 @@ internal static class ObserverMode
         if (singleton is null) { log("update observer: another observer runs"); return 0; }
         var install = InstallProcesses.ForThisMachine(root);
         var hosts = new ObserverHosts(root, profileFolder, profile, install);
-        var recovery = new ObserverRecovery(root, profileFolder, profile, install) { Log = log };
+        // This observer and its watchdog run the root image too; recovery counts neither as a root alias.
+        UpdateObserver.Identity self;
+        using (var me = Process.GetCurrentProcess()) { self = new(me.Id, me.StartTime.ToUniversalTime().Ticks); }
+        var readiness = new UpdateObserver(root);
+        bool Control(int pid, long started) => (pid == self.Pid && started == self.Started)
+            || (readiness.Read() is { Watchdog: { } watchdog } && watchdog.Pid == pid && watchdog.Started == started);
+        var recovery = new ObserverRecovery(root, profileFolder, profile, install, control: Control) { Log = log };
         try
         {
             new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log)

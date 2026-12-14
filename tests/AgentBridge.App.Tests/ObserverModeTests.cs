@@ -10,17 +10,19 @@ public sealed class ObserverModeTests : IDisposable
     public ObserverModeTests() => File.WriteAllText(Path.Combine(root, "Update.exe"), "");
     public void Dispose() => Directory.Delete(root, recursive: true);
 
+    [Fact]
+    public void The_installation_is_the_root_images_own()
+    {
+        Assert.Equal((root, "work"), ObserverMode.Parse([ObserverMode.Observer, "--profile", "work"], root));
+        Assert.Equal((root, "work"), ObserverMode.Parse([ObserverMode.Watchdog, "--profile", "work"], root));
+    }
+
+    // A slot's or legacy current's processes are a switch's to end: the update's own never run from there.
     [Theory]
-    [InlineData("")]
     [InlineData("slots/0.2.0-abc")]
     [InlineData("current")]
-    public void The_installation_is_the_images_own(string folder)
-    {
-        var image = Directory.CreateDirectory(Path.Combine(root, folder)).FullName;
-
-        Assert.Equal((root, "work"), ObserverMode.Parse([ObserverMode.Observer, "--profile", "work"], image));
-        Assert.Equal((root, "work"), ObserverMode.Parse([ObserverMode.Watchdog, "--profile", "work"], image));
-    }
+    public void Only_the_root_image_runs_the_modes(string folder) =>
+        Assert.Null(ObserverMode.Parse([ObserverMode.Observer, "--profile", "work"], Directory.CreateDirectory(Path.Combine(root, folder)).FullName));
 
     [Theory]
     [InlineData("--update-observer-v1", "--profile", "..\\other")]
