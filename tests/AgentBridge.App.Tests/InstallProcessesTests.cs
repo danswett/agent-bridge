@@ -32,6 +32,10 @@ public sealed class InstallProcessesTests
     [InlineData("two-pairs")]
     [InlineData("no-start")]
     [InlineData("unreadable")]
+    [InlineData("other-extension")]
+    [InlineData("bare-name")]
+    [InlineData("another-host-unknown")]
+    [InlineData("second-pair-without-start")]
     public void Anything_it_cannot_tell_names_no_pair(string gap)
     {
         Pair(300, 301, Slot);
@@ -42,6 +46,12 @@ public sealed class InstallProcessesTests
             case "two-pairs": Pair(310, 311, Slot); break;
             case "no-start": chains[300] = [new(300, null, In(Slot, "agent-bridge-host")), P(301, In(Slot, "agent-bridge-hostw"), 1)]; break;
             case "unreadable": chains[300] = []; break;
+            case "other-extension": chains[300] = [P(300, In(Slot, "agent-bridge-host"), 2), P(301, Path.ChangeExtension(In(Slot, "agent-bridge-hostw"), ".com"), 1)]; break;
+            // A failed image read falls back to a bare name; never resolved against the working folder.
+            case "bare-name": chains[300] = [P(300, In(Slot, "agent-bridge-host"), 2), P(301, Path.GetFileName(In(Slot, "agent-bridge-hostw")), 1)]; break;
+            // Another host whose image cannot be read might be this folder's.
+            case "another-host-unknown": chains[320] = [P(320, null, 2)]; break;
+            case "second-pair-without-start": chains[310] = [P(310, In(Slot, "agent-bridge-host"), 2), new(311, null, In(Slot, "agent-bridge-hostw"))]; break;
         }
 
         Assert.Null(Install.PairIn(Slot));
@@ -52,6 +62,7 @@ public sealed class InstallProcessesTests
     [InlineData("legacy", false)]
     [InlineData("slot-from-task", false)]
     [InlineData("other-start", false)]
+    [InlineData("bare-root", false)]
     public void Only_a_slot_launcher_the_root_alias_started_passes_the_switch_up(string launcher, bool passes)
     {
         var pair = new UpdateTransaction.Pair(300, T.AddMinutes(2).UtcTicks, 301, T.AddMinutes(1).UtcTicks);
@@ -60,9 +71,48 @@ public sealed class InstallProcessesTests
             "legacy" => [P(301, In("current", "agent-bridge-hostw"), 1), P(300, In("", "agent-bridge-hostw"))],
             "slot-from-task" => [P(301, In(Slot, "agent-bridge-hostw"), 1), P(300, Path.Combine(Root, "svchost.exe"))],
             "other-start" => [P(301, In(Slot, "agent-bridge-hostw"), 5), P(300, In("", "agent-bridge-hostw"))],
+            "bare-root" => [P(301, In(Slot, "agent-bridge-hostw"), 1), P(300, Path.GetFileName(In("", "agent-bridge-hostw")))],
             _ => [P(301, In(Slot, "agent-bridge-hostw"), 1), P(300, In("", "agent-bridge-hostw"))],
         };
 
         Assert.Equal(passes, Install.LauncherPassesSwitch(pair));
     }
 }
+
+[CollectionDefinition("working-folder", DisableParallelization = true)]
+public sealed class WorkingFolderCollection;
+
+// A failed image read falls back to a bare name, which would resolve against the observer's own working folder: with
+// that folder set to the installation, it still never counts.
+[Collection("working-folder")]
+public sealed class InstallProcessesWorkingFolderTests : IDisposable
+{
+    readonly string root = Directory.CreateTempSubdirectory("ab-install-cwd-").FullName;
+    readonly string before = Environment.CurrentDirectory;
+    static readonly DateTimeOffset T = new(2026, 12, 13, 12, 0, 0, TimeSpan.Zero);
+    static string Exe(string name) => name + (OperatingSystem.IsWindows() ? ".exe" : "");
+
+    public void Dispose()
+    {
+        Environment.CurrentDirectory = before;
+        Directory.Delete(root, recursive: true);
+    }
+
+    [Fact]
+    public void A_bare_image_name_never_resolves_against_the_working_folder()
+    {
+        var slot = Directory.CreateDirectory(Path.Combine(root, "slots", "0.2.0-abc")).FullName;
+        var chains = new Dictionary<int, IReadOnlyList<PeerProcess>>
+        {
+            [300] = [new(300, T.AddMinutes(2), Path.Combine(slot, Exe("agent-bridge-host"))), new(301, T.AddMinutes(1), Exe("agent-bridge-hostw"))],
+            [301] = [new(301, T.AddMinutes(1), Path.Combine(slot, Exe("agent-bridge-hostw"))), new(299, T, Exe("agent-bridge-hostw"))],
+        };
+        var install = new InstallProcesses(root, () => [300], pid => chains[pid]);
+
+        Environment.CurrentDirectory = slot;
+        Assert.Null(install.PairIn("slots/0.2.0-abc"));
+        Environment.CurrentDirectory = root;
+        Assert.False(install.LauncherPassesSwitch(new(300, T.AddMinutes(2).UtcTicks, 301, T.AddMinutes(1).UtcTicks)));
+    }
+}
+
