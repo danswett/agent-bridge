@@ -795,7 +795,8 @@ The switch `agents.headless.copilot` admits new launches only: an admitted keepe
 Reasons: `version`, `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message
 names it), `unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each
 a UUID, and a numeric `version`), `keeper-not-spawned`, and the
-launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
+launch row's own `unknown-request`, `given-up` (the row was still starting when the host restarted and was given up; see
+[inbox-contract.md](inbox-contract.md) §7.6), `stale-nonce` or `wrong-keeper`. Windows only.
 
 The keeper keeps that connection open. The host's events to it there are `keeper.wake` (its session has new work; a hint, since the keeper also
 drains on a timer and on reconnect) and `keeper.end` (end the runtime). A closed connection does not end the keeper.
@@ -811,7 +812,7 @@ After ACP `session/new`, and before any prompt, the keeper names the session it 
 The host takes it only from the keeper registered for that request, identified by the pipe exactly as for `keeper.register`, and persists the
 session's input as inbox-owned before it acks; the first prompt is then an ordinary inbox append, never typed. The reply is
 `{ "result": "committed" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `headless-off`, `unavailable`, `bad-argument`,
-`keeper-not-spawned` (the client process could not be read), `unknown-request`, `not-registered`, `wrong-keeper`, `bad-session`,
+`keeper-not-spawned` (the client process could not be read), `unknown-request`, `given-up`, `not-registered`, `wrong-keeper`, `bad-session`,
 `session-named` (this launch already named another session), `session-owned` (the session is already inbox-owned by something else),
 `session-released` (this launch's session is no longer inbox-owned: ended or moved back to the console; a late replay never re-owns it),
 `session-named-elsewhere` (another launch named this session, so a launch is found by its session unambiguously), and the sessions gate's

@@ -2,10 +2,14 @@ namespace AgentBridge.Inbox.Store;
 
 // Starting while Keeper is null; registered once an authenticated keeper identity is committed for the row's current nonce. Session: the
 // session that keeper named (keeper.session, L3), once named. Both live in the keeper column as "<identity> <session>", inside its
-// MaxNameBytes bound, so no schema change and no new rows (BootstrapDb unchanged); an identity never holds a space.
+// MaxNameBytes bound, so no schema change and no new rows (BootstrapDb unchanged); an identity never holds a space. Given up: an empty
+// keeper column, which no identity can be (Register refuses an empty one): a row still starting when a host restarted and its keeper never
+// registered within the grace. The row stays, so the request never starts again; the person relaunches under a new request.
 public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset StartedAt, string? Session = null)
 {
-    public bool Registered => Keeper is not null;
+    public const string GiveUpCode = "given-up";
+    public bool Registered => Keeper is { Length: > 0 };
+    public bool GivenUp => Keeper is "";
 
     internal static LaunchRow Read(Guid nonce, string? column, DateTimeOffset started) => column?.Split(' ', 2) is [var keeper, var session]
         ? new(nonce, keeper, started, session) : new(nonce, column, started);
@@ -37,6 +41,7 @@ public sealed partial class InboxStore
         {
             using var t = Begin();
             if (Launch(requestId) is not { } row) { return "unknown-request"; }
+            if (row.GivenUp) { return LaunchRow.GiveUpCode; }
             if (row.Keeper is not { } registered) { return "not-registered"; }
             if (registered != keeper) { return "wrong-keeper"; }
             if (row.Session is { } named) { return named != session ? "session-named" : OwnerOf(session) == InputOwner.Inbox ? null : "session-released"; }
@@ -75,6 +80,7 @@ public sealed partial class InboxStore
         {
             using var t = Begin();
             if (Launch(requestId) is not { } row) { return "unknown-request"; }
+            if (row.GivenUp) { return LaunchRow.GiveUpCode; }
             if (row.Nonce != nonce) { return "stale-nonce"; }
             if (row.Keeper is { } registered) { return registered == keeper ? null : "wrong-keeper"; }
             Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper IS NULL", requestId, keeper);
@@ -91,6 +97,16 @@ public sealed partial class InboxStore
         if (Exec("UPDATE launches SET nonce = $2 WHERE request = $0 AND nonce = $1 AND keeper IS NULL", requestId, old, fresh) != 1) { return false; }
         Commit();
         Fault?.Invoke("after-replace");
+        return true;
+    });
+
+    // Gives up a still-starting, unregistered row at this nonce (the keeper reconnect, NATIVE Dec 14: a host restart lost the spawn
+    // parameters, which are never persisted); false means a registration, a replacement or an earlier give-up won.
+    public bool GiveUpStarting(Guid requestId, Guid nonce) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Exec("UPDATE launches SET keeper = '' WHERE request = $0 AND nonce = $1 AND keeper IS NULL", requestId, nonce) != 1) { return false; }
+        Commit();
         return true;
     });
 }
