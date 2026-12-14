@@ -68,8 +68,9 @@ internal static class ObserverMode
         return refused is null ? 0 : 1;
     }
 
-    static bool Operational(Exception e) => e is IOException or UnauthorizedAccessException or InvalidDataException
-        or System.Text.Json.JsonException or System.Xml.XmlException or InvalidOperationException or System.ComponentModel.Win32Exception;
+    // The trigger is its own process: whatever a package or the request throws is said and is a failure, never an unlogged
+    // crash (a manifest missing a member throws KeyNotFoundException, say).
+    static bool Operational(Exception e) => e is not OutOfMemoryException;
 
     // The update's own processes on the root image, by pid and exact start: this observer, and the watchdog its readiness
     // names. Readiness that cannot be read names none (the process then counts as a root alias, and recovery waits).

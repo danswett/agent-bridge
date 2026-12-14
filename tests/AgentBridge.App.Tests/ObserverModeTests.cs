@@ -232,6 +232,15 @@ public sealed class ObserverModeTests : IDisposable
         Assert.Contains("no slot prepared: PackageMismatchException: changed", Assert.Single(log));
     }
 
+    [Fact]
+    public async Task A_package_missing_a_manifest_member_is_said_and_is_a_failure()
+    {
+        var log = new List<string>();
+
+        Assert.Equal(1, await ObserverMode.SwitchAsync(() => throw new KeyNotFoundException("runtimeTarget"), _ => Task.FromResult<string?>(null), log.Add));
+        Assert.Contains("no slot prepared: KeyNotFoundException: runtimeTarget", Assert.Single(log));
+    }
+
     [Theory]
     [InlineData(null, 0, "update switch: 0.2.0 published")]
     [InlineData("watchdog-not-ready: x", 1, "update switch: 0.2.0 not published: watchdog-not-ready: x")]
