@@ -635,6 +635,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     // send/find --role (#6866, LANE-NATIVE R2): the relay's role seat store, through this host's seat client; null refuses role lookups.
     internal IRoleSeatClient? Seats { get; init; }
 
+    // fleet.seat-claim: a person-started session claims its own catalog role's seat (RoleSeatSelfClaim); null refuses it.
+    internal RoleSeatSelfClaim? SeatClaim { get; init; }
+
     // fleet.find { role }: the catalog role's seat holder now, which is then found as by its session ID. Only the holder's session
     // ID comes from the seat; where it runs is the registry's, as for any ID. A role is never mixed with another selector.
     static string RoleSelector(JsonElement data, JsonElement role)
