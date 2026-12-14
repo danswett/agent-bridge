@@ -30,6 +30,40 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
 
     public Reading? Of(string session) => readings.TryGetValue(session, out var r) ? r : null;
 
+    // S4b-2: a reader's own verdict, as the session the host verified. The record key and the family are the reading this host handed
+    // that session; a reader naming any other head, or a session holding none, is refused here and nothing is sent.
+    public async Task<string?> VerdictAsync(string session, string repository, int pr, string head, string verdict, string? summary, CancellationToken ct = default)
+    {
+        if (Of(session) is not { } r || !string.Equals(r.Repository, repository, StringComparison.OrdinalIgnoreCase) || r.Pr != pr || r.Head != head)
+        { return "not-reading"; }
+        // Once sent, no answer is not a refusal: the relay may have written it. That is `unknown`, as the relay says when its own commit is uncertain.
+        JsonElement? reply;
+        try
+        {
+            reply = await send(id => new { t = "review-verdict", id, repository = r.Repository, pr = r.Pr, head = r.Head,
+                family = r.Family, readerSession = session, verdict, summary }, ct);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return "unknown"; }
+        // The relay answers unavailable for any failure in its handler, a submit that may have landed among them, so from it that is unknown.
+        return Outcome(reply) is var code && code == "unavailable" ? "unknown" : code;
+    }
+
+    // The definite refusals: each is a verdict that was not written. Any other code may still have been written.
+    internal static readonly HashSet<string> Refusals = ["not-reading", "not-allowed", "bad-request", "final", "stale", "held", "conflict",
+        "handover-pending", "too-many", "unavailable", "busy", "needs-device-approval"];
+
+    // The relay always sends error: null once written, or a code. Anything outside the closed set may still have been written, so it is unknown.
+    internal static string? Outcome(JsonElement? reply)
+    {
+        try
+        {
+            return reply is { ValueKind: JsonValueKind.Object } r && r.TryGetProperty("error", out var e)
+                ? e.ValueKind == JsonValueKind.Null ? null : e.ValueKind == JsonValueKind.String && e.GetString() is { } code && Refusals.Contains(code) ? code : "unknown"
+                : "unknown";
+        }
+        catch (InvalidOperationException) { return "unknown"; }                 // an escaped lone surrogate cannot be decoded
+    }
+
     public Task RunAsync(string repository, int pr, string head, string coordinator, IReadOnlyList<string> families, CancellationToken ct = default) =>
         Task.WhenAll(families.Select(family => ReadAsync(repository, pr, head, coordinator, family, ct)));
 
@@ -149,7 +183,7 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
         + "secrets. Then end your turn; this session ends once it is idle.";
 
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")]
-    private static partial Regex Repository();
+    internal static partial Regex Repository();
     [GeneratedRegex("^[0-9a-f]{40}$")]
-    private static partial Regex Head();
+    internal static partial Regex Head();
 }
