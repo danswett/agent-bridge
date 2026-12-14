@@ -10,7 +10,7 @@ namespace AgentBridge.Inbox.Host;
 // r-c/r-l staging (docs/protocol/console-input-retirement.md): a person's reply or an agent's mail to an inbox-owned session, as an inbox
 // append: never typed, never read off a screen. Admission is host-side and append-only (Eng L5 ruling, Dec 13: InboxHost runs in the keeper):
 // the reply is admitted to the account store and the session's keeper is woken (a hint; its drain also runs on a timer), and the keeper
-// delivers it. INERT: r-t plugs ReplyAsync into ReplyOptions.InboxReply. Narrowest readings, open:
+// delivers it. The host (HostInboxDelivery) binds it to ReplyOptions.InboxReply and LiteDeliver.InboxReply. Narrowest readings, open:
 // - the request key is the operation id and its own sender stream (epoch 1, sequence 1), so a retry finds the same operation and reports
 //   its receipt instead of admitting again; ordering across replies is the store's admission order, which the keeper drains in;
 // - the destination is the logical session, successor allowed, so a relaunched or adopted incarnation still receives it;

@@ -32,7 +32,7 @@ public sealed class ReplyOptions
     // does not name is legacy and unchanged; an inbox-owned session is refused before any console work.
     public IInputOwnership? InputOwnership { get; init; }
 
-    // r-c staging: where an inbox-owned session's replies go instead (InboxReplies.ReplyAsync once r-t wires it). Null keeps the r-0
+    // r-c staging: where an inbox-owned session's replies go instead (the host binds HostInboxDelivery.ReplyAsync, over InboxReplies). Null keeps the r-0
     // console-retired refusal; either way nothing is read or typed for such a session.
     public Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? InboxReply { get; init; }
 
