@@ -24,14 +24,15 @@ public sealed class DoorbellTests : IDisposable
     sealed class FakeComposer : IDoorbellComposer
     {
         public readonly List<string> Typed = [];
-        public int Asked, Entered;
+        public int Asked, Entered, Reasked;
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
-        public bool Proof, Unknown;
+        public bool Proof, Unknown, Reown;
         public bool? WidthFits;
         public Action? Before, Pressed;
         public bool CanType(string session, string text) => WidthFits != false;
         public bool? Fits(string session, string text) => WidthFits;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Before?.Invoke(); Typed.Add(text); return Keys; }
+        public bool? ReenterOwn(string session, string text, Func<bool> enter) { Reasked++; if (Reown && enter()) { Entered++; return true; } return false; }
         public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; if (Unknown) { return null; } if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
     }
 
@@ -338,6 +339,32 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal("doorbell-parked", ringer.Check(target, Clear(time.GetUtcNow() - TimeSpan.FromSeconds(119))));
         time.Advance(TimeSpan.FromTicks(1));
         Assert.Equal("park-timeout", ringer.Check(target, Clear(time.GetUtcNow() - TimeSpan.FromSeconds(119))));
+    }
+
+    // Owner P0 (Dec 14): a ring whose Enter went but whose words still sit in an idle session's box is entered again past the park
+    // bound, at most twice, and only through the composer's own-entered proof; a busy or unknown box gets no try, and a refused try counts.
+    [Fact]
+    public void A_ring_left_in_an_idle_box_is_entered_again_past_the_park_bound_at_most_twice()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        Assert.Equal("rung", ringer.Ring(target, ++position));
+        DoorbellLane Held() => new(false, true, false, true, time.GetUtcNow()); // idle, the box not empty
+        time.Advance(TimeSpan.FromMinutes(3) - TimeSpan.FromTicks(1));
+        Assert.Equal(("doorbell-parked", 0), (ringer.Check(target, Held()), composer.Reasked));
+        time.Advance(TimeSpan.FromTicks(1));
+        Assert.Equal(("doorbell-parked", 0), (ringer.Check(target, Held() with { Idle = false }), composer.Reasked));
+        Assert.Equal(("doorbell-parked", 0), (ringer.Check(target, Held() with { ComposerEmpty = null }), composer.Reasked));
+        // Other words in the box: refused with no key; the try counts, and the bound restarts from the same last key.
+        Assert.Equal(("doorbell-parked", 1, 0), (ringer.Check(target, Held()), composer.Reasked, composer.Entered));
+        composer.Reown = true;
+        Assert.Equal(("doorbell-parked", 2, 1), (ringer.Check(target, Held()), composer.Reasked, composer.Entered));
+        Assert.Equal(("doorbell-parked", 2, 1), (ringer.Check(target, Held()), composer.Reasked, composer.Entered));
+        time.Advance(TimeSpan.FromHours(1));
+        Assert.Equal(("doorbell-parked", 2, 1), (ringer.Check(target, Held()), composer.Reasked, composer.Entered));
+        Assert.Equal(0, composer.Asked);
+        Assert.Single(composer.Typed);
+        Assert.True(Assert.Single(journal.Rings(S)).Pending);
     }
 
     [Fact]
