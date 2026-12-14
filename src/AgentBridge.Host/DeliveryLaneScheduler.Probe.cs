@@ -40,6 +40,7 @@ internal sealed partial class DeliveryLaneScheduler
         var now = time.GetUtcNow();
         if (mail.Unproven(session) is { } target)
         {
+            refile.Remove(session); // an unfiled hold whose reader closed is now the probe's
             Hold(session, target, unfit.Contains(target) ? "probe-unfit" : "reader-unproven", now);
             return probed.TryGetValue(target, out var at) && now - at < Reprobe ? (target, false, at + Reprobe) : (target, true, null);
         }
@@ -51,8 +52,9 @@ internal sealed partial class DeliveryLaneScheduler
     // file (full, below its disk floor). It is held, never typed, and the lane looks again (and migrates again) every Refile.
     bool Unfiled(string session)
     {
-        if (Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null } || Mailbox?.Filing(session) is not { } target)
-        { refile.Remove(session); return false; }
+        // Owner words (or a granted urgent item) at the head go first; the hold behind them keeps its clock (#7243 review).
+        if (Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null }) { return false; }
+        if (Mailbox?.Filing(session) is not { } target) { refile.Remove(session); return false; }
         var now = time.GetUtcNow();
         Hold(session, target, "mailbox-unfiled", now);
         if (!refile.TryGetValue(session, out var at) || at <= now) { refile[session] = now + Refile; }
