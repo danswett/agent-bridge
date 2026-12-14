@@ -178,6 +178,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
      The committer helper (U4, `CommitHelper`, the launcher's `--update-commit-v1`) waits to be named by the
      intent the observer registered for it (`UpdateRequest`), persists its handoff with the pair serving now under
      the lock, then commits; an admitted helper that ends before handing off has its intent cleared by the observer.
+     `SwitchRequester` (U4) asks for one switch: it starts the root watchdog when none is ready, starts the helper
+     with its ask (a new transaction, the generation after every one used), and asks the observer to admit it.
      Without it, do not commit. Startup reconciliation, under the same lock, sends an abandoned,
      expired or aborted unpublished transaction through Abort handoff before discard (old pair runs);
    - publish `active-slot.json` using that first-publication/replacement protocol: the single
