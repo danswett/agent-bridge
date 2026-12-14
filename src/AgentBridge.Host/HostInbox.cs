@@ -2,31 +2,45 @@ using AgentBridge.Inbox.Store;
 
 namespace AgentBridge.Host;
 
-// L5 activation: the host's one inbox store, <profile folder>\inbox for the signed-in account (inbox-contract §4: one store per account),
-// shared by everything in the host that reads or writes it: input ownership here, keeper.session's ownership write (L3c-2) through OrCreate.
-// - Existing never creates: an account with no store has no inbox-owned session, so a host that never ran the pilot opens and writes nothing.
-// - A sign-out or a different account closes the previous account's store; a read racing that close throws, and ownership reads a throw as
-//   inbox-owned (InboxInputOwnership), so nothing is typed on the strength of a closed store.
+// L5 activation: the host's inbox stores, <profile folder>\inbox, one per account (inbox-contract §4), read for input ownership (§6) and
+// opened for the signed-in account's keeper.session write (L3c-2, through OrCreate).
+// Owns fails closed: an inbox store on disk that cannot be read for the signed-in account is not evidence of legacy (§6), so it throws and
+// ownership refuses typing (InboxInputOwnership). That covers a folder it cannot list, a store it cannot open, and another account's store:
+// that account's keepers outlive a sign-out, an account change and a host restart, and only the signed-in account's store can be read.
+// With no store on disk (a host that never ran the pilot) every session is legacy, and nothing is opened or created.
 internal sealed class HostInbox(string root, Func<string?> account, Func<DateTimeOffset> clock) : IDisposable
 {
     readonly Lock gate = new();
     (string Account, InboxStore Store)? open;
     bool disposed;
 
-    public InboxStore? Existing() => Get(create: false);
-
-    public InboxStore? OrCreate() => Get(create: true);
-
-    InboxStore? Get(bool create)
+    public bool Owns(string session)
     {
+        string[] stores;
+        try { stores = Directory.GetDirectories(root); }
+        catch (DirectoryNotFoundException) { return false; }
+        if (stores.Length == 0) { return false; }
         var now = account();
+        var mine = string.IsNullOrEmpty(now) ? null : Path.GetDirectoryName(InboxStore.FileOf(root, now));
+        if (stores.FirstOrDefault(store => !string.Equals(Path.GetFullPath(store), mine, StringComparison.OrdinalIgnoreCase)) is { } other)
+        {
+            throw new InvalidOperationException($"an inbox store not readable for the signed-in account is in {other}");
+        }
+        return Open(now)!.OwnerOf(session) == InputOwner.Inbox;
+    }
+
+    public InboxStore? OrCreate() => Open(account());
+
+    // The signed-in account's store, kept open; a sign-out or another account closes it, and a read racing that close throws (refused).
+    InboxStore? Open(string? now)
+    {
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             if (open is { } held && held.Account == now) { return held.Store; }
             open?.Store.Dispose();
             open = null;
-            if (string.IsNullOrEmpty(now) || !create && !File.Exists(InboxStore.FileOf(root, now))) { return null; }
+            if (string.IsNullOrEmpty(now)) { return null; }
             var store = InboxStore.Open(root, now, clock);
             open = (now, store);
             return store;

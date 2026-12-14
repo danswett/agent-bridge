@@ -20,7 +20,7 @@ public sealed class InboxOwnedConsoleFenceTests : IDisposable
     {
         using var inbox = new HostInbox(root, () => account, () => DateTimeOffset.UtcNow);
         var fence = Fence(inbox, new() { [10] = ["owned"], [20] = ["legacy"] });
-        Assert.Null(inbox.Existing());
+        Assert.False(inbox.Owns("owned"));
         Assert.False(Directory.Exists(root)); // a host that never ran the pilot creates no store
         Assert.Equal(InjectionStatus.Typed, (await fence.InjectAsync(10, Keys())).Status);
 
@@ -39,27 +39,30 @@ public sealed class InboxOwnedConsoleFenceTests : IDisposable
     }
 
     [WindowsFact("the inbox store is DPAPI-sealed")]
-    public async Task A_store_or_binding_that_cannot_be_read_refuses_and_a_sign_out_is_legacy()
+    public async Task A_store_or_binding_that_cannot_be_read_refuses_and_so_does_a_sign_out_or_another_accounts_store()
     {
         using var inbox = new HostInbox(root, () => account, () => DateTimeOffset.UtcNow);
         Assert.Null(inbox.OrCreate()!.SetOwner("owned", InputOwner.Legacy, InputOwner.Inbox));
         var unbound = new InboxOwnedConsoleFence(inner, _ => throw new InvalidOperationException("discovery"), Owners(inbox), logged.Add);
-        Assert.Equal(InjectionStatus.NothingTyped, (await unbound.InjectAsync(10, Keys())).Status);
+        Assert.Equal(InjectionStatus.NothingTyped, (await unbound.InjectAsync(20, Keys())).Status);
 
-        var fence = Fence(inbox, new() { [10] = ["owned"] });
-        Directory.CreateDirectory(Path.GetDirectoryName(InboxStore.FileOf(root, "other"))!);
-        File.WriteAllText(InboxStore.FileOf(root, "other"), "not a database"); // another account's store, unreadable
-        account = "other";
-        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(10, Keys())).Status);
+        var fence = Fence(inbox, new() { [10] = ["owned"], [20] = ["legacy"] });
+        Assert.Equal(InjectionStatus.Typed, (await fence.InjectAsync(20, Keys())).Status);
+        // Signed out, the store on disk cannot be read, and its keepers may still hold sessions: nothing is typed, legacy or not.
         account = null;
-        Assert.Equal(InjectionStatus.Typed, (await fence.InjectAsync(10, Keys())).Status);
-        Assert.Equal(["inject 10"], inner.Calls);
+        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(10, Keys())).Status);
+        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(20, Keys())).Status);
+        // Likewise another account's store beside the signed-in one's.
+        account = "acct";
+        Directory.CreateDirectory(Path.GetDirectoryName(InboxStore.FileOf(root, "other"))!);
+        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(20, Keys())).Status);
+        Assert.Equal(["inject 20"], inner.Calls);
     }
 
     InboxOwnedConsoleFence Fence(HostInbox inbox, Dictionary<int, string[]> bound) =>
         new(inner, pid => bound.GetValueOrDefault(pid, []), Owners(inbox), logged.Add);
 
-    InboxInputOwnership Owners(HostInbox inbox) => new(inbox.Existing, logged.Add);
+    InboxInputOwnership Owners(HostInbox inbox) => new(inbox.Owns, logged.Add);
 
     static KeyPlan Keys() => new([new KeySend("hi", true, 0, 0)]);
 
