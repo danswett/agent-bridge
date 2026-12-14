@@ -104,7 +104,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public KeeperHostDetails? Details() =>
         account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
 
-    public string? Named(Guid key) => store()?.Launch(key) is { Session: { } named } ? named : null;
+    public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
 
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
@@ -119,7 +119,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     KeeperProcess? Stored(Guid key)
     {
-        if (store()?.Launch(key)?.Keeper is not { } identity) { return null; }
+        if (Existing()?.Launch(key)?.Keeper is not { } identity) { return null; }
         var parts = identity.Split(' ')[0].Split(':');
         return parts.Length == 2 && int.TryParse(parts[0], out var pid) && long.TryParse(parts[1], out var ticks) && ticks is >= 0 and <= 3155378975999999999
             ? new(pid, new DateTimeOffset(ticks, TimeSpan.Zero)) : null;

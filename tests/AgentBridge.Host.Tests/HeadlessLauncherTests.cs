@@ -262,6 +262,8 @@ public sealed class HeadlessLauncherTests : IDisposable
         var off = Open();
         Assert.Null(off.Registration());
         Assert.Null(off.Launch());
+        Assert.Null(off.Named(Guid.NewGuid()));
+        Assert.False(off.Owns(Guid.NewGuid(), new SessionProcess(5001, DateTimeOffset.UtcNow)));
         Assert.False(await off.Channels.EndAsync(Guid.NewGuid().ToString("D"), CancellationToken.None));
         Assert.False(Directory.Exists(root));
 
