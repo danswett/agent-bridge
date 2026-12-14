@@ -10,8 +10,9 @@ namespace AgentBridge.Host;
 // host's connection closes (a host restart), the keeper keeps draining on its timer and connects again with backoff: hello, keeper.register
 // with the same request, nonce and version (the host acks a replay from the process its launch row holds, after a restart too), then,
 // once its session was named, keeper.session again (the same keeper naming the same session is acked again). The host then records the new
-// connection (KeeperChannels.Registered), so its end and wakes reach the keeper again. A refusal of either is final: the keeper stops trying
-// and keeps draining on its timer until its runtime ends.
+// connection (KeeperChannels.Registered), so its end and wakes reach the keeper again. A refusal of either is final and ends the keeper as
+// the host's end would (keeper.end into the stream): a released session was ended by its person, and a host refusing this keeper's version
+// no longer controls it, so it must not run on unreachable.
 internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> connect, Func<IClientChannel, CancellationToken, Task<string?>> register,
     Action<string> log, TimeProvider? time = null)
 {
@@ -50,7 +51,7 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                 await Pump(Current, ct);
                 if (ct.IsCancellationRequested) { return; }
                 log("keeper: the host's connection closed; reconnecting");
-                if (!await ReconnectAsync(ct)) { return; }
+                if (!await ReconnectAsync(ct)) { await events.Writer.WriteAsync(AgentBridge.Inbox.Keeper.KeeperServe.End, ct); return; }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
@@ -80,13 +81,13 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                 channel = await connect(ct);
                 if (await register(channel, ct) is { } refused)
                 {
-                    log($"keeper: the host refused the keeper's registration again ({refused}); it drains on its timer only");
+                    log($"keeper: the host refused the keeper's registration again ({refused}); the keeper ends");
                     await Quietly(channel);
                     return false;
                 }
                 if (Volatile.Read(ref rename) is { } again && await again(channel, ct) is { } unnamed)
                 {
-                    log($"keeper: the host refused the keeper's session again ({unnamed}); it drains on its timer only");
+                    log($"keeper: the host refused the keeper's session again ({unnamed}); the keeper ends");
                     await Quietly(channel);
                     return false;
                 }

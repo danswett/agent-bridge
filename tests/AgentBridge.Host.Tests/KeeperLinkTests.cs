@@ -82,8 +82,8 @@ public sealed class KeeperLinkTests
         Assert.True(second.Disposed);
     }
 
-    // A host that refuses the keeper again (another version, a launch row no longer its, a session released) is not tried again: the keeper
-    // keeps draining on its timer until its runtime ends, and nothing reaches it from the host.
+    // A host that refuses the keeper again (another version, a launch row no longer its, a session released) is not tried again, and the
+    // keeper ends as the host's end would end it: it must not run on where no host can reach it.
     [Theory]
     [InlineData("register")]
     [InlineData("rename")]
@@ -105,6 +105,7 @@ public sealed class KeeperLinkTests
         Assert.True(second.Disposed);
         Assert.Same(first, link.Current);
         Assert.Contains(log, l => l.Contains(which == "register" ? "version" : "session-released"));
+        Assert.Equal(AgentBridge.Inbox.Keeper.KeeperServe.End, await Next(link));
         Assert.False(await link.Events.WaitToReadAsync());
     }
 }
