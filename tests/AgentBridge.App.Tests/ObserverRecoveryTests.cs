@@ -36,16 +36,18 @@ public sealed class ObserverRecoveryTests : IDisposable
     }
 
     UpdateReconciler.RecoveryActions Actions => new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
-        (pid, _) => { acts.Add($"end {pid}"); if (ends) { table.Remove(pid); } return ends; }, starts.Add) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+        (pid, _) => { acts.Add($"end {pid}"); if (ends) { table.Remove(pid); aliasUp = aliasUp && pid != 1; } return ends; }, starts.Add,
+        (pid, _) => table.ContainsKey(pid) || (pid == 1 && aliasUp)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+    bool aliasUp = true;
 
     [Fact]
-    public void The_failed_pair_is_ended_launcher_first_and_proven_gone()
+    public void The_failed_pair_is_ended_root_alias_and_launcher_first_and_proven_gone()
     {
         Pair(300, 301, Next.Slot.RelativePath);
         Pair(100, 101, "current");
 
         Assert.True(Actions.StopFailedPair(Record));
-        Assert.Equal(["end 301", "end 300"], acts);
+        Assert.Equal(["end 1", "end 301", "end 300"], acts);
         Assert.Equal([100, 101], table.Keys.Order());
     }
 
@@ -89,27 +91,55 @@ public sealed class ObserverRecoveryTests : IDisposable
     }
 
     [Fact]
-    public void A_persons_stop_is_left_standing()
+    public void A_persons_stop_is_honoured_and_nothing_is_started()
     {
         var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
         File.WriteAllText(marker, "stopped by a person");
 
-        Actions.StartPreviousPair(Record);
+        Assert.True(Actions.StartPreviousPair(Record));
 
         Assert.Equal("stopped by a person", File.ReadAllText(marker));
+        Assert.Empty(starts);
     }
 
     [Fact]
-    public void A_failure_is_accounted_once_per_generation_and_a_damaged_journal_is_kept_aside()
+    public void Without_the_stop_markers_lock_nothing_is_started()
     {
-        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailuresFile), "{damaged");
+        using var held = HostLauncherContract.LockStopMarker(profile, TimeSpan.Zero);
+
+        Assert.False(Actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+    }
+
+    ObserverRecovery.Journal Journal => JsonSerializer.Deserialize<ObserverRecovery.Journal>(File.ReadAllBytes(Path.Combine(root, ObserverRecovery.FailuresFile)))!;
+
+    [Fact]
+    public void A_failure_is_accounted_once_per_generation()
+    {
         var actions = Actions;
 
         actions.Account(Record);
         actions.Account(Record);
+        actions.Account(Record with { Generation = 5 });
 
-        var failures = JsonSerializer.Deserialize<List<ObserverRecovery.Failure>>(File.ReadAllBytes(Path.Combine(root, ObserverRecovery.FailuresFile)));
-        Assert.Equal([new ObserverRecovery.Failure("0.2.0", 3, T)], failures);
+        Assert.False(Journal.HistoryLost);
+        Assert.Equal([new ObserverRecovery.Failure("0.2.0", 3, T), new ObserverRecovery.Failure("0.2.0", 5, T)], Journal.Failures);
+    }
+
+    // Earlier failures that cannot be read are not forgotten: the new journal says they were lost, and the bytes are kept.
+    [Theory]
+    [InlineData("{damaged")]
+    [InlineData("null")]
+    public void A_damaged_journal_is_kept_aside_and_its_loss_recorded(string damaged)
+    {
+        var actions = Actions;
+        actions.Account(Record with { Generation = 2 });
+        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailuresFile), damaged);
+
+        actions.Account(Record);
+
+        Assert.True(Journal.HistoryLost);
+        Assert.Equal([new ObserverRecovery.Failure("0.2.0", 3, T)], Journal.Failures);
         Assert.Single(Directory.GetFiles(root, "switch-failures.damaged-*.json"));
     }
 }

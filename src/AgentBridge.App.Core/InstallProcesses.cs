@@ -77,6 +77,10 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         return found;
     }
 
+    // The root alias that started this launcher (its parent, by exact start), or null.
+    public PeerProcess? RootAliasAbove(int launcher) =>
+        chain(launcher) is [{ } self, { StartedAt: not null } parent, ..] && self.Id == launcher && Is(parent.Image, root, Launcher) ? parent : null;
+
     // Whether the root alias (root\agent-bridge-hostw) runs, or might: a process that cannot be told counts.
     public bool RootAliasMayRun() => hosts().Any(pid => chain(pid) is not [var self, ..] || self.Id != pid || !Full(self.Image) || Is(self.Image, root, Launcher));
 
