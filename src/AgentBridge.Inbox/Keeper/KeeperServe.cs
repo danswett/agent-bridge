@@ -29,7 +29,7 @@ public static class KeeperServe
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The host's end is heard from the first moment, including while negotiation or a pass waits on the runtime. Wakes before the drain
-        // runs are dropped: its start drains anyway.
+        // runs are dropped: the pass right after its start dispatches whatever was queued by then (the start itself only marks and reconciles).
         Action? wake = null;
         // Outstanding workers only: a wake's pass leaves the set when it finishes, so a long-lived keeper holds no history.
         var passes = new HashSet<Task>();
@@ -77,7 +77,16 @@ public static class KeeperServe
             lock (passes)
             {
                 passes.Add(startFailed);
-                passes.Add(Pass(async () => { if (await Succeeded(started)) { await open.Timer(stop.Token); } }, failed));
+                // First a pass of its own: the host appends a launch's first prompt and wakes the keeper as soon as keeper.session commits,
+                // before this drain is open, so that wake is dropped; without this pass the prompt would wait for the timer.
+                passes.Add(Pass(async () =>
+                {
+                    if (!await Succeeded(started)) { return; }
+                    // A failed pass is reported; the timer keeps draining after it, as after any wake's.
+                    try { await open.Drain(stop.Token); }
+                    catch (Exception e) when (e is not OperationCanceledException) { failed?.Invoke(e); }
+                    await open.Timer(stop.Token);
+                }, failed));
             }
             Volatile.Write(ref wake, () =>
             {
