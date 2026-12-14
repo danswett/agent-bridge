@@ -81,6 +81,17 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
+    // The session card's mailboxStuck (Chief S53, HOLD plan B2): a hold flagged stuck, with the mail it holds now; read on each commit.
+    internal MailboxStuck? ReadStuck(string session)
+    {
+        lock (sync)
+        {
+            if (!holds.TryGetValue(session, out var hold) || !hold.Flagged) { return null; }
+            var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).Count(i => i.Sender != DeliveryClass.Owner) : 0;
+            return count > 0 ? new(hold.Reason, count, hold.Since) : null;
+        }
+    }
+
     // Under sync: queues one flag per stuck session per FlagEvery; the next dispatch pass hands it to Flag outside the lock.
     void FlagChief(string session, string reason, int count, DateTimeOffset since, DateTimeOffset now)
     {

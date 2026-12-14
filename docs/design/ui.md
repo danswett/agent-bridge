@@ -1206,6 +1206,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   | 4 | Message | The host's sentence for what is wrong (#800), plain text, never a link | When sent |
   | 5 | Last activity | Age of the last transcript event, e.g. "3m ago" | For an error, when sent, not away |
   | 6 | Not responding since | Clock time it went silent (§6.13) | When not responding, not away |
+  | 6a | Mail stuck | "3 held since 12:02 (inbox not read)": the host's mailbox hold past its stuck time (v1-sessions.md `mailboxStuck`) | When sent, not away |
   | 7 | Driven by | The driver's principal, else "an agent" | When agent-driven, not away |
   | 8 | Agent | The agent's name, e.g. "Copilot", "Claude", "Codex" | Always |
   | 9 | Model | As the host reports it | When sent |
@@ -1232,7 +1233,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   is copied or read alone. A value wraps rather than being cut off; only Folder shortens, and
   only by its middle. A label may wrap too. While the session's machine is away (§2.2), Status
   reads the away words, "Offline · last seen 5m ago" or "Reconnecting…", whose time is the only
-  one in the state group; In this state, Last activity, Not responding since and Driven by are left out, since
+  one in the state group; In this state, Last activity, Not responding since, Mail stuck and Driven by are left out, since
   they may no longer be so. The other rows stay as last known, and Updated says how old they are. Every value can be selected and copied. The ages and durations tick
   with the row's own clock. The PWA draws it as a `dl`; the Windows app reads each row as
   "Row, value". Both clients take the list from one shared definition where they can, and a

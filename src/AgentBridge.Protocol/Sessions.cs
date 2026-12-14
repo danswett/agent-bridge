@@ -494,10 +494,15 @@ public sealed record Session
     // Opt-in session.get only: not part of list pages or subscriptions.
     public SessionQueue? Queue { get; init; }
     public QueueDeferral? QueueDeferral { get; init; }
+    // The host's mailbox has held this session's agent and system mail, untyped, past its stuck time (owner HOLD). Absent otherwise.
+    public MailboxStuck? MailboxStuck { get; init; }
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };
 }
+
+// session.mailboxStuck (v1-sessions.md): why the hold stands (reader-unproven, probe-unfit, mailbox-unfiled), the mail held now and since when.
+public sealed record MailboxStuck(string Reason, int Held, DateTimeOffset Since);
 
 public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
     long OldestAgeSeconds, bool DraftBlocked)

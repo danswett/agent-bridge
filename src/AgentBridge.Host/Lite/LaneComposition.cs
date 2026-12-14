@@ -346,6 +346,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         return deferral is not null && Enabled() ? deferral : null;
     }
 
+    internal MailboxStuck? ReadStuck(string session) => Enabled() ? Built?.ReadStuck(session) : null;
+
     public SessionQueue ReadQueue(string session, string? cursor = null, string? request = null) =>
         Enabled() ? Built?.ReadQueue(session, cursor, request) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
 
