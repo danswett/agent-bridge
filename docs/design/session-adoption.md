@@ -49,7 +49,7 @@ same-account check.
 1. **Admit.** The session is a Copilot session discovery knows. Discovery returns one row per session id even when several
    processes hold it (`Discovery.cs`), so admission reconciles **all** holders (every `inuse.<pid>.lock` and process naming the
    id): exactly one live holder, or none. It is idle and quiet: no question, no attention, no background agent or shell, no
-   deferred or pending lane delivery, no open approval. It is not already inbox-owned, not mid-launch or mid-end, and discovery
+   lane handoff in flight (queued items not yet handed off move into the inbox at Quiesce), no open approval. It is not already inbox-owned, not mid-launch or mid-end, and discovery
    is not held for Copilot.
 2. **Quiesce legacy.** Compare-and-set `inputOwner: legacy -> adopting`. The legacy lane stops dispatching to the session, and
    in-flight handoffs settle or are reconciled (inbox-contract §6). From here no route types into it.
@@ -88,7 +88,7 @@ into it, and a person retries or ends it. It never falls back to legacy input.
 
 - `busy`: the session is working, compacting, or has background work.
 - `question-open`: a question, approval or attention is pending.
-- `pending-delivery`: the lane still holds work for the session.
+- `pending-delivery`: the lane has a handoff in flight for the session. Queued items not yet handed off do not refuse: Quiesce moves them into the inbox (section 4, "Adopting the Chief").
 - `not-copilot`: Claude and Codex wait for their headless adapters (inbox-contract §6 table).
 - `exit-unproven`: the old process could not be proven to have exited, or its start time is unreadable.
 - `holder-present`: more than one process holds the id, or one appeared before the load.
@@ -104,28 +104,42 @@ into it, and a person retries or ends it. It never falls back to legacy input.
 - **Scope: qualified runtimes only.** r-t and this migration are runtime-specific (inbox-contract §6): Copilot first. Claude and
   Codex sessions keep their current owner until their headless adapters qualify. They are not ended with a promise of a
   headless successor, and their legacy routes are deleted only after their own migration.
-- **Readers:** new readers launch headless (rollout step 2); a legacy reader finishes its read and ends as today, and is never
+- **Readers:** new readers launch headless (rollout step 3); a legacy reader finishes its read and ends as today, and is never
   migrated.
-- **Builders and other workers:** relaunched headless at idle, one lane at a time (rollout step 3), by `fleet end` and then
+- **Builders and other workers:** relaunched headless at idle, one lane at a time (rollout step 4), by `fleet end` and then
   `fleet launch --headless`, and only with these proofs: quiet, handoffs settled or reconciled, no accepted exact or control
   work (inbox-contract §6), identity rechecked, and every holder proven exited. `pending-delivery`, `exit-unproven`,
   `holder-present`, `busy` and `question-open` wait and are retried; they are never a reason to end.
-- **Leads, including the Chief:** adopt at idle, preserving the session id and history. A lead cannot adopt itself while it runs.
-  A person's press does it, or the next relaunch is headless. Leads go last.
+- **Leads, including the Chief:** adopt at idle, preserving the session id and history. A lead cannot adopt itself while it runs. The Chief
+  goes right after the pilot (rollout step 2); other leads go last.
+  A person's press does it, or the next relaunch is headless.
 - **Order:** see the rollout below. Legacy routing
   is deleted (section 5) only after the owner's reliability gate (section 9) **and** when no session has `inputOwner = legacy`
-  (the gate says so) or the remaining legacy sessions have ended. Until then it is dead-weight code, never a fallback.
+  (a check of its own, separate from the gate, which measures the fleet only) or the remaining legacy sessions have ended. Until then it is dead-weight code, never a fallback.
 
 **Rollout (owner approved, Dec 13 14:40 PT).** Copilot moves to headless in pieces, per session: each session is all-inbox or
 all-legacy, never mixed. Machine by machine is fine.
 
 1. One pilot headless Copilot session from the launch form, Allow all.
-2. Reviewers: the readers loop launches them headless.
-3. Builders, relaunched at idle, one lane at a time.
-4. Leads and the Chief, adopted last.
-5. Person-started sessions, adopted when the owner chooses.
+2. **The Chief, adopted right after the pilot succeeds** (owner, Dec 13 20:21 PT): it gets the most mail and suffers most from typed-box
+   failures. It is person-started, so this is the owner's press (below), never the host's.
+3. Reviewers: the readers loop launches them headless.
+4. Builders, relaunched at idle, one lane at a time.
+5. Other leads, adopted last.
+6. Other person-started sessions, adopted when the owner chooses.
 
-The 7-day gate clock (section 9) covers the whole Copilot fleet, so it completes after step 4.
+The 7-day gate clock (section 9) covers the whole Copilot fleet (steps 1 to 5), so it completes after step 5; the owner's other person-started sessions (step 6) are adopted when the owner chooses, as the 14:40 rollout set.
+
+**Adopting the Chief: the owner's steps** (Eng Q2: the host never ends a person's terminal).
+
+1. Wait until the Chief is idle: no turn running, no question open.
+2. Close the Chief's Copilot terminal window yourself (or type `/exit` in it).
+3. In the Windows app or the PWA, on the Chief's session card, press **Adopt into Slipgates**. The host checks that no process still holds
+   the session, then starts its keeper and loads the same session id with its history.
+4. The card shows the Chief running again, now inbox-owned. If the load fails, it shows **Adopting failed** with **Retry** and **End**;
+   it never falls back to typing.
+
+Mail sent to the Chief while it is down is not lost. Between closing the terminal and the press it waits in the legacy mailbox, which never types into a closed session. At the press, Quiesce (section 3, step 2) moves every queued item not yet handed off into the inbox, in order and under the same ids, instead of refusing as `pending-delivery`; only a handoff already in flight settles or is reconciled first (inbox-contract §6), and only that refuses. From then on mail queues in the inbox and is delivered after the load.
 
 **Activation as a per-session choice** (agreed with MESSAGING, Dec 13 14:42; accepted by Eng, 14:43). `inputOwner` is the per-session flag
 that allows this order, and the legacy and inbox routes never both deliver to one session. r-t activates Copilot's headless
@@ -133,8 +147,8 @@ capability, meaning launch plus every inbox route together (inbox-contract §6),
 launch or adoption chooses its launch mode, and `inputOwner` is persisted from that choice before the session is published:
 
 - the launch form gains a **Headless** mode (step 1);
-- `fleet launch --headless` serves the readers loop and builder relaunches (steps 2 and 3);
-- adoption always produces an inbox-owned session (steps 4 and 5).
+- `fleet launch --headless` serves the readers loop and builder relaunches (steps 3 and 4);
+- adoption always produces an inbox-owned session (steps 2, 5 and 6).
 
 A launch that names no mode stays legacy until the owner rules that new Copilot launches default to headless. A host setting
 `agents.headless.copilot` (person-only, default off until the pilot) admits **new** headless launches and **new** adoptions on that
@@ -194,7 +208,8 @@ Inventory: console-input-retirement.md.
 
 - **A1** The adoption record and state machine in the inbox store (`legacy -> adopting -> inbox`, persisted step), with restart
   recovery.
-- **A2** Admission and refusals, and the person's press (app, PWA): `session.adopt`.
+- **A2** Admission and refusals, and the person's press (app, PWA): `session.adopt`. The person-started path comes first (owner, Dec 13
+  20:21: the Chief is adopted right after the pilot): A2's press, A3's person-holder check and A4's load, before the agent-launched path.
 - **A3** Quiesce legacy and prove exit (no keys), reusing the stop path's tree end.
 - **A4** Keeper load: `KeeperLaunch` with `session/load` (MESSAGING: adapter `Load` and live qualification).
 - **A5** Fleet row and provenance as an adoption; a new credential.
@@ -202,7 +217,7 @@ Inventory: console-input-retirement.md.
 - **A6** Migration driver (Chief/fleet tooling, native verb `fleet adopt`), after r-t.
 - **A7** Ingress route-off: the person-mailbox fork, `SessionService` reply ingress and clear-and-send, each moved to inbox
   operations or retired; the HA reply and answer surfaces are retired only, never migrated (Eng, condition d).
-- **A8** Waits on the reliability gate (section 9: owner ruling Dec 13 14:05, gate approved 14:08). Only after it passes, delete legacy routing (section 5): a runtime's own parts once the gate reports no legacy owner of that runtime; the shared
+- **A8** Waits on the reliability gate (section 9: owner ruling Dec 13 14:05, gate approved 14:08). Only after it passes, delete legacy routing (section 5): a runtime's own parts once, separately from the gate, no session of that runtime is legacy-owned; the shared
   typing core (injector, `SubmitGuard`, doorbell, reply typing) only once the **last** runtime has none (Eng, condition a).
 
 ## 8. Engineering's ruling (Dec 13 2026, 14:00 PT)
@@ -241,7 +256,7 @@ fallback for an inbox-owned session.
 
 Measured per runtime: Copilot, Claude and Codex each get their own run.
 
-- **Ownership:** 7 consecutive days on which every session of that runtime is inbox-owned.
+- **Ownership:** 7 consecutive days on which every fleet session of that runtime is inbox-owned (rollout steps 1 to 5 in section 4; the owner's other person-started sessions join when the owner adopts them). Deletion (A8) still separately needs no session left legacy-owned (section 4).
 - **Deliveries:** at least 1000 in the window, at least 50 of them to busy sessions, with zero lost, duplicated or stuck
   (stuck means unacked for over 5 minutes while the target is idle), all from inbox evidence.
 - **Recovery, shown live once each:** host restart mid-delivery; keeper crash and reattach; host update, both kinds; adopt;
