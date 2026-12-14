@@ -3693,6 +3693,51 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Volatile.Read(ref gate)?.TrySetResult();
     }
 
+    // The link may move on while the host is being asked: an attempt made since then gets its own grace, never the old one's.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_attempt_made_while_the_host_was_asked_gets_its_own_grace()
+    {
+        TaskCompletionSource? gate = null, probe = null;
+        linkConnect = async ct =>
+        {
+            if (Volatile.Read(ref gate) is { } g) { await g.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        async Task DropAsync()
+        {
+            Volatile.Write(ref gate, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            await host.StopAsync();
+            host.Start();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the link's attempt under way", TimeSpan.FromSeconds(30));
+        }
+        await DropAsync();
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.ConnectingGrace + TimeSpan.FromSeconds(1));
+        Volatile.Write(ref probe, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var probeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        managerConnect = async ct =>
+        {
+            probeStarted.TrySetResult();
+            if (Volatile.Read(ref probe) is { } p) { await p.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
+
+        var tick = auto.TickAsync();
+        await probeStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        // While the host is asked: the old attempt connects, then the link drops into a new one.
+        Volatile.Read(ref gate)!.TrySetResult();
+        Volatile.Write(ref gate, null);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made", TimeSpan.FromSeconds(30));
+        await DropAsync();
+        Volatile.Read(ref probe)!.TrySetResult();
+        await tick;
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Volatile.Read(ref gate)?.TrySetResult();
+    }
+
     sealed class TpmChannel : IClientChannel
     {
         readonly System.Threading.Channels.Channel<ChannelEvent> events = System.Threading.Channels.Channel.CreateUnbounded<ChannelEvent>();

@@ -1648,6 +1648,11 @@ public sealed class AutoUpdater
             var link = $"{host.State}{(host.StateDetail is { } d ? $" ({d})" : "")}";
             if (await manager.IsRunningAsync(bound.Token))
             {
+                // The link may have moved on while the host was asked: connected now, nothing to make again; a new attempt
+                // since, its own grace from now.
+                if (host.State == LinkState.Connected) { return; }
+                var leftNow = Interlocked.Read(ref linkLeftConnecting);
+                if (host.State == LinkState.Connecting && connectingSeen is { } asked && asked.Left != leftNow) { connectingSeen = (leftNow, now); }
                 // A link still being made (the app's own start, or after a drop) is left its grace: ended at once, it cut
                 // the app's start short and every reply under way with it (DSWETT-HOME, Dec 14). Asked again at once.
                 if (host.State == LinkState.Connecting && connectingSeen is { } seen && now - seen.At < ConnectingGrace)
