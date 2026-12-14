@@ -813,6 +813,16 @@ a repository that is not a GitHub owner/name, a PR below 1, a non-boolean `relea
 connection or an unreadable reply), or the relay's own code (`held`, `conflict`, `stale`, `not-allowed`, ...).
 Each call is written to the agent audit as `review.own` on `<owner/name>#<pr>`: `attempted` before the relay is asked (no audit, nothing is sent), then `done` or `refused`.
 
+### `review.read` (review records S5c-2, dark)
+
+`agent-bridge-host review read --repo <owner/name> --pr <number> --head <40-hex sha> [--json] [--profile <name>]`
+sends `{ "version": 1, "repository", "pr", "head" }` after `agent.hello`. As for `review.own`, only a live agent
+session credential may call it and the session is the credential's own. The host asks the relay's `review-read`
+as that session and passes on only `{ repository, pr, head, records: [{ family, state, verdict?, summary?,
+writtenAt? }] }`: the owner view's final verdicts and summaries for the PR's bound owner, a reader's own records,
+or each family's state otherwise; never a reader's model or session. Errors are `{ error }`: `bad-request`,
+`unavailable` or the relay's code.
+
 ### The MCP server (`mcp/`)
 
 An agent reaches this pipe through `agent-bridge-host mcp` (.NET) or the legacy

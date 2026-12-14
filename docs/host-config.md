@@ -1019,6 +1019,14 @@ The GitHub read token is the agent-accounts vault's `review.readToken`, read at 
 store for it yet, so every hint is dropped as unreadable and nothing is claimed. Any value the host cannot
 read with confidence turns the consumer off, and the host logs why.
 
+* `review.notices` (S5c-2, off by default): the host takes owner notices for the sessions it publishes. Each
+  `NOT CLEAN` record of a pull request a session here owns (`agent-bridge-host review own`) is filed once in
+  that session's mailbox as a system notice, re-resolved by session id at filing, never typed, naming the
+  record and the `agent-bridge-host review read` command that shows its findings. The relay is told
+  `delivered` or `ended`; nothing while filing is unavailable, so it sends the notice again. This build has no
+  filing route wired yet (MESSAGING's system-notice seam, #7375), so it asks the relay for no notices. Any
+  problem in the `review` section turns this off too.
+
 ## Dev Box keep-awake
 
 A Microsoft Dev Box pool commonly has **stop-on-disconnect** on: the Dev Box agent hibernates

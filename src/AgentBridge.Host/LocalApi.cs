@@ -359,6 +359,14 @@ public static class LocalApi
             catch (Exception e) { log?.Invoke($"review own: outcome not audited ({e.GetType().Name})"); }
             return answer;
         }
+        // S5c-2: the calling session reads one head through the relay's review-read as itself (the owner view when it owns the PR).
+        if (op == ReviewReadCommands.Op)
+        {
+            var reading = callers.Classify(channel, fresh: true);
+            if (credentials is null || reading.Kind != CallerKind.Agent || credentials.Of(channel) is not { Kind: "session" } reviewReader)
+            { throw Refuse(op, reading, "review read needs the session's own live session credential", log); }
+            return await ReviewReadCommands.HandleAsync(reviewReader.Session, data, (fleet?.Seats as AgentBridge.Host.Fleet.RoleSeatClient) is { } seats ? seats.ReviewRequestAsync : null);
+        }
         if (op == FleetResumeCommands.Op)
         {
             // Only a live agent session credential, as for fleet.end; the handler decides whether it is a coordinator's.

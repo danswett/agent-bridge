@@ -129,6 +129,7 @@ if (command == "fleet" && args.Length > 1 && args[1] == "options") { return awai
 if (command == "fleet" && args.Length > 1 && args[1] == "end") { return await FleetEndCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "list") { return await FleetListCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "review" && args.ElementAtOrDefault(1) == "own") { return await ReviewOwnCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "review" && args.ElementAtOrDefault(1) == "read") { return await ReviewReadCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "resume") { return await AgentDoorCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "roles") { return await FleetRoleCatalog.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "flags") { return await FleetFlagsCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
@@ -498,6 +499,7 @@ switch (command)
         Console.Error.WriteLine("       " + SessionsFindCommands.Usage);
         Console.Error.WriteLine("       " + FleetListCommands.Usage);
         Console.Error.WriteLine("       " + ReviewOwnCommands.Usage);
+        Console.Error.WriteLine("       " + ReviewReadCommands.Usage);
         Console.Error.WriteLine("       " + StopCommands.Usage);
         Console.Error.WriteLine("       " + InboxCommands.Usage);
         Console.Error.WriteLine("       " + AgentBridge.Host.Shadow.ShadowCommand.Usage);
@@ -815,6 +817,11 @@ async Task<int> ServeAsync(HostHandover handover)
     var reviewHeads = settings.Review.Consumer
         ? new AgentBridge.Host.Fleet.ReviewHeadConsumer(new AgentBridge.Host.Fleet.GitHubHeadReader(new SocketsHttpHandler(), () => reviewToken?.Read()).ReadAsync,
             async (repository, pr, head, ct) => (await reviewClaimer.ClaimAsync(repository, pr, head, ct)).Settled, log: Log)
+        : null;
+    // review.notices (review-records.md S5c-2), off by default: owner notices filed in the bound session's mailbox as system notices.
+    // The filing seam is MESSAGING's LiteDeliver.SystemNotices (#7375); until it is wired here this host asks for no notices.
+    var reviewNotices = settings.Review.Notices
+        ? new AgentBridge.Host.Fleet.ReviewNoticeDelivery(null, roleSeats.ReviewRequestAsync, Log)
         : null;
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
@@ -1347,7 +1354,15 @@ async Task<int> ServeAsync(HostHandover handover)
             attempt.Restart();
             // Roster cut 6 (#6121): this host assembles shard pages (RelayFleetRoster.Shards), so it says so; publishing stays a separate flag.
             await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true,
-                reviewHead: reviewHeads is not null);
+                reviewHead: reviewHeads is not null, reviewNotice: reviewNotices?.CanFile == true);
+            if (reviewNotices is { CanFile: true } notices)
+            {
+                relay.ReviewNoticeReceived += frame => _ = Task.Run(async () =>
+                {
+                    try { await notices.HandleAsync(frame, current.Token); }
+                    catch (Exception e) { Log($"review notice: not handled ({e.GetType().Name})"); } // a detached task: every failure is observed here
+                });
+            }
             if (reviewHeads is not null)
             {
                 relay.ReviewHeadReceived += frame => _ = Task.Run(async () =>

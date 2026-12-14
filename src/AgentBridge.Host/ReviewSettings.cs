@@ -9,6 +9,7 @@ namespace AgentBridge.Host;
 //             host's chief seat holder (a coordinator claim, handed later to the reader it launches). Off by default.
 //   families  which families a head needs: "gpt" and "claude" (the default), each at most once.
 //   models    the model named in each family's claim, by family: required for every family while consumer is on.
+//   notices   true: this host takes owner notices (S5c) for the sessions it publishes, each filed in its session's mailbox. Off by default.
 //
 // Anything this host cannot read with confidence turns the consumer off and is said so.
 public sealed record ReviewSettings
@@ -18,6 +19,7 @@ public sealed record ReviewSettings
     public static readonly ReviewSettings Default = new();
 
     public bool Consumer { get; init; }
+    public bool Notices { get; init; }
     public IReadOnlyList<string> Families { get; init; } = Known;
     public IReadOnlyDictionary<string, string> Models { get; init; } = new Dictionary<string, string>(StringComparer.Ordinal);
 
@@ -26,7 +28,7 @@ public sealed record ReviewSettings
         var problems = new List<string>();
         if (section is not { } s || s.ValueKind == JsonValueKind.Null) { return (Default, problems); }
         if (s.ValueKind != JsonValueKind.Object) { return (Default, ["review is not an object, so review.consumer is off"]); }
-        problems.AddRange(s.EnumerateObject().Where(p => p.Name is not ("consumer" or "families" or "models"))
+        problems.AddRange(s.EnumerateObject().Where(p => p.Name is not ("consumer" or "families" or "models" or "notices"))
             .Select(p => $"review.{Limits.KeepStart(p.Name, 40)} is not a setting, so review.consumer is off"));
         if (s.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() > 1)) { problems.Add("review names a setting twice, so review.consumer is off"); }
         var read = Default;
@@ -34,6 +36,11 @@ public sealed record ReviewSettings
         {
             if (c.ValueKind is JsonValueKind.True or JsonValueKind.False) { read = read with { Consumer = c.GetBoolean() }; }
             else { problems.Add("review.consumer is not true or false, so it is off"); }
+        }
+        if (s.TryGetProperty("notices", out var nv) && nv.ValueKind != JsonValueKind.Null)
+        {
+            if (nv.ValueKind is JsonValueKind.True or JsonValueKind.False) { read = read with { Notices = nv.GetBoolean() }; }
+            else { problems.Add("review.notices is not true or false, so it is off"); }
         }
         if (s.TryGetProperty("families", out var f) && f.ValueKind != JsonValueKind.Null)
         {
