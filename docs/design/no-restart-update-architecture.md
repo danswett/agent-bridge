@@ -128,7 +128,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    trigger, and an explicit one (a person's press, Update all, the launcher's `--update-switch-v1`) bypasses the install
    window and the person's hold, as the app never holds a press; one the window started is admitted only while that
    profile's window is open and nothing is held, read from its settings (unreadable settings refuse). The person's hold is
-   this machine's update kill switch for unasked updates. Then durably
+   this machine's update kill switch for unasked updates. `AdmissionGates.Lockout` (U5) refuses a release whose activation
+   failed twice (`switch-failures.json`, never last-healthy recovery); a journal whose history was lost counts as one
+   failure for every release. Then durably
    register PID/start, transaction/expected generation, `startedAt`, `updateDeadline = startedAt + 60 s`
    and a nonrenewable 5 s writer deadline in `writer-intent.json`; unlock, then admit the sole helper.
    No helper lock request before that registration. Stagers recheck intent under the mutex BEFORE extraction;

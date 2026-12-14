@@ -156,6 +156,24 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
 
     static readonly TimeSpan LockWait = TimeSpan.FromSeconds(2);
 
+    // How many failed activations of this release the journal records, and whether its history was lost (damaged, incomplete,
+    // or missing beside a damaged copy), read only: nothing is moved aside here (Account does that when it next writes).
+    public static (int Failed, bool Lost) FailuresOf(string root, string release)
+    {
+        var path = Path.Combine(root, FailuresFile);
+        try
+        {
+            if (!File.Exists(path)) { return (0, Directory.EnumerateFiles(root, "switch-failures.damaged-*.json").Any()); }
+            if (JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path), JournalJson) is { Failures: { } failures } read
+                && failures.All(f => f is { Release.Length: > 0, Generation: > 0 } && f.At != default))
+            {
+                return (failures.Count(f => f.Release == release), read.HistoryLost);
+            }
+        }
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { }
+        return (0, true);
+    }
+
     void Account(UpdateTransaction.Record record)
     {
         var path = Path.Combine(root, FailuresFile);
