@@ -256,7 +256,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    fails safe through its health gate. Only a slot launcher the root alias started passes 75 up as Switch.
    The launcher image runs it (U4): `--update-watchdog-v1` keeps `--update-observer-v1` running, which takes the
    per-user singleton and runs the loop with `ObserverHosts` and `ObserverRecovery`; each takes only `--profile`,
-   and the installation is always the image's own. What starts the watchdog comes with the switch's trigger.
+   and the installation is always the image's own. The switch's trigger is `--update-switch-v1` (U4): from the root
+   image, it prepares a slot from a package checked against its SHA-256 and asks `SwitchRequester` for one host-only
+   switch to it, which starts the watchdog when none is ready; the app is left running.
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
    The **root alias** serializes recovery and commit with the same OS package-writer mutex.
    **Hung-owner takeover:** the pre-armed writer intent applies even before baseline persistence/

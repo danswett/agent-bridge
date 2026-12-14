@@ -186,5 +186,63 @@ public sealed class ObserverModeTests : IDisposable
         stop.Cancel();
         Assert.Equal(0, await run.WaitAsync(TimeSpan.FromSeconds(10)));
     }
+
+    // N5b: the switch's trigger names a package by full path, its release and its SHA-256, from the root image only.
+    static readonly string Hex = new('a', 64);
+    string[] Trigger(string package = "", string version = "0.2.0", string hex = "") =>
+        [ObserverMode.Switch, "--profile", "work", "--package", package is "" ? Path.Combine(root, "p.nupkg") : package, "--version", version, "--sha256", hex is "" ? Hex : hex];
+
+    [Fact]
+    public void The_trigger_takes_a_package_its_release_and_its_digest()
+    {
+        Assert.True(ObserverMode.Requested(Trigger()));
+        Assert.Equal((root, "work", Path.Combine(root, "p.nupkg"), "0.2.0", new PackageDigest(PackageDigest.Sha256, Hex)), ObserverMode.ParseSwitch(Trigger(), root));
+    }
+
+    [Theory]
+    [InlineData("p.nupkg", "0.2.0", "")]
+    [InlineData("", "0.0.0", "")]
+    [InlineData("", "0.2.0", "abc")]
+    [InlineData("", "0.2.0", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")]
+    public void A_trigger_with_a_relative_package_an_unknown_release_or_a_bad_digest_is_refused(string package, string version, string hex) =>
+        Assert.Null(ObserverMode.ParseSwitch(Trigger(package, version, hex), root));
+
+    [Fact]
+    public void A_trigger_from_a_slot_or_with_more_arguments_is_refused()
+    {
+        var slot = Directory.CreateDirectory(Path.Combine(root, "slots", "0.1.0-abc")).FullName;
+        File.WriteAllText(Path.Combine(slot, "Update.exe"), "");
+
+        Assert.Null(ObserverMode.ParseSwitch(Trigger(), slot));
+        Assert.Null(ObserverMode.ParseSwitch([.. Trigger(), "--extra"], root));
+    }
+
+    static readonly SlotPointer.Target Next = new(new SlotPreparation.Prepared($"slots/0.2.0-{Hex}", "0.2.0",
+        new(PackageDigest.Sha256, Hex), "identity"), "packages/0.2.0.nupkg");
+
+    // A slot that cannot be prepared asks for nothing; otherwise the requester's answer is the exit, each said in the log.
+    [Fact]
+    public async Task A_package_that_cannot_be_prepared_asks_for_no_switch()
+    {
+        var log = new List<string>();
+        var asked = false;
+
+        Assert.Equal(1, await ObserverMode.SwitchAsync(() => throw new PackageMismatchException("changed"), _ => { asked = true; return Task.FromResult<string?>(null); }, log.Add));
+        Assert.False(asked);
+        Assert.Contains("no slot prepared: PackageMismatchException: changed", Assert.Single(log));
+    }
+
+    [Theory]
+    [InlineData(null, 0, "update switch: 0.2.0 published")]
+    [InlineData("watchdog-not-ready: x", 1, "update switch: 0.2.0 not published: watchdog-not-ready: x")]
+    public async Task The_requesters_answer_is_the_triggers_exit(string? refused, int code, string said)
+    {
+        var log = new List<string>();
+        SlotPointer.Target? asked = null;
+
+        Assert.Equal(code, await ObserverMode.SwitchAsync(() => Next, next => { asked = next; return Task.FromResult(refused); }, log.Add));
+        Assert.Equal(Next, asked);
+        Assert.Equal([said], log);
+    }
 }
 
