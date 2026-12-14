@@ -47,6 +47,7 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     public LaunchReply Status(Guid requestId) => store.Launch(requestId) switch
     {
         null => new(LaunchStatus.Refused, "unknown-request"),
+        { GivenUp: true } => new(LaunchStatus.Refused, "host-restarted"),
         { Registered: true } => new(LaunchStatus.Registered),
         _ => new(LaunchStatus.Starting),
     };
@@ -79,7 +80,7 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
             {
                 (Guid Request, Guid Old, Guid Fresh) c;
                 lock (gate) { if (!candidates.TryPeek(out c)) { break; } }
-                if (store.ReplaceNonce(c.Request, c.Old, c.Fresh) || store.Launch(c.Request) is { Registered: false } row && row.Nonce == c.Fresh)
+                if (store.ReplaceNonce(c.Request, c.Old, c.Fresh) || store.Launch(c.Request) is { Keeper: null } row && row.Nonce == c.Fresh)
                 {
                     if (!await Spawn(c.Request, c.Fresh, ct)) { break; }
                     spawned++;

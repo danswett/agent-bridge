@@ -198,6 +198,60 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Equal((object)6L, migrated.Pragma("user_version"));
     }
 
+    // The keeper reconnect (MESSAGING and LANE-NATIVE, Dec 14): a row still starting at a host restart is given up, never replaced, since its
+    // spawn parameters are not persisted. The row stays, so the request never starts again, and a late original is refused.
+    [Fact]
+    public async Task A_row_given_up_after_a_restart_refuses_its_request_its_late_original_and_a_second_give_up()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = spawner.Spawned[0].Nonce;
+        Restart().Reattach();
+        Assert.True(store!.GiveUpStarting(request, nonce));
+        Assert.False(store.GiveUpStarting(request, nonce));
+        Assert.Equal((LaunchStatus.Refused, "host-restarted"), ((await host.LaunchAsync(request)).Status, host.Status(request).Refused));
+        Assert.Single(spawner.Spawned);
+        Assert.Equal(("given-up", "given-up"), (host.Register(request, nonce, "keeper-1"), host.CommitSession(request, "keeper-1", Guid.NewGuid().ToString("D"))));
+        Assert.Empty(store.StartingLaunches());
+        Restart().Reattach(); // persisted: a later incarnation neither sweeps it nor forgets it
+        Assert.Equal("host-restarted", host.Status(request).Refused);
+    }
+
+    [Fact]
+    public async Task A_registration_or_a_replaced_nonce_wins_over_a_give_up()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = spawner.Spawned[0].Nonce;
+        Assert.False(store!.GiveUpStarting(request, Guid.NewGuid()));
+        Assert.Null(host.Register(request, nonce, "keeper-1"));
+        Assert.False(store.GiveUpStarting(request, nonce));
+        Assert.Equal(LaunchStatus.Registered, host.Status(request).Status);
+        var other = Guid.NewGuid();
+        await host.LaunchAsync(other);
+        var old = spawner.Spawned[1].Nonce;
+        Assert.True(store.ReplaceNonce(other, old, Guid.NewGuid()));
+        Assert.False(store.GiveUpStarting(other, old));
+        Assert.Equal(LaunchStatus.Starting, host.Status(other).Status);
+    }
+
+    // A replacement whose spawn failed keeps its candidate; a give-up of its fresh nonce meanwhile stops the next sweep from spawning it.
+    [Fact]
+    public async Task A_sweep_retry_never_spawns_a_given_up_row()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        Restart().Reattach();
+        now += HeadlessLaunch.RegistrationGrace;
+        spawner.Fail = true;
+        Assert.Equal(0, await host.SweepAsync());
+        var (_, fresh) = spawner.Spawned[1];
+        Assert.True(store!.GiveUpStarting(request, fresh));
+        spawner.Fail = false;
+        Assert.Equal(0, await host.SweepAsync());
+        Assert.Equal(2, spawner.Spawned.Count);
+    }
+
     sealed class Spawner : IKeeperSpawner
     {
         public readonly List<(Guid Request, Guid Nonce)> Spawned = [];
