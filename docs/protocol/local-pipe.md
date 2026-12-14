@@ -777,6 +777,21 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 30 | printed, but not confirmed: the commit was refused or its reply was lost, or the ingest log could not record the print so nothing was committed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
 
+### `keeper.register` (headless launch, L1a-2b)
+
+How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, launch once) registers for the launch the host spawned it for:
+
+```json
+{ "id": 1, "op": "keeper.register", "data": { "request": "<launch request id>", "nonce": "<one-shot nonce>" } }
+```
+
+No credential is asked for: the keeper's identity is the pipe client's process id and start time, read by the host from the pipe, never
+anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
+from the process the launch row already holds. The reply is `{ "result": "registered" }` or `{ "result": "refused", "reason", "message" }`.
+Reasons: `headless-off` (`agents.headless.copilot` is off on this host; the message names it), `unavailable` (the headless launch path
+is not composed on this host yet), `bad-argument` (anything but exactly a `request` and a `nonce`, each a UUID), `keeper-not-spawned`, and the
+launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
+
 ### `inbox.register` (#6156)
 
 How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).
