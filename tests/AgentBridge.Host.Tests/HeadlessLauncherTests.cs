@@ -252,6 +252,29 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(Open().Details());
     }
 
+    // Dark is dark: with the switch off, the keeper ops and the channels make no store; a store a launch already made is still read (a keeper
+    // admitted before the switch went off registers and names its session, session-adoption.md section 4).
+    [Fact]
+    public async Task With_the_switch_off_nothing_makes_a_store_but_an_existing_one_is_read()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        on = false;
+        var off = Open();
+        Assert.Null(off.Registration());
+        Assert.Null(off.Launch());
+        Assert.Null(off.Named(Guid.NewGuid()));
+        Assert.False(off.Owns(Guid.NewGuid(), new SessionProcess(5001, DateTimeOffset.UtcNow)));
+        Assert.False(await off.Channels.EndAsync(Guid.NewGuid().ToString("D"), CancellationToken.None));
+        Assert.False(Directory.Exists(root));
+
+        on = true;
+        Assert.NotNull(Open().Registration());
+        store?.Dispose();
+        store = null;
+        on = false;
+        Assert.NotNull(Open().Registration());
+    }
+
     [Theory]
     [InlineData("off", HeadlessLauncher.Off)]
     [InlineData("signed-out", "this host is not signed in to an account, so no headless session was started")]

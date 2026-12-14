@@ -72,13 +72,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         this.ancestry = ancestry ?? ProcessChain.Read;
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
         this.log = log ?? (_ => { });
-        Channels = new(session => store()?.LaunchOf(session));
+        Channels = new(session => Existing()?.LaunchOf(session));
     }
 
     // The launch path over the current store; a sign-in to another account composes it again over that account's store.
     (HeadlessLaunch Launch, KeeperRegistration Registration)? Compose()
     {
-        if (store() is not { } current) { return null; }
+        if (Existing() is not { } current) { return null; }
         lock (gate)
         {
             if (composed is not { } held || !ReferenceEquals(held.Store, current))
@@ -91,6 +91,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 
+    // The store, made on demand only while the switch is on. Off, the keeper ops and the channels read a store a launch already made (a keeper
+    // admitted before the switch went off still registers and names its session), and a host that never ran the pilot gets none: dark is dark.
+    InboxStore? Existing() =>
+        enabled() || account() is { Length: > 0 } signedIn && File.Exists(InboxStore.FileOf(root, signedIn)) ? store() : null;
+
     public HeadlessLaunch? Launch() => Compose()?.Launch;
     public KeeperRegistration? Registration() => Compose()?.Registration;
 
@@ -99,7 +104,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public KeeperHostDetails? Details() =>
         account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
 
-    public string? Named(Guid key) => store()?.Launch(key) is { Session: { } named } ? named : null;
+    public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
 
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
@@ -114,7 +119,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     KeeperProcess? Stored(Guid key)
     {
-        if (store()?.Launch(key)?.Keeper is not { } identity) { return null; }
+        if (Existing()?.Launch(key)?.Keeper is not { } identity) { return null; }
         var parts = identity.Split(' ')[0].Split(':');
         return parts.Length == 2 && int.TryParse(parts[0], out var pid) && long.TryParse(parts[1], out var ticks) && ticks is >= 0 and <= 3155378975999999999
             ? new(pid, new DateTimeOffset(ticks, TimeSpan.Zero)) : null;
