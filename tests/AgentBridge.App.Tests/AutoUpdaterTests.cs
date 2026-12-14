@@ -5645,6 +5645,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await NowAsync(accept: OneTurn);
 
         Assert.True(updater.Applied);
+        // Still a slot install, its host stopped: the mode is the attempt's, not whether the host stays.
+        Assert.Equal(true, updater.ApplyKeep);
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
