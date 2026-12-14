@@ -97,19 +97,21 @@ public sealed class KeeperServeTests
         Assert.Equal("dispose", steps[^1]);
     }
 
-    // Self-review: a wake's pass that throws is reported and the keeper keeps serving; at the end every worker stops before the drain goes.
+    // Self-review: a pass that throws (the first after the start, a wake's) is reported and the keeper keeps serving; at the end every worker
+    // stops before the drain goes.
     [Fact]
     public async Task A_failing_wake_pass_is_reported_and_workers_stop_before_the_drain_is_disposed()
     {
         pass = () => throw new IOException("store busy");
         var serving = Serve();
-        await events.Writer.WriteAsync(KeeperServe.Wake);
         await WaitFor(() => { lock (failures) { return failures.Count == 1; } });
+        await events.Writer.WriteAsync(KeeperServe.Wake);
+        await WaitFor(() => { lock (failures) { return failures.Count == 2; } });
         Assert.False(serving.IsCompleted);
 
         exited.SetResult(5);
         Assert.Equal(5, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
-        Assert.IsType<IOException>(Assert.Single(failures));
+        Assert.Equal(2, failures.Count(f => f is IOException));
         Assert.True(timerCancelledBeforeDispose);
     }
 
@@ -117,13 +119,32 @@ public sealed class KeeperServeTests
     public async Task It_names_its_session_before_draining_and_drains_on_each_wake_until_the_runtime_exits()
     {
         var serving = Serve();
+        await WaitFor(() => Volatile.Read(ref drains) == 1);
         await events.Writer.WriteAsync(KeeperServe.Wake);
         await events.Writer.WriteAsync(KeeperServe.Wake);
-        await WaitFor(() => Volatile.Read(ref drains) == 2);
+        await WaitFor(() => Volatile.Read(ref drains) == 3);
         exited.SetResult(7);
 
         Assert.Equal(7, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal(["negotiate", $"name {Session}", $"drain {Session}", "start", "dispose"], steps);
+    }
+
+    // Dry run on VM4, Dec 14: the host appends the first prompt and wakes the keeper as soon as keeper.session commits, ~0.1 s before the
+    // keeper's drain is open, so that wake is dropped; and the drain's start only marks and reconciles (#7236), dispatching nothing. The
+    // first prompt then waited for the 30 s timer. One pass right after a start that succeeded dispatches whatever is already queued.
+    [Fact]
+    public async Task A_started_drain_dispatches_what_is_already_queued_without_waiting_for_a_wake_or_the_timer()
+    {
+        var gate = new TaskCompletionSource();
+        start = _ => gate.Task;
+        var serving = Serve();
+        await WaitFor(() => { lock (steps) { return steps.Contains("start"); } });
+        Assert.Equal(0, Volatile.Read(ref drains));
+
+        gate.SetResult();
+        await WaitFor(() => Volatile.Read(ref drains) == 1);
+        exited.SetResult(0);
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     [Fact]

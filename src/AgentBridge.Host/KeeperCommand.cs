@@ -61,12 +61,13 @@ public static class KeeperCommand
                     var events = Channel.CreateUnbounded<string>();
                     _ = Pump(channel, events.Writer);
                     return await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
-                        async (session, c) => Refusal(await channel.CallAsync(KeeperSessionOp.Op, new { request = launch.RequestId.ToString("D"), session }, ct: c)),
+                        async (session, c) => Refusal(await channel.CallAsync(KeeperSessionOp.Op, new { request = launch.RequestId.ToString("D"), session }, ct: c), "committed"),
                         session => Drain(host!, session, adapter, error), events.Reader, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
                 });
         }
-        catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException)
+        catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException
+            or System.ComponentModel.Win32Exception or OperationCanceledException)
         {
             error.WriteLine($"keeper: {e.GetType().Name}: {e.Message}");
             return 6;
@@ -77,18 +78,24 @@ public static class KeeperCommand
     // The registration's answer: the host's details on registered, otherwise the refusal reason (null details).
     internal static (KeeperHostDetails? Host, string? Refused) ReadAck(JsonElement reply)
     {
-        if (Refusal(reply) is { } refused) { return (null, refused); }
-        return reply.TryGetProperty("account", out var a) && a.GetString() is { Length: > 0 } account
-            && reply.TryGetProperty("store", out var s) && s.GetString() is { Length: > 0 } store && Path.IsPathFullyQualified(store)
-            && reply.TryGetProperty("copilot", out var c) && c.GetString() is { Length: > 0 } copilot && Path.IsPathFullyQualified(copilot)
+        if (Refusal(reply, "registered") is { } refused) { return (null, refused); }
+        return Text(reply, "account") is { Length: > 0 } account
+            && Text(reply, "store") is { Length: > 0 } store && Path.IsPathFullyQualified(store)
+            && Text(reply, "copilot") is { Length: > 0 } copilot && Path.IsPathFullyQualified(copilot)
             ? (new KeeperHostDetails(account, store, copilot), null) : (null, "bad-ack");
     }
 
-    // Null when the host answered with any result but "refused"; otherwise its reason.
-    internal static string? Refusal(JsonElement reply) =>
-        reply.ValueKind != JsonValueKind.Object || !reply.TryGetProperty("result", out var r) ? "bad-ack"
-        : r.GetString() != "refused" ? null
-        : reply.TryGetProperty("reason", out var why) && why.GetString() is { Length: > 0 } reason ? reason : "refused";
+    // Null only when the host answered the op's own success; a refusal's reason; "bad-ack" for anything else, never read as success.
+    internal static string? Refusal(JsonElement reply, string success) =>
+        reply.ValueKind != JsonValueKind.Object ? "bad-ack"
+        : Text(reply, "result") is not { } result ? "bad-ack"
+        : result == success ? null
+        : result != "refused" ? "bad-ack"
+        : reply.TryGetProperty("reason", out var why) && why.ValueKind != JsonValueKind.String ? "bad-ack"
+        : Text(reply, "reason") is { Length: > 0 } reason ? reason : "refused";
+
+    static string? Text(JsonElement reply, string name) =>
+        reply.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error)
     {
