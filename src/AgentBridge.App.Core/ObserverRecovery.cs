@@ -7,13 +7,16 @@ namespace AgentBridge.App.Core;
 // U4 N3c of #6367 (no-restart-update-architecture.md section 5 step 7): recovery's actions on this machine's processes,
 // each true only once its effect is proven, so UpdateReconciler.ContinueRecovery journals it and moves on (and retries
 // it otherwise). The failed pair is every launcher and host still running from the failed slot, and the root alias that
-// started each launcher, each ended by pid and exact start (root alias, then launchers, then hosts, so none restarts
-// another); proven when none is left and none is in doubt. The previous pair is started through the root alias, which
-// resolves the rolled-back pointer (or legacy current), never while a root alias may already run (a retry starts no
-// second one). Under the stop marker's lock: only this switch's own marker is cleared and the root alias is started while
-// the lock is held; a person's Stop is honoured (nothing is started, and the step is done); without the lock nothing is
-// started. A failure is accounted once per generation in switch-failures.json, written durably; a damaged journal is kept
-// aside and the new one says its history was lost, so activation can be held rather than forget. No caller yet.
+// started each launcher, each ended by pid and exact start: the root aliases first, and the launchers and hosts only once
+// those are proven gone (so none restarts another, and an alias still running is tried again, not orphaned); proven when
+// none is left and none is in doubt. The previous pair is started through the root alias, which resolves the rolled-back
+// pointer (or legacy current), never while a root alias may already run (a retry starts no second one). Under the stop
+// marker's lock: only this switch's own marker is cleared, and the root alias is started while the lock is held, as a
+// switch's (its first launcher leaves a Stop standing, even one written after it started); a person's Stop is honoured:
+// nothing is started and the step stays undone, so recovery ends in terminal failed recovery with its transaction kept;
+// without the lock nothing is started. A failure is accounted once per generation in switch-failures.json, written
+// durably; a damaged, incomplete or missing journal beside damaged evidence says its history was lost (the damaged bytes
+// are kept), so activation can be held rather than forget. No caller yet.
 public sealed class ObserverRecovery(string root, string profileFolder, string profile, InstallProcesses install,
     Func<int, long, bool>? end = null, Action<ProcessStartInfo>? start = null, Func<int, long, bool>? alive = null)
 {
@@ -31,11 +34,10 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         if (install.In(record.Next.Slot.RelativePath) is not { } running) { return false; }
         var launchers = running.Where(IsLauncher).ToList();
         var aliases = launchers.Select(l => install.RootAliasAbove(l.Id)).OfType<PeerProcess>().DistinctBy(a => a.Id).ToList();
-        foreach (var p in aliases.Concat(launchers).Concat(running.Where(p => !IsLauncher(p))))
-        {
-            (end ?? End)(p.Id, p.StartedAt!.Value.UtcTicks);
-        }
-        return install.In(record.Next.Slot.RelativePath) is [] && !aliases.Any(a => (alive ?? WriterIntent.Alive)(a.Id, a.StartedAt!.Value.UtcTicks));
+        foreach (var a in aliases) { (end ?? End)(a.Id, a.StartedAt!.Value.UtcTicks); }
+        if (aliases.Any(a => (alive ?? WriterIntent.Alive)(a.Id, a.StartedAt!.Value.UtcTicks))) { return false; }
+        foreach (var p in launchers.Concat(running.Where(p => !IsLauncher(p)))) { (end ?? End)(p.Id, p.StartedAt!.Value.UtcTicks); }
+        return install.In(record.Next.Slot.RelativePath) is [];
     }
 
     static bool IsLauncher(PeerProcess p) => Path.GetFileNameWithoutExtension(p.Image) == "agent-bridge-hostw";
@@ -53,11 +55,11 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
             if (File.ReadAllText(marker) != LegacySwitch.MarkerText(record.Generation))
             {
                 Log("switch recovery: the host was stopped by a person; the previous pair is not started");
-                return true;
+                return false;
             }
             File.Delete(marker);
         }
-        (start ?? ObserverHosts.Start)(ObserverHosts.RootAliasStart(root, profile, forSwitch: false)); // started while the lock is held
+        (start ?? ObserverHosts.Start)(ObserverHosts.RootAliasStart(root, profile)); // started while the lock is held
         return false;
     }
 
@@ -65,14 +67,19 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     {
         var path = Path.Combine(root, FailuresFile);
         Journal journal;
-        try { journal = File.Exists(path) ? JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path)) ?? throw new JsonException("empty") : new(false, []); }
+        try
+        {
+            // Absent: a fresh history, unless damaged evidence says one was lost (a crash after it was set aside).
+            journal = !File.Exists(path) ? new(Directory.EnumerateFiles(root, "switch-failures.damaged-*.json").Any(), [])
+                : JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path)) is { Failures: not null } read ? read
+                : throw new JsonException("incomplete");
+        }
         catch (JsonException)
         {
             // Kept aside, never lost; the new journal says history before it is unknown.
             File.Move(path, Path.Combine(root, $"switch-failures.damaged-{Time.GetUtcNow().UtcTicks}.json"));
             journal = new(true, []);
         }
-        if (journal.Failures is null) { journal = journal with { Failures = [] }; }
         if (journal.Failures.Any(f => f.Generation == record.Generation)) { return; }
         journal.Failures.Add(new(record.Release, record.Generation, Time.GetUtcNow()));
         var staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";

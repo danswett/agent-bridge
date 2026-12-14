@@ -28,10 +28,10 @@ public sealed class ObserverRecoveryTests : IDisposable
         Directory.Delete(profile, recursive: true);
     }
 
-    void Pair(int host, int launcher, string folder)
+    void Pair(int host, int launcher, string folder, int alias = 1)
     {
         var dir = Path.Combine(root, folder);
-        table[launcher] = [new(launcher, T.AddMinutes(1), Path.Combine(dir, Exe("agent-bridge-hostw"))), new(1, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        table[launcher] = [new(launcher, T.AddMinutes(1), Path.Combine(dir, Exe("agent-bridge-hostw"))), new(alias, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
         table[host] = [new(host, T.AddMinutes(2), Path.Combine(dir, Exe("agent-bridge-host"))), table[launcher][0]];
     }
 
@@ -44,11 +44,24 @@ public sealed class ObserverRecoveryTests : IDisposable
     public void The_failed_pair_is_ended_root_alias_and_launcher_first_and_proven_gone()
     {
         Pair(300, 301, Next.Slot.RelativePath);
-        Pair(100, 101, "current");
+        Pair(100, 101, "current", alias: 2);
 
         Assert.True(Actions.StopFailedPair(Record));
         Assert.Equal(["end 1", "end 301", "end 300"], acts);
         Assert.Equal([100, 101], table.Keys.Order());
+    }
+
+    [Fact]
+    public void An_alias_not_proven_gone_keeps_its_launcher_for_the_retry()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { acts.Add($"end {pid}"); if (pid != 1) { table.Remove(pid); } return pid != 1; }, starts.Add, (pid, _) => table.ContainsKey(pid) || pid == 1).Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Equal(["end 1"], acts);
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Equal(["end 1", "end 1"], acts);
     }
 
     [Fact]
@@ -79,7 +92,8 @@ public sealed class ObserverRecoveryTests : IDisposable
 
         Assert.False(actions.StartPreviousPair(Record));
         var started = Assert.Single(starts);
-        Assert.Equal((Path.Combine(root, Exe("agent-bridge-hostw")), "1"), (started.FileName, started.Environment[HostLauncherContract.StableEntryVariable]));
+        // As a switch's: its first launcher leaves a Stop standing, even one a person writes after it started.
+        Assert.Equal((Path.Combine(root, Exe("agent-bridge-hostw")), "switch"), (started.FileName, started.Environment[HostLauncherContract.StableEntryVariable]));
         Assert.False(File.Exists(marker));
 
         // The root alias now runs: no second start while the previous pair comes up; done once it runs.
@@ -96,7 +110,8 @@ public sealed class ObserverRecoveryTests : IDisposable
         var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
         File.WriteAllText(marker, "stopped by a person");
 
-        Assert.True(Actions.StartPreviousPair(Record));
+        // Not done: no previous pair serves, so recovery ends terminal with its transaction kept.
+        Assert.False(Actions.StartPreviousPair(Record));
 
         Assert.Equal("stopped by a person", File.ReadAllText(marker));
         Assert.Empty(starts);
@@ -130,6 +145,8 @@ public sealed class ObserverRecoveryTests : IDisposable
     [Theory]
     [InlineData("{damaged")]
     [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"HistoryLost":false,"Failures":null}""")]
     public void A_damaged_journal_is_kept_aside_and_its_loss_recorded(string damaged)
     {
         var actions = Actions;
@@ -141,5 +158,16 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.True(Journal.HistoryLost);
         Assert.Equal([new ObserverRecovery.Failure("0.2.0", 3, T)], Journal.Failures);
         Assert.Single(Directory.GetFiles(root, "switch-failures.damaged-*.json"));
+    }
+
+    // A crash after the damaged journal was set aside, before the new one: the loss is still recorded.
+    [Fact]
+    public void A_loss_survives_a_crash_between_setting_aside_and_replacing()
+    {
+        File.WriteAllText(Path.Combine(root, "switch-failures.damaged-1.json"), "{damaged");
+
+        Actions.Account(Record);
+
+        Assert.True(Journal.HistoryLost);
     }
 }

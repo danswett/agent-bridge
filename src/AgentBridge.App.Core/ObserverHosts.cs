@@ -39,16 +39,16 @@ public sealed class ObserverHosts(string root, string profileFolder, string prof
         await channel.CallAsync(HostOps.Restart, body.RootElement, wait, bounded.Token);
     }
 
-    // The root alias as a logon task starts it (serve --profile), marked as started for a switch unless forSwitch is false
-    // (recovery's restart of the previous pair, an ordinary start).
-    public static ProcessStartInfo RootAliasStart(string root, string profile, bool forSwitch = true)
+    // The root alias as a logon task starts it (serve --profile), marked as started for a switch (its first launcher leaves
+    // a stop marker standing): the switch's own start, and recovery's start of the previous pair.
+    public static ProcessStartInfo RootAliasStart(string root, string profile)
     {
         var info = new ProcessStartInfo(Path.Combine(Path.GetFullPath(root), OperatingSystem.IsWindows() ? "agent-bridge-hostw.exe" : "agent-bridge-hostw"))
         {
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetFullPath(root),
         };
         foreach (var arg in new[] { "serve", "--profile", profile }) { info.ArgumentList.Add(arg); }
-        info.Environment[HostLauncherContract.StableEntryVariable] = forSwitch ? "switch" : "1";
+        info.Environment[HostLauncherContract.StableEntryVariable] = "switch";
         return info;
     }
 
