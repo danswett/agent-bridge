@@ -1501,11 +1501,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
             // Before a worktree or a process exists (#1518): a Copilot session spends the account of the
             // token it is handed, so one that is missing, rejected or the wrong account is refused here and
-            // never falls back to a stored login. Only the direct copilot launcher: Agency signs in by the
-            // selected profile's own login (owner P0, Dec 13), so the user-level token is neither checked
-            // against nor handed to it.
+            // never falls back to a stored login. Agency wraps the Copilot CLI and gets the same account; a profile
+            // is not an account and never picks or implies one (owner P0, Dec 13 19:33).
             string? copilotToken = null;
-            if (plan.Launcher.Kind == AgentKind.Copilot && !plan.Launcher.TakesProfile)
+            if (plan.Launcher.Kind == AgentKind.Copilot)
             {
                 var account = await CheckAccount(key, ct);
                 if (account.Refusal is { } why) { return Refused(why); }
@@ -1619,8 +1618,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // GH_TOKEN and GITHUB_TOKEN are left alone: the CLI prefers this one, and the session's
             // own gh work needs them.
             if (copilotToken is not null) { environment[CopilotLaunchAccount.Variable] = copilotToken; }
-            // Agency: cleared, so a token the host inherited never overrides the profile's own sign-in.
-            else if (plan.Launcher.Kind == AgentKind.Copilot) { environment[CopilotLaunchAccount.Variable] = null; }
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {
