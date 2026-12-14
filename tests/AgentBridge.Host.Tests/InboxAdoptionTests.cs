@@ -1,0 +1,116 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Inbox.Store;
+using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+using S = AgentBridge.Inbox.Contract.ReceiptState;
+
+// Adoption hand-over, slice 1 (Chief S53, Dec 13 20:47): unread legacy mailbox mail moves into the inbox, each exactly once, in order.
+public sealed class InboxAdoptionTests : IDisposable
+{
+    const string Session = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
+    readonly string root = Path.Combine(Path.GetTempPath(), "ab-adoption-" + Guid.NewGuid().ToString("N"));
+    readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 13, 21, 0, 0, TimeSpan.Zero));
+    readonly List<byte[]> lines = [];
+    readonly Dictionary<Guid, DeliveryQueueItem> blobs = [];
+
+    public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+
+    bool crash;
+    void Append(byte[] line) { if (crash) { throw new IOException("the host stopped"); } lines.Add(line); }
+
+    DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], Append, _ => { },
+        replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
+
+    MailboxStore Mailbox(DeliveryJournal journal) => new(Path.Combine(root, "mail"), journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
+        blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, null);
+
+    InboxStore Inbox() => InboxStore.Open(Path.Combine(root, "inbox"), "account", () => time.GetUtcNow());
+
+    DeliveryQueueItem Item(string words, bool owner = false) => new(Guid.NewGuid(), Session, Session, new(owner ? "me" : "peer", Owner: owner), words,
+        "account", new(42, time.GetUtcNow().AddHours(-1)), time.GetUtcNow());
+
+    InboxAdoption.Result HandOver(InboxStore inbox, MailboxStore mailbox, DeliveryJournal journal) =>
+        InboxAdoption.HandOver(Session, "account", inbox, mailbox, journal, id => blobs.GetValueOrDefault(id), time.GetUtcNow());
+
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void Unread_mail_moves_to_the_inbox_in_mailbox_order_each_once_and_its_sender_sees_it_queued()
+    {
+        using var journal = Journal();
+        var mailbox = Mailbox(journal);
+        var (a, b, owner) = (Item("first words"), Item("second words"), Item("owner words", owner: true));
+        foreach (var (item, sender) in new[] { (a, "agent"), (b, "agent"), (owner, "owner") })
+        { Assert.Equal(MailboxAdmission.Queued, mailbox.Accept(item, sender, "normal")); }
+        using var inbox = Inbox();
+
+        Assert.Equal((3, 0), HandOver(inbox, mailbox, journal) is var r ? (r.Moved, r.Left.Count) : default);
+        Assert.Equal([a.Request, b.Request, owner.Request], inbox.Outbox(0).Select(o => o.Op).Distinct());
+        Assert.All(new[] { a, b, owner }, i => Assert.Equal((S.Queued, 1L), (inbox.Outcome(i.Request)!.Value.Receipt.State, inbox.Outcome(i.Request)!.Value.Revision)));
+        Assert.Contains("[ab:from=peer|id=" + a.Request.ToString("D") + "]\nfirst words", System.Text.Encoding.UTF8.GetString(inbox.Load(a.Request)!.Fields.Payload.Span));
+        Assert.Equal("owner words", System.Text.Encoding.UTF8.GetString(inbox.Load(owner.Request)!.Fields.Payload.Span));
+        Assert.All(journal.Mailbox(Session), e => Assert.Equal(("dropped", "inbox"), (e.State, e.Reason)));
+        Assert.Equal("queued", journal.MailboxOutcome(a.Request, Session, a.Sender)!.Outcome);
+
+        Assert.Equal(0, HandOver(inbox, mailbox, journal).Moved); // nothing left: a rerun appends nothing
+        Assert.Equal(3, inbox.Outbox(0).Count);
+        using var replayed = Journal(lines.ToArray()); // the hand-over's records replay as valid history, not damage
+        Assert.False(replayed.MailboxDamaged);
+        Assert.All(replayed.Mailbox(Session), e => Assert.Equal(("dropped", "inbox"), (e.State, e.Reason)));
+    }
+
+    // A crash after the inbox took a message but before its mailbox entry closed: the rerun closes it, with no second append.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_rerun_after_a_crash_between_admission_and_close_closes_the_entry_without_a_second_append()
+    {
+        var a = Item("first words");
+        using var inbox = Inbox();
+        using (var journal = Journal())
+        {
+            var mailbox = Mailbox(journal);
+            Assert.Equal(MailboxAdmission.Queued, mailbox.Accept(a, "agent", "normal"));
+            crash = true; // the inbox admits it, then the mailbox close never reaches the journal
+            Assert.ThrowsAny<Exception>(() => HandOver(inbox, mailbox, journal));
+            crash = false;
+        }
+        Assert.Equal(S.Queued, inbox.Outcome(a.Request)!.Value.Receipt.State);
+        var rows = inbox.Outbox(0).Count;
+        time.Advance(TimeSpan.FromMinutes(5)); // the rerun's envelope is not byte-identical: only the inbox's own record of the id stops a second append
+        using var restarted = Journal(lines.ToArray());
+        Assert.Equal("mailboxed", Assert.Single(restarted.Mailbox(Session)).State);
+        Assert.Equal((1, 0), HandOver(inbox, Mailbox(restarted), restarted) is var r ? (r.Moved, r.Left.Count) : default);
+        Assert.Equal(rows, inbox.Outbox(0).Count);
+        Assert.Equal(("dropped", "inbox"), Assert.Single(restarted.Mailbox(Session)) is var e ? (e.State, e.Reason) : default);
+    }
+
+    // Never twice, never another's: a message a legacy read already served, mail of another account, and an id the inbox holds for a
+    // different message all stay in the mailbox, reported, with nothing appended.
+    [Theory]
+    [InlineData("on-a-served-page"), InlineData("account-changed"), InlineData("identity-conflict")]
+    public void Mail_that_could_arrive_twice_or_is_not_this_accounts_stays_in_the_mailbox(string why)
+    {
+        if (!OperatingSystem.IsWindows()) { return; } // the inbox store is DPAPI-sealed
+        using var journal = Journal();
+        var mailbox = Mailbox(journal);
+        var a = Item("first words");
+        Assert.Equal(MailboxAdmission.Queued, mailbox.Accept(a, "agent", "normal"));
+        using var inbox = Inbox();
+        var account = why == "account-changed" ? "another" : "account";
+        if (why == "on-a-served-page") { mailbox.Served = _ => new HashSet<Guid> { a.Request }; }
+        if (why == "identity-conflict")
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes("someone else's words");
+            Assert.Equal(S.Queued, inbox.Admit(AgentBridge.Inbox.Contract.Envelope.Create(new(1, a.Request, "account",
+                new(Session, AgentBridge.Inbox.Contract.AddressMode.SuccessorAllowed, null), a.Request, 1, 1, AgentBridge.Inbox.Contract.Verb.Append,
+                AgentBridge.Inbox.Contract.MessageClass.Normal, AgentBridge.Inbox.Contract.Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
+                Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), bytes, time.GetUtcNow(), null, "c", null, null),
+                new(AgentBridge.Inbox.Contract.OriginKind.Agent, "local", "peer"))).Receipt!.State);
+        }
+        var rows = inbox.Outbox(0).Count;
+        var result = InboxAdoption.HandOver(Session, account, inbox, mailbox, journal, id => blobs.GetValueOrDefault(id), time.GetUtcNow());
+        Assert.Equal((0, (a.Request, why)), (result.Moved, Assert.Single(result.Left)));
+        Assert.Equal(rows, inbox.Outbox(0).Count);
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(Session)).State);
+    }
+}

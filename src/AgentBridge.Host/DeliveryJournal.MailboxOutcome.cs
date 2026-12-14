@@ -23,6 +23,7 @@ public sealed partial class DeliveryJournal
                 ("mailboxed", _) when !Uncertain => ("queued", "queued"),
                 ("read", _) => ("read", "delivered"),
                 ("dropped", "ttl") => ("expired", "deliveryDropped"),
+                ("dropped", "inbox") => ("queued", "queued"), // handed to the adopted session's inbox, whose receipt carries it on
                 ("dropped", "target-ended") => ("targetEnded", "targetEnded"),
                 ("dropped", "account-changed") => ("accountChanged", "deliveryDropped"),
                 ("dropped", _) => ("purged", "deliveryDropped"),
