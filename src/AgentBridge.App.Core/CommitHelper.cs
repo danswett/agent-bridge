@@ -45,7 +45,7 @@ public sealed class CommitHelper(string root, InstallProcesses install, TimeProv
         while (intents.AdmitLock(self.Pid, self.Started, ask.Transaction, ask.Generation) is { } waiting)
         {
             if (time.GetUtcNow() >= until) { return $"not-admitted: {waiting}"; }
-            await Task.Delay(Poll, time, ct);
+            await Task.Delay(Poll, time, ct).ConfigureAwait(false);
         }
         WriterIntent.Record intent;
         string active;

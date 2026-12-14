@@ -46,7 +46,8 @@ public sealed class UpdateAcknowledgment(string root, TimeProvider? time = null)
             if (Read() is { } ack && ack.Transaction == record.Transaction && ack.Generation == record.Generation) { return new(ack.ObserverPid, ack.ObserverStarted); }
             var left = until - time.GetUtcNow();
             if (left <= TimeSpan.Zero) { return null; }
-            await Task.Delay(left < poll ? left : poll, time, ct);
+            // Never back on the caller's context: the committer waits on this synchronously, inside its lock.
+            await Task.Delay(left < poll ? left : poll, time, ct).ConfigureAwait(false);
         }
     }
 

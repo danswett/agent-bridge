@@ -40,7 +40,13 @@ internal static class ObserverMode
             var commitLog = LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, commit.Profile));
             UpdateObserver.Identity me;
             using (var self = Process.GetCurrentProcess()) { me = new(self.Id, self.StartTime.ToUniversalTime().Ticks); }
-            var refused = await new CommitHelper(commit.Root, InstallProcesses.ForThisMachine(commit.Root)).RunAsync(commit.Ask, me);
+            string? refused;
+            // Whatever the files did, it is said and the exit is a failure; the durable records are the observer's to reconcile.
+            try { refused = await new CommitHelper(commit.Root, InstallProcesses.ForThisMachine(commit.Root)).RunAsync(commit.Ask, me); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+            {
+                refused = $"{e.GetType().Name}: {e.Message}";
+            }
             commitLog(refused is null ? $"update commit: generation {commit.Ask.Generation} published" : $"update commit: not published: {refused}");
             return refused is null ? 0 : 1;
         }
