@@ -46,6 +46,9 @@ public sealed class HostControlOptions
     public required Action Restart { get; init; }
     // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
     public Action? RestartAsked { get; init; }
+    // U4b: a host.restart for a slot switch ({"switch":{"transaction","generation"}}) first writes the switch's baseline
+    // (SwitchBaseline.Write): null when written, otherwise why not, and the host does not leave. Null here refuses every switch.
+    public Func<string, long, string?>? SwitchBaseline { get; init; }
     // host.probes.hold: holds the usage probes whose process goes with the host, and says why the
     // host should not be stopped yet, or null when it may be (#238).
     public Func<string?> HoldProbes { get; init; } = () => null;
@@ -362,6 +365,24 @@ public sealed class HostControl
                     options.Stop(); return Task.CompletedTask;
                 }, RunsIfUnsent: true);
             case HostOps.Restart:
+                if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("switch", out var switching))
+                {
+                    // Nothing for a switch is left to a default: without its baseline the host stays.
+                    if (switching.ValueKind != JsonValueKind.Object || !switching.TryGetProperty("transaction", out var txn) || txn.ValueKind != JsonValueKind.String
+                        || !switching.TryGetProperty("generation", out var gen) || !gen.TryGetInt64(out var generation))
+                    {
+                        throw new ArgumentException($"{HostOps.Restart} for a switch needs its transaction and generation");
+                    }
+                    string? refused;
+                    try { refused = options.SwitchBaseline is { } baseline ? baseline(txn.GetString()!, generation) : "this host cannot write a switch baseline"; }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { refused = e.Message; }
+                    if (refused is not null)
+                    {
+                        log($"not restarting for the switch: {refused}");
+                        throw new InvalidOperationException($"switch-baseline-refused: {refused}");
+                    }
+                    log("restarting for a switch: its baseline is written");
+                }
                 log("restarting: asked by the app");
                 // The updater, migrate and rollback send no "asked", so no cause is recorded for their restarts (#1964).
                 var leave = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("asked", out var asked) && asked.ValueKind == JsonValueKind.True

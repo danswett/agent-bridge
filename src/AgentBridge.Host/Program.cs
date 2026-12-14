@@ -1148,6 +1148,8 @@ async Task<int> ServeAsync(HostHandover handover)
         PrepareReplacement = () => runningIntake?.PrepareForReplacement(),
         Restart = () => RestartHost(),
         RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),
+        SwitchBaseline = (transaction, generation) => SwitchBaseline.Write(SwitchBaseline.InstallRoot(AppContext.BaseDirectory), transaction, generation,
+            Wire.DeviceId(identity.Key.Public), source),
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
             ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null,
     }, Log);

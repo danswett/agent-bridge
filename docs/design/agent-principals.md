@@ -159,7 +159,7 @@ channel. It exists only as a claim that a rostered host makes and signs.
 | `depth` | How many distinct sessions the conversation driving this session's current turn has reached (§5.4) | The host's driver state |
 
 `F` is #391 §3.2's length-prefixed framing: each field as a 4-byte big-endian length, then the
-bytes.
+bytes. Every field is UTF-8; `pid` and `processStartUtc` (UTC ticks) are invariant decimal (`SessionInstance`).
 
 **Display string.** `driverPrincipal` becomes `agent:<machine>/<session>`, at most 75 ASCII bytes
 (6 + 32 + 1 + 36), which fits v1-sessions.md:833's 128-byte limit. It is an identifier. What a

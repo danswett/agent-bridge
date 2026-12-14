@@ -1,0 +1,160 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Xunit;
+
+// U4b: the old host's switch baseline lists every live session with its instance id and process, or nothing is written;
+// host.restart for a switch leaves only once it is written.
+public sealed class SwitchBaselineTests : IDisposable
+{
+    static readonly DateTimeOffset Now = new(2026, 12, 13, 12, 0, 0, TimeSpan.Zero);
+    const string Machine = "0123456789abcdef0123456789abcdef", Txn = "fedcba9876543210fedcba9876543210";
+    readonly string root = Directory.CreateTempSubdirectory("switch-baseline-").FullName;
+    readonly Sessions sessions = new();
+
+    public void Dispose() => Directory.Delete(root, recursive: true);
+
+    sealed class Sessions : ISessionSource
+    {
+        public readonly Dictionary<string, SessionProcess?> Live = [];
+        public DiscoveryHeld? HeldNow;
+        public long Revision => 0;
+        public event EventHandler<SessionChange>? Changed { add { } remove { } }
+        public IReadOnlyList<Session> Snapshot() => [.. Live.Keys.Select(S)];
+        public Session? Get(string id) => null;
+        public SessionList List(string? cursor = null) => throw new NotSupportedException();
+        public SessionSubscription Subscribe() => throw new NotSupportedException();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public DiscoveryHeld? Held => HeldNow;
+        public SessionProcess? ProcessOf(string id) => Live.GetValueOrDefault(id);
+    }
+
+    static Session S(string id) => new() { Id = id, Agent = AgentKind.Copilot, Status = SessionStatus.Idle, StatusSince = Now, UpdatedAt = Now, Activity = new Activity() };
+
+    SwitchHealthFiles.Baseline? Written => SwitchHealthFiles.Read<SwitchHealthFiles.Baseline>(root, SwitchHealthFiles.BaselineFile);
+
+    // The agent-principals formula, held to a vector computed outside .NET (Python hashlib over the same framing).
+    [Fact]
+    public void An_instance_id_is_the_framed_hash_of_machine_session_pid_and_start()
+    {
+        Assert.Equal("kATvVFFBjBQO9sS8", SessionInstance.Id(Machine, "s1", 4242, 638700000000000000));
+        Assert.NotEqual(SessionInstance.Id(Machine, "s1", 4242, 638700000000000000), SessionInstance.Id(Machine, "s1", 4242, 638700000000000001));
+        Assert.NotEqual(SessionInstance.Id(Machine, "s1", 4242, 638700000000000000), SessionInstance.Id(Machine, "s1", 4243, 638700000000000000));
+    }
+
+    [Fact]
+    public void Every_live_session_is_written_with_its_instance_id_and_process()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        sessions.Live["s2"] = new(4343, Now.AddMinutes(1));
+
+        Assert.Null(SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+
+        Assert.Equivalent(new SwitchHealthFiles.Baseline(Txn, 7, [
+            new("s1", SessionInstance.Id(Machine, "s1", 4242, Now.UtcTicks), 4242, Now.UtcTicks),
+            new("s2", SessionInstance.Id(Machine, "s2", 4343, Now.AddMinutes(1).UtcTicks), 4343, Now.AddMinutes(1).UtcTicks)]), Written, strict: true);
+    }
+
+    [Theory]
+    [InlineData("no-process")]
+    [InlineData("no-start")]
+    [InlineData("held")]
+    [InlineData("bad-transaction")]
+    [InlineData("no-root")]
+    public void Anything_unaccounted_for_writes_nothing(string gap)
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        sessions.Live["s2"] = gap switch { "no-process" => null, "no-start" => new(4343, null), _ => new(4343, Now) };
+        if (gap == "held") { sessions.HeldNow = new("a discovery pass failed", [AgentKind.Copilot]); }
+
+        Assert.NotNull(SwitchBaseline.Write(gap == "no-root" ? null : root, gap == "bad-transaction" ? "not-a-txn" : Txn, 7, Machine, sessions));
+        Assert.Null(Written);
+    }
+
+    [Theory]
+    [InlineData("current", true)]
+    [InlineData("slots\\0.2.0-abc", true)]
+    [InlineData("elsewhere", false)]
+    public void The_install_root_is_found_from_a_legacy_or_slot_payload(string payload, bool found)
+    {
+        File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+        Assert.Equal(found ? root : null, SwitchBaseline.InstallRoot(Path.Combine(root, payload)));
+    }
+
+    // host.restart for a switch: the baseline first, then the restart; refused or malformed, the host stays.
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""", null, true)]
+    [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""", "a session's process is unknown", false)]
+    [InlineData("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210"}}""", null, false)]
+    [InlineData("""{"switch":true}""", null, false)]
+    public async Task A_switch_restart_leaves_only_once_its_baseline_is_written(string data, string? refusal, bool leaves)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
+        var restarted = false;
+        (string, long)? asked = null;
+        var control = new HostControl(new HostControlOptions
+        {
+            Profile = "test", Folder = folder, Version = "0.1.0", Machine = new MachineInfo("test", "Test", "windows", "0.1.0"),
+            Running = new HostSettingsView(true),
+            SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => throw new NotSupportedException(),
+            Stop = () => throw new NotSupportedException(), Restart = () => restarted = true,
+            SwitchBaseline = (t, g) => { asked = (t, g); return refusal; },
+        }, _ => { });
+        await using var server = LocalServer.Start(LocalEndpoint.For(folder), LocalApi.Handler(null!, control, new AppCaller(), _ => { }));
+        await using var ch = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
+        using var body = JsonDocument.Parse(data);
+
+        var call = ch.CallAsync(HostOps.Restart, body.RootElement);
+        if (leaves) { await call; } else { await Assert.ThrowsAnyAsync<Exception>(() => call); }
+        await Task.Delay(200);
+
+        Assert.Equal(leaves, restarted);
+        if (data.Contains("generation")) { Assert.Equal((Txn, 7L), asked); } else { Assert.Null(asked); }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_that_cannot_write_a_baseline_refuses_every_switch()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
+        var restarted = false;
+        var control = new HostControl(new HostControlOptions
+        {
+            Profile = "test", Folder = folder, Version = "0.1.0", Machine = new MachineInfo("test", "Test", "windows", "0.1.0"),
+            Running = new HostSettingsView(true),
+            SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => throw new NotSupportedException(),
+            Stop = () => throw new NotSupportedException(), Restart = () => restarted = true,
+        }, _ => { });
+        await using var server = LocalServer.Start(LocalEndpoint.For(folder), LocalApi.Handler(null!, control, new AppCaller(), _ => { }));
+        await using var ch = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
+        using var body = JsonDocument.Parse("""{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""");
+
+        await Assert.ThrowsAnyAsync<Exception>(() => ch.CallAsync(HostOps.Restart, body.RootElement));
+        await Task.Delay(200);
+        Assert.False(restarted);
+    }
+
+    // Program's top-level code cannot be run in a test without starting a host, so its wiring is read here.
+    [Fact]
+    public void The_host_writes_its_baseline_from_its_own_root_machine_and_sessions()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains("""
+                    SwitchBaseline = (transaction, generation) => SwitchBaseline.Write(SwitchBaseline.InstallRoot(AppContext.BaseDirectory), transaction, generation,
+                        Wire.DeviceId(identity.Key.Public), source),
+            """.Replace("\r\n", "\n"), File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")).Replace("\r\n", "\n"));
+    }
+
+    sealed class AppCaller : ICallerGuard
+    {
+        public Caller Classify(IProtocolChannel channel, bool fresh = false) => new(CallerKind.App, "fixture");
+    }
+}

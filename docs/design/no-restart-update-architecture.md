@@ -150,6 +150,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    non-replay latch; composer equality never authorizes Enter or draft deletion.
    **Baseline.** Quiesce registry writes; persist an immutable transaction baseline: each live
    session/instance id and console pid/start time, bound to its durable queue, then release the lock.
+   U4b's old host writes it on a switch's `host.restart` (`SwitchBaseline`), before it leaves: every
+   session with its process, or nothing (discovery held, a process unknown) and the host stays.
    Baseline mutations revalidate transaction identity/phase/deadline under it. Later registrations/
    discoveries are durably queued, not refused, until health commit AND registry-writer handoff,
    one serialized boundary. The new host replays before health; replay completion alone never
