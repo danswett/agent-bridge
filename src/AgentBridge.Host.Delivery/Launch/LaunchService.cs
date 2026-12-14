@@ -494,7 +494,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 Efforts = efforts,
                 Contexts = contexts,
                 Profiles = profiles,
-                Defaults = defaults with { Profile = profile },
+                Accounts = Accounts(l),
+                Defaults = defaults with { Profile = profile, Account = AccountName(Config.Agent(l.Id).Account) },
                 Attachments = l.TakesAttachments && attachments is not null ? true : null,
                 NeedsPrompt = l.NeedsPrompt ? true : null,
                 OneShot = l.Id == "copilot" && Config.Agent(l.Id).ExtraArgs.Count == 0 ? true : null,
@@ -558,6 +559,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         ct.ThrowIfCancellationRequested();
         return new Resolved(result, executables, [.. entries.Select(e => e.Entry)], omitted);
     }
+
+    const string LoginAccount = "login";
+
+    // What a launch may name as its account (Copilot and Agency, which runs the Copilot CLI): the agent's own login, then the
+    // machine's named tokens for either, when this host has a credential store to read them from. Names only.
+    IReadOnlyList<string>? Accounts(Launcher l) => l.Kind != AgentKind.Copilot ? null
+        : [LoginAccount, .. options.TokenStore is null ? [] : Config.Tokens.Where(t => t.Agent is "copilot" or "agency").Select(t => t.Name)];
+
+    static string? AccountName(AgentAccount? account) => account switch { { Login: true } => LoginAccount, { Token: { } name } => name, _ => null };
 
     // Model, effort and context for a launcher, as agent-ha-bridge's Get-BridgeTuningOptions
     // offers them: the configured default first (so a machine set to a preview model can still
@@ -1032,7 +1042,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, AgentAccount? Account = null);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -1058,7 +1068,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             { return Refused("agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope", KillSwitchCode); }
             if (request.CoordinatorRole is { } named && options.CoordinatorRoles?.Invoke() is { Count: > 0 } listed && !listed.Contains(named, StringComparer.Ordinal))
             { return Refused($"'{named}' is not a coordinator role this machine lists in agents.resume.roles; use one of: {string.Join(", ", listed)}"); }
-            var settings = string.Join(", ", new[] { ("agent", request.Agent), ("workspace", request.Workspace), ("resume", request.Resume), ("profile", request.Profile), ("model", request.Model), ("effort", request.Effort), ("context", request.Context), ("permissions", request.Permissions) }
+            var settings = string.Join(", ", new[] { ("agent", request.Agent), ("workspace", request.Workspace), ("resume", request.Resume), ("profile", request.Profile), ("account", request.Account), ("model", request.Model), ("effort", request.Effort), ("context", request.Context), ("permissions", request.Permissions) }
                 .Where(x => x.Item2 is not null).Select(x => $"{x.Item1}={x.Item2}"));
             log($"launch {Short(key)} received ({(settings.Length > 0 ? settings : "machine defaults")}; prompt of {(request.Prompt ?? "").Length} chars{((request.Attachments?.Count ?? 0) > 0 ? $", {request.Attachments!.Count} attachment(s)" : "")})");
             // An agent's launch waits for its start turn instead (TakeTurnAsync).
@@ -1690,9 +1700,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var context = Axis("context", r.Context, agent.Defaults?.Context, agent.Contexts, out var badContext);
         if (context is null) { return (null, badContext); }
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
+        // A launch's own account choice (docs/design/agent-accounts.md slice 3): only one the agent offers, before any worktree.
+        var account = Config.Agent(launcher.Id).Account;
+        if (r.Account is { } choice)
+        {
+            if (agent.Accounts is not { } accounts || !accounts.Contains(choice, StringComparer.Ordinal)) { return (null, NotOffered("account", choice, agent.Accounts ?? [], launcher.Label)); }
+            account = choice == LoginAccount ? AgentAccount.StoredLogin : new AgentAccount(false, choice);
+        }
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, account), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -1944,7 +1961,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // never falls back to a stored login. Agency wraps the Copilot CLI and gets the same account; a profile
             // is not an account and never picks or implies one (owner P0, Dec 13 19:33).
             string? copilotToken = null;
-            var accountSource = Config.Agent(plan.Launcher.Id).Account;
+            var accountSource = plan.Account;
             // Agency wraps the Copilot CLI, so it takes the same account sources as copilot (owner, Dec 13 13:42). Claude and Codex
             // stay login-only until an owner call on API-key billing (Eng ruling Q3).
             var copilotFamily = plan.Launcher.Kind == AgentKind.Copilot;
@@ -2113,6 +2130,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 Effort = plan.Effort.Length > 0 ? plan.Effort : null,
                 Context = plan.Context.Length > 0 ? plan.Context : null,
                 Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
+                Account = AccountName(plan.Account),
                 Transfer = fetched is null ? null : new LaunchedTransfer { From = fetched.From, Session = plan.Transfer!.Session, Bytes = fetched.About.Size },
             };
             // S3 row 3: a slot proof runs here, once, after every awaited step above, bounded by what is left of the queue deadline,

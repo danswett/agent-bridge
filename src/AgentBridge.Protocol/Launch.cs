@@ -62,6 +62,8 @@ public static partial class LaunchProtocol
         }
         // A role is matched exactly against launch.workerMcp and names MCP servers to start, so
         // only a plain name is taken.
+        // `login` or a named token's name (docs/design/agent-accounts.md); never echoed, as it is checked before anything logs it.
+        if (launch.Account is not null && !AccountName().IsMatch(launch.Account)) { return "the account is not login or a token name (1-64 of A-Za-z0-9 . _ -, starting with a letter or digit)"; }
         if (launch.Role is not null && !RoleName().IsMatch(launch.Role)) { return $"'{Cut(launch.Role)}' is not a role name; use letters, digits and hyphens, at most {MaxRole}"; }
         if (launch.CoordinatorRole is not null && !RoleName().IsMatch(launch.CoordinatorRole)) { return $"'{Cut(launch.CoordinatorRole)}' is not a coordinator role name; use letters, digits and hyphens, at most {MaxRole}"; }
         if (launch.CoordinatorRole is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "a coordinator role is for a new session"; }
@@ -162,6 +164,9 @@ public static partial class LaunchProtocol
 
     public static bool IsRole(string? value) => value is not null && RoleName().IsMatch(value);
 
+    [GeneratedRegex(@"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z")]
+    private static partial Regex AccountName();
+
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")]
     private static partial Regex RoleName();
 }
@@ -184,6 +189,9 @@ public sealed record LaunchRequest
     public string? Effort { get; init; }
     public string? Context { get; init; }
     public string? Permissions { get; init; }
+    // Copilot and Agency (docs/design/agent-accounts.md): one of the agent's `accounts` from launch.options, `login` or a named
+    // token's name, never a value. Absent: the agent's configured source.
+    public string? Account { get; init; }
     // The job a coordinator starts this worker for (letters, digits and hyphens). Only a launch
     // with a role has its MCP servers narrowed, to those launch.workerMcp lists for that role
     // (none when it lists none, except the slipgates messaging server, always kept); a launch without one is a person's and keeps their own.
@@ -254,6 +262,8 @@ public sealed record LaunchedWith
     public string? Context { get; init; }
     [Strict(Strictness.Security)]
     public required string Permissions { get; init; }
+    // The account source the session was started with, from the launch or the agent's configured source: `login` or a named token's name. Absent: neither names one.
+    public string? Account { get; init; }
     // For a transferred session: where it came from. Resume is its new id here.
     public LaunchedTransfer? Transfer { get; init; }
 }
@@ -344,6 +354,8 @@ public sealed record LaunchAgent
     public IReadOnlyList<string> Efforts { get; init; } = [];
     public IReadOnlyList<string> Contexts { get; init; } = [];
     public IReadOnlyList<string>? Profiles { get; init; }
+    // The account sources a launch may name (Copilot and Agency): `login`, then the machine's named tokens for them. Names only.
+    public IReadOnlyList<string>? Accounts { get; init; }
     public LaunchTuning? Defaults { get; init; }
     // It takes attachments with the opening prompt (with sessions.attach).
     public bool? Attachments { get; init; }
@@ -357,6 +369,7 @@ public sealed record LaunchTuning
     public string? Effort { get; init; }
     public string? Context { get; init; }
     public string? Profile { get; init; }
+    public string? Account { get; init; }
 }
 
 public sealed record LaunchWorkspace
