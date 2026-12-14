@@ -121,6 +121,12 @@ internal sealed class LaunchProvenance
         lock (gate) { Check(); return origins.TryGetValue(request, out var origin) && origin.Process is null; }
     }
 
+    // Every launch record not yet bound to a process (LaunchService.RecoverHeadlessAsync, at host start).
+    public IReadOnlyList<Guid> UnfinishedRequests()
+    {
+        lock (gate) { Check(); return [.. origins.Where(e => e.Value.Process is null).Select(e => e.Key)]; }
+    }
+
     public void Abandon(Guid request)
     {
         lock (gate) { Check(); origins.Remove(request); superseding.Remove(request); Save(); }

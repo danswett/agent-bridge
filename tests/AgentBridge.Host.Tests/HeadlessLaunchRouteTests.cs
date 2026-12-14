@@ -89,6 +89,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool KeeperEnds;
         public string? NamedBefore;
         public bool OwnsIt = true;
+        // The keeper path answers Started with the session but never commits (it found the session already named).
+        public bool NoCommit;
 
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
@@ -97,13 +99,56 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             if (Answer != LaunchOutcome.Started) { return Task.FromResult(new LaunchResult(Answer, "the headless launch was refused (test)")); }
             f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
             f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
-            start.Committed?.Invoke(Session);
+            if (!NoCommit) { start.Committed?.Invoke(Session); }
             return Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session });
         }
 
         public string? Named(Guid key) => NamedBefore;
 
         public bool Owns(Guid key, SessionProcess process) => OwnsIt && process.Id == 7100;
+    }
+
+    // A Started answer with no commit (the keeper path found the session named after this launch's own Named check) is followed all the same.
+    [Fact]
+    public async Task A_started_answer_without_a_commit_is_still_bound_and_registered()
+    {
+        var playing = new Playing(f) { NoCommit = true };
+        var launcher = Launcher(Config(), headless: playing);
+        var registered = new List<string>();
+        launcher.RequestRegistered += (_, s) => registered.Add(s);
+        var result = await launcher.LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+        Assert.Equal([Session], registered);
+        Assert.True(launcher.LaunchedSession(Session, source.ProcessOf(Session)));
+    }
+
+    // At host start a headless launch a restart left unfinished is finished: one its keeper named is bound once the session registers under
+    // that keeper; one never named is given up. A console launch's unfinished record is not this path's.
+    [Fact]
+    public void At_host_start_an_unfinished_headless_launch_is_bound_or_given_up()
+    {
+        var named = Guid.NewGuid();
+        var unnamed = Guid.NewGuid();
+        var console = Guid.NewGuid();
+        var file = new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
+        foreach (var key in new[] { named, unnamed, console }) { file.Preparing(key, "", "fleet"); }
+        f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+        var launcher = Launcher(Config(), headless: new Recovering(new Playing(f) { NamedBefore = Session }, named, unnamed));
+
+        launcher.RecoverHeadless();
+
+        // Read once, after the recovery logged (a reader holding the file while the launcher saves would fault the launcher's record).
+        Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("recovered after a restart")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+        Assert.Equal([console], new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).UnfinishedRequests());
+    }
+
+    sealed class Recovering(Playing inner, Guid named, Guid unnamed) : IHeadlessLauncher
+    {
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => inner.LaunchAsync(start, ct);
+        public string? Named(Guid key) => key == named ? inner.NamedBefore : null;
+        public bool Owns(Guid key, SessionProcess process) => key == named && inner.Owns(key, process);
+        public bool Knows(Guid key) => key == named || key == unnamed;
     }
 
     // A process the keeper does not run, registered under the session the keeper named, is never taken for it: the launch's record is

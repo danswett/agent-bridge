@@ -39,6 +39,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     sealed record Pending(HeadlessStart Start, TaskCompletionSource<string> Session)
     {
         public volatile KeeperProcess? Keeper;
+        public volatile bool SpawnFailed;
     }
 
     // The keeper starts Copilot and ACP negotiates before it can name a session; past this the launch answers unconfirmed.
@@ -100,6 +101,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public string? Named(Guid key) => store()?.Launch(key) is { Session: { } named } ? named : null;
 
+    // Read only while the switch is on: the store is made on demand, and a host with headless off has none to make.
+    public bool Knows(Guid key) => enabled() && store()?.Launch(key) is not null;
+
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
     public bool Owns(Guid key, SessionProcess process)
@@ -130,8 +134,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }
         var reply = await headless.LaunchAsync(start.Key, ct);
-        if (!pending.ContainsKey(start.Key) && !waiting.Session.Task.IsCompleted)
-        { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
+        if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
             pending.TryRemove(new(start.Key, waiting));
@@ -175,6 +178,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             // Nothing was started: the launch is told now, not left waiting on a keeper that never ran.
             if (pending.TryRemove(new(request, waiting)))
             {
+                waiting.SpawnFailed = true;
                 log($"launch {request.ToString("D")[..8]}: the headless keeper could not be started: {e.GetType().Name}");
                 try { start.Ended?.Invoke(); } catch (Exception told) { log($"launch {request.ToString("D")[..8]}: its launch could not be told: {told.GetType().Name}"); }
             }

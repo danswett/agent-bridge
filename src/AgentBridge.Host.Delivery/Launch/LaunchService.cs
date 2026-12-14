@@ -1237,19 +1237,26 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             { log($"launch {Short(key)}: the headless launch record could not be given up: {e.Message}"); }
             if (failed) { RequestFailed?.Invoke(key); } else { RequestNotStarted?.Invoke(key); }
         }
-        void Committed(string session) => _ = Task.Run(async () =>
+        var following = 0;
+        // Once, whoever tells it first: the keeper's commit, or a Started answer the keeper path gave with no commit (it found the session
+        // already named, a replay that raced this launch's own Named check).
+        void Committed(string session)
         {
-            try
+            if (Interlocked.Exchange(ref following, 1) != 0) { return; }
+            _ = Task.Run(async () =>
             {
-                registered.TrySetResult(await RegisterHeadlessAsync(key, session, peer, launched, auditRegistered,
-                    () => Volatile.Read(ref settled) != 0, () => Interlocked.CompareExchange(ref settled, 1, 0) == 0));
-            }
-            catch (Exception e) when (e is not OutOfMemoryException)
-            {
-                log($"launch {Short(key)}: the headless session's registration could not be followed: {e.GetType().Name}");
-                registered.TrySetResult(new(LaunchOutcome.Unconfirmed, "the headless session's registration could not be followed; check the host log"));
-            }
-        });
+                try
+                {
+                    registered.TrySetResult(await RegisterHeadlessAsync(key, session, peer, launched, auditRegistered,
+                        () => Volatile.Read(ref settled) != 0, () => Interlocked.CompareExchange(ref settled, 1, 0) == 0));
+                }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    log($"launch {Short(key)}: the headless session's registration could not be followed: {e.GetType().Name}");
+                    registered.TrySetResult(new(LaunchOutcome.Unconfirmed, "the headless session's registration could not be followed; check the host log"));
+                }
+            });
+        }
         log($"launch {Short(key)}: headless Copilot in {plan.Where}");
         LaunchResult result;
         try
@@ -1260,13 +1267,36 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
         if (result.Outcome != LaunchOutcome.Started) { return result; }
+        if (result.Session is { } answered) { Committed(answered); }
         return await Registered(registered.Task, result.Session);
+    }
+
+    // After a host restart: a headless launch left unfinished (the host stopped before its session registered) is finished here, as the
+    // audit gate's replay of it answers without reaching HeadlessAsync. Its session, if its keeper named one, is bound once it registers
+    // under that keeper; one never named is given up. A console launch's record is left as it was.
+    public void RecoverHeadless()
+    {
+        if (options.Headless is not { } headless) { return; }
+        IReadOnlyList<Guid> unfinished;
+        try { unfinished = provenance.UnfinishedRequests(); }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return; }
+        foreach (var key in unfinished.Where(headless.Knows))
+        {
+            if (headless.Named(key) is { } session)
+            {
+                var once = 0;
+                _ = Task.Run(() => RegisterHeadlessAsync(key, session, null, null, null, () => false, () => Interlocked.Exchange(ref once, 1) == 0));
+                continue;
+            }
+            log($"launch {Short(key)}: a headless launch left unfinished by a restart named no session; its launch record is given up");
+            try { provenance.Abandon(key); } catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
+        }
     }
 
     // The keeper named this session: followed until it registers from a process under that keeper (IHeadlessLauncher.Owns; a console launch's
     // starter proves its own), then bound and registered once (claim: nothing gave the launch up first). Not seen within FollowFor: the
-    // launch's record is given up (no process to bind it to).
-    async Task<LaunchResult> RegisterHeadlessAsync(Guid key, string session, string principal, LaunchedWith launched, Action<string>? auditRegistered,
+    // launch's record is given up (no process to bind it to). principal null: a recovery after a restart, which binds the record only.
+    async Task<LaunchResult> RegisterHeadlessAsync(Guid key, string session, string? principal, LaunchedWith? launched, Action<string>? auditRegistered,
         Func<bool> givenUp, Func<bool> claim)
     {
         const string Ended = "the headless keeper ended before its session registered";
@@ -1292,6 +1322,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try { provenance.Bound(key, session, bound); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: process provenance could not be bound: {e.Message}"); }
+        if (principal is null || launched is null)
+        {
+            log($"launch {Short(key)}: headless session {Short(session)} recovered after a restart (pid {bound.Id})");
+            return new(LaunchOutcome.Started) { Session = session };
+        }
         try { options.RecordOwner?.Invoke(session, principal, bound.StartedAt!.Value); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record writer could not note session {Short(session)}: {e.Message}"); }
         try { SessionStarted?.Invoke(session, launched); }

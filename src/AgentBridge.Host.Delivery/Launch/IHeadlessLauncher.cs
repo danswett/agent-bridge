@@ -13,9 +13,12 @@ public interface IHeadlessLauncher
     // The session this launch's keeper already named (a replay after a host restart), else null: nothing is prepared again for it.
     string? Named(Guid key) => null;
 
-    // Whether this registered process is the one this launch's keeper runs: under that keeper in the process tree (no console starter
+    // Whether a registered process is the one this launch's keeper runs: under that keeper in the process tree (no console starter
     // proves it, as for a console launch). False when it cannot be told.
     bool Owns(Guid key, SessionProcess process) => false;
+
+    // Whether this launch request is a headless launch of this host's (its launch row), whatever became of it.
+    bool Knows(Guid key) => false;
 }
 
 // What a keeper is started with: the settled launch. Environment is the session's (the account's token included, never logged); Copilot is
