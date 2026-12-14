@@ -2042,7 +2042,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     (FleetRemoteLaunchSender Sender, Link Link, Pipe Pipe, GrantDocument Grant, AgentCredential Caller) OpenSender(P256KeyPair key,
         Func<JsonElement, Task<JsonElement>>? serve = null, bool present = true, ILiteMode? mode = null, bool audited = false,
         Action<AgentCredentials, AgentCredential>? duringSign = null, Func<JsonElement, CancellationToken, Task<JsonElement>>? serveCt = null,
-        FleetPublisherTests.Source? source = null, TimeProvider? clock = null, DateTimeOffset? startedAt = null)
+        FleetPublisherTests.Source? source = null, TimeProvider? clock = null, DateTimeOffset? startedAt = null, Action<string>? log = null)
     {
         var statik = RandomNumberGenerator.GetBytes(32);
         var self = Wire.DeviceId(statik);
@@ -2063,7 +2063,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             JsonSerializer.SerializeToElement(await receiver.ReceiveAsync(channel, data), ProtocolJson.Options)));
         link.ServeCt = serveCt;
         var sender = new FleetRemoteLaunchSender(link, pipe.Credentials, mode ?? new Mode(true), () => { duringSign?.Invoke(pipe.Credentials, caller); return (new EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]); },
-            clock, audited ? new AgentAuditLog(folder) { DeviceKey = key } : null, watchEvery: TimeSpan.FromMilliseconds(20));
+            clock, audited ? new AgentAuditLog(folder) { DeviceKey = key } : null, watchEvery: TimeSpan.FromMilliseconds(20)) { Log = log };
         return (sender, link, pipe, grant, caller);
     }
     FleetLaunchInput SenderInput(GrantDocument grant, string? target = null) => new(1, Guid.Parse(request), grant.Id, "SG Builder 266", "App",
@@ -2123,6 +2123,41 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(1, launcher.Launches);
         Assert.Equal(LaunchOutcome.Unconfirmed, receipt.Result.Outcome);
         Assert.Equal(1, s.Link.Calls);
+    }
+
+    // Chief P0 (Dec 13): the first remote launch request waits long enough for the target's start and ready wait (a 20 s ready wait alone
+    // overran the old 30 s), a watch waits for its own deadline, and every other host request keeps 30 s.
+    [Fact]
+    public void A_remote_launch_request_without_a_watch_waits_90_seconds_and_other_host_requests_keep_30()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(90), RelayLiteLink.RequestTimeout(FleetRemoteLaunch.Op, null));
+        Assert.Equal(Timeout.InfiniteTimeSpan, RelayLiteLink.RequestTimeout(FleetRemoteLaunch.Op, DateTimeOffset.UtcNow.AddMinutes(5)));
+        Assert.Equal(TimeSpan.FromSeconds(30), RelayLiteLink.RequestTimeout(LiteReceiver.Op, null));
+        // A caller without --wait holds a remote launch for its worst case: four attempts of roster read, relay open and request, three retry gaps.
+        Assert.True(FleetRemoteLaunchSender.CallerWait >= 4 * (TimeSpan.FromSeconds(40) + FleetRemoteLaunchSender.RequestWait) + 3 * FleetRemoteLaunchSender.WarmUpRetryEvery);
+    }
+
+    // The sending host logs each remote launch attempt with fixed codes only: its outcome, reason code or failure type, never free text.
+    [Theory]
+    [InlineData("lost")]
+    [InlineData("refused")]
+    public async Task The_sending_host_logs_each_remote_launch_attempt_with_fixed_codes(string answer)
+    {
+        using var key = P256KeyPair.Generate();
+        var lines = new List<string>();
+        FleetLaunchInput? sent = null;
+        var s = OpenSender(key, log: lines.Add, serveCt: (data, _) =>
+        {
+            sent = data.GetProperty("launch").Deserialize<FleetLaunchInput>(ProtocolJson.Options);
+            return answer == "lost" ? throw new TimeoutException("private relay detail")
+                : Task.FromResult(JsonSerializer.SerializeToElement(FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), sent, "scope"), ProtocolJson.Options));
+        });
+        var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
+        var line = Assert.Single(lines);
+        Assert.StartsWith($"fleet remote launch: request={request} target=aaaaaaaa attempt=1 ", line);
+        Assert.Contains(answer == "lost" ? "outcome=unconfirmed cause=TimeoutException" : "outcome=refused reason=scope", line);
+        Assert.DoesNotContain("private", line);
+        Assert.Equal(answer == "lost" ? LaunchOutcome.Unconfirmed : LaunchOutcome.Refused, receipt.Result.Outcome);
     }
 
     // G9c2: a granted launch that names another host's node id goes to the remote sender; nothing is started on this host.

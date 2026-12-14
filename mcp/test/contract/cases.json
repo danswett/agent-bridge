@@ -80,7 +80,7 @@
         "replies": { "session.launch": { "outcome": "launched", "session": "s9" } } },
       "steps": [
         { "tool": "launch_agent_session", "args": { "request": "req-1", "prompt": "go", "permissions": "Allow all", "machine": "other" },
-          "nativeArgs": { "request": "req-1", "name": "Worker", "agent": "claude", "workspace": "App", "prompt": "go", "permissions": "Allow all", "machine": "other" },
+          "nativeArgs": { "request": "req-1", "name": "Worker", "agent": "claude", "workspace": "App", "prompt": "go", "permissions": "Allow all" },
           "nativeExpect": { "out": { "request": "req-1", "launch_request": "$uuid:native", "outcome": "started", "session": "s9", "registered": true }, "ops": [{ "op": "session.launch", "data": { "version": 1, "request": "$uuid:native", "grant": "00000000-0000-0000-0000-000000000000", "name": "Worker", "agent": "claude", "workspace": "App", "prompt": "go", "permissions": "allowAll", "role": "$absent", "machine": "$absent" } }] },
           "expect": { "out": { "request": "req-1", "outcome": "launched", "session": "s9" }, "ops": [{ "op": "session.launch", "data": { "request": "req-1", "prompt": "go", "role": "default", "permissions": "allowAll", "machine": "$absent" } }] } },
         { "tool": "read_launch_result", "args": { "request": "req-1" }, "nativeExpect": { "out": { "outcome": "started", "session": "s9", "registered": true } }, "expect": { "out": { "outcome": "launched", "session": "s9" } } },
