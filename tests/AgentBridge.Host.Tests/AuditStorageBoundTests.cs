@@ -86,7 +86,7 @@ public sealed partial class AuditStorageBoundTests : IDisposable
     }
 
     [Theory]
-    [InlineData("fleet.list"), InlineData("agent.renew"), InlineData("lookup")]
+    [InlineData("fleet.list"), InlineData("review.read"), InlineData("agent.renew"), InlineData("lookup")]
     [InlineData("push"), InlineData("audit_write_failed"), InlineData("fleet.resume")]
     [InlineData("fleet.limit.raise"), InlineData("fleet.launch.cap")]
     [InlineData("scripts.admit"), InlineData("scripts.finished"), InlineData("scripts.add")]
@@ -109,7 +109,7 @@ public sealed partial class AuditStorageBoundTests : IDisposable
     }
 
     [Theory]
-    [InlineData("fleet.list"), InlineData("agent.renew"), InlineData("lookup")]
+    [InlineData("fleet.list"), InlineData("review.read"), InlineData("agent.renew"), InlineData("lookup")]
     public void Routine_rows_compact_under_pressure_without_expiring_an_unresolved_run(string action)
     {
         var writer = Writer(16000);

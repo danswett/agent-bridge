@@ -188,6 +188,15 @@ public sealed class TestRelay : IAsyncDisposable
         o.RoleSeats.Table = new RoleSeatTestTable();
     });
 
+    // reviewRecordsV1 on as well (review records are fenced on the seat fence, so seats come with them).
+    public static Task<TestRelay> StartWithReviewRecordsAsync() => StartAsync(o =>
+    {
+        o.TokenKey = Convert.ToBase64String(new byte[32]);
+        o.RoleSeats.Enabled = o.ReviewRecords.Enabled = true;
+        o.RoleSeats.Table = new RoleSeatTestTable();
+        o.ReviewRecords.Table = new RoleSeatTestTable();
+    });
+
     // An account token as the relay issues after sign-in, without the device flow.
     public string TokenFor(long id, string login) =>
         App.Services.GetRequiredService<Tokens>().Issue(new Account(id.ToString(), login)).Token;

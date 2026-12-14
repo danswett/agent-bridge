@@ -173,3 +173,15 @@ Only explicit host-owned names publish; no inferred fallback or agent rename.
 After incomplete/unverified checks, same-host live duplicates stay ambiguous; cross-host proof is specified there.
 Name-based routing is superseded by ID-only lookup; this proposal grants no routing or role-claim authority. #1776 and the design's unowned reader/clock prerequisites
 still gate roster verification and replacement selection: no interim key and no unsigned `found` beyond the messaging-only own-account exception above.
+
+## `review.read`
+
+A live session credential reads the relay's durable review records for one pull request's exact head
+([review-records.md](../design/review-records.md) S1b): `{repository, pr, head}`, nothing else. The host sends the relay's
+`review-read` with the caller's own credential session as `readerSession`, never a session the caller names, so the relay's
+read-all rule (the Chief or Quality seat holder) and its own-scope rule judge the real session. It answers `{head, at, records}`,
+or only `{error}`: `unavailable` without a relay offering `reviewRecordsV1`, else the relay's code. Script credentials,
+credentials below `read` scope and callers without `agent.hello` are refused before any relay request; so is a read whose
+audit row cannot be written. Read-only: it never claims, releases or writes.
+`agent-bridge-host review read --repo <owner/name> --pr <n> --head <sha>` prints that answer as one JSON line and exits 1 on an
+error; CI's `review-need --source relay` is its caller.
