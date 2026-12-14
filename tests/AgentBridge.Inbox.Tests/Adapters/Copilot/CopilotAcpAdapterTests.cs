@@ -63,6 +63,9 @@ public sealed class CopilotAcpAdapterTests
         var caps = n.Capabilities.Declared;
         Assert.Equal((Support.Unsupported, "acp:one-prompt-per-turn"), (caps[Cap.Steer].Level, caps[Cap.Steer].Reason));
         Assert.Equal((Support.Qualified, "session", "cancel-unknown-only"), (caps[Cap.CancelScope].Level, caps[Cap.CancelScope].Reason, caps[Cap.CancelTurn].Reason));
+        // Questions and answers are qualified, but with no resolution evidence yet core routes no answer here.
+        Assert.Equal((Support.Qualified, Support.Qualified, Support.Unsupported, "unsupported:answer-resolution"), (caps[Cap.Questions].Level,
+            caps[Cap.Answer].Level, caps[Cap.AnswerResolution].Level, n.Capabilities.Missing(Answer(Guid.NewGuid(), "allow_once"))));
         Assert.Equal((true, false), (n.Capabilities.Allows(Cap.Append) && n.Capabilities.Allows(Cap.NextTurn),
             n.Capabilities.Allows(Cap.NextEligibleBoundary) || n.Capabilities.Allows(Cap.EffectTimeFencing)));
         Assert.Equal((256 * 1024, (string?)null, adapter.RuntimeEpoch), (n.Capabilities.MaxInputBytes, n.Snapshot.TurnId, n.RuntimeEpoch));
@@ -336,11 +339,14 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(("Delete project directory", "delete"), (shown.Title, shown.Kind));
     }
 
-    [Fact]
-    public async Task A_request_that_cannot_say_what_it_would_allow_fails_closed()
+    [Theory]
+    [InlineData("""{"toolCallId":"unknown"},"options":[{"optionId":"allow_once"}]""")]
+    [InlineData("""{"toolCallId":"t","title":"rm"},"options":[]""")]
+    [InlineData("""{"toolCallId":"t","title":"rm"},"options":[{"name":"Allow"}]""")]
+    public async Task A_request_that_cannot_say_what_it_would_allow_or_offers_no_usable_option_fails_closed(string rest)
     {
         await Working();
-        agent.Say("""{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"unknown"},"options":[{"optionId":"allow_once"}]}}""");
+        agent.Say("""{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":""" + rest + "}}");
         var response = await agent.Next();
         Assert.Equal((4, "cancelled"), (response.GetProperty("id").GetInt32(), response.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
         Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);

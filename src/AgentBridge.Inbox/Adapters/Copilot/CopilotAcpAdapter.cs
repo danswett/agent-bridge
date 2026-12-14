@@ -316,13 +316,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // incarnation and the agent's request id, so a duplicate keeps its mapping (a replay after it was answered is a later slice),
     // and the same native id in another session or incarnation never collides (§6). The request's toolCall may carry only its id
     // (ToolCallUpdate): what the turn's tool calls said of themselves fills in the rest. A request that still cannot say what it would allow,
-    // or comes outside any turn, fails closed ("cancelled": the tool does not run); one with no options is left unanswered, as before.
+    // or comes outside any turn, fails closed ("cancelled": the tool does not run), as does one offering no usable option, so no request is left unanswered.
     void OnRequested(JsonElement id, string method, JsonElement p)
     {
         if (method != "session/request_permission" || Text(p, "sessionId") is not { } session) { return; }
         var options = p.TryGetProperty("options", out var o) && o.ValueKind == JsonValueKind.Array
             ? o.EnumerateArray().Select(x => (Id: Text(x, "optionId"), Name: Text(x, "name"), Kind: Text(x, "kind"))).ToArray() : [];
-        if (options.Length == 0 || options.Any(x => x.Id is null)) { return; }
         var call = p.TryGetProperty("toolCall", out var tc) ? tc : default;
         lock (gate)
         {
@@ -338,7 +337,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             var known = toolCall is null ? default : tools.GetValueOrDefault(toolCall);
             var (title, kind) = (Text(call, "title") ?? known.Title, Text(call, "kind") ?? known.Kind);
             if (cancelling is not null && cancelling == current?.Id || questions.Count >= capacity
-                || string.IsNullOrWhiteSpace(title) || turn is null)
+                || string.IsNullOrWhiteSpace(title) || turn is null || options.Length == 0 || options.Any(x => x.Id is null))
             {
                 _ = acp.RespondAsync(id, new AcpPermissionResult(new("cancelled", null)), AcpJson.Default.AcpPermissionResult, default)
                     .ContinueWith(_ => { }, TaskScheduler.Default);
