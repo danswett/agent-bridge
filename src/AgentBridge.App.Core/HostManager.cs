@@ -722,14 +722,14 @@ public sealed partial class HostManager
         public string? Apps => AppsQuit.Count == 0 ? null : string.Join(',', AppsQuit);
     }
     UpdateRecovery? updateRecovery;
-    bool installing;
+    bool installing, slotApplying;
     bool restoreUpdateHost;
     bool quitting;
     // Quitting gives up an update's waits for usage probes (never the probes), so Quit can start
     // a host already stopped for the update within its own short wait.
     readonly CancellationTokenSource quit = new();
 
-    public bool UpdateUnderWay { get { lock (updating) { return updateStop is not null; } } }
+    public bool UpdateUnderWay { get { lock (updating) { return slotApplying || updateStop is not null; } } }
 
     // Stops the host, then applies an update, which ends this process into the new version, whose
     // start brings the host back. Should applying throw, or the app begin quitting meanwhile, the
@@ -757,9 +757,26 @@ public sealed partial class HostManager
             InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, pid, processes.StartedAt(pid), Log) is not null);
     }
 
-    // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
-    public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false)
+    // D3c (C3): a slot install replaces nothing the hosts run from, so none is stopped and no installation file is waited
+    // for; it is still one install at a time, never alongside a legacy one that owns the installation, nor while quitting.
+    void ApplyKeepingHosts(Action begin, Action apply)
     {
+        lock (updating)
+        {
+            if (quitting) { throw new OperationCanceledException("the app is quitting"); }
+            if (installing) { throw new UpdateUnderWayException(); }
+            WithStopMarkerLock(() => { if (File.Exists(InstallOwnershipPath)) { throw new UpdateUnderWayException(); } begin(); }, operation: "updated");
+            installing = slotApplying = true;
+            try { apply(); }
+            finally { installing = slotApplying = false; }
+        }
+    }
+
+    // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
+    public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false,
+        bool keepsHostRunning = false)
+    {
+        if (keepsHostRunning) { ApplyKeepingHosts(begin, apply); return; }
         fileBudget ??= new InstallationFiles.Budget(Time);
         if (waitForFiles) { await WaitForInstallationFilesAsync(preflight, fileBudget: fileBudget); }
         await CheckInstallationFilesAsync(preflight, fileBudget);
