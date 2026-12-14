@@ -86,7 +86,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
             || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
             || input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)
-            || input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated)
+            || input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
+                || input.Effort is not null || input.Context is not null)
             || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
                 Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
         { throw new FleetLaunchDenied("bad-argument"); }
