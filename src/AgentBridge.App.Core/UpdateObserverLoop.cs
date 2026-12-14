@@ -64,8 +64,13 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
             var acks = new UpdateAcknowledgment(root, time);
             if (pointer != pending.Generation && !acks.Acknowledged(pending))
             {
-                acks.Acknowledge(pending, self);
-                log($"update observer: acknowledged generation {pending.Generation}");
+                // One that cannot be written just now is written on the next look, inside the committer's wait.
+                try
+                {
+                    acks.Acknowledge(pending, self);
+                    log($"update observer: acknowledged generation {pending.Generation}");
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"update observer: not acknowledged yet: {e.Message}"); }
             }
         }
         string found;

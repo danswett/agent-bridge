@@ -85,9 +85,11 @@ public sealed class UpdateObserverLoopTests : IDisposable
         new(_ => { acts.Add("stop"); return true; }, _ => { acts.Add("start"); return true; }, _ => acts.Add("account")),
         _ => false, (_, _) => helperRunning);
 
+    UpdateObserver.Identity? self;
+
     async Task<string> Step(TimeSpan? lockWait = null, Action? looked = null, Func<bool>? idleMayAdvance = null)
     {
-        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked }
+        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked, Self = self }
             .StepAsync(Adapters(), CancellationToken.None));
         var (stepped, watchdog, idle) = (0, System.Diagnostics.Stopwatch.StartNew(), System.Diagnostics.Stopwatch.StartNew());
         while (!run.IsCompleted && watchdog.Elapsed < TimeSpan.FromSeconds(60))
@@ -249,6 +251,45 @@ public sealed class UpdateObserverLoopTests : IDisposable
         // The ask itself ended as a timeout, the exit step's failed ask, not as a cancellation.
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref askEnded) is not null, TimeSpan.FromSeconds(5)));
         Assert.IsType<TimeoutException>(askEnded);
+    }
+
+    // Only a record published but its pointer not yet moved is acknowledged, and only by an observer that knows itself.
+    [Theory]
+    [InlineData("unpublished", true)]
+    [InlineData("published", false)]
+    [InlineData("no-self", false)]
+    [InlineData("aborting", false)]
+    public async Task Only_an_unpublished_record_pending_health_is_acknowledged(string state, bool acknowledged)
+    {
+        var record = Pending(published: state == "published");
+        self = state == "no-self" ? null : new(41, 410);
+        helperRunning = true;
+        if (state == "aborting")
+        {
+            using var held = Lock();
+            new UpdateTransaction(root, time).Advance(held, record, record with { Phase = UpdateTransaction.Phase.Aborting });
+        }
+
+        await Step();
+
+        Assert.Equal(acknowledged, new UpdateAcknowledgment(root, time).Acknowledged(record));
+    }
+
+    // An acknowledgment that cannot be written just now (the committer is reading it) fails no look: the next one writes it.
+    [Fact]
+    public async Task An_acknowledgment_that_cannot_be_written_yet_is_written_on_a_later_look()
+    {
+        var record = Pending(published: false);
+        self = new(41, 410);
+        helperRunning = true;
+        var blocked = Directory.CreateDirectory(Path.Combine(root, UpdateAcknowledgment.FileName)).FullName;
+
+        Assert.Equal("owner-live", await Step());
+        Assert.False(new UpdateAcknowledgment(root, time).Acknowledged(record));
+
+        Directory.Delete(blocked);
+        Assert.Equal("owner-live", await Step());
+        Assert.True(new UpdateAcknowledgment(root, time).Acknowledged(record));
     }
 }
 

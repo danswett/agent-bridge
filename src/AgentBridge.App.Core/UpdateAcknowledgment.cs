@@ -55,7 +55,16 @@ public sealed class UpdateAcknowledgment(string root, TimeProvider? time = null)
         try
         {
             if (!File.Exists(AckFile)) { return null; }
-            return JsonSerializer.Deserialize<Ack>(File.ReadAllBytes(AckFile), Json) is { Transaction.Length: > 0, Generation: > 0, ObserverPid: > 0, ObserverStarted: > 0 } ack ? ack : null;
+            // Read so as to stand in the way of the observer's replacement as little as the platform allows; where the
+            // rename still meets an open read, the observer writes it again on its next look.
+            byte[] bytes;
+            using (var file = new FileStream(AckFile, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            {
+                if (file.Length is <= 0 or > 4096) { return null; }
+                bytes = new byte[file.Length];
+                file.ReadExactly(bytes);
+            }
+            return JsonSerializer.Deserialize<Ack>(bytes, Json) is { Transaction.Length: > 0, Generation: > 0, ObserverPid: > 0, ObserverStarted: > 0 } ack ? ack : null;
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return null; }
     }
