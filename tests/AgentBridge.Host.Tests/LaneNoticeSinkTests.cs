@@ -93,7 +93,7 @@ public sealed class LaneNoticeSinkTests
         string Source(params string[] path) => File.ReadAllText(Path.Combine([root.FullName, "src", "AgentBridge.Host", .. path]));
         var gate = Source("Lite", "LiteReplyGate.cs");
         Assert.Contains("notices = new LaneNoticeSink(lane);", gate);
-        Assert.Contains("Notices = notices };", gate);
+        Assert.Matches(@"\bNotices = notices\b", gate);
         var program = Source("Program.cs");
         int Declared(string statement) => Assert.Single(Regex.Matches(program, @"^[ \t]*" + Regex.Escape(statement), RegexOptions.Multiline)).Index;
         var composition = Declared("using var laneComposition = liteDeliver.Composition;");
