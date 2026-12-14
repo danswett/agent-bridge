@@ -101,5 +101,6 @@ public sealed class DeliveryAdmissionTests
         Assert.Contains("new LifecycleCoordinator(delivery,", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "ManageComposition.cs")));
         foreach (var name in new[] { "AnswerService", "ReplyService", "StopService" }) { Assert.Contains($"new {name}(gate,", program); }
         Assert.Contains("new LaunchService(deliveryGate,", program);
+        Assert.Contains("new StopOptions { CopilotHome = options.CopilotHome, InputOwnership = owners }", program);
     }
 }
