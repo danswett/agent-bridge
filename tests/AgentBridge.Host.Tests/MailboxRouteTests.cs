@@ -141,8 +141,8 @@ public sealed class MailboxRouteTests
         doors.Advertise(target);
         var decision = Route();
         Assert.Equal(MessageRoute.Mailbox, decision.Route);
-        Assert.Equal($"[ab:inbox r=0 n=3 seq=m7-m9 run: agent-bridge-host inbox read --session-id {S} --through m9]", decision.Doorbell);
-        Assert.Equal(pointer, Doorbell.Parse(decision.Doorbell!));
+        Assert.Equal($"[ab:inbox r=0 n=3 seq=m7-m9 run: agent-bridge-host inbox read --session-id {FleetSessionId.Short(S)} --through m9]", decision.Doorbell);
+        Assert.Equal(pointer with { Session = FleetSessionId.Short(S)! }, Doorbell.Parse(decision.Doorbell!));
     }
 
     [Fact]

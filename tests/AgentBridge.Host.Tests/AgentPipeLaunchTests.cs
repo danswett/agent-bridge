@@ -618,6 +618,26 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(reason is null ? 1 : 0, launcher.Workers);
     }
 
+    // Owner, Dec 13 16:24 (Phase 1): an ungranted launch may use an approved plain workspace, as a person's launch does. One the running
+    // launcher no longer has as approved is refused with the fixed code "workspace", which the sender shows, never "policy".
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, "workspace")]
+    public async Task A_launch_with_no_grant_may_use_an_approved_plain_workspace(bool runningIsolated, string? reason)
+    {
+        var config = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(config, File.ReadAllText(config).Replace("\"isolate\":true", "\"isolate\":false"));
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        launcher.FleetConfig = Running() with { Workspaces = [new("App", folder, runningIsolated)] };
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder plain", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((reason is null, reason), (receipt.Registered, receipt.Reason));
+        Assert.Equal(reason is null ? 1 : 0, launcher.Launches);
+    }
+
     // #6392: restrictions off keeps the own-account fence: no signed-in account, or a switch between prepare and dispatch, refuses.
     [Theory]
     [InlineData(null, null)]
@@ -1507,6 +1527,20 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var again = await pipe.Launch.LaunchGrantedRemoteAsync(subject, RemoteInput(grant));
         Assert.Equal(1, launcher.Launches);
         Assert.Equal(first.Request, again.Request);
+    }
+
+    // #5551 S3 row 3b: a remote launch that must prove its source at the slot is refused, nothing launched, on a launcher that cannot
+    // run that proof; it never launches on the admission attestation alone.
+    [Fact]
+    public async Task A_remote_launch_needing_a_slot_proof_is_refused_by_a_launcher_that_cannot_run_one()
+    {
+        using var key = P256KeyPair.Generate();
+        var (_, grant, subject) = RemoteGrant(key);
+        var pipe = Open(grantKey: key, grantOnly: true);
+        var asked = 0;
+        pipe.Launch.RemoteSlotProof = (_, _, _) => { asked++; return Task.FromResult(new SlotProof(null)); };
+        var receipt = await pipe.Launch.LaunchGrantedRemoteAsync(subject, RemoteInput(grant));
+        Assert.Equal((LaunchOutcome.Refused, 0, 0), (receipt.Result.Outcome, launcher.Launches, asked));
     }
 
     [Theory]

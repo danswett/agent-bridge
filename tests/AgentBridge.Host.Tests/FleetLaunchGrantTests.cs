@@ -108,6 +108,23 @@ public sealed class FleetLaunchGrantTests : IDisposable
         Assert.False(store.Of(channel)!.FleetLaunch);
     }
 
+    // Phase 1 (owner, Dec 13 16:24): an ungranted dispatch takes any approved workspace, plain or isolated, still at its approved path,
+    // and refuses with a fixed code the sender can show; a grant's dispatch still needs an isolated one.
+    [Fact]
+    public void An_ungranted_dispatch_takes_a_plain_approved_workspace_and_refuses_with_fixed_codes()
+    {
+        Config(isolate: false);
+        var grant = new FleetLaunchGrant(folder);
+        var actual = HostSettings.Load(folder).Settings.Launch;
+        Assert.NotNull(grant.CheckDispatch(actual, Request));
+        Assert.Null(grant.CheckUngrantedDispatch(actual, Request));
+        Assert.Equal("workspace", grant.CheckUngrantedDispatch(actual, Request with { Workspace = "other" }));
+        Assert.Equal("workspace", grant.CheckUngrantedDispatch(actual with { Workspaces = [new("workers", Path.GetTempPath(), false)] }, Request));
+        Assert.Equal("workspace", grant.CheckUngrantedDispatch(actual with { Workspaces = [new("workers", folder, true)] }, Request));
+        Assert.Contains("workspace", FleetLaunchCommands.Reasons);
+        Assert.Equal("workspace", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "workspace")));
+    }
+
     [Fact]
     public void The_active_dispatch_workspace_must_match_current_approval()
     {

@@ -200,10 +200,12 @@ public sealed partial class SessionDriver
 
     // What the arm replaced and the generation it made, taken in the same step as the arm itself, so
     // Restore(saved, generation) puts back only while nothing armed or took the driver since.
-    public (Saved Before, long Generation) ArmAgent(DateTimeOffset now, string? agentPrincipal, string words, string? label) =>
-        Swap(SessionDrivers.Agent, now, agentPrincipal, null, false, words, false, null, label);
+    // notify: false arms without raising Changed, for a caller inside a typing fence that a synchronous recommit could wait on; the source
+    // still attributes the prompt when it observes the turn (the mailbox doorbell, AttributedDoorbellComposer).
+    public (Saved Before, long Generation) ArmAgent(DateTimeOffset now, string? agentPrincipal, string words, string? label, bool notify = true) =>
+        Swap(SessionDrivers.Agent, now, agentPrincipal, null, false, words, false, null, label, notify);
 
-    (Saved Before, long Generation) Swap(string by, DateTimeOffset? pending, string? agentPrincipal, string? opening, bool resumed, string? words, bool toCome, long? onlyAt, string? label = null)
+    (Saved Before, long Generation) Swap(string by, DateTimeOffset? pending, string? agentPrincipal, string? opening, bool resumed, string? words, bool toCome, long? onlyAt, string? label = null, bool notify = true)
     {
         bool changed;
         Saved was;
@@ -226,7 +228,7 @@ public sealed partial class SessionDriver
             made = generation;
             changed = before != ShownLocked();
         }
-        if (changed) { owner.Raise(id); }
+        if (changed && notify) { owner.Raise(id); }
         return (was, made);
     }
 
@@ -249,7 +251,7 @@ public sealed partial class SessionDriver
 
     // onlyAt: put back only while the arm of that generation is still waiting for its prompt; one that was
     // spent, or replaced by a later arm, is left as it is.
-    public void Restore(Saved saved, long? onlyAt = null)
+    public void Restore(Saved saved, long? onlyAt = null, bool notify = true)
     {
         bool changed;
         lock (gate)
@@ -261,7 +263,7 @@ public sealed partial class SessionDriver
             generation++;
             changed = before != ShownLocked();
         }
-        if (changed) { owner.Raise(id); }
+        if (changed && notify) { owner.Raise(id); }
     }
 
     // The session as it is now. A new turn (a new message from the person or an agent) decides who

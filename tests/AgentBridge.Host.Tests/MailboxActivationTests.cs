@@ -399,7 +399,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     public async Task The_lane_opens_the_host_mailbox_and_a_proven_reader_gets_mail_and_one_doorbell(string reader, string setting, string then)
     {
         if (!OperatingSystem.IsWindows()) { return; } // the queue store keeps items under DPAPI
-        if (then == "narrow") { console.Rows = Box(cells: 120); console.Next = (117, null); }
+        if (then == "narrow") { console.Rows = Box(cells: 100); console.Next = (97, null); }
         if (then == "notice-only") { source.Activity = new() { Turn = "before", UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)) }; }
         mode = setting; var (lane, pump) = Open(reader == "proven", then == "read-only"); using var owned = lane; await using var pumping = pump;
         Task Send(string words) => this.Send(lane, pump, words); await Send("private words");
@@ -426,7 +426,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(then is "unsettled" or "unreadable" or "clear-broken" or "notice-only" ? [] : [S], typed.Sent);
     }
 
-    [Theory, InlineData(120), InlineData(180)]
+    [Theory, InlineData(100), InlineData(180)]
     public async Task Repeated_doorbell_passes_journal_nothing_unless_the_pointer_fits_one_console_row(int columns)
     {
         if (!OperatingSystem.IsWindows()) { return; }

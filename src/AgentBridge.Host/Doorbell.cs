@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
@@ -12,15 +13,18 @@ internal static class Doorbell
 {
     internal const int MaxLength = 150;
     static readonly Regex Shape = new(@"\A\[ab:inbox r=(0|[1-9][0-9]?) n=([1-9][0-9]{0,2}) seq=m([1-9][0-9]{0,7})-m([1-9][0-9]{0,7}) " +
-        @"run: agent-bridge-host inbox read --session-id ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) --through m\4\]\z",
+        @"run: agent-bridge-host inbox read --session-id ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{16}) --through m\4\]\z",
         RegexOptions.CultureInvariant);
 
-    // Null refuses and nothing is typed: the text must parse back to exactly this pointer and stay within 150 characters.
-    internal static string? Format(DoorbellPointer p)
+    // Null refuses and nothing is typed: the text must parse back to exactly this pointer and stay within 150 characters. The line names the
+    // session by its 16-hex short id (inbox read takes it, #7078), so it fits a narrower box: a 125-character line never fit a ~120-column
+    // window, and its mail never rang (Dec 13). `full` is the line as rung before, for a ring typed by an earlier host.
+    internal static string? Format(DoorbellPointer p, bool full = false)
     {
+        var id = full ? p.Session : FleetSessionId.Short(p.Session) ?? p.Session;
         var text = string.Create(CultureInfo.InvariantCulture,
-            $"[ab:inbox r={p.Tag} n={p.N} seq=m{p.First}-m{p.Last} run: agent-bridge-host inbox read --session-id {p.Session} --through m{p.Last}]");
-        return text.Length <= MaxLength && Parse(text) == p ? text : null;
+            $"[ab:inbox r={p.Tag} n={p.N} seq=m{p.First}-m{p.Last} run: agent-bridge-host inbox read --session-id {id} --through m{p.Last}]");
+        return text.Length <= MaxLength && Parse(text) is { } back && back with { Session = p.Session } == p && FleetSessionId.Names(back.Session, p.Session) ? text : null;
     }
 
     internal static DoorbellPointer? Parse(string text)
@@ -31,10 +35,12 @@ internal static class Doorbell
     }
 
     // Mailbox-default PR2: the probe asks an unproven session for one read. It names no message, so it never parses as a pointer.
-    static readonly Regex ProbeShape = new(@"\A\[ab:inbox n=0 run: agent-bridge-host inbox read --session-id [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\]\z",
+    // It names the session by its short id too, so it fits where the ring does.
+    static readonly Regex ProbeShape = new(@"\A\[ab:inbox n=0 run: agent-bridge-host inbox read --session-id [0-9a-f]{16}\]\z",
         RegexOptions.CultureInvariant);
     internal static string? Probe(string session) =>
-        $"[ab:inbox n=0 run: agent-bridge-host inbox read --session-id {session}]" is var text && ProbeShape.IsMatch(text) ? text : null;
+        FleetSessionId.IsCanonical(session) && $"[ab:inbox n=0 run: agent-bridge-host inbox read --session-id {FleetSessionId.Short(session)}]" is var text
+            && ProbeShape.IsMatch(text) ? text : null;
 }
 
 // The bound incarnation: a ring settles or clears only for the process it was typed into.
@@ -45,9 +51,13 @@ internal sealed record DoorbellTarget(string Session, int Pid, long StartedAt);
 // text's absence from the transcript last started holding together.
 internal sealed record DoorbellLane(bool? Ended, bool? Idle, bool? ComposerEmpty, bool? Unconsumed, DateTimeOffset Since);
 
+// An inbox-owned session (inbox-contract §2, inputOwner = inbox) has no console input: the doorbell rings, probes and presses nothing there,
+// and every key fence re-checks, so a session taken over by the inbox mid-ring gets no further key.
 internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal, IDoorbellComposer composer, TimeProvider time,
-    Action<string> log, DeliveryGate gate, Func<DoorbellTarget, long?>? readerVersion = null)
+    Action<string> log, DeliveryGate gate, Func<DoorbellTarget, long?>? readerVersion = null, IInputOwnership? ownership = null)
 {
+    bool InboxOwns(string session) => ownership?.InboxOwns(session) == true;
+
     // Owner, Dec 5 20:04 PT: an unanswered settled doorbell re-rings after 10, 30 and 60 minutes, then hourly.
     static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(60)];
     static readonly TimeSpan ClearWindow = TimeSpan.FromSeconds(120), LateSighting = TimeSpan.FromHours(24), SubmitProof = TimeSpan.FromSeconds(10);
@@ -66,13 +76,13 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     // #6813: `readable` is whether a read would show an unread message under its own authority; held ones are not counted.
     internal string Ring(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual = null, Func<bool>? still = null,
         Func<IReadOnlySet<Guid>>? served = null, Func<bool>? enter = null, bool reconcile = false, Func<MailboxEntry, bool>? readable = null) =>
-        Claimed(target.Session, "composer-busy", sound =>
+        InboxOwns(target.Session) ? "inbox-owned" : Claimed(target.Session, "composer-busy", sound =>
             RingHeld(target, position, manual, () => still?.Invoke() != false && sound(), served, () => enter?.Invoke() != false && sound(), reconcile, readable));
 
     // Mailbox-default PR2: the probe line under a ring's claim, typing slot and doubt fences, but with no ring record, so it owes no
     // sighting and never parks the lane. A probe left whole in the box with no Enter is submitted first, as a ring's own prefix is;
     // only a `fresh` probe pastes. Null: busy, or refused before any key.
-    internal DoorbellKeys? Probe(string session, string text, Func<bool> still, Func<bool> enter, bool fresh = true) => Claimed<DoorbellKeys?>(session, null, sound =>
+    internal DoorbellKeys? Probe(string session, string text, Func<bool> still, Func<bool> enter, bool fresh = true) => InboxOwns(session) ? null : Claimed<DoorbellKeys?>(session, null, sound =>
         composer.SubmitOwnPrefix(session, text, () => enter() && sound()) switch
         {
             true => DoorbellKeys.Submitted,
@@ -90,7 +100,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         // #5979: doubt that arises after TryTypeNow (this journal, or the shared gate's latch) fences paste and Enter for every
         // caller, and a failed expiry or ring flush here latches the shared gate before it is released. #5984: checked last, after
         // the lane's own fence (which can latch it), immediately before the key.
-        bool Sound() => !journal.Uncertain && !gate.Uncertain;
+        bool Sound() => !journal.Uncertain && !gate.Uncertain && !InboxOwns(session);
         try { return keys(Sound); }
         finally { if (journal.Uncertain) { gate.MarkJournalUncertain(); } gate.DoneTyping(); gate.Release(session, claim); }
     }
@@ -160,7 +170,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             var now = time.GetUtcNow();
             var ring = journal.Rings(target.Session).FirstOrDefault(r =>
                 (r.Pending || r.State == "ring-retired" && r.Reason != "not-typed" && now - r.Closed!.Value < LateSighting) && r.Pid == target.Pid &&
-                r.StartedAt == target.StartedAt && position > r.Position && Text(target.Session, r) == consumed);
+                r.StartedAt == target.StartedAt && position > r.Position && (Text(target.Session, r) == consumed || Text(target.Session, r, full: true) == consumed));
             if (ring is null) { return false; }
             journal.CloseRing(target.Session, ring, "ring-settled");
             return true;
@@ -192,7 +202,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "park-timeout"; }
             // Spent and fenced before the call: a landed Enter is never pressed again; only a refusal (no key) returns it.
             // #5968: under the same session claim and typing slot as any typed reply; busy keeps it parked for a later check.
-            if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id) && !unowned.ContainsKey(ring.Id))
+            if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id) && !unowned.ContainsKey(ring.Id) && !InboxOwns(target.Session))
             {
                 var claim = Guid.NewGuid();
                 if (!gate.TryClaim(target.Session, claim)) { return "doorbell-parked"; }
@@ -202,7 +212,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
                     if (unsure.TryRemove(ring.Id, out _))
                     {
                         var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), (bool?)null); lastKey[ring.Id] = DateTimeOffset.MaxValue;
-                        try { if ((keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => enter?.Invoke() != false && !journal.Uncertain && !gate.Uncertain)) == true) { submitted[ring.Id] = 0; } }
+                        try { if ((keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => enter?.Invoke() != false && !journal.Uncertain && !gate.Uncertain && !InboxOwns(target.Session))) == true) { submitted[ring.Id] = 0; } }
                         // Only a sure refusal (false) returns it; a landed or unknown (null, or a throw) Enter stays spent.
                         finally { if (keyed != false) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
                     }
@@ -213,7 +223,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         }
     }
 
-    static string? Text(string session, DoorbellRing r) => Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session));
+    static string? Text(string session, DoorbellRing r, bool full = false) => Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session), full);
 
     // The bound on a parked ring: 3, 10, then 30 minutes (Chief S52, Dec 12), by the unanswered rings retired since the last committed read.
     // Longer than lane-clear's 120 s window, so unknown evidence never retires a ring inside it (#5968, #6191); a ring still being worked keeps the session busy.
