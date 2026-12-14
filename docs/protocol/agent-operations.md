@@ -128,14 +128,6 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 
 `role` is one catalog role name (letters, digits and hyphens, up to 64), never combined with `sessionId`, `displayRole`, `name` or `machineName`. After the caller is authorized, the host reads that role's seat from the relay's role seat store (`roleSeatsV1`, through its seat client) and, if the seat has an active holder, answers exactly as for `{ "sessionId": "<holder's full session ID>" }`, with the same `machine` pin, `fresh`, `waitMs`, trust and result rules; the holder's host comes from the registry, never from the seat. Refusals before any registry read: `refused: fleet.find role needs one catalog role name ... and no other selector`, `refused: fleet.find role: this host reads no role seats`, `refused: fleet.find role <name>: seat <code>` (for example `unavailable`, with no relay offering `roleSeatsV1`), and `refused: fleet.find role <name> has no holder`. Each lookup reads the seat afresh, so a caller's fresh re-check by role sees a seat that moved. The answer adds `seat`: `{ "roleId": "<seat id>", "epoch": <n> }`, the holding it was resolved through, which `send --role` carries on `agent.send` (R2b).
 
-### Claiming a role seat from inside a session
-
-```json
-{ "id": 5, "op": "fleet.seat-claim", "data": { "role": "chief" } }
-```
-
-A session that was not launched into its role (a person-started coordinator) claims that role's seat itself, as a launch into the role does once it registers: `agent-bridge-host agents claim-seat --role <catalog role>`, run inside the session. The session is the one the connection's live `session` agent credential names (at least `read+reply`; a script credential is refused), never one the caller names, and `role` must be in this host's role catalog (`fleet.roles`), whose `kind` is the seat's class. The host claims through its seat client with one activation per session and role, so claiming again while holding the seat re-adopts it, and renews the binding until the session goes. The relay applies the launch-time holder checks: `refused: fleet.seat-claim role <name>: seat held` while another session holds it, `seat not-allowed` until this host publishes the session, `seat unavailable` with no relay offering `roleSeatsV1`. The answer is `{ "role", "roleClass", "roleId", "epoch" }`.
-
 ### Display-role discovery (never routing)
 
 ```json
