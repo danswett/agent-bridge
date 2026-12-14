@@ -87,8 +87,9 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
 - **C2** with the setting on, the app applies through the coordinator and slots, not `InPlaceHandoff`.
 - **C3** with the setting on, D3c preserves the hosts (no stop) and bypasses the legacy file-replacement and departure gates.
 - **C4** with the setting on, a running slot reports its own version, so app and host may differ until the host restarts onto the installed files.
-- **C5** host-side native install refuses (`RefuseAtomicNativeApply`) when the setting is on or a
-  slot layout exists; keyed to those, never to the marker alone.
+- **C5** host-side native install refuses when the setting is on or a slot layout exists; keyed to
+  those, never to the marker alone. Implemented by `SlotLayout.RefusesNativeApply` (AgentBridge.Local, which also
+  holds the setting's one reader) in both of `HostUpdates`' apply paths.
 - **C6** the activation setting itself.
 
 Convergence of a running host onto newer installed files is `VersionSkewHeal`, not section E (E
@@ -275,7 +276,8 @@ before enabling activation. Existing ancestry/power-loss limitations remain.
 The adapter accepts an explicit managed-apply operation, records the pointer
 rather than a fictional native process, and retains one fresh verified snapshot
 through version confirmation and respawn. The default production factory still
-uses native apply. `SlotVelopackLocator` is also not wired yet: it preserves the
+uses native apply. `SlotVelopackLocator` is wired only in the host, and only for a host running from a slot
+(`HostUpdates.RunsFromSlot`); the app does not use it yet. It preserves the
 legacy installation's package/channel identity but reports the running immutable
 slot's own version/content, never the latest pointer's version. D3c must wire both
 with non-stopping caller behavior and the single publication point.
