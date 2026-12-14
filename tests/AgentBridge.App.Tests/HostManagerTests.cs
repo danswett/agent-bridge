@@ -1698,15 +1698,16 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(scheduler.Exists(m.TaskName));
     }
 
-    public sealed class ObservedTaskFolder(int? lookupError = null, int state = 4, int? stateError = null)
+    public sealed class ObservedTaskFolder(int? lookupError = null, int state = 4, int? stateError = null, bool enabled = true)
     {
         public ObservedTask GetTask(string name) => lookupError is { } error
             ? throw new System.Runtime.InteropServices.COMException("private scheduler lookup detail", error)
-            : new ObservedTask(state, stateError);
+            : new ObservedTask(state, stateError) { Enabled = enabled };
     }
 
     public sealed class ObservedTask(int state, int? error)
     {
+        public bool Enabled { get; init; } = true;
         public int State => error is { } failure
             ? throw new System.Runtime.InteropServices.COMException("private scheduler state detail", failure)
             : state;
@@ -1725,6 +1726,19 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.Equal(running, scheduler.ObserveRunning("test"));
         Assert.Equal(running, scheduler.IsRunning("test"));
         Assert.Equal(error is null, scheduler.Exists("test"));
+    }
+
+    [Theory]
+    [InlineData(unchecked((int)0x80070002), true, false)]
+    [InlineData(null, false, false)]
+    [InlineData(null, true, true)]
+    public void A_task_a_person_disabled_or_that_is_gone_is_not_enabled(int? error, bool enabled, bool expected)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        ILogonTasks scheduler = new WindowsLogonTasks(new ObservedTaskFolder(error, enabled: enabled));
+
+        Assert.Equal(expected, scheduler.IsEnabled("test"));
     }
 
     [Fact]

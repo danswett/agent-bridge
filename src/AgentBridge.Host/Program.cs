@@ -137,6 +137,11 @@ if (command == "launches")
     return await LaunchStatusCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error);
 }
 
+if (command == "agents" && arguments.ElementAtOrDefault(1) == "claim-seat")
+{
+    return await SeatClaimCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error);
+}
+
 if (command == "sessions" && arguments.ElementAtOrDefault(1) == "find")
 {
     return await SessionsFindCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error);
@@ -494,6 +499,7 @@ switch (command)
         Console.Error.WriteLine("       " + OwnPeerCommands.Usage);
         Console.Error.WriteLine("       " + AgentBridge.Host.Cli.ScriptCredentialCommands.Usage);
         Console.Error.WriteLine("       " + AgentCommands.Usage);
+        Console.Error.WriteLine("       " + SeatClaimCommands.Usage);
         Console.Error.WriteLine("       " + SessionsFindCommands.Usage);
         Console.Error.WriteLine("       " + FleetListCommands.Usage);
         Console.Error.WriteLine("       " + StopCommands.Usage);
@@ -1182,12 +1188,15 @@ async Task<int> ServeAsync(HostHandover handover)
         var slotResponder = new AgentBridge.Host.Lite.LaunchSlotResponder(grantCredentials, liteMode, hostSigner);
         service.LaunchSlotResponder = slotResponder;
         remoteLaunch = new AgentBridge.Host.Lite.FleetRemoteLaunchSender(liteLink, grantCredentials, liteMode, hostSigner, audit: agentAudit)
-            { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder };
+            { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder, Log = Log };
         var (grantRequests, grantRequestsProblem) = homeAssistant is { } ha ? (ha.LaunchRequests, ha.LaunchRequestsProblem)
             : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, TimeProvider.System);
         grantPipe = new AgentPipeLaunch(identity.Folder, grantCredentials, service, agentAudit, grantRequests, grantRequestsProblem,
             fleetGrants: new FleetGrantLaunch(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, launcher));
+        // #5551 S3 row 3 (owner, Dec 12): a remote launch starts only after its source host signs, at the start slot, that the
+        // original caller is still live and permitted (fleet.launch.revalidate); otherwise it is refused and nothing starts.
+        grantPipe.RemoteSlotProof = new AgentBridge.Host.Lite.LaunchSlotChallenger(liteLink, liteMode, hostSigner).ProveAsync;
         var placementFolder = Path.Combine(identity.Folder, "fleet-placement");
         try { Directory.CreateDirectory(placementFolder); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"fleet placement ledger unavailable: {e.GetType().Name}"); }
@@ -1228,7 +1237,18 @@ async Task<int> ServeAsync(HostHandover handover)
                 observed => FleetStopCommands.IdleEndVeto(identity.Folder, observed),
                 () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: { Enabled: true, EndWhenIdleEnabled: true } },
                 (request, dispatch) => fleetStopper.StopAuditedAsync(request, dispatch, principal: EndWhenIdleService.Principal, personConfirmation: false),
-                agentAudit, TimeProvider.System, Log);
+                agentAudit, TimeProvider.System, Log,
+                // As above: that agent launch request binds the current process (never a resume or a person's coordinator launch).
+                idleReviewer: session =>
+                {
+                    try
+                    {
+                        return source.Held is null && FleetStopCommands.ReviewerRequest(grantRequests, session) is { } record && AgentPipeLaunch.LaunchIdOfRecord(record) is { } request
+                            && service.LaunchedBy(request, session) && launcher.LaunchRole(session) is null && launcher.DisplayRoleOf(session, source.ProcessOf(session)) == "reviewer";
+                    }
+                    catch (InvalidOperationException) { return false; }
+                },
+                reviewersOn: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: var agents } && !(agents.EndWhenIdleSet && !agents.EndWhenIdleEnabled));
             _ = endWhenIdle.RunAsync(stop.Token);
         }
         // Resume in place for a coordinator (#4318): the launch record decides who is a coordinator and what the session was.
@@ -1243,7 +1263,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var liteSender = AgentBridge.Host.Lite.RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink, agentCredentials, identity.Key.Public, senderOutbox);
     // #6952: held cross-machine sends proven never to have left go again, same request id, once their host is back.
     if (senderOutbox is not null) { _ = new AgentBridge.Host.Lite.LiteSenderResend(liteSender, senderOutbox.Resendable, Log).RunAsync(TimeSpan.FromSeconds(5), TimeProvider.System, stop.Token); }
-    try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
+    try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,
+        SeatClaim = new AgentBridge.Host.Fleet.RoleSeatSelfClaim(agentCredentials, roleSeats, () => FleetRoleCatalog.Current(identity.Folder).Roles, agentAudit) }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))
             .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), mailbox: liteDeliver.Inbox, replyMarkers: replyMarkers), Log); }

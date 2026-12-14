@@ -82,6 +82,9 @@ public sealed class AgentPipeLaunch
 
     // Who is launching: a local credential, or (G9) a remote subject its source host attested, with no local credential.
     internal readonly record struct LaunchCaller(string Principal, string[] Chain, AgentCredential? Credential);
+    // S3 row 3b: the remote route's start-slot revalidation of its source (LaunchSlotChallenger.ProveAsync). Unset, a remote launch
+    // starts on the admission attestation as before; rollout across a fleet of mixed versions is its own decision.
+    internal Func<FleetLaunchContext, Func<string?>, CancellationToken, Task<SlotProof>>? RemoteSlotProof { get; set; }
     LaunchCaller Local(AgentCredential caller) => new(credentials.PrincipalOf(caller), caller.Chain, caller);
 
     public Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data) => LaunchAsync(Local(caller), data, null);
@@ -166,8 +169,9 @@ public sealed class AgentPipeLaunch
         { throw Refusal(invalid); }
         var ungranted = fleet?.Ungranted == true;
         var grant = policy.Enabled ? policy.InboundLocal.Launch : null;
-        var approved = settings.Launch.Workspaces.Where(w => w.Isolate && (ungranted || grant is not null
-            && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal))))
+        // Ungranted (Phase 1, owner Dec 13 16:24): any approved workspace, plain or isolated; a grant: its isolated ones.
+        var approved = settings.Launch.Workspaces.Where(w => ungranted || w.Isolate && grant is not null
+            && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal)))
             .Select(w => w.Label).ToArray();
         // A remote subject has no local credential: its source host attested scope/depth, and the grant gate checks the workspace.
         // Ungranted (restrictions off): FleetGrantLaunch.Subject already checked the credential and dispatch checks the workspace.
@@ -176,7 +180,7 @@ public sealed class AgentPipeLaunch
         if (ungranted ? request.Agent is null || !approved.Contains(request.Workspace, StringComparer.Ordinal)
             : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
         {
-            throw Refusal(ungranted ? "the launch must name an agent and an isolated launch workspace (launch.workspaces)"
+            throw Refusal(ungranted ? "the launch must name an agent and an approved launch workspace (launch.workspaces)"
                 : "the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)");
         }
 
@@ -230,7 +234,8 @@ public sealed class AgentPipeLaunch
         var result = await sessions.LaunchAgentAsync(request with { Request = id.ToString("D") }, principal, audit,
             () => fleet is null ? Still(caller.Credential!, request)
                 : caller.Credential is { } local ? fleetGrants!.Check(fleet, local) : fleetGrants!.CheckRemote(fleet), fleet?.Input.Grant.ToString(),
-            confirmed: fleet is null ? null : session => Registered(id, session, confirmed: true));
+            confirmed: fleet is null ? null : session => Registered(id, session, confirmed: true),
+            slotProof: fleet is not null && caller.Credential is null && RemoteSlotProof is { } prove ? (final, ct) => prove(fleet, final, ct) : null);
         sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, result);
         if (result is { Outcome: LaunchOutcome.Started, Session: { } session })
         {

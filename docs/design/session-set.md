@@ -37,7 +37,7 @@ Their revisioned stream is not a durable, complete or universally verified catal
 | Another account's shared host/sessions | No: registry reads/fanout are own-account only. Current discovery follows its account; the decided Collaborators section uses separate link-grant projections, not this registry | [RelayHub.cs:453-525][hub], [Machines.cs:124-138][machines], [ui.md:723-729,2518-2565][ui] |
 
 Production skips unusable IDs and publishes the newest fitting subset, at most 64 rows, with `truncated`/`total`; pages stay dark ([roster contract](../protocol/roster.md#session-registry-each-machines-sessions)).
-A discovery hold omits held agents' rows and sets `truncated`; sharing off publishes an empty set. Neither an empty set nor
+A discovery hold keeps held agents' rows and sets `truncated` (absence unknown); sharing off publishes an empty set. Neither an empty set nor
 `truncated=false` proves the host's discovery is complete. Names are fleet labels,
 not the channel's full title/workspace metadata. Full `sessionId` is negotiated and
 may be absent; a short node ID is not a collision-free arrangement key.

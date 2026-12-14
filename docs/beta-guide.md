@@ -240,7 +240,9 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    `read_agent_session` result, not just a saved entry. Missing command/server: report the
    CLI/app version; never install fleet tools or bypass trust to compensate.
    MCP reads are local-only. `reply_to_agent_session` is not offered (#6401);
-   `launch_agent_session` uses the native Phase 1 grantless path in step 4 below.
+   `launch_agent_session` uses the native Phase 1 grantless path in step 4 below; an
+   optional `machine` (an exact 32-hex device id, never a name) sends it to another of
+   your machines through the same route as `fleet launch --target`.
    `end_agent_session` has only the narrow agent-started target route below.
    Registration does not restore legacy reply or widen the end route.
 
@@ -293,7 +295,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    `started`, `refused` or `unconfirmed` outcome, registration and refusal reason.
    `request` is the MCP lookup key; `launch_request` is the native UUID accepted by
    `wait_for_launch` when that tool is available (`read+reply+launch` scope).
-   Other accepted scopes can use `read_launch_result` for this server's remembered result.
+   Other accepted scopes can use `read_launch_result` for this server's remembered result;
+   with `machine` it answers only for a launch made to that machine.
    An unconfirmed launch may have started: do not retry with a new key.
    The older Node MCP server still uses its legacy launch request, not this native path.
 

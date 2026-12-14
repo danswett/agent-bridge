@@ -47,6 +47,27 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(["copilot", "--session-id", "S", "--banner"], Launchers.Arguments(L("agency"), "S", false, "", "", "", false, [], "", ""));
     }
 
+    // Chief/owner, Dec 13: a fleet launch's name is the new session's title (Copilot's --name writes workspace.yaml name and user_named),
+    // so the card shows it instead of an auto title; a resume keeps the title it has, and Claude and Codex take none.
+    [Theory]
+    [InlineData("copilot", false, true)]
+    [InlineData("agency", false, true)]
+    [InlineData("copilot", true, false)]
+    [InlineData("claude", false, false)]
+    [InlineData("codex", false, false)]
+    public void A_new_copilot_session_takes_the_launch_name_as_its_title(string agent, bool resume, bool named)
+    {
+        foreach (var name in new[] { "SG Builder 266", "-Builder" })
+        {
+            var args = Launchers.Arguments(L(agent), "S", resume, "", "", "", false, [], "", "go", name: name).ToList();
+            // One token: a name starting with "-" is never read as an option.
+            Assert.Equal(named, args.Contains("--name=" + name));
+            Assert.DoesNotContain(args, a => a == "--name" || a == name);
+            if (named) { Assert.True(args.IndexOf("--name=" + name) < args.IndexOf("-i")); }
+        }
+        Assert.DoesNotContain(Launchers.Arguments(L(agent), "S", resume, "", "", "", false, [], "", "go"), a => a.StartsWith("--name", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void Claude_resumes_with_its_own_flag_and_takes_the_prompt_after_a_double_dash()
     {
@@ -810,6 +831,22 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(fail ? 1 : 0, await bootstrap);
         Assert.True(creation.Wait(0));
         creation.Release();
+    }
+
+    // S3 row 3: a proof that lapses while the console creates the agent (suspended): it is never resumed, nothing is registered.
+    [WindowsFact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task A_proof_that_lapses_while_the_console_creates_the_agent_never_lets_it_run()
+    {
+        using var pipe = SessionConsole.Server(out var name);
+        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root), name, false, out _)!;
+        var (looks, registered, resumed) = (0, false, false);
+        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => registered = true, CancellationToken.None, stillFresh: () => { looks++; return "unavailable"; });
+        var bootstrap = Task.Run(() => SessionConsole.Run(name, _ => new Started(4242, DateTimeOffset.UtcNow), () => resumed = true));
+
+        Assert.Equal("unavailable", (await Assert.ThrowsAsync<StartLapsedException>(() => exchange)).Message);
+        Assert.Equal(1, await bootstrap);
+        Assert.Equal((1, false, false), (looks, registered, resumed));
     }
 
     [WindowsFact]

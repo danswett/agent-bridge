@@ -37,8 +37,11 @@ and its machine `lastSeen` froze for 85 minutes (#6362, #6308; docs/protocol/ros
 `CoordinatorImage`, `CoordinatorHandoff`, `UpdateCoordinator`, `UpdateCoordinatorRequest` and
 `UpdateApplyRetry` (E, pre-commit only), all in src/AgentBridge.App.Core.
 `VersionSkewHeal` is live through `AutoUpdater.HealHostAsync` (AutoUpdater.cs:832-848).
-**Not on main:** `SlotPointer` (D1), stable-entry aliases (D2), `SlotMigration` (D3a), the slot
-locator/atomic migration (D3b/D3c), `SlotActivation`, or a headless updater (open #3810/#3938/#3948).
+**On main since U1-U3, mostly unwired:** `SlotPointer` (D1), the stable entries (`SlotEntry` and the root
+launcher's `StableEntryMode`, D2), `SlotMigration`'s bootstrap (D3a) and atomic publication,
+`SlotActivation`, and the U2 primitives `UpdateTransaction`, `UpdateCommitter`, `BaselineHandoff`,
+`UpdateObserver`, `UpdateWatchdog` and `UpdateReconciler`. **Not on main:** the slot locator
+`SlotVelopackLocator` (D3b), D3c's app and host cutover, or a headless updater (open #3810/#3938/#3948).
 
 **Host-only precedent:** `VersionSkewHeal` asks `host.restart`; exit 75 restarts from hostw's folder
 (docs/app-windows.md:832-848; HostLauncher/Program.cs:12, :43). Sessions survive while the roster
@@ -186,6 +189,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
      generation even when no app is open; otherwise do not commit.
 3. **Exit.** After committer unlock, the observer asks the recorded old host to record departure
    (#2507), checkpoint `RestoreRecorder`, then exit 75 (`host.restart`); legacy uses the stop-marker path.
+   `SwitchExit` (U4a) asks for 75 only when the recorded launcher passes it up (a slot hostw the root alias started);
+   otherwise, legacy's first switch included, it leaves by the stop marker. It waits for both of the old pair to end by
+   an exit cutoff never later than the transaction's deadline, never renewing it; past it recovery (step 7) takes over.
 4. **Re-resolve.** Today's launcher starts from its own **old-slot** folder (Program.cs:12).
    Slot hostw must therefore pass 75 up as a distinct *switch* exit code.
    - **The root alias** (`root\agent-bridge-hostw.exe`, D2, never rewritten after bootstrap, D3a)
@@ -206,6 +212,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
      - write `HostLauncherContract.StopMarker` after publication; the observer's deadline fallback
        writes it and stops only the recorded legacy pair if needed;
      - only after both legacy launcher and host exit may the observing root alias start the slot pair.
+       `LegacySwitch` (U3) does this with a marker naming the switch's generation: it clears only its own marker before
+       starting the root alias, so a person's Stop written meanwhile stands and nothing starts.
 5. **Re-adopt.** The new host loads the restore file. It finds the same consoles by pid and start
    time, so the instance ids (agent-principals.md:156) and session ids are unchanged. It
    reconnects to the relay with its machine identity and sends a roster heartbeat that advances

@@ -806,7 +806,9 @@ An agent reaches this pipe through `agent-bridge-host mcp` (.NET) or the legacy
 `mcp/src/server.mjs` (Node), an MCP server it starts as a stdio child of its own session,
 so its ancestry includes the credential's root process. Both keep agent-ha-bridge's read
 and launch tool names: `list_agent_sessions` maps to `sessions.list`, `read_agent_session`
-to `session.get`, `launch_agent_session` to `session.launch`, `read_launch_result` reads
+to `session.get`, `launch_agent_session` to `session.launch` (in the .NET server an optional
+exact device-id `machine` becomes the launch `target`, the grantless remote route of
+`fleet launch --target`), `read_launch_result` reads
 the server's launch ledger, and `get_launch_options` maps to `launch.options`;
 `end_agent_session` maps to `fleet.end` with no grant (mcp/README.md). The .NET
 server no longer lists or dispatches `reply_to_agent_session` (#6401): agents message only through
@@ -819,6 +821,9 @@ server also derives tools from the accepted session principal and scope: `read`,
 and `read+reply+launch` expose `read_inbox`, `get_launch_options`, `list_fleet_sessions`
 and `find_fleet_session`; only `read+reply+launch` additionally exposes `launch_agent_session`,
 `end_agent_session`, `read_launch_result`, `resume_agent_session` and `wait_for_launch`.
+`find_fleet_session` with `name` (and optionally `machine`, nothing else) is the
+`sessions find --name` lookup: every `fleet.list` page of one snapshot, exact native names,
+live current rows only, answering `found`, `ambiguous` or `notFound`; names never route.
 A script or malformed principal, or missing, unknown or `none` scope, adds none of these tools.
 This discovery changes neither plain `hello` nor the host's per-operation authorization.
 Both servers list none when no host answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
@@ -887,7 +892,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `machine` | As in hello: id, name, OS |
 | `account` | `{ login, accountId }` once signed in, else absent |
 | `relay` | `{ state, url?, detail?, since? }`; `state` is `off` (`--local-only`), `signedOut`, `connecting`, `connected` or `refused` (sign in again) |
-| `fleetPublication` | Optional `{ result, skippedInvalidIds, failures, nextRetry?, failure? }`: last registry result (`not-started`, `published`, `sharing-off`, `discovery-held`, `failed`; `discovery-held` means a partial record was published without the held agents' rows), count skipped in the last examined snapshot, consecutive failures and estimated next retry time. Failure is a closed code (`invalid-snapshot`, `refused`, `timeout`, `transport`) or `refused:<reason>`, where reason is `not-allowed`, `too-large`, `bad-record`, `stale`, `conflict`, `backpressure` or `unknown`, never raw relay text or session content. Retry waits use monotonic time: 2, 4, 8, 16, then at most 30 seconds; success resets the backoff. Connection state remains in `relay` |
+| `fleetPublication` | Optional `{ result, skippedInvalidIds, failures, nextRetry?, failure? }`: last registry result (`not-started`, `published`, `sharing-off`, `discovery-held`, `failed`; `discovery-held` means the record was published partial, truncated and without a total, while discovery was held; the held agents' sessions it still knows stay in it), count skipped in the last examined snapshot, consecutive failures and estimated next retry time. Failure is a closed code (`invalid-snapshot`, `refused`, `timeout`, `transport`) or `refused:<reason>`, where reason is `not-allowed`, `too-large`, `bad-record`, `stale`, `conflict`, `backpressure` or `unknown`, never raw relay text or session content. Retry waits use monotonic time: 2, 4, 8, 16, then at most 30 seconds; success resets the backoff. Connection state remains in `relay` |
 | `signIn` | `{ state, userCode?, verificationUri?, expiresAt?, error? }`; `state` is `idle`, `pending` or `failed` |
 | `agentHaBridge` | Why answering, replying and stopping are off: agent-ha-bridge runs for this user (design G5). Absent when not |
 | `homeAssistant` | Why the Home Assistant connector is not reaching Home Assistant: it rejected the token, or has banned this machine's address, with what to do and when it is next tried ([ha-connector.md](../ha-connector.md#troubleshooting)). Absent when nothing is refused |

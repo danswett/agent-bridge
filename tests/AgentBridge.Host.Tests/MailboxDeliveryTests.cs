@@ -175,7 +175,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         (current, composer.OnType) = (true, null);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(Doorbell.Format(new(2, 3, 1, 3, S)), Assert.Single(composer.Typed));
-        Assert.Contains("--session-id " + S, composer.Typed[0]);
+        Assert.Contains("--session-id " + FleetSessionId.Short(S), composer.Typed[0]);
         Assert.Empty(typed);
         Assert.False(rig.Lane.HasPending(S));
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
@@ -220,7 +220,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Empty(composer.Typed);
         box = (true, true); time.Advance(TimeSpan.FromMinutes(5)); // the window starts at the probe, not the offer
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
-        Assert.Equal($"[ab:inbox n=0 run: agent-bridge-host inbox read --session-id {S}]", Assert.Single(composer.Typed));
+        Assert.Equal($"[ab:inbox n=0 run: agent-bridge-host inbox read --session-id {FleetSessionId.Short(S)}]", Assert.Single(composer.Typed));
         Assert.Null(Doorbell.Parse(composer.Typed[0]));
         Assert.Empty(rig.Journal.Rings(S));
         Assert.False(rig.Lane.HasPending(S));
