@@ -173,6 +173,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    - the root alias must acknowledge independent transaction observation **before** publication.
      Bind acknowledgment to transaction and alias pid/start time; recheck that instance immediately
      before pointer publication. Observation acknowledgment must not wait on the writer's held lock.
+     `UpdateAcknowledgment` (U4) carries it: the observer writes `update-ack.json` naming the record and itself,
+     without the lock; the committer's acknowledgment waits for the one that names its record.
      Without it, do not commit. Startup reconciliation, under the same lock, sends an abandoned,
      expired or aborted unpublished transaction through Abort handoff before discard (old pair runs);
    - publish `active-slot.json` using that first-publication/replacement protocol: the single

@@ -19,6 +19,9 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
     public TimeSpan RollbackReserve { get; init; } = TimeSpan.FromSeconds(20);
     // Called after each look's first read of the transaction, before the lock (diagnostics and tests).
     public Action? Looked { get; init; }
+    // This observer, by pid and exact start: it acknowledges each record a committer publishes, before that committer may
+    // move the pointer (UpdateAcknowledgment). None acknowledges nothing.
+    public UpdateObserver.Identity? Self { get; init; }
 
     // HostsFor: how one switch's processes are asked, found and started (ObserverHosts); Alive: whether that exact
     // process may still run (unreadable is running); LauncherPassesSwitch: the recorded old launcher is a slot hostw the
@@ -50,6 +53,20 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
                 return await completion.ResumeRecoveryAsync(transaction, RollbackReserve, adapters.HostsFor(transaction), adapters.Recovery, ct);
             case UpdateTransaction.Phase.FailedRecovery:
                 return "failed-recovery";
+        }
+        // A record published but its pointer not yet moved: its committer holds the lock and waits for this observer to say
+        // it observes it, which it does without the lock.
+        if (transaction is { Phase: UpdateTransaction.Phase.PendingHealth } pending && Self is { } self)
+        {
+            long? pointer;
+            try { pointer = new SlotPointer(root).Generation(); }
+            catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { pointer = pending.Generation; }
+            var acks = new UpdateAcknowledgment(root, time);
+            if (pointer != pending.Generation && !acks.Acknowledged(pending))
+            {
+                acks.Acknowledge(pending, self);
+                log($"update observer: acknowledged generation {pending.Generation}");
+            }
         }
         string found;
         UpdateTransaction.Record? published = null;
