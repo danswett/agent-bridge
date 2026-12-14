@@ -23,6 +23,8 @@ public sealed class SwitchHealthReportTests : IDisposable
     {
         File.WriteAllText(Path.Combine(root, "Update.exe"), "");
         Directory.CreateDirectory(Slot);
+        // The old host writes a baseline only for the installation's pending switch.
+        File.WriteAllText(Path.Combine(root, "update-txn.json"), $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health"}""");
     }
 
     public void Dispose() => Directory.Delete(root, recursive: true);
@@ -30,14 +32,14 @@ public sealed class SwitchHealthReportTests : IDisposable
     sealed class Sessions : ISessionSource
     {
         public readonly Dictionary<string, SessionProcess?> Live = [];
-        public readonly HashSet<string> PartlyRead = [];
+        public readonly HashSet<string> PartlyRead = [], Unread = [];
         public DiscoveryHeld? HeldNow;
         public bool InProgress;
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
         public IReadOnlyList<Session> Snapshot() => throw new InvalidOperationException("not coherent");
         public SessionStopSafetySnapshot? CaptureStopSafety() => InProgress ? null
-            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, true, !PartlyRead.Contains(e.Key)))]);
+            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, !Unread.Contains(e.Key), !PartlyRead.Contains(e.Key)))]);
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
@@ -136,7 +138,21 @@ public sealed class SwitchHealthReportTests : IDisposable
     }
 
     [Fact]
-    public async Task A_session_whose_transcript_was_not_read_in_full_is_unresolved_but_listed()
+    public async Task A_session_whose_transcript_was_not_read_is_unresolved_but_listed()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Baseline();
+        sessions.Unread.Add("s1");
+
+        await Drive(Report());
+
+        Assert.Equal(["session s1: its transcript was not read"], Written!.Unresolved);
+        Assert.Equal(["s1"], Written.Sessions.Select(l => l.SessionId));
+    }
+
+    // A long transcript is read only in its tail (the source's bounded cold read): its session is restored, not unresolved.
+    [Fact]
+    public async Task A_session_whose_long_transcript_was_read_in_its_tail_is_resolved()
     {
         sessions.Live["s1"] = new(4242, Now);
         Baseline();
@@ -144,7 +160,7 @@ public sealed class SwitchHealthReportTests : IDisposable
 
         await Drive(Report());
 
-        Assert.Equal(["session s1: its transcript was not read in full"], Written!.Unresolved);
+        Assert.Empty(Written!.Unresolved);
         Assert.Equal(["s1"], Written.Sessions.Select(l => l.SessionId));
     }
 

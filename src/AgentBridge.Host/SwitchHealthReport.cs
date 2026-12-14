@@ -10,7 +10,8 @@ namespace AgentBridge.Host;
 // accept it and for a complete discovery pass after the restored boundaries (RestoreRecorder, then the source's first
 // pass), then writes the result once: its slot, its own pid and start, whether its own pipe answers a request, every
 // session with its instance id, and anything it could not settle as unresolved (discovery held, a session whose process
-// is unknown or whose transcript was not read in full, as stop safety counts it). A budget that runs out still
+// is unknown or whose transcript was not read, as stop safety counts it). A transcript read only in its tail (the
+// source's bounded cold read of a long one) is read: its session is restored as the old host had it. A budget that runs out still
 // writes what holds, so the gate fails by name rather than by silence. U4 queues no registrations, so there is nothing to
 // replay yet (U5 adds the queue and its replay).
 static class SwitchHealthReport
@@ -41,12 +42,12 @@ static class SwitchHealthReport
             else
             {
                 if (pass.Held is { } held) { unresolved.Add($"discovery held: {held.Reason}"); }
-                foreach (var (session, process, transcriptRead, transcriptComplete) in pass.Sessions)
+                foreach (var (session, process, transcriptRead, _) in pass.Sessions)
                 {
                     if (string.IsNullOrEmpty(session.Id)) { unresolved.Add("a session without an id"); continue; }
                     if (process is not { Id: > 0 } bound || bound.StartedAt is not { UtcTicks: > 0 } at) { unresolved.Add($"session {session.Id}: its process is unknown"); continue; }
-                    // Re-adopted only with its transcript read in full; listed under its ids either way, so the gate can tell.
-                    if (!transcriptRead || !transcriptComplete) { unresolved.Add($"session {session.Id}: its transcript was not read in full"); }
+                    // Re-adopted only once its transcript was read; listed under its ids either way, so the gate can tell.
+                    if (!transcriptRead) { unresolved.Add($"session {session.Id}: its transcript was not read"); }
                     listed.Add(new(session.Id, SessionInstance.Id(machine, session.Id, bound.Id, at.UtcTicks)));
                 }
             }
@@ -65,13 +66,16 @@ static class SwitchHealthReport
         }
     }
 
-    // Whether this host's own pipe takes a connection and answers a request within the wait: a refusal is an answer too.
+    // Whether this host's own pipe takes a connection and answers a request within the wait, connection and answer
+    // together: a refusal is an answer too.
     public static async Task<bool> PipeAnswersAsync(string folder, TimeSpan wait, CancellationToken ct)
     {
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bounded.CancelAfter(wait);
         try
         {
-            await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), wait);
-            await channel.CallAsync(HostOps.Status).WaitAsync(wait, ct);
+            await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), wait, bounded.Token);
+            await channel.CallAsync(HostOps.Status).WaitAsync(bounded.Token);
             return true;
         }
         catch (HostErrorException) { return true; }
