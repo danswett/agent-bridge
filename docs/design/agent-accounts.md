@@ -1,4 +1,4 @@
-# Agent accounts: stored login or named tokens, per agent (proposal)
+# Agent accounts: stored login or named tokens, per agent
 
 Status: **ACCEPTED** by Engineering (Dec 13 2026; ruling below). Owner ask (Dec 13 2026, 12:52 PT, via Chief S53):
 "a durable design that allows flexibility between /login and using N tokens, configurable in settings as part of
@@ -36,7 +36,9 @@ quota never refuses. Its token's identity check uses the token's own `expectedLo
 the direct `copilot` launcher, since an Agency profile may run as another account.
 
 **Named tokens.** `launch.tokens` lists the machine's tokens by **name only**: `name` (1-64 of
-`A-Za-z0-9 ._-`), `agent` (which agent it is for), optional `expectedLogin`, and an optional note. The **value**
+`A-Za-z0-9._-`, starting with a letter or digit, not `login` or `default`, and unique ignoring case, since Credential
+Manager targets ignore case), `agent` (which agent it is for; a token listed for `copilot` or `agency` serves both, as
+Agency runs the Copilot CLI), optional `expectedLogin`, and an optional note. The **value**
 lives only in the OS credential store: on Windows a generic credential `AgentBridge/agent-token/<name>` for the
 current user. Phase 1 is Windows only; elsewhere a `token` source refuses with a plain reason. Settings never hold
 a value. A value is never logged, put in an argument or reason, shown in the UI, sent to the relay or a phone, or
@@ -101,8 +103,9 @@ account only from the offered names (Phase 1: no grant). Removing a token used a
 - **Q1 credential target:** `AgentBridge/agent-token/<name>`, current user, a Windows generic credential with
   local-machine persistence (never roaming). The name's charset is validated before it forms a target, and the target
   is an opaque key, never parsed.
-- **Q2 per-launch choice:** the launch form may pick any token listed **for that agent** (for `copilot` and `agency`, A name listed for
-  another agent, or not listed, refuses before any worktree or process. No other gate in Phase 1.
+- **Q2 per-launch choice:** the launch form may pick any token listed **for that agent** (for `copilot` and `agency`,
+  one listed for either, per the owner's Dec 13 13:42 ruling above), or `login`. A name listed for another agent, or not
+  listed, refuses before any worktree or process. No other gate in Phase 1.
 - **Q3 Claude and Codex:** `login` only in Phase 1. API-key billing differs from a subscription login, so token sources
   there need an owner call; slice 5 is parked until then.
 - **Q4 off Windows:** a `token` source refuses with a plain reason.
