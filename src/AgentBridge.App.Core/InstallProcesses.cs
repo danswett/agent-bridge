@@ -18,13 +18,14 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         Host = OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host";
     readonly string root = Path.GetFullPath(root);
 
-    // This session's processes: every agent-bridge-host in it, and each one's ancestry (itself first) as the OS reports it.
+    // This session's processes: every agent-bridge-host and agent-bridge-hostw in it, and each one's ancestry (itself
+    // first) as the OS reports it.
     public static InstallProcesses ForThisMachine(string root) => new(root, Running, ProcessChain.Of);
 
     static IReadOnlyList<int> Running()
     {
         using var self = Process.GetCurrentProcess();
-        var found = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Host));
+        var found = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Host)).Concat(Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Launcher))).ToArray();
         try
         {
             var ours = new List<int>();
@@ -66,6 +67,48 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         }
         return doubt ? null : found;
     }
+
+    // Every launcher and serving host (one a launcher started) running from this folder (root-relative), each by pid and
+    // exact start; helpers running the host's image (an agent's MCP server, a session console) are not among them. Null
+    // when any process of this session might be one of them but cannot be told (its image, parent or start unknown).
+    public IReadOnlyList<PeerProcess>? In(string relativeFolder)
+    {
+        var folder = Path.GetFullPath(Path.Combine(root, relativeFolder));
+        var found = new List<PeerProcess>();
+        foreach (var pid in hosts())
+        {
+            var ancestry = chain(pid);
+            if (ancestry is not [var self, ..] || self.Id != pid || !Full(self.Image)) { return null; }
+            var host = Is(self.Image, folder, Host);
+            if (!host && !Is(self.Image, folder, Launcher)) { continue; }
+            if (host)
+            {
+                if (ancestry is not [_, { } parent, ..] || !Full(parent.Image)) { return null; }
+                if (!Named(parent.Image!, Launcher)) { continue; }
+            }
+            if (self.StartedAt is null) { return null; }
+            found.Add(self);
+        }
+        return found;
+    }
+
+    // The root alias that started this launcher (its parent, by exact start), or none; not Known when that cannot be told
+    // (the launcher's own entry, its parent's image, or a root alias parent's start unreadable).
+    public (bool Known, PeerProcess? Alias) RootAliasAbove(int launcher) => chain(launcher) switch
+    {
+        [{ } self, ..] when self.Id != launcher => (false, null),
+        [_] => (true, null),
+        [_, { } parent, ..] when !Full(parent.Image) => (false, null),
+        [_, { } parent, ..] when Is(parent.Image, root, Launcher) => parent.StartedAt is null ? (false, null) : (true, parent),
+        [_, _, ..] => (true, null),
+        _ => (false, null),
+    };
+
+    // Whether the root alias (root\agent-bridge-hostw) runs, or might: a process that cannot be told counts. control names
+    // the update's own processes that run the root image too (the watchdog, the observer), by pid and exact start: no alias.
+    public bool RootAliasMayRun(Func<int, long, bool>? control = null) => hosts().Any(pid =>
+        chain(pid) is not [var self, ..] || self.Id != pid || !Full(self.Image)
+        || (Is(self.Image, root, Launcher) && !(self.StartedAt is { } started && control?.Invoke(self.Id, started.UtcTicks) == true)));
 
     // Whether the recorded launcher, that exact process, is a slot hostw started by the root alias.
     public bool LauncherPassesSwitch(UpdateTransaction.Pair pair) =>

@@ -1,0 +1,192 @@
+using System.Diagnostics;
+using System.Text.Json;
+using AgentBridge.Local;
+
+namespace AgentBridge.App.Core;
+
+// U4 N3c of #6367 (no-restart-update-architecture.md section 5 step 7): recovery's actions on this machine's processes,
+// each true only once its effect is proven, so UpdateReconciler.ContinueRecovery journals it and moves on (and retries
+// it otherwise). The failed pair is every launcher and host still running from the failed slot, and the root alias that
+// started each launcher, each ended by pid and exact start: the root aliases first, and the launchers and hosts only once
+// those are proven gone (so none restarts another, and an alias still running is tried again, not orphaned); the ones
+// identified are kept (switch-failed-pair.json), so one whose launcher has gone is still ended; proven when none of them
+// is left and nothing else runs from the slot. Helpers running the failed slot's image (an agent's MCP server) are left
+// running: the slot stays theirs until they end (its lease and reclaim are a later slice). The previous pair is started through the root alias, which resolves the rolled-back
+// pointer (or legacy current), never while a root alias may already run (a retry starts no second one). Under the stop
+// marker's lock: only this switch's own marker is cleared, and the root alias is started while the lock is held, as a
+// switch's (its first launcher leaves a Stop standing, even one written after it started); a person's Stop is honoured:
+// nothing is started and the step stays undone, so recovery ends in terminal failed recovery with its transaction kept;
+// without the lock nothing is started. A failure is accounted once per generation in switch-failures.json, written
+// durably; a damaged, incomplete or missing journal beside damaged evidence says its history was lost (the damaged bytes
+// are kept), so activation can be held rather than forget. No caller yet.
+public sealed class ObserverRecovery(string root, string profileFolder, string profile, InstallProcesses install,
+    Func<int, long, bool>? end = null, Action<ProcessStartInfo>? start = null, Func<int, long, bool>? alive = null,
+    Func<int, long, bool>? control = null)
+{
+    public const string FailuresFile = "switch-failures.json";
+    public sealed record Failure(string Release, long Generation, DateTimeOffset At);
+    // HistoryLost: an earlier journal was damaged, so failures before these are unknown.
+    public sealed record Journal(bool HistoryLost, List<Failure> Failures);
+    // Every member present: one missing (HistoryLost too) is damage, never a healthy empty history.
+    static readonly JsonSerializerOptions JournalJson = new() { RespectRequiredConstructorParameters = true };
+    public TimeProvider Time { get; init; } = TimeProvider.System;
+    public Action<string> Log { get; init; } = _ => { };
+
+    public UpdateReconciler.RecoveryActions Actions => new(StopFailedPair, StartPreviousPair, Account);
+
+    public const string FailedPairFile = "switch-failed-pair.json";
+    // The failed pair's processes once identified, kept across retries and relaunches: one whose parent has gone since
+    // (its launcher ended, it did not) can no longer be told by its ancestry, but is still ended by pid and exact start.
+    public sealed record Process(int Id, long Started, string Kind);
+    // EvidenceLost: a kept record for this generation was damaged, so a process it named may no longer be told: the stop
+    // is then never proven (recovery ends terminal rather than leave one running).
+    // Every member required: a record missing one is damaged, never one that clears a recorded loss.
+    public sealed record FailedPair(long Generation, List<Process> Processes, bool EvidenceLost);
+
+    bool StopFailedPair(UpdateTransaction.Record record)
+    {
+        var path = Path.Combine(root, FailedPairFile);
+        var kept = Kept(path, record.Generation);
+        var (known, lost) = (kept.Processes, kept.EvidenceLost);
+        var running = install.In(record.Next.Slot.RelativePath);
+        // A launcher whose parent cannot be told (its image, or a root alias's start, unknown) may sit under an alias still
+        // running: the stop stays unproven and that launcher is not orphaned behind it.
+        var above = (running ?? []).Where(IsLauncher).Select(l => install.RootAliasAbove(l.Id)).ToList();
+        var doubt = above.Any(a => !a.Known);
+        var found = (running ?? []).Select(p => new Process(p.Id, p.StartedAt!.Value.UtcTicks, IsLauncher(p) ? "launcher" : "host"))
+            .Concat(above.Select(a => a.Alias).OfType<PeerProcess>().Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
+            .Distinct().Where(p => !known.Contains(p)).ToList();
+        if (found.Count > 0 || !File.Exists(path)) { known = [.. known, .. found]; Write(path, new FailedPair(record.Generation, known, lost)); }
+        var live = (alive ?? WriterIntent.Alive);
+        // Every stop is an effect of its own: none is begun past the transaction's deadline, and the real one waits no longer
+        // than what is left of it, so recovery reaches its terminal state on time.
+        TimeSpan Left() => record.UpdateDeadline - Time.GetUtcNow();
+        var ending = end ?? ((pid, started) => End(pid, started, Left()));
+        bool Stop(Process p)
+        {
+            if (Left() <= TimeSpan.Zero) { return false; }
+            ending(p.Id, p.Started);
+            return true;
+        }
+        // Root aliases first, and the rest only once those are gone (none restarts another; an alias is tried again).
+        var aliases = known.Where(p => p.Kind == "alias").ToList();
+        foreach (var a in aliases) { if (!Stop(a)) { return false; } }
+        if (doubt || aliases.Any(a => live(a.Id, a.Started))) { return false; }
+        var launchers = known.Where(p => p.Kind == "launcher").ToList();
+        // A census that cannot be read may hide a kept launcher's alias: no launcher is ended then, and the hosts only once
+        // none of those runs (a host whose launcher has gone is still ended).
+        if (running is not null) { foreach (var l in launchers) { if (!Stop(l)) { return false; } } }
+        else if (launchers.Any(l => live(l.Id, l.Started))) { return false; }
+        foreach (var p in known.Where(p => p.Kind == "host")) { if (!Stop(p)) { return false; } }
+        return !lost && !known.Any(p => live(p.Id, p.Started)) && install.In(record.Next.Slot.RelativePath) is [];
+    }
+
+    // This generation's kept processes. Another generation's record is stale (generations only grow); a damaged one is set
+    // aside under this generation's name and counts as lost evidence, as does none beside such a copy (a crash between).
+    FailedPair Kept(string path, long generation)
+    {
+        var aside = $"switch-failed-pair.damaged-g{generation}-";
+        // A loss once set aside stays recorded, whatever the main record says.
+        var lost = Directory.EnumerateFiles(root, aside + "*.json").Any();
+        if (!File.Exists(path)) { return new(generation, [], lost); }
+        try
+        {
+            // Whole or damaged: every member, a generation, and every process named by pid, start and kind.
+            if (JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path), JournalJson) is { Generation: > 0, Processes: { } processes } read
+                && processes.All(p => p is { Id: > 0, Started: > 0, Kind: "alias" or "launcher" or "host" }))
+            {
+                return read.Generation == generation ? read with { EvidenceLost = read.EvidenceLost || lost } : new(generation, [], lost);
+            }
+        }
+        catch (JsonException) { }
+        File.Move(path, Path.Combine(root, $"{aside}{Time.GetUtcNow().UtcTicks}.json"));
+        return new(generation, [], true);
+    }
+
+    static void Write<T>(string path, T value)
+    {
+        var staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                file.Write(JsonSerializer.SerializeToUtf8Bytes(value));
+                file.Flush(flushToDisk: true);
+            }
+            File.Move(staging, path, overwrite: true);
+        }
+        finally { File.Delete(staging); }
+    }
+
+    // As InstallProcesses names it: on Windows, file names in any case.
+    static bool IsLauncher(PeerProcess p) => string.Equals(Path.GetFileNameWithoutExtension(p.Image), "agent-bridge-hostw",
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    bool StartPreviousPair(UpdateTransaction.Record record)
+    {
+        var previous = record.Previous?.Slot.RelativePath ?? "current";
+        var running = install.PairIn(previous) is not null;
+        // The update's own watchdog and observer run the root image too: they are no root alias.
+        if (!running && install.RootAliasMayRun(control)) { return false; }
+        // The lock's wait never outlasts the transaction's deadline, and past it nothing is changed or started.
+        var left = record.UpdateDeadline - Time.GetUtcNow();
+        if (left <= TimeSpan.Zero) { return false; }
+        using var held = HostLauncherContract.LockStopMarker(profileFolder, left < LockWait ? left : LockWait);
+        if (held is null || Time.GetUtcNow() >= record.UpdateDeadline) { return false; }
+        var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
+        // This switch's own marker is cleared even when the previous pair already runs (a legacy pair that outlived the
+        // switch's deadline): left standing it would stop that launcher's restarts and refuse the next switch.
+        if (File.Exists(marker))
+        {
+            if (File.ReadAllText(marker) != LegacySwitch.MarkerText(record.Generation))
+            {
+                if (!running) { Log("switch recovery: the host was stopped by a person; the previous pair is not started"); }
+                return running;
+            }
+            File.Delete(marker);
+        }
+        if (running) { return true; }
+        (start ?? ObserverHosts.Start)(ObserverHosts.RootAliasStart(root, profile)); // started while the lock is held
+        return false;
+    }
+
+    static readonly TimeSpan LockWait = TimeSpan.FromSeconds(2);
+
+    void Account(UpdateTransaction.Record record)
+    {
+        var path = Path.Combine(root, FailuresFile);
+        Journal journal;
+        try
+        {
+            // Absent: a fresh history, unless damaged evidence says one was lost (a crash after it was set aside).
+            journal = !File.Exists(path) ? new(Directory.EnumerateFiles(root, "switch-failures.damaged-*.json").Any(), [])
+                : JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path), JournalJson) is { Failures: { } failures } read
+                    && failures.All(f => f is { Release.Length: > 0, Generation: > 0 } && f.At != default) ? read
+                : throw new JsonException("incomplete");
+        }
+        catch (JsonException)
+        {
+            // Kept aside, never lost; the new journal says history before it is unknown.
+            File.Move(path, Path.Combine(root, $"switch-failures.damaged-{Time.GetUtcNow().UtcTicks}.json"));
+            journal = new(true, []);
+        }
+        if (journal.Failures.Any(f => f.Generation == record.Generation)) { return; }
+        journal.Failures.Add(new(record.Release, record.Generation, Time.GetUtcNow()));
+        Write(path, journal);
+    }
+
+    // Ends that exact process; true once it has (or another process now has its id).
+    static bool End(int pid, long started, TimeSpan left)
+    {
+        if (left <= TimeSpan.Zero) { return false; }
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            if (process.StartTime.ToUniversalTime().Ticks != started) { return true; }
+            process.Kill(entireProcessTree: false);
+            return process.WaitForExit(left < TimeSpan.FromSeconds(5) ? left : TimeSpan.FromSeconds(5));
+        }
+        catch (ArgumentException) { return true; }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
+    }
+}

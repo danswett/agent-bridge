@@ -1,0 +1,198 @@
+using System.Diagnostics;
+using System.Text.Json;
+using AgentBridge.App.Core;
+using AgentBridge.Local;
+using Xunit;
+
+// U4 N3c: recovery's actions are each true only once proven: the failed pair ended, the previous pair running.
+public sealed class ObserverRecoveryTests : IDisposable
+{
+    readonly string root = Directory.CreateTempSubdirectory("observer-recovery-").FullName;
+    readonly string profile = Directory.CreateTempSubdirectory("observer-recovery-profile-").FullName;
+    static readonly DateTimeOffset T = new(2026, 12, 13, 12, 0, 0, TimeSpan.Zero);
+    const string Txn = "0123456789abcdef0123456789abcdef";
+    static readonly SlotPointer.Target Next = new(new SlotPreparation.Prepared($"slots/0.2.0-{new string('a', 64)}", "0.2.0",
+        new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
+    static readonly UpdateTransaction.Record Record = new(Txn, 3, UpdateTransaction.Phase.Recovering, "0.2.0", Next, null,
+        new(100, 200, 101, 201), T.AddMinutes(1), RecoveryGeneration: 4);
+    static string Exe(string name) => name + (OperatingSystem.IsWindows() ? ".exe" : "");
+
+    readonly Dictionary<int, IReadOnlyList<PeerProcess>> table = [];
+    readonly List<string> acts = [];
+    readonly List<ProcessStartInfo> starts = [];
+    bool ends = true;
+
+    public void Dispose()
+    {
+        Directory.Delete(root, recursive: true);
+        Directory.Delete(profile, recursive: true);
+    }
+
+    void Pair(int host, int launcher, string folder, int alias = 1)
+    {
+        var dir = Path.Combine(root, folder);
+        table[launcher] = [new(launcher, T.AddMinutes(1), Path.Combine(dir, Exe("agent-bridge-hostw"))), new(alias, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        table[host] = [new(host, T.AddMinutes(2), Path.Combine(dir, Exe("agent-bridge-host"))), table[launcher][0]];
+    }
+
+    UpdateReconciler.RecoveryActions Actions => new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+        (pid, _) => { acts.Add($"end {pid}"); if (ends) { table.Remove(pid); aliasUp = aliasUp && pid != 1; } return ends; }, starts.Add,
+        (pid, _) => table.ContainsKey(pid) || (pid == 1 && aliasUp)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+    bool aliasUp = true;
+
+    [Fact]
+    public void The_failed_pair_is_ended_root_alias_and_launcher_first_and_proven_gone()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        Pair(100, 101, "current", alias: 2);
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.Equal(["end 1", "end 301", "end 300"], acts);
+        Assert.Equal([100, 101], table.Keys.Order());
+    }
+
+    [Fact]
+    public void An_alias_not_proven_gone_keeps_its_launcher_for_the_retry()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { acts.Add($"end {pid}"); if (pid != 1) { table.Remove(pid); } return pid != 1; }, starts.Add, (pid, _) => table.ContainsKey(pid) || pid == 1) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Equal(["end 1"], acts);
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Equal(["end 1", "end 1"], acts);
+    }
+
+    // Agents' sessions run the host's image from the failed slot as helpers (an MCP server under node): recovery ends the
+    // failed pair, never them.
+    [Fact]
+    public void Helpers_running_the_failed_slots_image_are_left_running()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[400] = [new(400, T.AddMinutes(3), Path.Combine(root, Next.Slot.RelativePath, Exe("agent-bridge-host"))), new(401, T, Path.Combine(root, Exe("node")))];
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.DoesNotContain("end 400", acts);
+        Assert.Contains(400, table.Keys);
+    }
+
+    // The launcher ended but its host did not: once its parent has gone its ancestry no longer tells it, but it was
+    // identified before, so the retry still ends it.
+    [Fact]
+    public void A_host_whose_launcher_already_ended_is_still_ended_on_the_retry()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var refusals = 1;
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) =>
+            {
+                acts.Add($"end {pid}");
+                if (pid == 300 && refusals-- > 0) { return false; }
+                table.Remove(pid);
+                return true;
+            }, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        table[300] = [table[300][0]];
+        Assert.True(actions.StopFailedPair(Record));
+        // The retry's census cannot tell the orphaned host's parent: the launcher, already gone, is not ended again.
+        Assert.Equal(["end 1", "end 301", "end 300", "end 1", "end 300"], acts);
+        Assert.Empty(table);
+    }
+
+    // A kept record damaged after a partial stop: the host whose launcher has gone can no longer be told, so the stop is
+    // never proven from ancestry (even where the host was reparented to an ordinary program), and recovery ends terminal.
+    [Theory]
+    [InlineData(false, "{damaged")]
+    [InlineData(true, "{damaged")]
+    [InlineData(true, """{"Processes":[{"Id":300,"Started":1,"Kind":"host"}]}""")]
+    [InlineData(true, """{"Generation":3,"Processes":[{"Id":300}]}""")]
+    public void A_damaged_kept_record_never_proves_the_stop(bool reparented, string damaged)
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var refusals = 1;
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { if (pid == 300 && refusals-- > 0) { return false; } table.Remove(pid); return true; }, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+        Assert.False(actions.StopFailedPair(Record));
+        table[300] = reparented ? [table[300][0], new(5, T, Path.Combine(root, Exe("explorer")))] : [table[300][0]];
+        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailedPairFile), damaged);
+
+        Assert.False(actions.StopFailedPair(Record));
+        table.Remove(300);
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Single(Directory.GetFiles(root, "switch-failed-pair.damaged-g3-*.json"));
+    }
+
+    // A host running from the failed slot is ended even when its launcher runs from elsewhere.
+    [Fact]
+    public void A_failed_slots_host_under_another_folders_launcher_is_ended()
+    {
+        table[300] = [new(300, T.AddMinutes(2), Path.Combine(root, Next.Slot.RelativePath, Exe("agent-bridge-host"))), new(101, T.AddMinutes(1), Path.Combine(root, "current", Exe("agent-bridge-hostw")))];
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.Contains("end 300", acts);
+    }
+
+    [Fact]
+    public void A_failed_pair_not_proven_gone_is_not_done()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        ends = false;
+
+        Assert.False(Actions.StopFailedPair(Record));
+    }
+
+    [Fact]
+    public void A_process_that_cannot_be_told_keeps_the_stop_unproven_and_ends_nothing()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        table[999] = [new(999, T, null)];
+
+        Assert.False(Actions.StopFailedPair(Record));
+        Assert.Empty(acts);
+    }
+
+    [Fact]
+    public void The_previous_pair_is_started_once_through_the_root_alias_clearing_only_this_switchs_marker()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        var actions = Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        var started = Assert.Single(starts);
+        // As a switch's: its first launcher leaves a Stop standing, even one a person writes after it started.
+        Assert.Equal((Path.Combine(root, Exe("agent-bridge-hostw")), "switch"), (started.FileName, started.Environment[HostLauncherContract.StableEntryVariable]));
+        Assert.False(File.Exists(marker));
+
+        // The root alias now runs: no second start while the previous pair comes up; done once it runs.
+        table[1] = [new(1, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        Assert.False(actions.StartPreviousPair(Record));
+        Pair(100, 101, "current");
+        Assert.True(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+    }
+
+    [Fact]
+    public void A_persons_stop_is_honoured_and_nothing_is_started()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, "stopped by a person");
+
+        // Not done: no previous pair serves, so recovery ends terminal with its transaction kept.
+        Assert.False(Actions.StartPreviousPair(Record));
+
+        Assert.Equal("stopped by a person", File.ReadAllText(marker));
+        Assert.Empty(starts);
+    }
+
+    [Fact]
+    public void Without_the_stop_markers_lock_nothing_is_started()
+    {
+        using var held = HostLauncherContract.LockStopMarker(profile, TimeSpan.Zero);
+
+        Assert.False(Actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+    }
+}
