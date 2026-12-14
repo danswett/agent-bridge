@@ -54,7 +54,8 @@ public sealed class CiRunnerRoutingTests
     [InlineData("pull_request", 2, "true", false, "[2,3]", "ubuntu-latest", "1")]
     [InlineData("pull_request", 3, "true", false, "[2,3]", "ubuntu-latest", "false")]
     [InlineData("push", 4, "true", false, "[2,3]", "ubuntu-latest")]
-    [InlineData("pull_request", 2, "true", false, "[2,3]", "ab-ci-linux")]
+    // Main's pushes only (#7419's data): a pull request never takes the two Linux runners from main.
+    [InlineData("pull_request", 2, "true", false, "[2,3]", "ubuntu-latest")]
     [InlineData("pull_request", 2, "true", true, "[2,3]", "ubuntu-latest")]
     [InlineData("push", 1, "false", false, "[2,3]", "ubuntu-latest")]
     [InlineData("push", 2, "false", false, "[2,3]", "ubuntu-latest")]
@@ -96,6 +97,7 @@ public sealed class CiRunnerRoutingTests
     [InlineData("\"ab-ci-pr\"", "\"ab-ci\"")]
     [InlineData(" && " + RunnerRouting.ProductCapacity, "")]
     [InlineData("vars.AB_CI_LINUX_PRODUCT == 'true' && ", "")]
+    [InlineData("matrix.os == 'ubuntu-latest' && github.event_name == 'push' && ", "matrix.os == 'ubuntu-latest' && ")]
     public void Routing_lint_pins_the_reserved_pools_and_hosted_overflow(string pinned, string edit)
     {
         var yaml = RepositoryWorkflow();

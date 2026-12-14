@@ -37,7 +37,7 @@ and no `GITHUB_TOKEN` permissions: the token action keeps the token in its job u
 revoke, so it must never share a job with PR code. Only shard lists leave the job.
 Only with repository variable `AB_CI_LINUX_PRODUCT=true` does the same isolated inventory admit Ubuntu product shards to idle
 `[self-hosted, linux, x64, ab-ci-linux]` runners (#6147), independently of the Windows
-pool switches. It uses the existing master switch, same-repository/non-draft PR admission,
+pool switches, for pushes only: a pull request's Ubuntu shards stay hosted, so it never holds the two runners main needs. It uses the existing master switch, same-repository/non-draft PR admission,
 and at most three idle runners for shards 2-4; overflow and unavailable inventory use `ubuntu-latest`.
 Shard 1 stays hosted because its relay-container checks leave a named Docker container
 and port binding behind; that state must not survive on a reused Linux host.
