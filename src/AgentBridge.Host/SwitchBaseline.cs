@@ -32,7 +32,8 @@ static class SwitchBaseline
         return null;
     }
 
-    // The installation this host runs from: root\current (legacy) or root\slots\<slot>, with Update.exe in root.
+    // The installation this host runs from: root\current (legacy) or root\slots\<slot>, with Update.exe in root. App.Core's
+    // SlotEntry.RootForPayload, which the host cannot reference; the files written here refuse a reparse point themselves.
     public static string? InstallRoot(string payload)
     {
         var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
