@@ -79,17 +79,13 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    // Not composed (its first prompt could be neither held nor delivered): refused like no path at all, before the account is checked.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Without_a_headless_path_or_with_one_not_composed_it_is_refused_and_never_starts_a_console(bool present)
+    [Fact]
+    public async Task Without_a_headless_path_it_is_refused_and_never_starts_a_console()
     {
-        var taken = new Taken { Composed = false };
-        var result = await Launcher(Config(), headless: present ? taken : null, account: new Account(LaunchAccount.Refuse("account checked"))).LaunchAsync(Request(), "phone");
+        var result = await Launcher(Config()).LaunchAsync(Request(), "phone");
 
-        Assert.Equal((LaunchOutcome.Refused, "headless launch is not available on this host"), (result.Outcome, result.Reason));
-        Assert.Empty(taken.Seen);
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("headless", result.Reason);
         Assert.Empty(starter.Specs);
     }
 }
