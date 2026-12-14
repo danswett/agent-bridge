@@ -85,6 +85,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
     sealed class Playing(Fixture f) : IHeadlessLauncher
     {
+        public bool Composed => true;
         public readonly List<HeadlessStart> Seen = [];
         public LaunchOutcome Answer = LaunchOutcome.Started;
         public bool KeeperEnds;
@@ -149,6 +150,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher
     {
+        public bool Composed => true;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => inner.LaunchAsync(start, ct);
         public string? Named(Guid key) => key == named ? inner.NamedBefore : null;
         public bool Owns(Guid key, SessionProcess process) => key == named && inner.Owns(key, process);
