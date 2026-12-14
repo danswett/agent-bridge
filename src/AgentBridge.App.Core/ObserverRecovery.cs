@@ -78,6 +78,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         if (running is not null) { foreach (var l in launchers) { if (!Stop(l)) { return false; } } }
         else if (launchers.Any(l => live(l.Id, l.Started))) { return false; }
         foreach (var p in known.Where(p => p.Kind == "host")) { if (!Stop(p)) { return false; } }
+        // Nor is the proof's census begun past it.
+        if (Left() <= TimeSpan.Zero) { return false; }
         return !lost && !known.Any(p => live(p.Id, p.Started)) && install.In(record.Next.Slot.RelativePath) is [];
     }
 
@@ -143,9 +145,11 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
                 if (!running) { Log("switch recovery: the host was stopped by a person; the previous pair is not started"); }
                 return running;
             }
+            if (Time.GetUtcNow() >= record.UpdateDeadline) { return false; }
             File.Delete(marker);
         }
         if (running) { return true; }
+        if (Time.GetUtcNow() >= record.UpdateDeadline) { return false; }
         (start ?? ObserverHosts.Start)(ObserverHosts.RootAliasStart(root, profile)); // started while the lock is held
         return false;
     }
