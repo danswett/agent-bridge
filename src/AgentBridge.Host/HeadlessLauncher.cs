@@ -38,8 +38,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // A session's keeper channel (L4): StopOptions.InboxEnd and the inbox's wake reach the keeper through it.
     public KeeperChannels Channels { get; }
 
-    // A headless session is inbox-owned and named: its launch request and its first prompt, for the inbox side to deliver (MESSAGING).
-    public event Action<Guid, string, string?>? SessionCommitted;
+    // The first prompt goes through the inbox, never typed (MESSAGING's HostInboxDelivery): held before the keeper is started, then delivered,
+    // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: nothing is held.
+    public Action<Guid, string, string>? HoldFirstPrompt { get; set; }
+    public Func<Guid, string, CancellationToken, Task>? DeliverFirstPrompt { get; set; }
 
     // store: the signed-in account's store, opened on demand; copilot: the Copilot CLI this host launches; startKeeper: starts
     // `agent-bridge-host keeper <arguments>` for a launch and returns the process it started (KeeperProcesses.Start).
@@ -90,6 +92,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (store()?.Launch(start.Key) is { Session: { } named }) { return new(LaunchOutcome.Started) { Session = named }; }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
+        if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }
         var reply = await headless.LaunchAsync(start.Key, ct);
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
@@ -104,13 +107,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 
-    // keeper.session acked: the session is inbox-owned now.
+    // keeper.session acked (each ack, a retry's too): the session is inbox-owned now, and its held first prompt is delivered.
     public void Committed(Guid request, string session)
     {
-        if (!pending.TryRemove(request, out var waiting)) { return; }
-        waiting.Session.TrySetResult(session);
-        try { SessionCommitted?.Invoke(request, session, waiting.Start.Request.Prompt); }
-        catch (Exception e) { log($"headless session {session[..Math.Min(8, session.Length)]}: first prompt hand-off failed: {e.GetType().Name}"); }
+        if (pending.TryRemove(request, out var waiting)) { waiting.Session.TrySetResult(session); }
+        if (DeliverFirstPrompt is not { } deliver) { return; }
+        _ = Task.Run(async () =>
+        {
+            try { await deliver(request, session, CancellationToken.None); }
+            catch (Exception e) { log($"headless session {session[..Math.Min(8, session.Length)]}: first prompt delivery failed: {e.GetType().Name}"); }
+        });
     }
 
     KeeperProcess Spawn(Guid request, Guid nonce)

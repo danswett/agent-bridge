@@ -26,6 +26,16 @@ public sealed class HeadlessLauncherTests : IDisposable
     static HeadlessStart Start(Guid key) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
         key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat" });
 
+    readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Prompt, string Peer)> held = new();
+    readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Session)> delivered = new();
+
+    HeadlessLauncher Watch(HeadlessLauncher headless)
+    {
+        headless.HoldFirstPrompt = (request, prompt, peer) => held.Enqueue((request, prompt, peer));
+        headless.DeliverFirstPrompt = (request, session, _) => { delivered.Enqueue((request, session)); return Task.CompletedTask; };
+        return headless;
+    }
+
     static string Value(IReadOnlyList<string> arguments, string flag) => arguments[arguments.ToList().IndexOf(flag) + 1];
 
     async Task<(Guid Key, Guid Nonce, Task<LaunchResult> Launching)> Begin(HeadlessLauncher headless)
@@ -41,9 +51,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     public async Task A_launch_starts_one_keeper_and_answers_started_with_the_session_its_keeper_named()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var headless = Open();
-        (Guid Request, string Session, string? Prompt)? committed = null;
-        headless.SessionCommitted += (request, session, prompt) => committed = (request, session, prompt);
+        var headless = Watch(Open());
 
         var key = Guid.NewGuid();
         var launching = headless.LaunchAsync(Start(key), CancellationToken.None);
@@ -63,7 +71,9 @@ public sealed class HeadlessLauncherTests : IDisposable
         headless.Committed(key, session);
         var result = await launching;
         Assert.Equal((LaunchOutcome.Started, session), (result.Outcome, result.Session));
-        Assert.Equal((key, session, "hello"), committed);
+        Assert.Equal((key, "hello", "phone"), Assert.Single(held));
+        Assert.True(SpinWait.SpinUntil(() => delivered.Count == 1, TimeSpan.FromSeconds(5)));
+        Assert.Equal((key, session), Assert.Single(delivered));
         Assert.Equal(key, Store()!.LaunchOf(session));
         Assert.Equal(InputOwner.Inbox, Store()!.OwnerOf(session));
     }
@@ -73,16 +83,16 @@ public sealed class HeadlessLauncherTests : IDisposable
     public async Task A_keeper_that_names_its_session_after_the_wait_still_hands_over_the_first_prompt()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var headless = Open(TimeSpan.FromMilliseconds(50));
-        var prompts = 0;
-        headless.SessionCommitted += (_, _, _) => prompts++;
+        var headless = Watch(Open(TimeSpan.FromMilliseconds(50)));
         var (key, _, launching) = await Begin(headless);
         Assert.Equal(LaunchOutcome.Unconfirmed, (await launching).Outcome);
         var session = Guid.NewGuid().ToString("D");
         Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        // Every ack delivers, keyed by the launch request: the inbox side makes a repeat the same operation.
         headless.Committed(key, session);
         headless.Committed(key, session);
-        Assert.Equal(1, prompts);
+        Assert.True(SpinWait.SpinUntil(() => delivered.Count == 2, TimeSpan.FromSeconds(5)));
+        Assert.All(delivered, d => Assert.Equal((key, session), d));
     }
 
     // A keeper of this attempt that names its session before the launch reads its row still hands its first prompt over.
@@ -90,15 +100,13 @@ public sealed class HeadlessLauncherTests : IDisposable
     public async Task A_keeper_naming_its_session_early_still_hands_over_the_first_prompt()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var headless = Open();
-        var prompts = 0;
-        headless.SessionCommitted += (_, _, _) => prompts++;
+        var headless = Watch(Open());
         var (key, _, launching) = await Begin(headless);
         var session = Guid.NewGuid().ToString("D");
         Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
         headless.Committed(key, session);
         Assert.Equal(session, (await launching).Session);
-        Assert.Equal(1, prompts);
+        Assert.True(SpinWait.SpinUntil(() => delivered.Count == 1, TimeSpan.FromSeconds(5)));
     }
 
     // A replay of a committed launch, on a host started again over the same store, answers with its session and starts nothing.
@@ -113,13 +121,12 @@ public sealed class HeadlessLauncherTests : IDisposable
         first.Committed(key, session);
         Assert.Equal(session, (await launching).Session);
 
-        var again = Open();
-        var prompts = 0;
-        again.SessionCommitted += (_, _, _) => prompts++;
+        held.Clear();
+        var again = Watch(Open());
         var replay = await again.LaunchAsync(Start(key), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Started, session), (replay.Outcome, replay.Session));
         Assert.Single(spawned);
-        Assert.Equal(0, prompts);
+        Assert.Empty(held);
     }
 
     // After a host restart no launch has run yet, but a keeper that outlived it is told the same details when it registers again.
