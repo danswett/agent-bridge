@@ -43,16 +43,23 @@ public sealed class LegacySwitch(string profileFolder, TimeProvider time, Action
             if (time.GetUtcNow() >= deadline) { log("legacy switch: the legacy launcher or host has not ended by the deadline; its stop stands"); return false; }
             await Task.Delay(Poll, time, ct);
         }
-        using (var held = HostLauncherContract.LockStopMarker(profileFolder, LockWait))
-        {
-            if (held is null) { log("legacy switch: the stop marker's lock was held; its stop stands"); return false; }
-            ct.ThrowIfCancellationRequested();
-            // A pair that ended only after the deadline (between two looks, or during the lock's wait) is recovery's too.
-            if (time.GetUtcNow() > deadline) { log("legacy switch: past its deadline before the root alias started; its stop stands"); return false; }
-            if (!File.Exists(Marker) || File.ReadAllText(Marker) != ours) { log("legacy switch: the host was stopped meanwhile; not starting the root alias"); return false; }
-            File.Delete(Marker);
-            startRootAlias(); // created while the lock is held
-        }
+        return FinishStart(generation, startRootAlias, deadline, ct);
+    }
+
+    // The start once the legacy pair has ended: under the stop marker's lock, this switch's own marker is cleared and the
+    // root alias started while the lock is held. Its marker gone (already started, or a person's Start) or replaced (a
+    // person's Stop) starts nothing, so it is never started twice. Also what a relaunched observer finishes (U5) when the
+    // old pair left but its observer ended before this step.
+    public bool FinishStart(long generation, Action startRootAlias, DateTimeOffset deadline, CancellationToken ct = default)
+    {
+        using var held = HostLauncherContract.LockStopMarker(profileFolder, LockWait);
+        if (held is null) { log("legacy switch: the stop marker's lock was held; its stop stands"); return false; }
+        ct.ThrowIfCancellationRequested();
+        // A pair that ended only after the deadline (between two looks, or during the lock's wait) is recovery's too.
+        if (time.GetUtcNow() > deadline) { log("legacy switch: past its deadline before the root alias started; its stop stands"); return false; }
+        if (!File.Exists(Marker) || File.ReadAllText(Marker) != MarkerText(generation)) { log("legacy switch: its own stop marker is not there; not starting the root alias"); return false; }
+        File.Delete(Marker);
+        startRootAlias(); // created while the lock is held
         return true;
     }
 }

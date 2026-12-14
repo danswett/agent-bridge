@@ -257,7 +257,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    intent and baseline handoff to the registry-writer handoff's cleanup.
    `UpdateObserverLoop` (U4) is the root observer's loop around it: each look carries on a recovery already
    begun, leaves terminal failed recovery, and otherwise reconciles under the lock, completing a published switch
-   pending health. A relaunched observer finds the old pair gone and does not exit it again. No caller yet.
+   pending health. A relaunched observer finds the old pair gone and does not exit it again; a legacy start its
+   predecessor left unfinished (the pair gone, the switch's own stop marker still standing) is finished once
+   (`LegacySwitch.FinishStart`, U5), and a person's Stop in its place starts nothing. No caller yet.
    `InstallProcesses` (U4) finds this installation's pairs by image and parent: a host whose parent is the
    launcher beside it, never the same image run as an agent's helper; any doubt names no pair, so the switch
    fails safe through its health gate. Only a slot launcher the root alias started passes 75 up as Switch.

@@ -46,8 +46,13 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         if (fence == "lock-held") { return await RecoverAsync(record, rollbackReserve, Expired, hosts, recovery, ct); }
         if (fence != "ours") { return fence; }
         // An old pair already gone left for this switch before (an observer relaunched after the exit): nothing is asked
-        // again, and the root alias is never started a second time.
+        // again. A legacy switch's start is finished if its observer ended between the pair leaving and that start (its own
+        // stop marker still stands); otherwise the root alias is never started a second time.
         var gone = !hosts.Alive(record.OldPair.HostPid, record.OldPair.HostStarted) && !hosts.Alive(record.OldPair.LauncherPid, record.OldPair.LauncherStarted);
+        if (gone && !launcherPassesSwitch)
+        {
+            new LegacySwitch(profileFolder, time, log).FinishStart(record.Generation, hosts.StartRootAlias, exitBy < cutoff ? exitBy : cutoff, ct);
+        }
         var exited = gone || await new SwitchExit(profileFolder, time, log) { Poll = Poll }
             .RunAsync(record, launcherPassesSwitch, exitBy < cutoff ? exitBy : cutoff, hosts.AskRestart, hosts.Alive, hosts.StartRootAlias, ct);
         var (failed, passed) = exited ? await HealthAsync(record, cutoff, hosts, ct) : ("the old pair did not leave by its cutoff", null);
