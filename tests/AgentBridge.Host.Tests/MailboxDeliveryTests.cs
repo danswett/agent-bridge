@@ -114,6 +114,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             TargetFailure = _ => failure,
             Mailbox = mail,
             Flag = (session, text) => flags.Add((session, text)),
+            Log = logged.Add,
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
                 var text = request.HandoffText!();
                 request.KeysGoing?.Invoke();
@@ -210,6 +211,47 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Single(typed);
         Assert.Empty(composer.Typed);
+    }
+
+    // Owner (Dec 14): typed words waiting behind a box that has held other text at an idle prompt for StuckAfter are flagged once, in the
+    // log and to the Chief, however far apart the lane's readings are; a busy turn is not stuck, and an empty box ends the stretch.
+    [Fact]
+    public async Task Typed_words_behind_a_box_holding_text_for_ten_minutes_flag_a_stuck_box_once()
+    {
+        var rig = Open(withMailbox: false); // the typed route
+        Offer(rig);
+        box = (false, false); // a busy turn: not stuck however long
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromMinutes(30));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        box = (true, false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(DeliveryLaneScheduler.StuckAfter - TimeSpan.FromSeconds(1)); // one late reading, well past ObservationLifetime
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.DoesNotContain(logged, l => l.StartsWith("typed stuck:", StringComparison.Ordinal));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S)); // hands the flag over outside the lock
+        Assert.Single(logged, l => l.StartsWith($"typed stuck: session={S} reason=composerNotEmpty pending=1 ", StringComparison.Ordinal));
+        var (flaggedSession, flagText) = Assert.Single(flags);
+        Assert.Equal(S, flaggedSession);
+        Assert.Contains("input box stuck", flagText);
+        Assert.Empty(typed);
+        box = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("private words", Assert.Single(typed), StringComparison.Ordinal);
+        // A later episode is its own: logged and flagged again (past the hourly limit), never carrying the first one's state.
+        time.Advance(TimeSpan.FromHours(2));
+        Offer(rig); box = (true, false);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(flags);
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, logged.Count(l => l.StartsWith("typed stuck:", StringComparison.Ordinal)));
+        Assert.Equal(2, flags.Count);
     }
 
     // Owner HOLD (Dec 13 12:50 PT): an unproven covered incarnation's agent mail stays in custody, never typed as a fallback; its probe is

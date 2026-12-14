@@ -263,7 +263,7 @@ internal sealed partial class DeliveryLaneScheduler
         var lanes = sessions[session];
         lanes.Urgent.RemoveAll(i => i.Header.Id == id);
         lanes.Queueable.RemoveAll(i => i.Header.Id == id);
-        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
+        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); boxHeld.Remove(session); }
     }
 
     // Damage or a held UUID refuses admission: the item leaves the lane unwritten, nothing latches, and Query (even after a repair) says mailbox-damaged.
@@ -351,7 +351,10 @@ internal sealed partial class DeliveryLaneScheduler
                 // #6191: a journaled pending ring fences typing even when the mailbox did not open to settle it.
                 if (admission is null || uncertain || dispatching.Contains(session) || journal.Rings(session).Any(r => r.Pending) || Head(session) is not { } head ||
                     !fences.TryGetValue((session, head.Header.Id), out authority))
-                { return LaneResult.Waiting; }
+                {
+                    if (journal.Rings(session).Any(r => r.Pending)) { WatchBox(session, screen(session), "doorbell-parked"); }
+                    return LaneResult.Waiting;
+                }
                 if (authority.Revoked())
                 {
                     Record(session, head.Header, head.Body, DeliveryState.Dropped, "revoked authority");
@@ -377,7 +380,7 @@ internal sealed partial class DeliveryLaneScheduler
                         lanes.Urgent.RemoveAll(pending => settled.Contains(pending.Header.Id));
                         lanes.Queueable.RemoveAll(pending => settled.Contains(pending.Header.Id));
                         // A drained lane ends any parked episode, as RemoveItem does (#6335 review).
-                        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
+                        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); boxHeld.Remove(session); }
                     }
                     NoteReadiness(session, (null, null), ready: true);
                     return LaneResult.Waiting;

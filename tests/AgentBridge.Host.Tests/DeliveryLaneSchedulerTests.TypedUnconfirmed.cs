@@ -50,6 +50,25 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal($"unconfirmed: typed-unconfirmed since {recordedAt:O}; typed unknown", f.Scheduler.Query(first, "target", agent).Reason);
     }
 
+    // Owner (Dec 14): a parked send whose box has held text at an idle prompt for ten minutes is a stuck box, logged once and flagged.
+    [Fact]
+    public async Task A_parked_send_behind_a_box_holding_text_for_ten_minutes_flags_a_stuck_box_once()
+    {
+        using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Unconfirmed, "typed unknown") };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new DeliverySender("agent"), "first", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        f.Screen = (true, false);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        f.Clock.Advance(TimeSpan.FromMinutes(10) - TimeSpan.FromSeconds(1));
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Empty(f.Flags);
+        f.Clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(LaneResult.Waiting, await f.Next()); // the flag goes out at the next pass, outside the lock
+        Assert.Single(f.Logs, l => l.StartsWith("typed stuck: session=target reason=typed-unconfirmed pending=1 ", StringComparison.Ordinal));
+        Assert.Contains("input box stuck", Assert.Single(f.Flags).Text);
+    }
+
     [Fact]
     public async Task An_unconfirmed_send_that_proves_no_key_went_does_not_park()
     {

@@ -23,6 +23,7 @@ internal sealed partial class DeliveryLaneScheduler
     // Called under sync; diagnostics consume the shared verdict, never infer composer contents.
     void NoteReadiness(string session, (bool? Idle, bool? Empty) box, bool ready)
     {
+        if (ready) { boxHeld.Remove(session); }
         if (!deferrals.TryGetValue(session, out var state))
         { if (ready) { return; } deferrals[session] = state = new(); }
         // A real ready reading saw the box empty, so a draft error goes, parked or not; a synthetic one (no reading) keeps it (#6806).
@@ -33,6 +34,7 @@ internal sealed partial class DeliveryLaneScheduler
         if (changed) { state.Reason = reason; state.Since = now; state.Started = time.GetTimestamp(); }
         state.Observed = time.GetTimestamp();
         var blocked = reason == "composerNotEmpty" && time.GetElapsedTime(state.Started) >= TimeSpan.FromMinutes(2);
+        WatchBox(session, box, reason);
         var refresh = state.Updated is not { } last || time.GetElapsedTime(last) >= TimeSpan.FromMinutes(1)
             || (state.Parked ? box.Empty == true : box.Empty != false) && state.Snapshot?.LaneError is not null; // a box not seen holding text drops a draft error at once, even mid-turn; a parked one needs a positive empty reading
         if (changed || refresh || state.Snapshot?.DraftBlocked != blocked)
@@ -46,6 +48,26 @@ internal sealed partial class DeliveryLaneScheduler
             { LaneError = state.Parked ? box.Empty == true ? null : state.Snapshot?.LaneError ?? (box.Empty == false ? "composer-unverified" : null)
                 : box.Empty != false ? null : state.Snapshot?.LaneError ?? "composer-unverified" };
         }
+    }
+
+    // Owner (Dec 14, three boxes stuck overnight: Chief, CI, Quality): typed words waiting (queued, or a parked send) behind a box every
+    // look has seen holding text at a prompt since StuckAfter ago, however far apart the looks, are logged once and flagged to the Chief
+    // (retried until the per-session FlagEvery throttle takes it). A busy turn or an empty box ends the stretch. Under sync.
+    readonly Dictionary<string, (DateTimeOffset Since, bool Logged, bool Flagged)> boxHeld = new(StringComparer.Ordinal);
+    void WatchBox(string session, (bool? Idle, bool? Empty) box, string why)
+    {
+        var count = (sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Count + lanes.Queueable.Count : 0)
+            + (parked.TryGetValue(session, out var park) ? park.Sent.Length : 0);
+        if (count == 0 || box.Idle == false || box.Empty != false) { boxHeld.Remove(session); return; }
+        var now = time.GetUtcNow();
+        var held = boxHeld.TryGetValue(session, out var seen) ? seen : (Since: now, Logged: false, Flagged: false);
+        if (now - held.Since >= StuckAfter)
+        {
+            if (!held.Logged) { (Log ?? Mailbox?.Log)?.Invoke($"typed stuck: session={session} reason={why} pending={count} since={held.Since:O}"); held.Logged = true; }
+            held.Flagged = held.Flagged || QueueFlag(session, now, $"agent-bridge-host: input box stuck: session {session} has held text at its prompt " +
+                $"since {held.Since:O}, so {count} message(s) wait to be typed. Clear the box at the machine.");
+        }
+        boxHeld[session] = held;
     }
 
     // Called under sync. A parked deferral was created at the interruption; its oldest item is the remaining queue's.

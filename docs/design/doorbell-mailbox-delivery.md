@@ -584,7 +584,13 @@ of the typed route, not a fallback, so it releases the hold. A hold still standi
 `mailbox stuck: session=<id> reason=reader-unproven|probe-unfit|mailbox-unfiled held=<count> since=<time>`,
 beside the `mailbox hold:` line logged when it starts. The stuck box is also flagged to the Chief: a host
 running the Chief's session (`agents.chiefRole`) offers it one message from `agent-bridge-host` (session,
-reason, held count), at most once per stuck session per hour; other hosts log only until role send ships. A restarted process gets its own probe at once. Owner
+reason, held count), at most once per stuck session per hour; other hosts log only until role send ships.
+Typed words are watched the same way (owner, Dec 14): words waiting on the typed route (queued, a
+parked unconfirmed send, or behind a parked doorbell) behind a box that every look has seen holding text
+at a prompt for 10 minutes log `typed stuck: session=<id> reason=<why> pending=<count> since=<time>` once
+and flag the Chief the same way ("input box stuck ... Clear the box at the machine"), retried until the
+hourly per-session limit takes it; a busy turn is not stuck, and an empty box ends the stretch.
+A restarted process gets its own probe at once. Owner
 words never wait, and a granted urgent agent item, which stays typed even for a proven reader, does
 not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
 `--profile` is named: only the `default` profile activates the mailbox.
