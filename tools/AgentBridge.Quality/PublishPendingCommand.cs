@@ -7,25 +7,51 @@ namespace AgentBridge.Quality;
 
 static class PublishPendingCommand
 {
-    const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.]\n";
+    const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.] [--wait-minutes 0]\n";
+    // The longest a run woken by CI may stay to see the 15-minute window open (the spacing itself, plus a minute).
+    const int MaxWaitMinutes = 16;
     [QualityCommand("publish-pending", Usage)]
-    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, Execute, DateTimeOffset.Now);
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
+        Run(args, output, Execute, () => DateTimeOffset.Now, Thread.Sleep);
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output,
-        Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
+        Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now) =>
+        Run(args, output, execute, () => now, _ => { });
+
+    // With --wait-minutes N, a deferred publish whose window opens within N minutes of the start is waited for and checked once
+    // more, so a run woken by main's CI publishes as soon as the spacing allows rather than at the next scheduled check, which
+    // GitHub may delay by hours.
+    internal static int Run(IReadOnlyList<string> args, TextWriter output,
+        Func<IReadOnlyList<string>, (int Exit, string Output)> execute, Func<DateTimeOffset> clock, Action<TimeSpan> sleep)
     {
         if (args.Count == 1 && args[0] is "--help" or "-h") { output.WriteLine(Usage); return 0; }
         try
         {
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
             for (var i = 0; i < args.Count; i++)
-                if (args[i] is not ("--repository" or "--workflow" or "--version-prefix") ||
+                if (args[i] is not ("--repository" or "--workflow" or "--version-prefix" or "--wait-minutes") ||
                     i + 1 == args.Count || !options.TryAdd(args[i], args[++i]))
                     throw new ArgumentException(Usage.Trim());
             if (!options.TryGetValue("--repository", out var repository) || string.IsNullOrWhiteSpace(repository))
                 throw new ArgumentException(Usage.Trim());
-            output.WriteLine(Pending(repository, options.GetValueOrDefault("--workflow", "ci.yml"),
-                options.GetValueOrDefault("--version-prefix", "0.1."), execute, now));
+            var budget = TimeSpan.Zero;
+            if (options.TryGetValue("--wait-minutes", out var minutes))
+            {
+                if (!int.TryParse(minutes, NumberStyles.None, CultureInfo.InvariantCulture, out var count) || count > MaxWaitMinutes)
+                    throw new ArgumentException($"--wait-minutes takes 0 to {MaxWaitMinutes}");
+                budget = TimeSpan.FromMinutes(count);
+            }
+            var workflow = options.GetValueOrDefault("--workflow", "ci.yml");
+            var prefix = options.GetValueOrDefault("--version-prefix", "0.1.");
+            var start = clock();
+            var message = Pending(repository, workflow, prefix, execute, start, out var opens);
+            while (opens is { } wait && clock() - start + wait <= budget)
+            {
+                output.WriteLine(message);
+                sleep(wait);
+                message = Pending(repository, workflow, prefix, execute, clock(), out opens);
+            }
+            output.WriteLine(message);
         }
         catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException
             or JsonException or OverflowException or KeyNotFoundException or IOException or System.ComponentModel.Win32Exception)
@@ -36,8 +62,9 @@ static class PublishPendingCommand
     }
 
     static string Pending(string repository, string workflow, string prefix,
-        Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
+        Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now, out TimeSpan? opens)
     {
+        opens = null;
         string Call(string[] args, string? failure = null)
         {
             var result = execute(args);
@@ -105,7 +132,11 @@ static class PublishPendingCommand
             if (newest is null || at > newest.Value.At) newest = (tag, at);
         }
         if (newest is { } latest && now - latest.At < TimeSpan.FromMinutes(15))
+        {
+            // A few seconds past the window, so the next check is never still inside it.
+            opens = TimeSpan.FromMinutes(15) - (now - latest.At) + TimeSpan.FromSeconds(5);
             return $"v{version} waits: {latest.Tag} was published {(now - latest.At).TotalMinutes:N1} minutes ago";
+        }
         Call(["api", "-X", "POST", $"{root}/actions/jobs/{Number(publish, "id")}/rerun"], $"re-running run {number}'s publish job failed");
         return $"re-ran run {number}'s publish job for v{version}";
     }

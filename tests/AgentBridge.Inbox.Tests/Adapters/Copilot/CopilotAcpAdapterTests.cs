@@ -12,7 +12,7 @@ using S = AgentBridge.Inbox.Contract.ReceiptState;
 // Plays the ACP agent side in memory with the spec's JSON shapes (https://agentclientprotocol.com/protocol/v1/prompt-turn); never a live runtime.
 public sealed class CopilotAcpAdapterTests
 {
-    sealed class FakeAgent : IAcpLines
+    internal sealed class FakeAgent : IAcpLines
     {
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
         public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
@@ -84,7 +84,7 @@ public sealed class CopilotAcpAdapterTests
         var prompt = await Prompted("hello");
         Assert.Equal(admitted.NativeId, (await adapter.NegotiateAsync(default)).Snapshot.TurnId);
         agent.Reply(prompt, """{"stopReason":"end_turn"}""");
-        Assert.Equal<string>(["turn-start", "ingested", "turn-end:end_turn"], await Events(3));
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn"], await Events(4));
         Assert.Equal((Outcome.Evidence, S.Processed), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
         Assert.Equal(Outcome.AlreadyCompleted, (await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, admitted.NativeId!, 0, CancelScope.Session, default)).Outcome);
         Assert.True(await agent.Silent());
@@ -107,7 +107,7 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(next, """{"stopReason":"max_tokens"}""");
         await Prompted("third");
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(TimeSpan.FromSeconds(5)) is var r ? (r.Outcome, r.State) : default);
-        Assert.Equal<string>(["turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(5));
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(6));
     }
     [Fact]
     public async Task Malformed_prompt_response_blocks_dispatch_then_transport_close_stays_reconciling_and_unknown()
@@ -118,7 +118,7 @@ public sealed class CopilotAcpAdapterTests
         var prompt = await Prompted("working");
         var held = adapter.SendAsync(Env("held"), default);
         agent.Reply(prompt, "{}");
-        Assert.Equal<string>(["turn-start", "unknown"], await Events(2));
+        Assert.Equal<string>(["negotiated", "turn-start", "unknown"], await Events(3));
         Assert.True(await agent.Silent() && !held.IsCompleted);
         agent.Close();
         Assert.Equal((Outcome.Refused, true, "acp:transport-closed"), await held.WaitAsync(TimeSpan.FromSeconds(5)) is var h ? (h.Outcome, h.ProvenNoEffect, h.Reason) : default);
@@ -141,7 +141,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.CancelUnknown, S.CancelUnknown, "cancel-unknown-only:no-ownership-proof"), (c.Outcome, c.State, c.Reason));
         Assert.Same(c, await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default));
         Assert.True(await agent.Silent());
-        Assert.Equal<string>(["turn-start", "ingested", "turn-end:cancelled"], await Events(3));
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:cancelled"], await Events(4));
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
     (WeakReference, Guid, Task<AdapterResult>) Start(Envelope env) =>
@@ -424,5 +424,32 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((7, "cancelled"), (closed.GetProperty("id").GetInt32(), closed.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
         await Prompted("second");
         Assert.Equal(Outcome.Admitted, (await next.WaitAsync(TimeSpan.FromSeconds(5))).Outcome);
+    }
+
+    // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static async Task<WeakReference> SendAndFinish(CancellationToken longLived)
+    {
+        var agent = new FakeAgent();
+        var adapter = new CopilotAcpAdapter(new AcpClient(agent), @"C:\work");
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
+        await negotiate;
+        var admitted = adapter.SendAsync(Env("hello"), longLived);
+        agent.Reply(await agent.Next(), """{"stopReason":"end_turn"}""");
+        await admitted.WaitAsync(TimeSpan.FromSeconds(5));
+        agent.Close();
+        return new WeakReference(adapter);
+    }
+
+    [Fact]
+    public async Task A_sent_operation_releases_its_callers_token()
+    {
+        using var longLived = new CancellationTokenSource();
+        var adapter = await SendAndFinish(longLived.Token);
+        for (var i = 0; i < 50 && adapter.IsAlive; i++) { await Task.Delay(20); GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); }
+        Assert.False(adapter.IsAlive);
+        GC.KeepAlive(longLived);
     }
 }

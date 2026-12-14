@@ -39,7 +39,7 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal((HostSettings.Default, (string?)null), With(null));
         Assert.True(With("{ \"permissions\": {} }").Settings.RemoteApproval);
         Assert.True(With("{ \"permissions\": { \"remoteApproval\": true } }").Settings.RemoteApproval);
-        Assert.Equal((new HostSettings(false), (string?)null), With("{ // mine\n \"permissions\": { \"remoteApproval\": false, } }"));
+        Assert.Equal((new HostSettings(false) { Agents = AgentPolicy.Default }, (string?)null), With("{ // mine\n \"permissions\": { \"remoteApproval\": false, } }"));
     }
 
     // Clear and send (#804): nothing clears a box from another device unless replies.clearAndSend is exactly "confirm".

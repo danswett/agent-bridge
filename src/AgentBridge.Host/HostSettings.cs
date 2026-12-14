@@ -80,7 +80,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public const string FileName = "config.json";
     public const int Version = 1;
 
-    public static readonly HostSettings Default = new(RemoteApproval: true);
+    // No config.json: Phase 1's agents default too (agents and launch on, owner Dec 13).
+    public static readonly HostSettings Default = new(RemoteApproval: true) { Agents = AgentPolicy.Default };
 
     public LaunchConfig Launch { get; init; } = LaunchConfig.Default;
 
@@ -190,7 +191,7 @@ public sealed record HostSettings(bool RemoteApproval)
     // anyway would read a setting meant as off as on.
     static HostSettings Off => Default with
     {
-        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
+        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Agents = AgentPolicy.Off, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
         Usage = UsageSettings.Default with { Publish = false }, TrustedPeers = true, RemoteManage = false, RestoreOnStart = false, RestoreKept = true,
         EscapedApproval = AgentBridge.Protocol.EscapedApproval.Machine, EscapedApprovalDevices = [],
         AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,

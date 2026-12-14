@@ -167,23 +167,24 @@ public sealed class AgentLaunchGateTests : IDisposable
         Assert.True(gate.CheckLaunch("other", "r", "hash").Duplicate);
     }
 
+    // Phase 1 (owner, Dec 13): launch is on unless the person states it off, and the policy gate says why when it is.
     [Theory]
-    [InlineData("{}")]
-    [InlineData("""{"agents":{"enabled":true}}""")]
-    [InlineData("""{"agents":{"enabled":true,"launch":{"enabled":false}}}""")]
-    public void Launch_is_off_by_default_and_the_policy_gate_says_why(string text)
+    [InlineData("{}", true)]
+    [InlineData("""{"agents":{"enabled":true}}""", true)]
+    [InlineData("""{"agents":{"enabled":true,"launch":{"enabled":false}}}""", false)]
+    public void Launch_is_on_by_default_and_off_only_when_stated_and_the_policy_gate_says_why(string text, bool allowed)
     {
         Write(text);
         var result = new AgentLaunchGate(folder).CheckPolicy();
-        Assert.False(result.Allowed);
-        Assert.Contains("agents.launch.enabled", result.Reason);
-        Assert.Null(result.Limits);
+        Assert.Equal(allowed, result.Allowed);
+        if (!allowed) { Assert.Contains("agents.launch.enabled", result.Reason); Assert.Null(result.Limits); }
     }
 
     [Fact]
     public void Disabled_installations_keep_the_existing_hourly_defaults_and_explicit_lower_settings()
     {
-        Assert.False(new AgentLaunchGate(folder).CheckPolicy().Allowed);
+        // No config: Phase 1's default is on (owner, Dec 13), with the hourly defaults.
+        Assert.True(new AgentLaunchGate(folder).CheckPolicy().Allowed);
         var defaults = HostSettings.Load(folder).Settings.Agents.Limits;
         Assert.Equal((3, 10), (defaults.LaunchesPerOriginPerHour, defaults.LaunchesPerMachinePerHour));
         Write(Config("""{"launchesPerOriginPerHour":1,"launchesPerMachinePerHour":4}""", """{"enabled":false}"""));

@@ -1473,12 +1473,14 @@ connector's Install button on a machine the dashboard drives.
   S18): a green run publishes only if the newest published release, of any version or kind, is at least 15 minutes old,
   its age read from the API's `published_at` under the publish lock (the native Quality CLI's `release-spacing` command). A run inside that, or
   one that can't read a release's time or finds it in the future, publishes nothing, warns, and sets the step output
-  `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle: every 5
-  minutes `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO`, which takes main's newest finished CI run whose
+  `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle:
+  `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO` when each push run of CI on main finishes
+  (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
+  can delay that schedule by hours on a busy repository). It takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,
   its commit follows the latest release's and the window is open, re-runs its `publish` job, at most 4 times. So a release
-  at T and a green run at T+5 with no push after it publishes at about T+15 (the next tick).
+  at T and a green run at T+5 with no push after it publishes at about T+15 (the run that CI's completion woke waits for it).
   A read that fails there re-runs nothing and is tried on the next tick. A run that does pass later publishes them first
   (CI's release debt). Every publish, a re-run or a dispatch's too, is a `publish` job in the one `publish-prerelease`
   group, so two never run at once. Only the spacing is held: every other check above runs first. **Critical fix:**

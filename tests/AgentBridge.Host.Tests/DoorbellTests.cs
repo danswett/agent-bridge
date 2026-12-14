@@ -82,12 +82,14 @@ public sealed class DoorbellTests : IDisposable
     [Fact]
     public void The_formatter_types_ids_only_within_150_characters_and_refuses_anything_it_cannot_parse_back()
     {
-        Assert.Equal("[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id " + S + " --through m122]",
+        // The short id (#7078) keeps the line to 105 characters at most n and range so far, so it fits a ~120-column box; the full form still parses.
+        Assert.Equal("[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id " + FleetSessionId.Short(S) + " --through m122]",
             Doorbell.Format(new(1, 3, 120, 122, S)));
+        Assert.Equal(new DoorbellPointer(1, 3, 120, 122, S), Doorbell.Parse(Doorbell.Format(new(1, 3, 120, 122, S), full: true)!));
         var worst = Doorbell.Format(new(99, 999, 99_999_999, 99_999_999, S))!;
-        Assert.Equal(149, worst.Length);
+        Assert.Equal(129, worst.Length);
         Assert.All(worst, c => Assert.InRange(c, ' ', '~'));
-        Assert.Equal(new DoorbellPointer(99, 999, 99_999_999, 99_999_999, S), Doorbell.Parse(worst));
+        Assert.Equal(new DoorbellPointer(99, 999, 99_999_999, 99_999_999, FleetSessionId.Short(S)!), Doorbell.Parse(worst));
         Assert.All(new DoorbellPointer[] { new(1, 3, 1, 100_000_000, S), new(100, 3, 1, 2, S), new(1, 1000, 1, 2, S), new(1, 3, 5, 2, S),
             new(1, 3, 1, 2, S.ToUpperInvariant()), new(1, 3, 1, 2, "s1 --through m9") }, p => Assert.Null(Doorbell.Format(p)));
         Assert.Null(Doorbell.Parse(worst.Replace("--through m99999999", "--through m1")));
@@ -132,6 +134,20 @@ public sealed class DoorbellTests : IDisposable
         Assert.True(ringer.Sighted(target, text, 11));
         Assert.Equal("ring-settled", Assert.Single(journal.Rings(S)).State);
         Assert.Single(composer.Typed);
+    }
+
+    // A ring an earlier host typed with the full session id (before the short-id line) still settles when that line is consumed.
+    [Fact]
+    public void A_ring_typed_in_the_full_id_form_before_an_update_still_settles_when_consumed()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        Assert.Equal("rung", ringer.Ring(target, 10));
+        var ring = Assert.Single(journal.Rings(S));
+        var old = Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, S), full: true)!;
+        Assert.NotEqual(composer.Typed[0], old);
+        Assert.True(ringer.Sighted(target, old, 11));
+        Assert.Equal("ring-settled", Assert.Single(journal.Rings(S)).State);
     }
 
     [Fact]

@@ -143,6 +143,9 @@ public partial class App : Application
         if (installed)
         {
             FirstRun(Prefs, SavePrefs, atSignIn);
+            // After a first commit, sign-in starts go through the root aliases (U3); before it, nothing changes.
+            try { StableEntryRoutes.Route(manager!, atSignIn, AppLog.Write); }
+            catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes not changed: {e.Message}"); }
             try { ToastActivator.Register(Paths.Exe, Path.Combine(AppContext.BaseDirectory, AppAssets.Logo)); }
             catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException) { AppLog.Write($"toasts not registered: {e.Message}"); }
         }
