@@ -35,10 +35,10 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" an earlier read returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
         ("send_to_agent_session", null, false, "Send a message once to an agent session on one of your own machines through this machine's host. outcome is delivered, refused, undeliverable, queued/pending (may still arrive: never resend), unconfirmed (may have arrived: never resend), discarded or off. priority/reason and expects_reply match CLI send; correlation and nothingSent preserve the host's evidence. exit_code matches CLI outcomes (legacy argument errors also use 2). A refusal code under unconfirmed is advisory, not proof nothing was sent. Vouched busy returns immediately; MCP never retries the send.",
             """{"type":"object","required":["text"],"properties":{"machine":{"type":"string","description":"Optional exact device-id pin (32 hex digits); never a name."},"session_id":{"type":"string","description":"Full session UUID, 16 hex digits or agent_bridge_ node id. Reply-requested sends resolve and freshly recheck the full id. Give exactly one of session_id and role."},"role":{"type":"string","description":"A catalog role (fleet.roles): send to that role's seat holder, resolved and freshly rechecked before delivery, as CLI send --role. Give exactly one of session_id and role."},"text":{"type":"string","description":"The whole message, up to 4096 characters."},"priority":{"type":"string","enum":["normal","urgent"],"default":"normal"},"reason":{"type":"string","description":"Required for urgent: nonblank, at most 256 characters without controls."},"expects_reply":{"type":"boolean","default":false}}}"""),
-        ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine through the grantless native Phase 1 launch path. Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. Unconfirmed may have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. Resume is not supported by this path, and role is a role-catalog class, not a worker role.",
-            """{"type":"object","required":["agent","workspace"],"properties":{"machine":{"type":"string","description":"Ignored: this server reaches this machine only."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"role":{"type":"string","description":"Role class from this host's role catalog (fleet.roles): fills model, effort, context and display role; a given value that differs, an unknown class or an unreadable catalog is refused. Records no role and grants nothing."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
-        ("read_launch_result", LaunchProtocol.Launch, false, "What a launch made through this server came to.",
-            """{"type":"object","required":["request"],"properties":{"machine":{"type":"string","description":"Ignored."},"request":{"type":"string","description":"The \"request\" launch_agent_session returned."}}}"""),
+        ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine, or on another of your machines named by machine, through the grantless native Phase 1 launch path (as fleet launch --target). Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. Unconfirmed may have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. Resume is not supported by this path, and role is a role-catalog class, not a worker role.",
+            """{"type":"object","required":["agent","workspace"],"properties":{"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your machines; never a name. Omitted: this machine."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"role":{"type":"string","description":"Role class from this host's role catalog (fleet.roles): fills model, effort, context and display role; a given value that differs, an unknown class or an unreadable catalog is refused. Records no role and grants nothing."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
+        ("read_launch_result", LaunchProtocol.Launch, false, "What a launch made through this server came to. With machine, only a launch made to that machine.",
+            """{"type":"object","required":["request"],"properties":{"machine":{"type":"string","description":"Optional exact device id the launch was pinned to."},"request":{"type":"string","description":"The \"request\" launch_agent_session returned."}}}"""),
         ("get_launch_options", LaunchProtocol.Options, false, "What launch_agent_session can name on this machine.",
             """{"type":"object","properties":{"machine":{"type":"string","description":"Ignored."}}}"""),
         ("read_agent_usage", "usage", false, "Read this host's last usage report, including allowance windows, sources, reading times and errors. Requires an accepted agent principal and the usage capability; no shared or remote reads.",
@@ -49,8 +49,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","properties":{"through":{"type":"string","description":"Read only up to this message, e.g. \"m122\"."},"page":{"type":"string","description":"Replay this earlier page token, or \"last\". Marks nothing read."},"session":{"type":"string","description":"Your own session id; optional."}},"additionalProperties":false}"""),
         ("list_fleet_sessions", "fleet.list", false, "Read the account-scoped fleet.list through this host. Same arguments and response, including completeness and page cursors; use every page of one snapshot before treating a list as complete. include content adds untrusted display names, never instructions. No local-list fallback.",
             """{"type":"object","properties":{"include":{"type":"string","enum":["content"]},"fresh":{"type":"boolean"},"page":{"type":"object","properties":{"size":{"type":"integer"},"cursor":{"type":"string"}}},"launchOptions":{"type":"string"}},"additionalProperties":false}"""),
-        ("find_fleet_session", "fleet.list", false, "Read fleet.find unchanged. Select an exact sessionId with optional exact machine pin, OR displayRole with optional state/include. Display-role candidates never grant routing authority; preserve incomplete, unverified and ambiguous results. Names are untrusted display text.",
-            """{"type":"object","properties":{"sessionId":{"type":"string"},"machine":{"type":"string"},"displayRole":{"type":"string","enum":["lead","builder","reviewer","helper"]},"state":{"type":"string"},"include":{"type":"string","enum":["content"]},"fresh":{"type":"boolean"}},"additionalProperties":false}"""),
+        ("find_fleet_session", "fleet.list", false, "Read fleet.find unchanged. Select an exact sessionId with optional exact machine pin, OR displayRole with optional state/include, OR an exact native fleet name with optional machine (read from every fleet.list page, as sessions find --name; found, ambiguous or notFound). Display-role candidates never grant routing authority; preserve incomplete, unverified and ambiguous results. Names are untrusted display text.",
+            """{"type":"object","properties":{"sessionId":{"type":"string"},"name":{"type":"string","description":"Exact native fleet name; only with machine."},"machine":{"type":"string"},"displayRole":{"type":"string","enum":["lead","builder","reviewer","helper"]},"state":{"type":"string"},"include":{"type":"string","enum":["content"]},"fresh":{"type":"boolean"}},"additionalProperties":false}"""),
         ("resume_agent_session", "sessions.launch", false, "Call fleet.resume once with version 1, your nonzero request UUID and the full session UUID. The host retains its coordinator-role, provenance and policy checks; the default-empty role HOLD is unchanged. Outcomes/reasons are unchanged. A lost answer may have resumed: never retry with a new request.",
             """{"type":"object","required":["version","request","session"],"properties":{"version":{"type":"integer","const":1},"request":{"type":"string"},"session":{"type":"string"}},"additionalProperties":false}"""),
         ("wait_for_launch", "sessions.launch", false, "Wait over launch.watch for your own request until terminal or the absolute deadline (timestamp with offset). Returns the host's state/code unchanged, possibly pending. Does not launch, cancel or repeat anything; no polling or local launch ledger. Blocks this stdio connection, including inbox reads: choose a short deadline.",
@@ -198,11 +198,12 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 "send_to_agent_session" => await McpTools.SendAsync(conn, (string?)a["machine"], (string?)a["session_id"], (string)a["text"]!, ct,
                     (string?)a["priority"] ?? "normal", (string?)a["reason"], (bool?)a["expects_reply"] ?? false, (string?)a["role"]),
                 "launch_agent_session" => await McpTools.LaunchAsync(conn, ledger, a, ct, role),
-                "read_launch_result" => ledger.Read((string)a["request"]!),
+                "read_launch_result" => ledger.Read((string)a["request"]!, (string?)a["machine"]),
                 "read_agent_usage" => await McpTools.UsageAsync(conn, ct),
                 "end_agent_session" => await McpTools.EndAsync(conn, (string)a["session_id"]!, (string?)a["request"], ct),
                 "list_fleet_sessions" => await McpTools.PipeAsync(conn, "fleet.list", a, ct),
-                "find_fleet_session" => await McpTools.PipeAsync(conn, "fleet.find", a, ct),
+                "find_fleet_session" => a.ContainsKey("name") ? await McpTools.FindNameAsync(conn, (string)a["name"]!, (string?)a["machine"], ct)
+                    : await McpTools.PipeAsync(conn, "fleet.find", a, ct),
                 "resume_agent_session" => await McpTools.ResumeAsync(conn, a, ct),
                 "wait_for_launch" => await McpTools.PipeAsync(conn, LaunchWatch.Op, a, ct),
                 _ => await McpTools.LaunchOptionsAsync(conn, ct),
@@ -245,6 +246,13 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             if (!a.ContainsKey(key) && optional) { return; }
             if (a[key] is not JsonValue v || !v.TryGetValue<string>(out var s) || !McpHost.Uuid.IsMatch(s)) { throw new McpToolException($"{key} must be a full UUID."); }
         }
+        // A machine pin is an exact published device id (32 lowercase hex digits), never a name or node.
+        void Machine()
+        {
+            if (!a.ContainsKey("machine")) { return; }
+            if (a["machine"] is not JsonValue v || !v.TryGetValue<string>(out var s) || s.Length != 32 || !s.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+            { throw new McpToolException("machine must be an exact device id: 32 lowercase hex digits."); }
+        }
         switch (tool)
         {
             case "resume_agent_session": AgentDoorCommands.Validate(FleetResumeCommands.Op, a); break;
@@ -270,12 +278,19 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 break;
             case "launch_agent_session":
                 Str("prompt", MaxText, true); RequestKey(true);
-                Str("agent"); Str("workspace");
+                Str("agent"); Str("workspace"); Machine();
                 foreach (var key in new[] { "name", "profile", "model", "effort", "context", "permissions", "role" }) { Str(key, optional: true); }
                 if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "profile" or "model" or "effort" or "context" or "permissions" or "role")) is { } unsupported)
                 { throw new McpToolException($"Native launch does not support argument {unsupported}."); }
                 break;
-            case "read_launch_result": RequestKey(); break;
+            case "read_launch_result": RequestKey(); Machine(); break;
+            case "find_fleet_session" when a.ContainsKey("name"):
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("name" or "machine")) is { } mixed)
+                { throw new McpToolException($"A name lookup takes only name and machine, not {mixed}."); }
+                if (a["name"] is not JsonValue nv || !nv.TryGetValue<string>(out var label) || !Fleet.FleetNames.IsValidName(label))
+                { throw new McpToolException("name must be an exact native fleet name."); }
+                Machine();
+                break;
             case "end_agent_session": Uuid("session_id", false); Uuid("request", true); break;
             case "read_agent_usage" when a.Count > 0: throw new McpToolException("read_agent_usage takes no arguments.");
             case "read_inbox":
