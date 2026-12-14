@@ -9,7 +9,9 @@ namespace AgentBridge.Local;
 // base64url(SHA-256(F("agent-bridge session instance v1", machine, session, pid, processStartUtc))[0..12]), where F is
 // #391 section 3.2's framing: each field as a 4-byte big-endian length, then its UTF-8 bytes. The pid and the process start
 // (UTC ticks) are written in invariant decimal. Stable across host restarts (nothing in it belongs to the host) and new
-// for each process, so a switch's health gate can tell a re-adopted session from a restarted one.
+// for each process, so a switch's health gate can tell a re-adopted session from a restarted one. Both hosts derive it
+// here and nowhere else. A local comparison value only: it is compared between a switch's baseline and health result
+// (local files) and never sent or used as an identity. agent-principals may replace this body; callers do not change.
 public static class SessionInstance
 {
     const string Label = "agent-bridge session instance v1";
