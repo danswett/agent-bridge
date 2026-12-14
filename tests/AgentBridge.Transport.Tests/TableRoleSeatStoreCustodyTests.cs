@@ -63,6 +63,21 @@ public sealed class TableRoleSeatStoreCustodyTests
         Assert.Empty((await store.ListCustodyAsync("account-b")).Records!);
     }
 
+    // Review (sonnet, #7170 P2): the bound refuses only a new record and evicts nothing; records at the bound still renew and release.
+    [Fact]
+    public async Task At_the_bound_only_a_new_record_is_refused_and_existing_ones_still_renew_and_release()
+    {
+        await Held();
+        for (var i = 1; i < TableRoleSeatStore.MaxCustody; i++)
+        { Assert.Null((await store.AssignCustodyAsync(Account, "builder", Subject.Lane("n", $"k{i}")!, SeatA, 1, A, ActA, 0)).Error); }
+        Assert.Null((await AssignA(0)).Error);
+        Assert.Equal("too-many", (await store.AssignCustodyAsync(Account, "builder", Subject.Lane("n", "one-more")!, SeatA, 1, A, ActA, 0)).Error);
+        Assert.Equal("stale", (await store.RenewCustodyAsync(Account, "builder", Subject.Lane("n", "absent")!, SeatA, 1, A, ActA, 1)).Error);
+        Assert.Equal(TableRoleSeatStore.MaxCustody, (await store.ListCustodyAsync(Account)).Records!.Count);
+        Assert.Null((await store.RenewCustodyAsync(Account, "builder", Pr, SeatA, 1, A, ActA, 1)).Error);
+        Assert.Null((await store.ReleaseCustodyAsync(Account, "builder", Pr, SeatA, 1, A, ActA, 1)).Error);
+    }
+
     // Review (gpt, #7170 P1): an expiry a read observes is committed, so store time running backwards afterwards, with no seat
     // change in between and through another store instance, never makes the same revision assigned or renewable again.
     [Fact]

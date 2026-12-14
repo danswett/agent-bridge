@@ -88,8 +88,9 @@ internal sealed partial class TableRoleSeatStore
             if (Routing(seat.Seat, s.Now, s.Fence).Holder is not { } bound || bound.HolderEpoch != epoch || bound.HolderSessionId != holder
                 || bound.ActivationId != activation || hostDevice is not null && seat.HostDevice != hostDevice) { return new("stale"); }
             custody.TryGetValue(key, out var current);
-            if (current is null && custody.Count >= MaxCustody) { return new("too-many"); }
             var result = decide(s.Now, id, current);
+            // Only a new record counts against the bound: a renew or release of one that does not exist stays stale.
+            if (current is null && result.Error is null && custody.Count >= MaxCustody) { return new("too-many"); }
             if (result.Error is null && result.Custody is { } next)
             {
                 // The seat row is rewritten unchanged under its ETag, so a holder change committed after this read fails the write.
