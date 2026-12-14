@@ -100,6 +100,67 @@ public sealed class TableLaunchIndexTests
 
     // A starting row may be re-observed as starting, never sent back to it; a stored row breaking a write rule (registered without
     // both execution IDs) fails closed as unavailable, never as found.
+    // Review (gpt, d0a4d4db): a delayed put keeps the journal's outcome time, so the result horizon never moves with receipt; a
+    // time from the future is store time, and one before the row's last outcome is that outcome's.
+    [Fact]
+    public async Task A_delayed_outcome_keeps_its_journal_time_within_the_rows_bounds()
+    {
+        var opened = (await store.OpenLaunchAsync(Account, Scope, Machine, Request, Caller)).Row!;
+        table.Now += TimeSpan.FromMinutes(10);
+        var late = await store.UpdateLaunchAsync(Account, Scope, Machine, Request, 1, new("unconfirmed", ChangedAt: opened.ChangedAt.AddMinutes(1)));
+        Assert.Equal(opened.ChangedAt.AddMinutes(1) + TableRoleSeatStore.LaunchHorizon, late.Row!.ExpiresAt);
+        var future = await store.UpdateLaunchAsync(Account, Scope, Machine, Request, 2, Started() with { ChangedAt = table.Now.AddHours(1) });
+        Assert.Equal(table.Now, future.Row!.ChangedAt);
+        await store.OpenLaunchAsync(Account, Scope, Machine, Second, Caller);
+        var early = await store.UpdateLaunchAsync(Account, Scope, Machine, Second, 1, new("failed", ChangedAt: DateTimeOffset.UnixEpoch));
+        Assert.Equal(table.Now, early.Row!.ChangedAt); // the open's own time
+    }
+
+    // Review (sonnet, fd573a85): the open's idempotence, both caps and pruning each have a test that fails without them.
+    [Fact]
+    public async Task A_second_open_of_a_still_open_row_answers_it_again()
+    {
+        var first = await store.OpenLaunchAsync(Account, Scope, Machine, Request, Caller);
+        var again = await store.OpenLaunchAsync(Account, Scope, Machine, Request, Caller);
+        Assert.Equal((null, "found", 1L, first.Row!.ChangedAt), (again.Error, again.Answer, again.Row!.Revision, again.Row.ChangedAt));
+    }
+
+    [Fact]
+    public async Task The_account_cap_holds_across_opener_devices()
+    {
+        static string Device(int d) => $"{d:x32}";
+        for (var i = 0; i < TableRoleSeatStore.MaxLaunchRows; i++)
+        { Assert.Null((await store.OpenLaunchAsync(Account, Scope, Machine, $"aaaaaaaa-aaaa-4aaa-8aaa-{i:x12}", Device(i / TableRoleSeatStore.MaxOpensPerDevice + 1))).Error); }
+        Assert.Equal("too-many", (await store.OpenLaunchAsync(Account, Scope, Machine, Request, Device(99))).Error);
+    }
+
+    [Fact]
+    public async Task A_source_takes_a_bounded_number_of_aliases()
+    {
+        for (var i = 0; i <= TableRoleSeatStore.MaxAliases; i++)
+        {
+            var request = $"aaaaaaaa-aaaa-4aaa-8aaa-{i:x12}";
+            await store.OpenLaunchAsync(Account, Scope, Machine, request, Caller);
+            var put = await store.UpdateLaunchAsync(Account, Scope, Machine, request, 1, Started(Source));
+            Assert.Equal(i < TableRoleSeatStore.MaxAliases ? null : "too-many", put.Error);
+        }
+        Assert.Equal(TableRoleSeatStore.MaxAliases, (await store.GetLaunchAliasAsync(Account, Scope, Machine, Source)).Associations!.Count);
+    }
+
+    // A row expired for another horizon is deleted by a later write, with its alias rows; the key then opens afresh.
+    [Fact]
+    public async Task Long_expired_rows_and_their_aliases_are_pruned_by_a_later_write()
+    {
+        await store.OpenLaunchAsync(Account, Scope, Machine, Request, Caller);
+        Assert.Null((await store.UpdateLaunchAsync(Account, Scope, Machine, Request, 1, Started(Source))).Error);
+        int Rows(string prefix) => table.Rows.Keys.Count(k => k.Row.StartsWith(prefix, StringComparison.Ordinal));
+        Assert.Equal((1, 1), (Rows("L~"), Rows("A~")));
+        table.Now += TableRoleSeatStore.LaunchHorizon * 2;
+        Assert.Null((await store.OpenLaunchAsync(Account, Scope, Machine, Second, Caller)).Error);
+        Assert.Equal((1, 0), (Rows("L~"), Rows("A~")));
+        Assert.Equal("found", (await store.OpenLaunchAsync(Account, Scope, Machine, Request, Caller)).Answer);
+    }
+
     [Fact]
     public async Task Nothing_returns_to_starting_and_a_stored_row_that_breaks_a_rule_is_unavailable()
     {

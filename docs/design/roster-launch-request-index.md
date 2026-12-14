@@ -153,67 +153,46 @@ deduplication and uncertainty rules; this note adds no retry permission.
 
 ## Implementation (Eng grant, Dec 13 2026)
 
-Cuts, all dark behind `launchIndexV1`, in order: **L1a** the store, **L1b** the relay messages, **L2** the host
-publisher, **L3** the reader (no relaunch path). Phase 1 indexes only host-originated remote launches; person-device
-and local pipe launches are out, and a miss is HOLD. A remote launch travels host to host inside an end-to-end
-channel, so the relay never sees it: the caller's host opens the row (`launch-index-open`) and the relay derives
-`Q.callerScopeKey` from that socket's authenticated device plus the host's agent principal (trusted only inside
-that device). The target updates it only for its own machine, naming the caller device and signed principal the
-relay re-derives the key from; any mismatch answers exactly as no row, so a target never creates or chooses a scope.
+Cuts, dark behind `launchIndexV1`: L1a store, L1b relay messages, L2 host publisher, L3 reader. Phase 1 indexes
+host-originated remote launches only (others are out; a miss is HOLD). The launch travels host to host end to end, so
+the caller's host opens the row and the relay derives `Q.callerScopeKey` (HMAC of the account, the socket's device and
+the host's agent principal, never returned). The target updates only its own machine's row, naming the caller device and
+signed principal; any mismatch answers exactly as no row, so a target never creates or chooses a scope.
 
-L1a (`TableRoleSeatStore.LaunchIndex.cs`) keeps rows on the seat table under the account fence `F`: primary `L~` and
-source-alias `A~` namespaces. Opens are idempotent, never overwrite or downgrade (an expired row included), and are
-capped per opener device and per account. An update needs the row's current revision; a terminal outcome never
-changes and a row never changes its source alias. `Q.expiresAt` is `changedAt` + 15 minutes; only a new outcome moves
-`changedAt`, an expiry once seen is committed, and kill and admission fence every write. Each write carries one
-observation (`observedAt`, `source`); a field it leaves null is unknown.
+L1a (`TableRoleSeatStore.LaunchIndex.cs`): `L~` and alias `A~` rows on the seat table under the account fence `F`. Opens
+are idempotent and never overwrite (expired rows included), capped per opener device and per account; long-expired rows
+and their aliases are pruned by later writes. Updates need the current revision; terminal outcomes and a row's alias
+never change. `changedAt` is the journal's outcome time, kept within (the row's last outcome time, store time];
+`Q.expiresAt` is `changedAt` + 15 minutes, an expiry once seen is committed, and kill and admission fence every write.
 
-L1b (`LaunchIndexIngress.cs`, `Relay:RoleSeats:LaunchIndex`, advertised as `launchIndexV1`) takes three messages from
-an admitted host only (person devices are out in Phase 1), each answered by a `launch-index-result`:
-`launch-index-open {machine, requestId, principal?}` (another machine than the sender's; the sender is the caller),
-`launch-index-put {machine, callerDevice, principal?, requestId, revision, outcome, sessionId?, activationId?,
-permissions?, registered?, sourceRequestId?}` (`machine` must be the sender's own device, else `not-allowed`) and
-`launch-index-get {machine, requestId | sourceRequestId, principal?}` (the sender's own scope). The scope key is
-HMAC under a key derived from the relay's token key of the account, the caller device and the principal; it is never
-returned. A get answers `answer`, `view {generation, revision, complete}` (complete only for `found` or `none`) and the
-`request` with one `observations` entry per `Q.` path (`observedAt`, `revision`, `source`, `quality`, `expiresAt` 60
-seconds on). A wrong caller, principal or request answers exactly as no row.
+L1b (`LaunchIndexIngress.cs`, `Relay:RoleSeats:LaunchIndex`): `launch-index-open {machine, requestId, principal?}` from
+the caller host for another machine; `launch-index-put {machine, callerDevice, principal?, requestId, revision, outcome,
+changedAt?, sessionId?, activationId?, permissions?, registered?, sourceRequestId?}` from the target for its own
+machine; `launch-index-get {machine, requestId | sourceRequestId, principal?}` for the sender's own scope, answering
+`answer`, `view {generation, revision, complete, at}` and per-`Q.` path observations (60-second life).
 
-L2 (`LaunchIndexPublisher`, host, only with the relay's `launchIndexV1`): the caller's host opens the row
-(`FleetRemoteLaunchSender.IndexOpen`) after signing and before the envelope goes, naming the target, the request and the
-caller session the envelope's subject signs; the open waits at most 2 seconds and never blocks or fails the launch. The
-target host reads its launch-status journal every 2 seconds and puts each remote launch's row (principal
-`agent:<caller device>/<session>` from another device) for its own machine: at once when its state changed and every 20
-seconds to re-observe it. A `stale` put answers the relay's current revision, which a restarted target resumes from; a
-row nobody opened is retried for 60 seconds, then left alone. `Q.activationId` is the activation the fleet publisher
-bound to the session's process (`FleetActivations`, 32 lowercase hex, as the registry publishes it, so under
-`rosterDurableErrorV1`), and only for a process started no later than the launch reported started: a later resume of the
-same session is another execution. Only then is `Q.registered` published true; otherwise false (not registered) or unknown.
+L2 (`LaunchIndexPublisher`) and L3 (`launch.index`, [local-pipe.md](../protocol/local-pipe.md)): the caller opens the
+row before the envelope goes (best effort, 2 s, kill rechecked); the target puts each remote launch from its journal,
+with its outcome time, on change and every 20 s; a row opened but refused stays `starting` until it expires (HOLD).
+`Q.registered` is true only with the activation the fleet publisher bound (under `rosterDurableErrorV1`) to a process
+started no later than the launch reported started. The caller's read gets the recovery decision by its exact key, judged
+on relay store time; only a fresh, registered, bound `started` row is `started`, every gap is `hold`, and there is no
+relaunch path.
 
-L3 (`launch.index` on the local pipe, [local-pipe.md](../protocol/local-pipe.md)): the caller reads its own row by its exact
-primary or alias key (the scope re-derived from its host's device and its session) and gets the recovery table's
-decision. Only a fresh `started` row with `registered: true` and both execution IDs is `started`; every other gap is
-`hold` with its reason. There is no relaunch or retry path.
+## Acceptance cases (bounded fakes, not live hosts or load tests)
 
-## Acceptance cases for the later implementation
-
-Use bounded fakes, not live hosts or load tests:
-
-- Recover an unbound request by its full key with no session row; an incomplete
-  unrelated machine does not block a complete answer.
-- Equal UUIDs in different caller scopes/machines do not collide or leak;
-  verified aliases resolve one outcome, and conflicting aliases HOLD.
-- Missing/gated pages, mixed revisions, expired observations, stream gaps and
-  unsupported peers never yield complete absence or an authorized relaunch.
-- `started` alone and a short node ID cannot establish registration; a changed
-  activation or host restart cannot reuse an old execution binding.
-- At the 15-minute boundary the result expires; reads, heartbeats and registration
-  samples do not extend it, and expiry never admits a second launch.
-- Node loss/reducer recovery preserves committed uncertainty and identity;
-  journal/projection failure never becomes proof that no launch happened.
-
-Left out: implementation, wire schemas/vectors, consumers, new authorization,
-retry policy, lifecycle effects, activation rollout and runtime/scale proof.
+- Recover an unbound request by its full key with no session row; an incomplete unrelated machine does not block a
+  complete answer.
+- Equal UUIDs in different caller scopes/machines do not collide or leak; verified aliases resolve one outcome, and
+  conflicting aliases HOLD.
+- Missing/gated pages, mixed revisions, expired observations, stream gaps and unsupported peers never yield complete
+  absence or an authorized relaunch.
+- `started` alone and a short node ID cannot establish registration; a changed activation or host restart cannot reuse
+  an old execution binding.
+- At the 15-minute boundary the result expires; reads, heartbeats and registration samples do not extend it, and expiry
+  never admits a second launch.
+- Node loss/reducer recovery preserves committed uncertainty and identity; journal/projection failure never becomes
+  proof that no launch happened.
 
 [issue]: https://github.com/danswett/agent-bridge/issues/5698
 [epic]: https://github.com/danswett/agent-bridge/issues/5040

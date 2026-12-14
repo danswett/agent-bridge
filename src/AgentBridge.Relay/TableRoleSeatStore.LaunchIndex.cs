@@ -26,8 +26,9 @@ internal sealed partial class TableRoleSeatStore
         string? ActivationId, string? Permissions, bool? Registered, long Revision, DateTimeOffset ChangedAt, DateTimeOffset ExpiresAt,
         DateTimeOffset ObservedAt, string Source, string Opener);
 
+    // ChangedAt: the host journal's committed outcome time (review, d0a4d4db): a delayed put keeps it, never its receipt time.
     internal sealed record LaunchUpdate(string Outcome, string? SessionId = null, string? ActivationId = null, string? Permissions = null,
-        bool? Registered = null, string? SourceRequestId = null);
+        bool? Registered = null, string? SourceRequestId = null, DateTimeOffset? ChangedAt = null);
 
     // Answer: found, none (complete for that key at Generation, never proof the request did not run), expired (unknown), ambiguous.
     // At: the store time the answer was decided at (a reader judges freshness by it, never by its own clock).
@@ -74,11 +75,13 @@ internal sealed partial class TableRoleSeatStore
             var source = update.SourceRequestId is { } given ? Uuid(given) : null;
             if (row.SourceRequestId is not null && source != row.SourceRequestId) { return new("conflict", row); }
             var changed = update.Outcome != row.Outcome;
+            // The journal's outcome time, kept within (the row's last outcome time, store time]: never later than now, never earlier.
+            var at = update.ChangedAt is { } c ? (c > s.Now ? s.Now : c < row.ChangedAt ? row.ChangedAt : c) : s.Now;
             var next = row with
             {
                 SourceRequestId = source, Outcome = update.Outcome, SessionId = Uuid(update.SessionId), ActivationId = Activation(update.ActivationId),
                 Permissions = update.Permissions, Registered = update.Registered, Revision = row.Revision + 1,
-                ChangedAt = changed ? s.Now : row.ChangedAt, ExpiresAt = changed ? s.Now + LaunchHorizon : row.ExpiresAt, ObservedAt = s.Now, Source = "host",
+                ChangedAt = changed ? at : row.ChangedAt, ExpiresAt = changed ? at + LaunchHorizon : row.ExpiresAt, ObservedAt = s.Now, Source = "host",
             };
             writes.Add(new(TableTransactionActionType.UpdateReplace, LaunchEntity(key, next), current.ETag));
             if (source is not null && row.SourceRequestId is null)

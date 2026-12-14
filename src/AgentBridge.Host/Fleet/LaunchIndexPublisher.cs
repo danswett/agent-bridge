@@ -54,7 +54,10 @@ public sealed class LaunchIndexPublisher : IDisposable
     {
         using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
         wait.CancelAfter(OpenWait);
-        var error = Error(await RequestAsync(id => new { t = "launch-index-open", id, machine = targetDevice, requestId, principal = session }, wait.Token));
+        string? error;
+        // The open's own wait ending is a timeout, logged; the caller's cancel is the caller's and goes on to it.
+        try { error = Error(await RequestAsync(id => new { t = "launch-index-open", id, machine = targetDevice, requestId, principal = session }, wait.Token)); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { error = "timeout"; }
         if (error is not null) { log?.Invoke($"launch index: open {error}"); }
     }
 
@@ -140,7 +143,7 @@ public sealed class LaunchIndexPublisher : IDisposable
         var reply = await RequestAsync(id => new
         {
             t = "launch-index-put", id, machine = me, callerDevice = caller, principal = session, requestId = row.Request, revision,
-            outcome = row.Outcome, sessionId, activationId, permissions = row.Permissions, registered, sourceRequestId = row.SourceRequest,
+            outcome = row.Outcome, sessionId, activationId, permissions = row.Permissions, registered, sourceRequestId = row.SourceRequest, changedAt = row.Time,
         }, ct);
         var first = last?.First ?? now;
         sent[key] = Error(reply) switch
@@ -170,7 +173,7 @@ public sealed class LaunchIndexPublisher : IDisposable
             if (send is not null) { return await send(message, ct); }
             return Volatile.Read(ref relay) is { } r && r.Capabilities.Contains(Capability) ? await r.SeatRequestAsync(message, ct) : null;
         }
-        catch (Exception e) when (e is TimeoutException or IOException or System.Net.WebSockets.WebSocketException or ObjectDisposedException or OperationCanceledException) { return null; }
+        catch (Exception e) when (e is TimeoutException or IOException or System.Net.WebSockets.WebSocketException or ObjectDisposedException) { return null; }
     }
 
     static string? Error(JsonElement? reply) => reply is not { ValueKind: JsonValueKind.Object } r || !r.TryGetProperty("error", out var e) ? "unavailable"
