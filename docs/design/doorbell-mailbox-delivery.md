@@ -584,10 +584,63 @@ of the typed route, not a fallback, so it releases the hold. A hold still standi
 `mailbox stuck: session=<id> reason=reader-unproven|probe-unfit|mailbox-unfiled held=<count> since=<time>`,
 beside the `mailbox hold:` line logged when it starts. The stuck box is also flagged to the Chief: a host
 running the Chief's session (`agents.chiefRole`) offers it one message from `agent-bridge-host` (session,
-reason, held count), at most once per stuck session per hour; other hosts log only until role send ships. Every host also shows it on the session itself, `mailboxStuck` (reason, the agent and system mail held now, since; [v1-sessions.md](../protocol/v1-sessions.md)), the app's and the PWA's Details row "Mail stuck", gone once the hold ends or holds nothing. A restarted process gets its own probe at once. Owner
+reason, held count), at most once per stuck session per hour; other hosts log only until B1 (below) ships. Every host also shows it on the session itself, `mailboxStuck` (reason, the agent and system mail held now, since; [v1-sessions.md](../protocol/v1-sessions.md)), the app's and the PWA's Details row "Mail stuck", gone once the hold ends or holds nothing. A restarted process gets its own probe at once. Owner
 words never wait, and a granted urgent agent item, which stays typed even for a proven reader, does
 not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
 `--profile` is named: only the `default` profile activates the mailbox.
+
+**The stuck flag across hosts (HOLD plan B1; design only, nothing ships with this text).** Chief S53
+ruled (Dec 14, 2026, 04:34 PT) that B2, the card field above, goes first, and B1 after production role
+seats. B1 lets the host holding a stuck box reach the Chief wherever the Chief runs. It reuses what
+exists: the role seat store (`roleSeatsV1`, `IRoleSeatClient`), the registry lookup `fleet.find role`
+does ([agent-operations.md](../protocol/agent-operations.md)), and a host-role peer op admitted like
+`agent.fleet.flags` ([fleet-flags.md](fleet-flags.md)). It is not `agent.send`: a host is not an agent
+principal, so it has no chain or provenance to carry, and the op carries no text.
+
+- **Finding the Chief.** At each flag, the host reads the seat of its own `agents.chiefRole` through its
+  seat client and takes the holder's host from the registry, never from the seat, as `fleet.find role`
+  does. A holder on this host gets today's local item. This also fixes a gap in the local path, which
+  finds the Chief by `launcher.LaunchRole` and so misses a person-started Chief that claimed its seat
+  with `agents claim-seat`. With no `chiefRole`, no seat (`unavailable`), no holder, or a holder whose
+  host is not present, the host logs `mailbox stuck: flag to the Chief not offered (<code>)`.
+- **Retry.** Today a hold is flagged once, when it first passes `StuckAfter`, and `FlagEvery` is only
+  a cooldown, so a flag that is not offered is lost. B1 makes `FlagEvery` a retry: while the hold
+  stands, the lane's first look at least `FlagEvery` after the last try flags it again, whether that try
+  was offered, refused or failed. The lane looks at least every `Reprobe` or `Refile` while it holds.
+- **The op.** `agent.mailbox.flag`, host role only (RemoteAuthorization), one hop, never forwarded.
+  Its data is fixed: `{ "v": 1, "session", "reason", "held", "since", "chief", "roleId", "epoch" }`.
+  `session` is the stuck session's full id, `reason` is one of `reader-unproven`, `probe-unfit`,
+  `mailbox-unfiled`, `held` is 1 to 10000, `since` is UTC, and `chief`, `roleId` and `epoch` are the
+  holding the sender resolved. There are no other fields and no free text.
+- **The receiver's checks, in order:** (1) the channel passes `LiteChannel.Untrusted` (a present
+  same-account host whose channel key hashes to its id), else `untrusted`; (2) a strict parse: unknown
+  fields, another reason, `held` out of range, or `since` more than 5 minutes ahead are `malformed`,
+  but an old `since` is a long hold, not a stale flag; (3) caps, counted per attempt that passed (1) and (2), before anything is read: at
+  most one per (sending machine, session) per `FlagEvery` and 20 per sending machine per hour, else
+  `limited`; (4) `RoleSeatId.For` of the receiver's own `agents.chiefRole` equals `roleId`, else
+  `not-chief`; (5) the registry lists `session` on the sending machine, else `not-yours`, so a host
+  flags only its own sessions (one it does not publish is logged only); (6) a fresh seat read shows
+  `chief` holding at `epoch`, and `chief` is live here, else `not-holder` (the sender resolves afresh
+  next time). The caps are the receiver's own and come before the registry and seat reads, so a faulty
+  sender can flood neither the Chief nor the seat client, whose reads share slots with seat renewals.
+- **What the Chief sees.** The receiver writes the text itself from the checked fields and the sending
+  host's authenticated machine id (the channel peer's, never its roster name, which that host
+  chooses): today's line plus `on host <machine id>`. It offers it to the Chief as the local path does,
+  as `agent-bridge-host` agent-class mail, filed or typed like any other. It answers
+  `{ "applied", "code" }`; the sender logs a refusal and tries again at the next retry.
+- **Switches.** Neither sent nor applied while `FleetMode` is off (LiteKill or fleet messaging off) or
+  the receiver is read-only; the host log and `mailboxStuck` still show the hold. Own account only.
+- **Threats.** Fleet flags already trust same-account hosts, and so does B1. A compromised one can
+  claim a false stuck box for its own sessions only, at the capped rate, in text it does not write.
+  Nothing it sends is typed as given, and nothing changes delivery state on the receiver.
+- **Slices.** B1a adds the receiver: the op, its checks, its text and its answer, documented in
+  [v1-sessions.md](../protocol/v1-sessions.md) beside `agent.fleet.flags`. Its tests use a fake seat
+  client and registry. They cover each refusal code, the caps holding before any seat read, a Chief
+  that moved seat between resolve and apply, and a text that never carries a roster name. B1b adds the
+  sender: seat resolution, a local holder by seat, the retry, the peer send and its log lines. Its
+  tests cover no `chiefRole`, no holder, a local holder found only through its claimed seat, and a
+  refused flag tried again after `FlagEvery` while the hold stands, but not before. Each slice stays
+  under the size cap. Both need #7243 and the production role seats.
 
 **Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
 `inbox.read`/`inbox.commit` pipe ops serve once the lane is up (`unavailable` before), a successful
