@@ -33,7 +33,10 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(rollbackReserve, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(rollbackReserve, WriterIntent.UpdateBudget);
         var cutoff = record.UpdateDeadline - rollbackReserve;
-        var exited = await new SwitchExit(profileFolder, time, log) { Poll = Poll }
+        // An old pair already gone left for this switch before (an observer relaunched after the exit): nothing is asked
+        // again, and the root alias is never started a second time.
+        var gone = !hosts.Alive(record.OldPair.HostPid, record.OldPair.HostStarted) && !hosts.Alive(record.OldPair.LauncherPid, record.OldPair.LauncherStarted);
+        var exited = gone || await new SwitchExit(profileFolder, time, log) { Poll = Poll }
             .RunAsync(record, launcherPassesSwitch, exitBy < cutoff ? exitBy : cutoff, hosts.AskRestart, hosts.Alive, hosts.StartRootAlias, ct);
         var (failed, passed) = exited ? await HealthAsync(record, cutoff, hosts, ct) : ("the old pair did not leave by its cutoff", null);
         while (failed is null)
@@ -54,6 +57,15 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
     }
 
     const string Expired = "no passing health result by the cutoff";
+
+    // A relaunched observer carries on a recovery already begun for this record (section 5 step 7): the same steps, from
+    // the journal, under the lock. recovered, failed-recovery, or why it stopped.
+    public Task<string> ResumeRecoveryAsync(UpdateTransaction.Record record, TimeSpan rollbackReserve, Hosts hosts,
+        UpdateReconciler.RecoveryActions recovery, CancellationToken ct = default)
+    {
+        if (record.Phase != UpdateTransaction.Phase.Recovering) { throw new InvalidOperationException("resume-needs-recovering"); }
+        return RecoverAsync(record, rollbackReserve, "recovery resumed", hosts, recovery, ct);
+    }
 
     static bool Serving(Hosts hosts, UpdateTransaction.Pair pair) => hosts.NewPair() == pair
         && hosts.Alive(pair.HostPid, pair.HostStarted) && hosts.Alive(pair.LauncherPid, pair.LauncherStarted);
