@@ -195,7 +195,7 @@ public sealed class RoleSeatIngressTests
         Assert.Equal("quiescing", (await Send("app", Message("seat-read", new { roleId = Seat }), device: "laptop")).GetProperty("seat").GetProperty("binding").GetProperty("state").GetString());
     }
 
-    // Re-review: only the claiming host's seat-end proves a pending binding stopped; a seat-release of one is stale.
+    // Only the claiming host's seat-end proves a pending binding stopped, even once the session is unpublished; a release is stale.
     [Fact]
     public async Task Only_an_end_proves_a_pending_binding_stopped()
     {
@@ -204,6 +204,7 @@ public sealed class RoleSeatIngressTests
         Assert.Null(Error(await Send("pwa", Message("seat-quiesce", new { roleId = Seat }), device: "phone-1")));
         var binding = new { roleId = Seat, epoch = 1, holderSessionId = A, activationId = ActA };
         Assert.Equal("stale", Error(await Send("host", Message("seat-release", binding))));
+        published.Clear();
         Assert.Null(Error(await Send("host", Message("seat-end", binding))));
     }
 

@@ -60,10 +60,10 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
             if (seat.State != SeatState.Open) { return new("closed", seat); }
             if (seat.Holder is { } current && (current.HolderSessionId != holder || current.ActivationId != activation || row.HostDevice != hostDevice))
             { return new("held", seat); }
-            // A pending binding's own session may take it back only after a mere lapse, from the same host and activation, never once
-            // quiesced or confirmed ended; anyone else waits for the stop proof (ended or vacated) and its lease to expire by store time.
-            if (seat.Pending is { } pending && (pending.HolderSessionId == holder
-                    ? seat.Quiesced || seat.PendingEnded || pending.ActivationId != activation || seat.PendingHost != hostDevice
+            // A pending binding's own execution (session and activation) may take it back after a mere lapse from its host, never once
+            // quiesced or ended; anyone else (a new activation too) waits for the stop proof and its lease to expire by store time.
+            if (seat.Pending is { } pending && (pending.HolderSessionId == holder && pending.ActivationId == activation
+                    ? seat.Quiesced || seat.PendingEnded || seat.PendingHost != hostDevice
                     : !(seat.PendingEnded && s.Now >= pending.ExpiresAt)))
             { return new("held", seat); }
             if (epoch != seat.HolderEpoch) { return new("stale", seat); }

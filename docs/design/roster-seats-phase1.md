@@ -54,23 +54,22 @@ can never be resurrected.
 
 ## Succession
 
-Owner, Dec 13 2026 19:27, with Eng's rules the same evening: a lapsed lease is not proof the holder
-stopped. A binding that expires, or that a person quiesces (`seat-quiesce`), becomes **pending**:
-its epoch advances, so the old holder's renewals, releases and custody changes are `stale`; it
-routes to no one and is admitted nothing; readers see its binding `quiescing` (holder session,
-activation and epoch, never the host). Until the stop is proven, another holder's claim is `held`.
-After a mere lapse the same holder, from the host that claimed it, may claim the seat again;
-after a quiesce it may not.
+Owner, Dec 13 2026 19:27, with Eng's rules the same evening: a lapsed lease is not proof the holder stopped. A binding
+that expires, or that a person quiesces (`seat-quiesce`), becomes **pending**: its epoch advances, so the old holder's
+renewals, releases and custody changes are `stale`; it routes to no one and is admitted nothing; readers see its binding
+`quiescing` (holder session, activation and epoch, never the host). Until the stop is proven, another holder's claim is
+`held`. After a mere lapse the same execution (session and activation), from the host that claimed it, may claim the
+seat again; after a quiesce it may not.
 
-The stop proof is the host that claimed the binding confirming that exact binding ended
-(`seat-end` with its holder session, activation and epoch; the host's own end record for that
-launch), (a `seat-release` proves nothing), or a person vacating it (`seat-vacate` naming the quiescing session, activation and epoch they saw: a holder that will never report, because its host
-is gone or it was started by hand). Removing the host from the device roster settles its pending
-bindings too; the account kill vacates held seats as before. Nothing is inferred from silence or a
-timeout. Once a confirmed end (or vacate) stands **and** the binding's lease has expired by store time,
-a successor claims at a strictly higher epoch, and the seat keeps its custody, which the successor
-may renew as the seat's current holder; until then even the ended holder cannot take it back. No
-grants, permissions or approvals transfer. A vacated binding still reads `quiescing` until then.
+The stop proof is the host that claimed the binding confirming that exact binding ended (`seat-end` with its holder
+session, activation and epoch, accepted from that admitted host though the ended session is no longer published; a
+`seat-release` proves nothing), or a person vacating it (`seat-vacate` naming the quiescing session, activation and
+epoch they saw: a holder that will never report, because its host is gone or it was started by hand). Removing the host
+from the device roster settles its pending bindings too; the account kill vacates held seats as before. Nothing is
+inferred from silence or a timeout. Once a confirmed end (or vacate) stands **and** the binding's lease has expired by
+store time, a successor (a new activation of the same session included) claims at a strictly higher epoch, and the seat
+keeps its custody, which the successor may renew as the seat's current holder; until then even the ended holder cannot
+take it back. No grants, permissions or approvals transfer. A vacated binding still reads `quiescing` until then.
 
 The host's seat client retakes a merely lapsed binding once (never after the session's end was asked for). The session's
 end sends `seat-end` for the binding the relay holds for that session, at the relay's epoch, and resends until confirmed.

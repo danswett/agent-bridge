@@ -91,12 +91,13 @@ public sealed class RoleSeatIngress
             case "seat-claim" or "seat-renew" or "seat-release" or "seat-end":
                 if (!host) { return Reply(id, "not-allowed"); }
                 if (roleId is null || holder is null || activation is null || epoch is not { } e) { return Reply(id, "bad-request"); }
+                // An ended session is unpublished, so its seat-end needs only the admitted claiming host (the store matches the host).
                 async Task<bool> Hosting(CancellationToken t) => await admitted(account, device, t) && hosts(account, device, holder);
                 return Reply(id, op switch
                 {
                     "seat-claim" => await store.ClaimAsync(account, roleId, e, holder, activation, device, Hosting, ct),
                     "seat-renew" => await store.RenewAsync(account, roleId, e, holder, activation, Hosting, ct, device),
-                    _ => await store.ReleaseAsync(account, roleId, e, holder, activation, Hosting, ct, device, ended: op == "seat-end"),
+                    _ => await store.ReleaseAsync(account, roleId, e, holder, activation, op == "seat-end" ? Admitted : Hosting, ct, device, ended: op == "seat-end"),
                 });
             case "seat-kill":
                 if (!host) { return Reply(id, "not-allowed"); }

@@ -80,7 +80,6 @@ public sealed class TableRoleSeatStoreTests
         Assert.NotNull(Assert.Single((await store.ReadAsync(Account)).Seats!).Pending);
         // Its host confirms that exact binding ended (another host cannot): the successor claims at a higher epoch.
         Assert.Equal("stale", (await store.ReleaseAsync(Account, Seat, 3, A, ActA, hostDevice: "host-b", ended: true)).Error);
-        // A release is no stop proof (re-review): only the end is.
         Assert.Equal("stale", (await store.ReleaseAsync(Account, Seat, 3, A, ActA, hostDevice: "host-a")).Error);
         Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 4, B, ActB, "host-b")).Error);
         Assert.Null((await store.ReleaseAsync(Account, Seat, 3, A, ActA, hostDevice: "host-a", ended: true)).Error);
@@ -147,9 +146,9 @@ public sealed class TableRoleSeatStoreTests
         Assert.Null((await store.ReleaseAsync(Account, Seat, 3, B, ActB, hostDevice: "host-b", ended: true)).Error);
         Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 4, A, ActA, "host-a")).Error);
         table.Now += RoleSeatRegistry.Lease;
-        // The ended holder itself never takes it back, even after its lease (re-review); a successor does.
+        // The ended execution never takes it back, even after its lease; a successor (a new activation of it included) does.
         Assert.Equal("held", (await store.ClaimAsync(Account, Seat, 4, B, ActB, "host-b")).Error);
-        Assert.Null((await store.ClaimAsync(Account, Seat, 4, A, ActA, "host-a")).Error);
+        Assert.Null((await store.ClaimAsync(Account, Seat, 4, B, ActA, "host-b")).Error);
     }
 
     [Fact]
