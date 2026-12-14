@@ -50,21 +50,26 @@ internal static class ObserverMode
             && Parse([Observer, "--profile", profile], imageFolder) is { } where
             ? (where.Root, where.Profile, package, version, new(PackageDigest.Sha256, hex)) : null;
 
-    // The trigger: the slot prepared, then the switch asked for; 0 once the pointer moved (the observer completes the switch
-    // from there), 1 when either refused, each said in the profile's log.
-    internal static async Task<int> SwitchAsync(Func<SlotPointer.Target> prepare, Func<SlotPointer.Target, Task<string?>> request, Action<string> log)
+    // The trigger: the slot staged, then the switch asked for; 0 once the pointer moved (the observer completes the switch
+    // from there), 1 when either refused or failed, each said in the profile's log.
+    internal static async Task<int> SwitchAsync(Func<SlotPointer.Target> stage, Func<SlotPointer.Target, Task<string?>> request, Action<string> log)
     {
         SlotPointer.Target next;
-        try { next = prepare(); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        try { next = stage(); }
+        catch (Exception e) when (Operational(e))
         {
             log($"update switch: no slot prepared: {e.GetType().Name}: {e.Message}");
             return 1;
         }
-        var refused = await request(next).ConfigureAwait(false);
+        string? refused;
+        try { refused = await request(next).ConfigureAwait(false); }
+        catch (Exception e) when (Operational(e)) { refused = $"{e.GetType().Name}: {e.Message}"; }
         log(refused is null ? $"update switch: {next.Slot.Version} published" : $"update switch: {next.Slot.Version} not published: {refused}");
         return refused is null ? 0 : 1;
     }
+
+    static bool Operational(Exception e) => e is IOException or UnauthorizedAccessException or InvalidDataException
+        or System.Text.Json.JsonException or System.Xml.XmlException or InvalidOperationException or System.ComponentModel.Win32Exception;
 
     // The update's own processes on the root image, by pid and exact start: this observer, and the watchdog its readiness
     // names. Readiness that cannot be read names none (the process then counts as a root alias, and recovery waits).
@@ -83,7 +88,7 @@ internal static class ObserverMode
         {
             if (ParseSwitch(args, AppContext.BaseDirectory) is not { } trigger) { Console.Error.WriteLine("update-mode-arguments-refused"); return 2; }
             return await SwitchAsync(
-                () => new SlotMigration(trigger.Root, CoordinatorHandoff.RuntimeTarget).Prepare(trigger.Package, trigger.Version, trigger.Digest),
+                () => new SlotMigration(trigger.Root, CoordinatorHandoff.RuntimeTarget).Stage(trigger.Package, trigger.Version, trigger.Digest, TimeSpan.FromSeconds(5)),
                 next => new SwitchRequester(trigger.Root, trigger.Profile, SwitchRequester.Launch).RequestAsync(next),
                 LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, trigger.Profile)));
         }
