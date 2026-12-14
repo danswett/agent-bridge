@@ -1289,7 +1289,7 @@ async Task<int> ServeAsync(HostHandover handover)
     using (var self = System.Diagnostics.Process.GetCurrentProcess())
     {
         _ = SwitchHealthReport.RunAsync(AppContext.BaseDirectory, self.Id, self.StartTime.ToUniversalTime().Ticks, Wire.DeviceId(identity.Key.Public), source,
-            () => local is not null, () => control.RelayNow.State, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
+            ct => SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct), () => control.RelayNow.State, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
     }
     await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
         credentials: agentCredentials, profile: profile);

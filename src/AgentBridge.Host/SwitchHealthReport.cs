@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
+using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
@@ -7,14 +8,15 @@ namespace AgentBridge.Host;
 // switch that started it, which the observer judges against the old host's baseline (SwitchHealth). Only a host started
 // from a slot (root\slots\<slot>) with a switch baseline in its root reports. It waits, up to its budget, for the relay to
 // accept it and for a complete discovery pass after the restored boundaries (RestoreRecorder, then the source's first
-// pass), then writes the result once: its slot, its own pid and start, every session with its instance id, and anything
-// it could not settle as unresolved (discovery held, a session whose process is unknown). A budget that runs out still
+// pass), then writes the result once: its slot, its own pid and start, whether its own pipe answers a request, every
+// session with its instance id, and anything it could not settle as unresolved (discovery held, a session whose process
+// is unknown or whose transcript was not read in full, as stop safety counts it). A budget that runs out still
 // writes what holds, so the gate fails by name rather than by silence. U4 queues no registrations, so there is nothing to
 // replay yet (U5 adds the queue and its replay).
 static class SwitchHealthReport
 {
     public static async Task<SwitchHealthFiles.Result?> RunAsync(string payload, int pid, long started, string machine, ISessionSource sessions,
-        Func<bool> pipeAnswered, Func<RelayState> relay, TimeProvider time, Action<string> log, TimeSpan budget, CancellationToken ct)
+        Func<CancellationToken, Task<bool>> pipeAnswers, Func<RelayState> relay, TimeProvider time, Action<string> log, TimeSpan budget, CancellationToken ct)
     {
         try
         {
@@ -37,17 +39,17 @@ static class SwitchHealthReport
             else
             {
                 if (pass.Held is { } held) { unresolved.Add($"discovery held: {held.Reason}"); }
-                foreach (var (session, process, _, _) in pass.Sessions)
+                foreach (var (session, process, transcriptRead, transcriptComplete) in pass.Sessions)
                 {
-                    if (process is { Id: > 0 } bound && bound.StartedAt is { } at)
-                    {
-                        listed.Add(new(session.Id, SessionInstance.Id(machine, session.Id, bound.Id, at.UtcTicks)));
-                    }
-                    else { unresolved.Add($"session {session.Id}: its process is unknown"); }
+                    if (process is not { Id: > 0 } bound || bound.StartedAt is not { } at) { unresolved.Add($"session {session.Id}: its process is unknown"); continue; }
+                    // Re-adopted only with its transcript read in full; listed under its ids either way, so the gate can tell.
+                    if (!transcriptRead || !transcriptComplete) { unresolved.Add($"session {session.Id}: its transcript was not read in full"); }
+                    listed.Add(new(session.Id, SessionInstance.Id(machine, session.Id, bound.Id, at.UtcTicks)));
                 }
             }
+            var answers = await pipeAnswers(ct);
             var result = new SwitchHealthFiles.Result(baseline.Transaction, baseline.Generation, "slots/" + Path.GetFileName(folder), pid, started,
-                pipeAnswered(), relay() == RelayState.Connected, Restored: pass is not null, Replayed: true, listed, unresolved);
+                answers, relay() == RelayState.Connected, Restored: pass is not null, Replayed: true, listed, unresolved);
             SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile, result);
             log($"switch health: reported for generation {baseline.Generation} ({unresolved.Count} unresolved)");
             return result;
@@ -58,5 +60,18 @@ static class SwitchHealthReport
             log($"switch health: not reported: {e.Message}");
             return null;
         }
+    }
+
+    // Whether this host's own pipe takes a connection and answers a request within the wait: a refusal is an answer too.
+    public static async Task<bool> PipeAnswersAsync(string folder, TimeSpan wait, CancellationToken ct)
+    {
+        try
+        {
+            await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), wait);
+            await channel.CallAsync(HostOps.Status).WaitAsync(wait, ct);
+            return true;
+        }
+        catch (HostErrorException) { return true; }
+        catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { return false; }
     }
 }

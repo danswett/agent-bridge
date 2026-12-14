@@ -2,6 +2,7 @@ using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -15,6 +16,7 @@ public sealed class SwitchHealthReportTests : IDisposable
     readonly FakeTimeProvider time = new(Now);
     readonly Sessions sessions = new();
     RelayState relay = RelayState.Connected;
+    bool pipe = true;
     string Slot => Path.Combine(root, "slots", "0.2.0-abc");
 
     public SwitchHealthReportTests()
@@ -28,13 +30,14 @@ public sealed class SwitchHealthReportTests : IDisposable
     sealed class Sessions : ISessionSource
     {
         public readonly Dictionary<string, SessionProcess?> Live = [];
+        public readonly HashSet<string> PartlyRead = [];
         public DiscoveryHeld? HeldNow;
         public bool InProgress;
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
         public IReadOnlyList<Session> Snapshot() => throw new InvalidOperationException("not coherent");
         public SessionStopSafetySnapshot? CaptureStopSafety() => InProgress ? null
-            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, true, true))]);
+            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, true, !PartlyRead.Contains(e.Key)))]);
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
@@ -48,7 +51,7 @@ public sealed class SwitchHealthReportTests : IDisposable
     void Baseline() => Assert.Null(SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
 
     Task<SwitchHealthFiles.Result?> Report(string? payload = null) =>
-        SwitchHealthReport.RunAsync(payload ?? Slot, 300, 400, Machine, sessions, () => true, () => relay, time, _ => { }, TimeSpan.FromSeconds(20), CancellationToken.None);
+        SwitchHealthReport.RunAsync(payload ?? Slot, 300, 400, Machine, sessions, _ => Task.FromResult(pipe), () => relay, time, _ => { }, TimeSpan.FromSeconds(20), CancellationToken.None);
 
     SwitchHealthFiles.Result? Written => SwitchHealthFiles.Read<SwitchHealthFiles.Result>(root, SwitchHealthFiles.ResultFile);
 
@@ -106,6 +109,43 @@ public sealed class SwitchHealthReportTests : IDisposable
     }
 
     [Fact]
+    public async Task A_session_whose_transcript_was_not_read_in_full_is_unresolved_but_listed()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Baseline();
+        sessions.PartlyRead.Add("s1");
+
+        await Drive(Report());
+
+        Assert.Equal(["session s1: its transcript was not read in full"], Written!.Unresolved);
+        Assert.Equal(["s1"], Written.Sessions.Select(l => l.SessionId));
+    }
+
+    [Fact]
+    public async Task A_pipe_that_does_not_answer_is_reported_so()
+    {
+        Baseline();
+        pipe = false;
+
+        await Drive(Report());
+
+        Assert.False(Written!.PipeAnswered);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_pipe_probe_needs_a_reply_from_a_listening_host()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
+        Assert.False(await SwitchHealthReport.PipeAnswersAsync(folder, TimeSpan.FromSeconds(1), CancellationToken.None));
+
+        await using (LocalServer.Start(LocalEndpoint.For(folder), (_, _, _) => Task.FromResult<object?>(new { }), _ => { }))
+        {
+            Assert.True(await SwitchHealthReport.PipeAnswersAsync(folder, TimeSpan.FromSeconds(5), CancellationToken.None));
+        }
+    }
+
+    [Fact]
     public async Task Without_a_complete_pass_by_its_budget_restore_is_not_claimed()
     {
         Baseline();
@@ -139,7 +179,7 @@ public sealed class SwitchHealthReportTests : IDisposable
 
         Assert.Contains("""
                     _ = SwitchHealthReport.RunAsync(AppContext.BaseDirectory, self.Id, self.StartTime.ToUniversalTime().Ticks, Wire.DeviceId(identity.Key.Public), source,
-                        () => local is not null, () => control.RelayNow.State, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
+                        ct => SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct), () => control.RelayNow.State, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
             """.Replace("\r\n", "\n"), File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")).Replace("\r\n", "\n"));
     }
 }
