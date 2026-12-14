@@ -402,7 +402,9 @@ public sealed class UpdateObserverLoopTests : IDisposable
     [Theory]
     [InlineData("""{"Slot":null,"Package":"packages/0.2.0.nupkg"}""")]
     [InlineData("""{"Slot":{"RelativePath":null,"Version":"0.2.0","Digest":{"Algorithm":"sha256","Hex":"aa"},"ManifestIdentity":"i"},"Package":"packages/0.2.0.nupkg"}""")]
-    [InlineData("""{"Slot":{"RelativePath":"../../elsewhere","Version":"0.2.0","Digest":{"Algorithm":"sha256","Hex":"aa"},"ManifestIdentity":"i"},"Package":"packages/0.2.0.nupkg"}""")]
+    // Otherwise valid (a whole digest): only its path is wrong.
+    [InlineData("""{"Slot":{"RelativePath":"../../elsewhere","Version":"0.2.0","Digest":{"Algorithm":"SHA256","Hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"ManifestIdentity":"i"},"Package":"packages/0.2.0.nupkg"}""")]
+    [InlineData("""{"Slot":{"RelativePath":"slots/0.2.0-a/nested","Version":"0.2.0","Digest":{"Algorithm":"SHA256","Hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"ManifestIdentity":"i"},"Package":"packages/0.2.0.nupkg"}""")]
     public void A_request_with_a_damaged_slot_reference_is_consumed_as_damage(string next)
     {
         File.WriteAllText(Path.Combine(root, UpdateRequest.FileName),
