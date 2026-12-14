@@ -93,11 +93,6 @@ public sealed class InboxHost : IDisposable
 
     public HostReply Query(Guid operationId) => Reply(operationId);
 
-    // Whether env is a retry of the known operation with its id: everything its sender set matches but when it was made, which a later
-    // envelope always changes. Another sender, destination or text under a reused id is not.
-    public bool IsRetry(Envelope env) => store.Sent(env.Fields.OperationId) is { } first && first.Origin == env.Origin &&
-        first.Fields with { CreatedAt = default } == env.Fields with { CreatedAt = default, Payload = default };
-
     public void Quiesce() { lock (gate) { if (phase != HostPhase.Stopped) { (phase, phaseAt) = (HostPhase.Quiescing, clock()); } } }
 
     // §3: claim before handoff, compare-and-set completion against the claim's revision; every write carries its outbox row.
