@@ -1,6 +1,5 @@
 using System.Text;
 using System.Text.Json;
-using AgentBridge.Protocol;
 using AgentBridge.Relay;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
@@ -191,7 +190,7 @@ public class RelayMessageOutcomesTests
         Assert.True((await store.ReadAsync(Assert.Single(store.Names), default))!.Body.Length <= RelayMessageQueue.MaxDocumentBytes);
     }
 
-    // The wire: only the target host's socket reports; results carry uncertain and late, which the typed receipt reads.
+    // The wire: only the target host's socket reports, and its result carries uncertain.
     [Fact]
     public async Task The_target_hosts_message_outcome_is_answered_with_uncertain_and_late()
     {
@@ -200,10 +199,8 @@ public class RelayMessageOutcomesTests
         var handler = new RelayMessageHandlers(Queue(), host, NullLogger<RelayMessageHandlers>.Instance, clock);
         Task Send(object control) => handler.HandleAsync(JsonSerializer.SerializeToElement(control));
         await Send(new { t = "message-outcome", request = offer.Request, host = Host, session = "session-a", outcome = "uncertain" });
-        var reply = host.Replies[^1];
-        Assert.True(reply.GetProperty("uncertain").GetBoolean());
-        var receipt = RelayMessages.Read(JsonSerializer.SerializeToUtf8Bytes(reply), new(Account, Host, offer.Request, "session-a"));
-        Assert.True(Assert.IsType<RelayMessageAtHost>(receipt).Uncertain);
+        Assert.True(host.Replies[^1].GetProperty("uncertain").GetBoolean());
+        Assert.Equal("delivered-to-host", host.Replies[^1].GetProperty("state").GetString());
 
         await Send(new { t = "message-outcome", request = offer.Request, host = Sender, session = "session-a", outcome = "delivered" });
         Assert.Equal("not-target", host.Replies[^1].GetProperty("error").GetString());
@@ -212,25 +209,6 @@ public class RelayMessageOutcomesTests
         await Send(new { t = "message-outcome", request = offer.Request, host = Host, session = "session-a", outcome = "failed", reason = "refused" });
         Assert.Equal("state-regression", host.Replies[^1].GetProperty("error").GetString());
         Assert.Equal("delivered-to-host", (await Queue().LookupAsync(Account, Host, Sender, "principal", offer.Request))!.State);
-    }
-
-    // A receipt reads uncertain (exactly true, on host custody) and late (delivered or uncertain, on expiry); out of place it is unreadable.
-    [Theory]
-    [InlineData("\"state\":\"failed\",\"reason\":\"expired\",\"late\":\"delivered\"", "delivered", false)]
-    [InlineData("\"state\":\"delivered-to-session\",\"uncertain\":true", null, true)]
-    [InlineData("\"state\":\"queued\",\"uncertain\":true", "-", false)]
-    [InlineData("\"state\":\"delivered-to-host\",\"uncertain\":false", "-", false)]
-    [InlineData("\"state\":\"delivered-to-host\",\"uncertain\":\"true\"", "-", false)]
-    [InlineData("\"state\":\"delivered-to-host\",\"late\":\"delivered\"", "-", false)]
-    [InlineData("\"state\":\"failed\",\"reason\":\"refused\",\"late\":\"delivered\"", "-", false)]
-    [InlineData("\"state\":\"failed\",\"reason\":\"expired\",\"late\":\"typed\"", "-", false)]
-    public void A_receipt_reads_uncertain_and_late_only_where_they_belong(string fields, string? late, bool uncertain)
-    {
-        var request = Guid.NewGuid();
-        var json = Encoding.UTF8.GetBytes($"{{\"t\":\"message-result\",\"host\":\"{Host}\",\"request\":\"{request:D}\",{fields}}}");
-        if (late == "-") { Assert.Throws<RelayMessageException>(() => RelayMessages.Read(json, new(Account, Host, request, "s"))); return; }
-        var receipt = RelayMessages.Read(json, new(Account, Host, request, "s"));
-        Assert.Equal((late, uncertain), (receipt.Late, receipt.Uncertain));
     }
 
     static (string, bool) Shape(RelayMessageQueue.Receipt receipt) => (receipt.State, receipt.Uncertain);

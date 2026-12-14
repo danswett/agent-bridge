@@ -170,10 +170,6 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
     [InlineData("unavailable", LiteKind.Unconfirmed, "unavailable")]
     [InlineData("unknown", LiteKind.Unconfirmed, "unknown")]
     [InlineData("other-request", LiteKind.Unconfirmed, AgentLiteSender.BadAck)]
-    // O3: possibly typed, or a late outcome after expiry, is never offered as safe to resend; a confirmed delivery still wins.
-    [InlineData("host-uncertain", LiteKind.Unconfirmed, RelayMessageSender.HandoffUnconfirmed)]
-    [InlineData("session-uncertain", LiteKind.Delivered, null)]
-    [InlineData("expired-late", LiteKind.Unconfirmed, RelayMessageSender.HandoffUnconfirmed)]
     public async Task The_outcome_never_claims_more_than_the_relay_answered(string answer, LiteKind kind, string? code)
     {
         relay.Answer = c => answer switch
@@ -185,9 +181,6 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
             "refused" => new RelayMessageRefused(c, "quota"),
             "unavailable" => new RelayMessageUnavailable(c),
             "unknown" => new RelayMessageUnknown(c, "later-state"),
-            "host-uncertain" => new RelayMessageAtHost(c) { Uncertain = true },
-            "session-uncertain" => new RelayMessageAtSession(c) { Uncertain = true },
-            "expired-late" => new RelayMessageFailed(c, "expired") { Late = "delivered" },
             _ => new RelayMessageQueued(c with { Request = Guid.NewGuid() }),
         };
         using var outbox = Outbox();
