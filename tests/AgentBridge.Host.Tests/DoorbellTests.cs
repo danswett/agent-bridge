@@ -42,11 +42,13 @@ public sealed class DoorbellTests : IDisposable
     DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], Append, _ => { },
         replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
 
-    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null, Action<string>? log = null)
+    sealed class Owned(Func<int, bool> owns) : IInputOwnership { int asked; public bool InboxOwns(string sessionId) => owns(++asked); }
+
+    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null, Action<string>? log = null, IInputOwnership? ownership = null)
     {
         var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
             blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
-        return (store, new(store, journal, composer, time, log ?? (_ => { }), new AgentBridge.Host.Delivery.DeliveryGate(time)));
+        return (store, new(store, journal, composer, time, log ?? (_ => { }), new AgentBridge.Host.Delivery.DeliveryGate(time), ownership: ownership));
     }
 
     string RingAndSettle(DoorbellRinger ringer)
@@ -57,6 +59,21 @@ public sealed class DoorbellTests : IDisposable
     }
 
     DoorbellLane Clear(DateTimeOffset since) => new(false, true, true, true, since);
+
+    // inbox-contract §2: an inbox-owned session has no console input, so mail for it is never rung, probed or entered there.
+    [Fact]
+    public void An_inbox_owned_session_gets_no_ring_probe_or_key_even_when_the_inbox_takes_it_mid_ring()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal, ownership: new Owned(_ => true));
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(Item(), "agent", "normal"));
+        Assert.Equal("inbox-owned", ringer.Ring(target, 1));
+        Assert.Null(ringer.Probe(S, "probe", () => true, () => true));
+        Assert.Empty(journal.Rings(S)); Assert.Empty(composer.Typed); Assert.Equal(0, composer.Asked);
+
+        var (_, flips) = Open(journal, ownership: new Owned(n => n > 1)); // owned from the key fence on
+        Assert.Equal("not-current", flips.Ring(target, 2));
+        Assert.Empty(journal.Rings(S)); Assert.Empty(composer.Typed);
+    }
 
     [Theory, InlineData(false), InlineData(true)]
     public void A_width_refusal_stays_logged_once_when_a_widened_attempt_is_fenced_before_the_ring(bool throws)
