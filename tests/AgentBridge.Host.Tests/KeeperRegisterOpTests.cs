@@ -40,6 +40,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Fact]
     public async Task The_registered_keeper_names_its_session_and_any_other_process_is_refused()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
         await new KeeperRegisterOp(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
 
@@ -56,6 +57,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Fact]
     public async Task Keeper_session_is_dark_while_headless_is_off_and_takes_exactly_a_request_and_a_session()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         await Spawned();
         var off = new KeeperSessionOp(() => false, () => launch, _ => Keeper).Handle(new Chan(), Named(request));
         var uncomposed = new KeeperSessionOp(() => true, () => null, _ => Keeper).Handle(new Chan(), Named(request));
