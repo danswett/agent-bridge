@@ -1257,9 +1257,11 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     await using var placementLifetime = service.FleetAutoLaunch;
     // relayMessages.enabled (#5671, X2): null while off, so the sender below is exactly AgentLiteSender.ForHost and no relay socket is subscribed.
+    var relayTargets = settings.RelayMessages ? AgentBridge.Host.Lite.RelayMessageTargetResolver.Observe(new(identity.Folder, Log), source) : null;
     await using var relayMessages = AgentBridge.Host.Lite.RelayMessageComposition.Create(settings, new(identity.Folder, identity.Key, () => identity.Account?.AccountId,
         liteMode, source.ProcessOf, Log) { Handoff = laneComposition is null ? null : new AgentBridge.Host.Lite.LaneCompositionRelayHandoff(laneComposition), Stopping = stop.Token,
         Status = laneComposition is null ? null : laneComposition.Status,
+        Ended = relayTargets is null ? null : session => relayTargets.Ended(source, session),
         Peers = new AgentBridge.Host.Lite.OwnLitePeers(new OwnPeers(identity.Folder, () => liteMode.On, () => identity.Account?.AccountId)) });
     var liteSender = AgentBridge.Host.Lite.RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink, agentCredentials, identity.Key.Public, senderOutbox);
     // #6952: held cross-machine sends proven never to have left go again, same request id, once their host is back.

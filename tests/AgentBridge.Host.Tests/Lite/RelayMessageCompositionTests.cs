@@ -409,4 +409,29 @@ public sealed class RelayMessageCompositionTests : IDisposable
         var correlation = new RelayMessageCorrelation(Account, Wire.DeviceId(target.Public), Guid.NewGuid(), TargetSession);
         Assert.IsType<RelayMessageUnavailable>(await composed.LookupAsync(correlation, $"agent:{Self}/{SenderSession}", CancellationToken.None, TimeSpan.FromMilliseconds(200)));
     }
+
+    // S13: a delivery for an exact target with no live process and positive ended evidence is never acknowledged; it is reported
+    // failed target-ended, which takes the relay's custody of it in the same write.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_delivery_to_an_ended_target_is_reported_failed_not_acknowledged()
+    {
+        // As the production handoff does with no live process (no durable custody).
+        handoff.Answer = DeliveryOfferState.Refused;
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts() with
+        {
+            ProcessOf = _ => null, Ended = session => session == TargetSession,
+            Status = (_, _, _) => new(DeliveryOfferState.Refused, Code: "unknownRequest"),
+            Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow),
+        })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        var request = Guid.NewGuid();
+        socket.Raise(Frame(request));
+        await Until(() => handoff.Offers.Count == 1);
+        Assert.Equal(1, await composed.ReportOutcomesAsync(CancellationToken.None));
+        var report = socket.Sent.Single(f => f.GetProperty("t").GetString() == "message-outcome");
+        Assert.Equal((request, "failed", "target-ended"), (report.GetProperty("request").GetGuid(), report.GetProperty("outcome").GetString(), report.GetProperty("reason").GetString()));
+        Assert.DoesNotContain("message-ack", socket.Types());
+    }
 }

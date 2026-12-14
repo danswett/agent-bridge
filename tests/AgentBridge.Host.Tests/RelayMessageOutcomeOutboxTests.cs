@@ -10,6 +10,7 @@ public sealed class RelayMessageOutcomeOutboxTests : IDisposable
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-relay-outcomes-" + Guid.NewGuid().ToString("N"));
     readonly List<(Guid Request, string Session, string Outcome, string? Reason)> reports = [];
     DeliveryOfferStatus? status = new(DeliveryOfferState.Queued);
+    bool targetEnded;
     Func<string, (string?, string?)> answer = outcome => (outcome == "uncertain" ? "delivered-to-host" : outcome == "delivered" ? "delivered-to-session" : "failed", null);
 
     RelayMessageOutcomeOutbox Outbox() { Directory.CreateDirectory(folder); return new(folder, _ => { }); }
@@ -18,7 +19,7 @@ public sealed class RelayMessageOutcomeOutboxTests : IDisposable
     {
         reports.Add((request, session, outcome, reason));
         return Task.FromResult(answer(outcome));
-    }, CancellationToken.None);
+    }, CancellationToken.None, _ => targetEnded);
 
     public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); } }
 
@@ -103,6 +104,25 @@ public sealed class RelayMessageOutcomeOutboxTests : IDisposable
         await Tick(outbox);
         await Tick(outbox);
         Assert.Equal(["uncertain"], reports.Select(r => r.Outcome));
+    }
+
+    // S13: a delivery the lane never took, for an ended target, is reported failed target-ended only while the lane still has no record
+    // of it and the evidence holds; a lane that takes it reports its own outcome, and a target back again owes nothing.
+    [WindowsTheory("The outcome outbox folder is private on Windows.")]
+    [InlineData("ended", "failed target-ended")]
+    [InlineData("not-ended", "")]
+    [InlineData("taken", "delivered")]
+    public async Task An_ended_target_is_reported_failed_only_while_nothing_was_sent(string how, string expected)
+    {
+        var outbox = Outbox();
+        outbox.TrackEnded(Guid.NewGuid(), "s", "agent:h/s");
+        status = new(DeliveryOfferState.Refused, Code: "unknownRequest");
+        targetEnded = how == "ended";
+        if (how == "taken") { status = new(DeliveryOfferState.Queued); await Tick(outbox); status = new(DeliveryOfferState.Delivered); }
+        await Tick(outbox);
+        await Tick(outbox);
+        Assert.Equal(expected, string.Join(",", reports.Select(r => $"{r.Outcome} {r.Reason}".Trim())));
+        Assert.Empty(Directory.GetFiles(Path.Combine(folder, "relay-message-outcomes"), "*.json"));
     }
 
     sealed class WindowsTheoryAttribute : TheoryAttribute

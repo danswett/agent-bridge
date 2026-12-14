@@ -35,6 +35,8 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         public Func<IRelayMessageSocket, bool> RoleSendOffered { get; init; } = socket => socket is RelayClient client && client.Capabilities.Contains(RoleSendCapability);
         // S9b: the delivery lane's status for a request (LaneComposition.Status); null reports no session outcomes.
         public Func<Guid, string, DeliverySender, DeliveryOfferStatus?>? Status { get; init; }
+        // S13: positive evidence that an exact target session has ended (RelayMessageTargetResolver); null never reads one as ended.
+        public Func<string, bool>? Ended { get; init; }
     }
 
     readonly Parts parts;
@@ -77,7 +79,7 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         {
             var result = await Bound().OutcomeAsync(request, session, outcome, reason, token);
             return (result.State, result.Error);
-        }, ct);
+        }, ct, parts.Ended);
 
     async Task ReportEveryAsync(TimeSpan every)
     {
@@ -164,6 +166,12 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         var sender = new DeliverySender(d.Principal);
         var durable = parts.ProcessOf(d.Session) is { } process
             ? new DeliveryQueueItem(d.Request, d.Session, d.Session, sender, body, account, process, parts.Time.GetUtcNow()) : null;
+        // S13: with no live target the lane refuses it and it stays queued; an ended target is owed a visible failure instead.
+        if (durable is null && parts.Ended?.Invoke(d.Session) == true)
+        {
+            try { outcomes?.TrackEnded(d.Request, d.Session, d.Principal); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { parts.Log($"relay message {id}: ended target not tracked ({e.GetType().Name})"); }
+        }
         sessions[d.Request] = (d.Session, d.Principal);
         // Drain re-checks that the sender host is still pinned with the key this envelope verified against (revocation fails closed).
         return new(d.Request, d.Session, sender, body, () => parts.Mode.On && parts.Account() == account
