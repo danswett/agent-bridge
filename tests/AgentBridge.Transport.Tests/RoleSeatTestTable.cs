@@ -37,6 +37,7 @@ internal sealed class RoleSeatTestTable : ISessionLogTable
             if (action.ActionType == TableTransactionActionType.Add && found) { throw new RequestFailedException(409, "EntityAlreadyExists"); }
             if (action.ActionType != TableTransactionActionType.Add && (!found || action.ETag != ETag.All && action.ETag != current!.ETag))
             { throw new RequestFailedException(found ? 412 : 404, "UpdateConditionNotSatisfied"); }
+            if (action.ActionType == TableTransactionActionType.Delete) { next.Remove((row.PartitionKey, row.RowKey)); continue; }
             next[(row.PartitionKey, row.RowKey)] = new TableEntity(row) { ETag = new ETag($"W/\"{++version}\"") };
         }
         Rows.Clear();
