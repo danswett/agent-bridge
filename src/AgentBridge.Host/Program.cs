@@ -803,6 +803,16 @@ async Task<int> ServeAsync(HostHandover handover)
     // Clear and send (#804): the same approved devices, and off unless replies.clearAndSend is confirm.
     // #6866 step 4: a session launched into a catalog role claims its seat through this (the launch hook, LANE-NATIVE).
     using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
+    // review.consumer (review-records.md S4a-2), off by default: review-head hints, re-read on GitHub, then coordinator claims as this
+    // host's chief seat holder. The read token is the agent-accounts vault's review.readToken, which this build has no store for yet:
+    // with no token every hint is dropped as unreadable, so turning it on claims nothing until that store lands.
+    foreach (var problem in settings.ReviewProblems) { Log($"config.json: {problem}"); }
+    var reviewClaimer = new AgentBridge.Host.Fleet.ReviewNeedClaimer(roleSeats.ReviewRequestAsync, () => roleSeats.HeldSession("chief"),
+        settings.Review.Families, settings.Review.Models, Log);
+    var reviewHeads = settings.Review.Consumer
+        ? new AgentBridge.Host.Fleet.ReviewHeadConsumer(new AgentBridge.Host.Fleet.GitHubHeadReader(new SocketsHttpHandler(), () => null).ReadAsync,
+            async (repository, pr, head, ct) => (await reviewClaimer.ClaimAsync(repository, pr, head, ct)).Settled, log: Log)
+        : null;
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
     // Before the connector, which launches from the card through it.
@@ -1333,7 +1343,16 @@ async Task<int> ServeAsync(HostHandover handover)
             control.SetRelay(RelayState.Connecting, reconnects > 0 ? $"reconnecting (attempt {reconnects})" : null);
             attempt.Restart();
             // Roster cut 6 (#6121): this host assembles shard pages (RelayFleetRoster.Shards), so it says so; publishing stays a separate flag.
-            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true);
+            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true,
+                reviewHead: reviewHeads is not null);
+            if (reviewHeads is not null)
+            {
+                relay.ReviewHeadReceived += frame => _ = Task.Run(async () =>
+                {
+                    try { await reviewHeads.HandleAsync(frame, current.Token); }
+                    catch (Exception e) { Log($"review hint: not handled ({e.GetType().Name})"); } // a detached task: every failure is observed here
+                });
+            }
             diagnosticsJournal.Record(JournalEvents.RelayConnected(attempt.Elapsed, HostVersion()));
             var remote = trustedPeers.Handler(service, agentAudit);
             var hub = new ChannelHub(relay, identity.Key, name, "host", trustedPeers.Allows)

@@ -119,6 +119,11 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public IReadOnlyList<string> MessageDeliveryProblems { get; init; } = [];
 
+    // review (S4a): the review-head consumer, off unless turned on here.
+    public ReviewSettings Review { get; init; } = ReviewSettings.Default;
+
+    public IReadOnlyList<string> ReviewProblems { get; init; } = [];
+
     // The AP5-lite settings as config.json says now, for a caller that must not need a restart:
     // read afresh on each call, and off for anything that cannot be read with confidence.
     public static AgentMessagingSettings CurrentAgentMessaging(string folder)
@@ -238,6 +243,7 @@ public sealed record HostSettings(bool RemoteApproval)
             var (agents, agentsProblems) = AgentPolicy.Read(root.TryGetProperty("agents", out var ag) ? ag : null);
             var (security, securityProblems) = SecuritySettings.Read(root.TryGetProperty("security", out var sec) ? sec : null);
             var (messageDelivery, messageDeliveryProblems) = MessageDeliverySettings.Read(root.TryGetProperty("messageDelivery", out var md) ? md : null);
+            var (review, reviewProblems) = ReviewSettings.Read(root.TryGetProperty("review", out var rv) ? rv : null);
             var settings = Default with
             {
                 Reaper = SessionReaperSettings.Read(root),
@@ -258,6 +264,8 @@ public sealed record HostSettings(bool RemoteApproval)
                 SecurityProblems = securityProblems.Count == 0 ? [] : securityProblems,
                 MessageDelivery = messageDelivery,
                 MessageDeliveryProblems = messageDeliveryProblems.Count == 0 ? [] : messageDeliveryProblems,
+                Review = review,
+                ReviewProblems = reviewProblems.Count == 0 ? [] : reviewProblems,
             };
             if (root.TryGetProperty("load", out var load) && load.ValueKind != JsonValueKind.Null)
             {

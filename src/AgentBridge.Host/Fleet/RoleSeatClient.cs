@@ -33,7 +33,7 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     readonly ConcurrentDictionary<string, Binding> held = new(StringComparer.Ordinal);
     // Claim and end of one role run one at a time, so an end waits for a claim in flight and then ends what it bound.
     readonly ConcurrentDictionary<string, SemaphoreSlim> gates = new(StringComparer.Ordinal);
-    readonly SemaphoreSlim inFlight = new(MaxInFlight, MaxInFlight);
+    readonly SemaphoreSlim inFlight = new(MaxInFlight, MaxInFlight), reviewInFlight = new(1, 1);
     int renewing;
     readonly TimeProvider time;
     readonly Action<string>? log;
@@ -53,6 +53,17 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     }
 
     public void Attach(RelayClient? connection) => Volatile.Write(ref relay, connection);
+
+    // The session this host holds the role's seat for now (a binding not ending and not lapsed), or null. Review-head consumer (S4a).
+    public string? HeldSession(string roleName) =>
+        held.TryGetValue(RoleSeatId.For(roleName), out var b) && !b.Ending && !b.Lapsed(time.GetUtcNow()) ? b.SessionId : null;
+
+    // A review-* request on the same connection; null when there is no relay or no reply. Its own one-request bound (the relay
+    // counts review requests apart from seat requests), so review traffic never queues a seat renewal behind it.
+    public async Task<JsonElement?> ReviewRequestAsync(Func<long, object> message, CancellationToken ct = default) =>
+        (await SendAsync(message, ct, capability: ReviewCapability, gate: reviewInFlight)).Reply;
+
+    public const string ReviewCapability = "reviewRecordsV1";
 
     public async Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default)
     {
@@ -186,21 +197,23 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     async Task<JsonElement?> RequestAsync(Func<long, object> message, CancellationToken ct) => (await SendAsync(message, ct)).Reply;
 
     // Sent: the request was handed to a connection, so a missing reply leaves its outcome unknown.
-    async Task<(JsonElement? Reply, bool Sent)> SendAsync(Func<long, object> message, CancellationToken ct, Action? handedOff = null)
+    async Task<(JsonElement? Reply, bool Sent)> SendAsync(Func<long, object> message, CancellationToken ct, Action? handedOff = null, string capability = Capability,
+        SemaphoreSlim? gate = null)
     {
-        await inFlight.WaitAsync(ct);
+        var bound = gate ?? inFlight;
+        await bound.WaitAsync(ct);
         var sent = false;
         try
         {
             if (send is not null) { sent = true; handedOff?.Invoke(); return (await send(message, ct), true); }
-            if (Volatile.Read(ref relay) is not { } r || !r.Capabilities.Contains(Capability)) { return (null, false); }
+            if (Volatile.Read(ref relay) is not { } r || !r.Capabilities.Contains(capability)) { return (null, false); }
             sent = true;
             handedOff?.Invoke();
             return (await r.SeatRequestAsync(message, ct), true);
         }
         catch (Exception e) when (e is TimeoutException or IOException or System.Net.WebSockets.WebSocketException or ObjectDisposedException
             || e is OperationCanceledException && !ct.IsCancellationRequested) { return (null, sent); }
-        finally { inFlight.Release(); }
+        finally { bound.Release(); }
     }
 
     // A seat-result always carries error, null or a code; anything else is not a confirmation of anything.
