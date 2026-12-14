@@ -234,6 +234,15 @@ whenever its relay advertises `rosterDurableErrorV1`** (Eng flip, #6398); reader
 and without the capability the old path is unchanged. With the widened stamps also on, readers synthesize their decisions
 (`sessionsByState`) from them.
 
+### Execution identity (roster cut 7, dark)
+
+Relays advertise `rosterExecutionIdentityV1` (#6122; design/roster-contract.md "Exact fields"). Only on that connection, and
+only once a host floor is confirmed (it is passed as off today, since hosts before it refuse shard rows with members their
+catalog lacks), does a host add optional session `agentKind` (`copilot`, `claude`, `codex` or `unknown`) and `hostVersion`
+(the host's version as machine health reads it). `cliVersion` (the agent CLI's version) is admitted too and comes in a later
+slice. A version is printable ASCII of at most 64 characters; anything else is left out, never guessed, and an unknown kind or
+a malformed version rejects the record.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add

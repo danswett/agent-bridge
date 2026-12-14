@@ -123,13 +123,19 @@ function New-AppNotices(
             $provenancePath = Get-AppNoticePath $RepositoryRoot $provenanceRelative
             $provenance = Get-Content -LiteralPath $provenancePath -Raw | ConvertFrom-Json -AsHashtable
             $repository = $metadata.SelectSingleNode('*[local-name()="repository"]')
+            $declaredCommit = if ($repository) { $repository.GetAttribute('commit') } else { '' }
             $declarationMatches = if ($licenseType -ceq 'expression') {
                 $licenseValue -and $provenance['licenseExpression'] -ceq $licenseValue -and
                 $provenance['repositoryCommit'] -cmatch '^[0-9a-f]{40}$' -and
                 $provenance['repositoryUrl'] -and $repository -and
                 $repository.GetAttribute('type') -ceq 'git' -and
                 $repository.GetAttribute('url') -ceq $provenance['repositoryUrl'] -and
-                $repository.GetAttribute('commit') -ceq $provenance['repositoryCommit']
+                $(if ($declaredCommit) { $declaredCommit -ceq $provenance['repositoryCommit'] } else {
+                        # The package names its repository but no commit: the reviewed commit is pinned with its evidence, and the
+                        # notice must come from the repository at exactly that commit.
+                        "$($provenance['repositoryCommitEvidence'])".StartsWith("$($provenance['repositoryUrl'])/", [StringComparison]::Ordinal) -and
+                        "$($provenance['noticeSourceUrl'])".StartsWith("$($provenance['repositoryUrl'])/blob/$($provenance['repositoryCommit'])/", [StringComparison]::Ordinal)
+                    })
             } elseif (-not $license -and $licenseUrl) {
                 $copyright = $metadata.SelectSingleNode('*[local-name()="copyright"]')
                 $copyrightValue = if ($copyright) { $copyright.InnerText } else { '' }
@@ -155,6 +161,24 @@ function New-AppNotices(
             }
             $legal = @($notice, $provenancePath)
             $index.Add("`nPinned upstream notice for $id/$($packageVersion): $($provenance['noticeSourceUrl'])")
+            # Further upstream notices the licence requires alongside it (an Apache-2.0 NOTICE), each pinned by its own hash.
+            # Optional, but when present it must be a non-empty list of complete entries: nothing is silently skipped.
+            $extras = $provenance['additionalNotices']
+            if ($provenance.ContainsKey('additionalNotices') -and ($extras -isnot [Collections.IList] -or $extras.Count -eq 0)) {
+                throw "upstream notice provenance does not identify $id/$packageVersion and its declared licence/repository"
+            }
+            foreach ($extra in $extras) {
+                if ($extra -isnot [Collections.IDictionary] -or -not $extra['file'] -or -not $extra['sourceUrl'] -or $extra['sha256'] -cnotmatch '^[0-9a-f]{64}$') {
+                    throw "upstream notice provenance does not identify $id/$packageVersion and its declared licence/repository"
+                }
+                $extraPath = Get-AppNoticePath $legalRoot $extra['file']
+                if ((Get-FileHash -LiteralPath $extraPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $extra['sha256']) {
+                    throw "upstream notice hash mismatch: $id/$packageVersion"
+                }
+                $legal += $extraPath
+                $index.Add("Pinned upstream notice for $id/$($packageVersion): $($extra['sourceUrl'])")
+            }
+            $legal = @($legal | Sort-Object -Unique)
         }
         if (-not $licenseValue) { Write-Warning "$id/$packageVersion has no declared licence expression or file; its bundled notices are not licence clearance" }
         $packageFiles = @(foreach ($source in $legal) {
