@@ -596,5 +596,46 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.Null(new WriterIntent(root, time).Read());
         Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
     }
+
+    // A handoff that could not be cleared at the commit (held open a moment) is a committed switch's leftover: the next look
+    // clears it, the intent follows, and the observer is idle again, with nothing deleted by hand.
+    [Fact]
+    public async Task A_handoff_left_by_a_commit_is_cleared_by_a_later_look()
+    {
+        Pending();
+        Healthy();
+        var handoff = Path.Combine(root, "baseline-handoff.json");
+        using (new FileStream(handoff, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.Equal("committed", await Step());
+            // Still held at the next look: nothing ends, it is looked at again.
+            Assert.Equal("pointer-changed", await Step());
+        }
+        Assert.True(File.Exists(handoff));
+        Assert.Null(TransactionNow);
+
+        Assert.Equal("handoff-cleared", await Step());
+        Assert.False(File.Exists(handoff));
+        Assert.Equal("intent-cleared", await Step());
+        Assert.Equal("idle", await Step());
+    }
+
+    // Only a committed switch's: with its record standing, or the pointer at another generation (a rollback), it stays.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_handoff_that_is_no_committed_leftover_is_not_cleared(bool recordStands)
+    {
+        Pending();
+        if (!recordStands)
+        {
+            File.Delete(Path.Combine(root, "update-txn.json"));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":4}""");
+        }
+        using var held = Lock();
+
+        Assert.Equal(recordStands ? "transaction-pending" : "not-committed", new BaselineHandoff(root, time).ClearCommitted(held));
+        Assert.True(File.Exists(Path.Combine(root, "baseline-handoff.json")));
+    }
 }
 

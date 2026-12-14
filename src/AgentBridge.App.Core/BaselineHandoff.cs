@@ -89,6 +89,31 @@ public sealed class BaselineHandoff(string root, TimeProvider? time = null)
         return null;
     }
 
+    // A committed switch's handoff left behind (its clearing failed at the commit, U5): no transaction record, and the pointer
+    // published at its own generation, which only that switch's commit leaves (recovery publishes another generation, an
+    // abort none). It goes then; anything else (an abort, a pointer elsewhere, a record standing) is not this. Null when it
+    // went; otherwise why not.
+    public string? ClearCommitted(WriterIntent.PackageLock held)
+    {
+        Held(held);
+        Record? record;
+        long? pointer;
+        try
+        {
+            record = Read();
+            if (record is null) { return "no-handoff"; }
+            if (new UpdateTransaction(root, time).Read() is not null) { return "transaction-pending"; }
+            pointer = new SlotPointer(root).Generation();
+        }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+        { return "unreadable"; }
+        if (record.Phase != Phase.Handoff || pointer != record.Generation) { return "not-committed"; }
+        // Still held open by something: tried again on a later look.
+        try { File.Delete(HandoffFile); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return "handoff-held"; }
+        return null;
+    }
+
     public Record? Read()
     {
         SlotPointer.NoLinks(HandoffFile);

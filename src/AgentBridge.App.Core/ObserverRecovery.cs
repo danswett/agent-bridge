@@ -231,11 +231,14 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
 
     // Ends that exact process; true once it has (or another process now has its id).
     // left: what remains of the deadline, asked again before each effect and wait.
-    static bool End(int pid, long started, Func<TimeSpan> left)
+    internal static bool End(int pid, long started, Func<TimeSpan> left)
     {
         try
         {
             using var process = System.Diagnostics.Process.GetProcessById(pid);
+            // The handle first, then the start time through it, and the kill and wait through the same handle: the process
+            // checked is the one ended, never one that took its pid since (HostManager.Adopt).
+            _ = process.SafeHandle;
             if (process.StartTime.ToUniversalTime().Ticks != started) { return true; }
             if (left() <= TimeSpan.Zero) { return false; }
             process.Kill(entireProcessTree: false);
