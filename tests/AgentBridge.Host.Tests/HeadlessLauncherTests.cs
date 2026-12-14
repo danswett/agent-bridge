@@ -117,7 +117,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     public async Task A_replayed_committed_launch_answers_its_session_and_starts_no_keeper()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var first = Open();
+        var first = Watch(Open());
         var (key, _, launching) = await Begin(first);
         var session = Guid.NewGuid().ToString("D");
         Assert.Null(first.Launch()!.CommitSession(key, Keeper.Identity, session));
@@ -140,7 +140,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var told = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        var headless = Open(TimeSpan.FromMilliseconds(50), alive: _ => true);
+        var headless = Watch(Open(TimeSpan.FromMilliseconds(50), alive: _ => true));
         var key = Guid.NewGuid();
         var launching = headless.LaunchAsync(Start(key, told.Enqueue), CancellationToken.None);
         Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
@@ -161,7 +161,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var running = true;
         var ended = 0;
         var told = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        var headless = Open(TimeSpan.FromMilliseconds(50), alive: k => k == Keeper && Volatile.Read(ref running));
+        var headless = Watch(Open(TimeSpan.FromMilliseconds(50), alive: k => k == Keeper && Volatile.Read(ref running)));
         var key = Guid.NewGuid();
         var launching = headless.LaunchAsync(Start(key, told.Enqueue, () => Interlocked.Increment(ref ended)), CancellationToken.None);
         Assert.Equal(LaunchOutcome.Unconfirmed, (await launching).Outcome);
@@ -184,7 +184,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var copilot = new SessionProcess(5001, DateTimeOffset.UtcNow);
         AgentBridge.Local.PeerProcess P(int id, DateTimeOffset? at) => new(id, at, null);
         var trees = new Dictionary<int, AgentBridge.Local.ProcessAncestry>();
-        HeadlessLauncher Over(AgentBridge.Local.ProcessAncestry tree) { trees[5001] = tree; return Open(ancestry: id => trees.GetValueOrDefault(id, AgentBridge.Local.ProcessAncestry.Unknown)); }
+        HeadlessLauncher Over(AgentBridge.Local.ProcessAncestry tree) { trees[5001] = tree; return Watch(Open(ancestry: id => trees.GetValueOrDefault(id, AgentBridge.Local.ProcessAncestry.Unknown))); }
 
         var headless = Over(new([P(5001, copilot.StartedAt), P(5000, null), P(Keeper.Pid, Keeper.StartedAt)], true));
         var (key, _, _) = await Begin(headless);
@@ -209,7 +209,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var ended = 0;
-        var headless = Open(starts: () => throw new System.ComponentModel.Win32Exception(2));
+        var headless = Watch(Open(starts: () => throw new System.ComponentModel.Win32Exception(2)));
         var result = await headless.LaunchAsync(Start(Guid.NewGuid(), ended: () => Interlocked.Increment(ref ended)), CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(LaunchOutcome.Failed, result.Outcome);
@@ -275,6 +275,26 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.NotNull(Open().Registration());
     }
 
+    // Until both first-prompt seams are bound (HostInboxDelivery), the path is not Composed: a launch is refused and nothing is started, held
+    // or made, so a session never starts with a first prompt nothing would deliver.
+    [Theory]
+    [InlineData("neither")]
+    [InlineData("hold only")]
+    [InlineData("deliver only")]
+    public async Task Without_both_first_prompt_seams_it_is_not_composed_and_refuses(string bound)
+    {
+        var headless = Open();
+        if (bound == "hold only") { headless.HoldFirstPrompt = (request, prompt, peer) => held.Enqueue((request, prompt, peer)); }
+        if (bound == "deliver only") { headless.DeliverFirstPrompt = (_, _, _) => Task.CompletedTask; }
+        Assert.False(headless.Composed);
+        var result = await headless.LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Refused, HeadlessLauncher.Unbound), (result.Outcome, result.Reason));
+        Assert.Empty(spawned);
+        Assert.Empty(held);
+        Assert.False(Directory.Exists(root));
+        Assert.True(Watch(Open()).Composed);
+    }
+
     [Theory]
     [InlineData("off", HeadlessLauncher.Off)]
     [InlineData("signed-out", "this host is not signed in to an account, so no headless session was started")]
@@ -282,7 +302,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     {
         on = why != "off";
         if (why == "signed-out") { account = null; }
-        var result = await Open().LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
+        var result = await Watch(Open()).LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Refused, reason), (result.Outcome, result.Reason));
         Assert.Empty(spawned);
         if (why == "off") { Assert.False(Directory.Exists(root)); }

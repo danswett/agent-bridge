@@ -16,6 +16,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     sealed class Taken : IHeadlessLauncher
     {
         public readonly List<HeadlessStart> Seen = [];
+        public bool Composed { get; init; } = true;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
             Seen.Add(start);
@@ -69,13 +70,17 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    [Fact]
-    public async Task Without_a_headless_path_it_is_refused_and_never_starts_a_console()
+    // Not composed (its first prompt could be neither held nor delivered): refused like no path at all, before the account is checked.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Without_a_headless_path_or_with_one_not_composed_it_is_refused_and_never_starts_a_console(bool present)
     {
-        var result = await Launcher(Config()).LaunchAsync(Request(), "phone");
+        var taken = new Taken { Composed = false };
+        var result = await Launcher(Config(), headless: present ? taken : null, account: new Account(LaunchAccount.Refuse("account checked"))).LaunchAsync(Request(), "phone");
 
-        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
-        Assert.Contains("headless", result.Reason);
+        Assert.Equal((LaunchOutcome.Refused, "headless launch is not available on this host"), (result.Outcome, result.Reason));
+        Assert.Empty(taken.Seen);
         Assert.Empty(starter.Specs);
     }
 
@@ -89,6 +94,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool KeeperEnds;
         public string? NamedBefore;
         public bool OwnsIt = true;
+        public bool Composed { get; init; } = true;
         // The keeper path answers Started with the session but never commits (it found the session already named).
         public bool NoCommit;
 
@@ -148,6 +154,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher
     {
+        public bool Composed => inner.Composed;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => inner.LaunchAsync(start, ct);
         public string? Named(Guid key) => key == named ? inner.NamedBefore : null;
         public bool Owns(Guid key, SessionProcess process) => key == named && inner.Owns(key, process);
@@ -226,6 +233,27 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal((LaunchOutcome.Refused, LaunchOutcome.Refused), (granted.Outcome, fleet.Outcome));
         Assert.Equal(0, prepared);
         Assert.Empty(playing.Seen);
+    }
+
+    // The fleet pipe's ungranted worker launch (fleet launch --headless) and a person's are refused before anything is prepared while the
+    // path is not composed: a session would start with a first prompt nothing delivers.
+    [Theory]
+    [InlineData("worker")]
+    [InlineData("person")]
+    public async Task An_audited_headless_launch_is_refused_before_anything_is_prepared_while_the_path_is_not_composed(string who)
+    {
+        var playing = new Playing(f) { Composed = false };
+        var launcher = Launcher(Config(), headless: playing);
+        var prepared = 0;
+        Action<string>? Prepare(Guid _) { prepared++; return _ => { }; }
+
+        var result = who == "worker" ? await launcher.LaunchWorkerAuditedAsync(Request(), "agent:worker", Prepare, () => null)
+            : await launcher.LaunchAuditedAsync(Request(), "phone", Prepare);
+
+        Assert.Equal((LaunchOutcome.Refused, "headless launch is not available on this host"), (result.Outcome, result.Reason));
+        Assert.Equal(0, prepared);
+        Assert.Empty(playing.Seen);
+        Assert.Empty(starter.Specs);
     }
 
     // A refusal from the keeper path, or the keeper gone before it named a session, leaves no unfinished launch record behind (one would

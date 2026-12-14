@@ -18,6 +18,7 @@ namespace AgentBridge.Host;
 public sealed class HeadlessLauncher : IHeadlessLauncher
 {
     public const string Off = "agents.headless.copilot is off on this host";
+    public const string Unbound = "this host cannot hand a headless session its first prompt yet, so no headless session was started";
 
     readonly Func<bool> enabled;
     readonly Func<InboxStore?> store;
@@ -51,9 +52,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public KeeperChannels Channels { get; }
 
     // The first prompt goes through the inbox, never typed (MESSAGING's HostInboxDelivery): held before the keeper is started, then delivered,
-    // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: nothing is held.
+    // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: not Composed, and
+    // a launch is refused rather than started with a first prompt nothing would deliver.
     public Action<Guid, string, string>? HoldFirstPrompt { get; set; }
     public Func<Guid, string, CancellationToken, Task>? DeliverFirstPrompt { get; set; }
+
+    public bool Composed => HoldFirstPrompt is not null && DeliverFirstPrompt is not null;
 
     // store: the signed-in account's store, opened on demand; copilot: the Copilot CLI this host launches; startKeeper: starts
     // `agent-bridge-host keeper <arguments>` for a launch and returns the process it started (KeeperProcesses.Start); alive: whether that
@@ -128,6 +132,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public async Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
     {
         if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
+        if (!Composed) { return new(LaunchOutcome.Refused, Unbound); }
         if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
         // A replay of a launch whose keeper had already named its session (after a host restart, say) answers with it and hands nothing over
         // again. Read before anything is started, so a keeper of this attempt naming its session early is never taken for one.
