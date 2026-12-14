@@ -35,31 +35,46 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     // The failed pair's processes once identified, kept across retries and relaunches: one whose parent has gone since
     // (its launcher ended, it did not) can no longer be told by its ancestry, but is still ended by pid and exact start.
     public sealed record Process(int Id, long Started, string Kind);
-    public sealed record FailedPair(long Generation, List<Process> Processes);
+    // EvidenceLost: a kept record for this generation was damaged, so a process it named may no longer be told: the stop
+    // is then never proven (recovery ends terminal rather than leave one running).
+    public sealed record FailedPair(long Generation, List<Process> Processes, bool EvidenceLost = false);
 
     bool StopFailedPair(UpdateTransaction.Record record)
     {
         var path = Path.Combine(root, FailedPairFile);
-        var known = Read(path) is { } kept && kept.Generation == record.Generation ? kept.Processes : [];
+        var kept = Kept(path, record.Generation);
+        var (known, lost) = (kept.Processes, kept.EvidenceLost);
         var running = install.In(record.Next.Slot.RelativePath);
         var found = (running ?? []).Select(p => new Process(p.Id, p.StartedAt!.Value.UtcTicks, IsLauncher(p) ? "launcher" : "host"))
             .Concat((running ?? []).Where(IsLauncher).Select(l => install.RootAliasAbove(l.Id)).OfType<PeerProcess>()
                 .Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
             .Where(p => !known.Contains(p)).ToList();
-        if (found.Count > 0) { known = [.. known, .. found]; Write(path, new FailedPair(record.Generation, known)); }
+        if (found.Count > 0 || !File.Exists(path)) { known = [.. known, .. found]; Write(path, new FailedPair(record.Generation, known, lost)); }
         var live = (alive ?? WriterIntent.Alive);
         // Root aliases first, and the rest only once those are gone (none restarts another; an alias is tried again).
         var aliases = known.Where(p => p.Kind == "alias").ToList();
         foreach (var a in aliases) { (end ?? End)(a.Id, a.Started); }
         if (aliases.Any(a => live(a.Id, a.Started))) { return false; }
         foreach (var p in known.Where(p => p.Kind == "launcher").Concat(known.Where(p => p.Kind == "host"))) { (end ?? End)(p.Id, p.Started); }
-        return !known.Any(p => live(p.Id, p.Started)) && install.In(record.Next.Slot.RelativePath) is [];
+        return !lost && !known.Any(p => live(p.Id, p.Started)) && install.In(record.Next.Slot.RelativePath) is [];
     }
 
-    static FailedPair? Read(string path)
+    // This generation's kept processes. Another generation's record is stale (generations only grow); a damaged one is set
+    // aside under this generation's name and counts as lost evidence, as does none beside such a copy (a crash between).
+    FailedPair Kept(string path, long generation)
     {
-        try { return File.Exists(path) ? JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path)) is { Processes: not null } read ? read : null : null; }
-        catch (JsonException) { return null; }
+        var aside = $"switch-failed-pair.damaged-g{generation}-";
+        if (!File.Exists(path)) { return new(generation, [], Directory.EnumerateFiles(root, aside + "*.json").Any()); }
+        try
+        {
+            if (JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path)) is { Processes: not null } read)
+            {
+                return read.Generation == generation ? read : new(generation, []);
+            }
+        }
+        catch (JsonException) { }
+        File.Move(path, Path.Combine(root, $"{aside}{Time.GetUtcNow().UtcTicks}.json"));
+        return new(generation, [], true);
     }
 
     static void Write<T>(string path, T value)

@@ -100,6 +100,27 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Empty(table);
     }
 
+    // A kept record damaged after a partial stop: the host whose launcher has gone can no longer be told, so the stop is
+    // never proven from ancestry (even where the host was reparented to an ordinary program), and recovery ends terminal.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_damaged_kept_record_never_proves_the_stop(bool reparented)
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var refusals = 1;
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { if (pid == 300 && refusals-- > 0) { return false; } table.Remove(pid); return true; }, starts.Add, (pid, _) => table.ContainsKey(pid)).Actions;
+        Assert.False(actions.StopFailedPair(Record));
+        table[300] = reparented ? [table[300][0], new(5, T, Path.Combine(root, Exe("explorer")))] : [table[300][0]];
+        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailedPairFile), "{damaged");
+
+        Assert.False(actions.StopFailedPair(Record));
+        table.Remove(300);
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Single(Directory.GetFiles(root, "switch-failed-pair.damaged-g3-*.json"));
+    }
+
     // A host running from the failed slot is ended even when its launcher runs from elsewhere.
     [Fact]
     public void A_failed_slots_host_under_another_folders_launcher_is_ended()
