@@ -302,6 +302,8 @@ public static class LocalApi
         {
             if (!Reads.Contains(op) && callers.Classify(channel, fresh: true) is { Kind: not CallerKind.App } caller
                 && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart)
+                // The update observer only for a switch's restart, which the host binds to the pending transaction.
+                && !(caller.Kind == CallerKind.UpdateObserver && op == HostOps.Restart && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("switch", out _))
                 && !(op == HostOps.UpdateReport && callers.IsUpdateReporter(channel)))
             {
                 throw Refuse(op, caller, op is HostOps.UpdateReport or HostOps.UpdateDepart

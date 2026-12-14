@@ -287,6 +287,13 @@ ancestry is read only in part, is anything else of the user's. An agent that sta
 detached from itself gets past this as it could past the app's check; restarting is the only
 host-management op it gains.
 
+**The switch exception: the installation's update observer may restart it for a switch.** The root
+observer of a no-restart update ([no-restart-update-architecture.md](../design/no-restart-update-architecture.md),
+section 5 step 3) is the installation's own root launcher, `agent-bridge-hostw.exe` beside `Update.exe`. With its whole
+ancestry read and no agent in it, it may call `host.restart` carrying `switch` (`{"transaction","generation"}`), and
+nothing else. The host still leaves only once it has written that switch's baseline, which it writes only for the
+installation's own pending transaction (`update-txn.json`: that id and generation, pending health).
+
 ## Person-set display titles (`session.title`)
 
 The local app and person-invoked host CLI may send `{ "id", "title" }` to `session.title`;

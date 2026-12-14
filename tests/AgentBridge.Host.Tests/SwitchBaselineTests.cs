@@ -15,7 +15,12 @@ public sealed class SwitchBaselineTests : IDisposable
     readonly string root = Directory.CreateTempSubdirectory("switch-baseline-").FullName;
     readonly Sessions sessions = new();
 
+    public SwitchBaselineTests() => Pending();
     public void Dispose() => Directory.Delete(root, recursive: true);
+
+    // The installation's durable switch transaction (update-txn.json), as the committer published it.
+    void Pending(string? text = null) => File.WriteAllText(Path.Combine(root, "update-txn.json"),
+        text ?? $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health","Release":"0.2.0"}""");
 
     sealed class Sessions : ISessionSource
     {
@@ -184,4 +189,66 @@ public sealed class SwitchBaselineTests : IDisposable
     {
         public Caller Classify(IProtocolChannel channel, bool fresh = false) => new(CallerKind.App, "fixture");
     }
+
+    // A baseline is only for this installation's own pending switch: that transaction and generation, pending health.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("{damaged")]
+    [InlineData("""{"Transaction":"00000000000000000000000000000000","Generation":7,"Phase":"pending-health"}""")]
+    [InlineData("""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":8,"Phase":"pending-health"}""")]
+    [InlineData("""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":7,"Phase":"recovering"}""")]
+    [InlineData("""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":7}""")]
+    public void A_baseline_is_only_for_the_installations_pending_switch(string? pending)
+    {
+        if (pending is null) { File.Delete(Path.Combine(root, "update-txn.json")); } else { Pending(pending); }
+
+        Assert.Contains("pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+        Assert.Null(Written);
+    }
+
+    // The observer asks with the installation's root launcher image: through the real guard and pipe, it reaches the switch's
+    // restart and nothing else; the same image inside an agent, another image, or a restart without a switch is refused.
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("observer", true, true)]
+    [InlineData("observer", false, false)]
+    [InlineData("observer-in-agent", true, false)]
+    [InlineData("other", true, false)]
+    public async Task The_update_observer_may_ask_only_for_a_switchs_restart(string who, bool switching, bool reaches)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
+        var observer = Path.Combine(root, "agent-bridge-hostw.exe");
+        var restarted = false;
+        var control = new HostControl(new HostControlOptions
+        {
+            Profile = "test", Folder = folder, Version = "0.1.0", Machine = new MachineInfo("test", "Test", "windows", "0.1.0"),
+            Running = new HostSettingsView(true),
+            SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => throw new NotSupportedException(),
+            Stop = () => throw new NotSupportedException(), Restart = () => restarted = true,
+            SwitchBaseline = (_, _) => null,
+        }, _ => { });
+        PeerProcess self = new(4100, Now, who == "other" ? Path.Combine(root, "other.exe") : observer);
+        IReadOnlyList<PeerProcess> chain = who == "observer-in-agent" ? [self, new(4000, Now, Path.Combine(root, "copilot.exe"))] : [self, new(3900, Now, Path.Combine(root, "explorer.exe"))];
+        var guard = new CallerGuard(() => [], null, ancestryOf: _ => new ProcessAncestry(chain, true), observerImage: observer);
+        await using var server = LocalServer.Start(LocalEndpoint.For(folder), LocalApi.Handler(null!, control, guard, _ => { }));
+        await using var ch = await LocalClient.ConnectAsync(LocalEndpoint.For(folder), TimeSpan.FromSeconds(10));
+        using var body = JsonDocument.Parse(switching ? """{"switch":{"transaction":"fedcba9876543210fedcba9876543210","generation":7}}""" : "{}");
+
+        if (reaches) { await ch.CallAsync(HostOps.Restart, body.RootElement); }
+        else { await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Restart, body.RootElement)); }
+        await Task.Delay(200);
+
+        Assert.Equal(reaches, restarted);
+    }
+
+    [Fact]
+    public void The_host_knows_its_installations_observer_image()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains("""observerImage: OperatingSystem.IsWindows() && SwitchBaseline.InstallRoot(AppContext.BaseDirectory) is { } installation ? Path.Combine(installation, "agent-bridge-hostw.exe") : null);""",
+            File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")));
+    }
 }
+

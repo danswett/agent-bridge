@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
@@ -18,6 +19,7 @@ static class SwitchBaseline
         // Every input of a session's instance id must be known, or nothing is written.
         if (string.IsNullOrWhiteSpace(machine)) { return "no machine name"; }
         if (!Regex.IsMatch(transaction, @"\A[0-9a-f]{32}\z") || generation <= 0) { return "not a switch's transaction"; }
+        if (Pending(root, transaction, generation) is { } notPending) { return notPending; }
         if (sessions.CaptureStopSafety() is not { } pass) { return "discovery has no complete pass"; }
         if (pass.Held is { } held) { return $"discovery cannot account for every session ({held})"; }
         var listed = new List<SwitchHealthFiles.Session>();
@@ -33,6 +35,26 @@ static class SwitchBaseline
         }
         SwitchHealthFiles.Write(root, SwitchHealthFiles.BaselineFile, new SwitchHealthFiles.Baseline(transaction, generation, listed));
         return null;
+    }
+
+    // Bound to this installation's durable switch transaction (update-txn.json): that id and generation, published and
+    // pending health. Null when it is; otherwise why not.
+    static string? Pending(string root, string transaction, long generation)
+    {
+        var file = new FileInfo(Path.Combine(root, "update-txn.json"));
+        if (!file.Exists) { return "no pending switch"; }
+        if (file.Length is <= 0 or > 64 * 1024) { return "the pending switch cannot be read"; }
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllBytes(file.FullName), new() { AllowDuplicateProperties = false, MaxDepth = 16 });
+            var record = document.RootElement;
+            return record.ValueKind == JsonValueKind.Object
+                && record.TryGetProperty("Transaction", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() == transaction
+                && record.TryGetProperty("Generation", out var number) && number.ValueKind == JsonValueKind.Number && number.TryGetInt64(out var g) && g == generation
+                && record.TryGetProperty("Phase", out var phase) && phase.ValueKind == JsonValueKind.String && phase.GetString() == "pending-health"
+                ? null : "not this installation's pending switch";
+        }
+        catch (JsonException) { return "the pending switch cannot be read"; }
     }
 
     // The installation this host runs from: root\current (legacy) or root\slots\<slot>, with Update.exe in root. App.Core's
