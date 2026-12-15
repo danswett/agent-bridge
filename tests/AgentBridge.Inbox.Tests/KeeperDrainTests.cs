@@ -352,6 +352,27 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal((HostPhase.Running, 0), (drain.Phase, live.Sends));
     }
 
+    // Self-review: the timer alone (no wakes: a lost host connection) keeps persisting progress while its own pass waits on an admission.
+    [Fact]
+    public async Task The_timer_persists_progress_while_its_own_pass_waits_on_an_admission()
+    {
+        using var host = Store();
+        var a = Admit(host, E());
+        Admit(host, E());
+        live.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var drain = Drain(Store(), runtime: live)!;
+        await drain.OpenAsync();
+        using var stop = new CancellationTokenSource();
+        var timer = drain.RunAsync(TimeSpan.FromMilliseconds(20), stop.Token);
+        await WaitUntil(() => live.Sends == 2);
+
+        live.Progress[a] = S.Processed;
+        await WaitUntil(() => host.Outcome(a)!.Value.Receipt.State == S.Processed);
+        stop.Cancel();
+        live.Hold.SetResult(new(Outcome.Admitted, live.Turn, State: S.ProviderAdmitted));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => timer.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
     static async Task WaitUntil(Func<bool> done)
     {
         for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(20); }
