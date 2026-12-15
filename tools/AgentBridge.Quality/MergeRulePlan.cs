@@ -15,20 +15,32 @@ static partial class MergeRuleCommand
     {
         var config = session.Config;
         var (prs, cut) = FetchOpen(session);
+        // The open list counts as complete only when it holds as many pull requests as GitHub says are open.
+        if (cut is null && OpenTotal(session) is var total && total != prs.Count)
+            cut = $"listed {prs.Count} of {total} open pull requests";
+        var listed = prs.GroupBy(p => p.HeadSha.ToLowerInvariant())
+            .ToDictionary(g => g.Key, g => g.Select(p => p.Number).Order().ToArray(), StringComparer.Ordinal);
         var verdicts = new List<object>();
+        var drift = new List<string>();
+        var errors = session.Main.State == "error" ? 1 : 0;
         foreach (var answer in AssessCompleted(session, prs.GroupBy(p => p.HeadSha.ToLowerInvariant()).ToList(), clock, drainFailures))
         {
             var judged = Judged(answer.Facts, answer.Sha, cut);
+            var numbers = judged.Select(j => j.Pr.Number).Order().ToArray();
+            // A pull request that moved off this head (or onto it) while the plan read it: the plan can't stand for it.
+            if (!listed.TryGetValue(answer.Sha.ToLowerInvariant(), out var expected) || !expected.SequenceEqual(numbers))
+                drift.Add(MergeRule.Short(answer.Sha));
             if (judged.Count == 0) continue;
             var combined = MergeRule.Combine(judged);
+            errors += combined.State == "error" ? 1 : 0;
             // A verdict is only ever for the head and the main generation it was judged against.
-            verdicts.Add(new { Head = answer.Sha, Generation = generation, combined.State, combined.Description,
-                PullRequests = judged.Select(j => j.Pr.Number).Order().ToArray() });
+            verdicts.Add(new { Head = answer.Sha, Generation = generation, combined.State, combined.Description, PullRequests = numbers });
         }
         string? manifest = null, notPlannable = null;
         try
         {
             if (origin.BaseCommit is null) throw new InvalidOperationException("main's commit is not fetched");
+            if (drift.Count > 0) throw new InvalidOperationException($"pull requests moved while the plan read them ({string.Join(", ", drift)})");
             var source = new ManifestSource(session.Slug, config.Base, origin.Head, ConfigDigest(configPath), origin.BaseCommit,
                 generation, long.TryParse(variable("GITHUB_RUN_ID"), out var run) ? run : 0,
                 int.TryParse(variable("GITHUB_RUN_ATTEMPT"), out var attempt) ? attempt : 0, "sweep");
@@ -54,7 +66,21 @@ static partial class MergeRuleCommand
             + (cut is null ? "" : $" The open list is cut short: {cut}.")
             + (notPlannable is null ? "" : $" No manifest: {notPlannable}"));
         output.WriteLine($"API: {session.Cost}.");
-        return cut is null && notPlannable is null ? 0 : 1;
+        if (errors > 0) output.WriteLine($"::warning::merge-rule: the plan judged {errors} head(s) or main as error.");
+        return cut is null && notPlannable is null && errors == 0 ? 0 : 1;
+    }
+
+    const string OpenTotalQuery = """
+        query($owner: String!, $name: String!, $base: String!) {
+          repository(owner: $owner, name: $name) { pullRequests(states: OPEN, baseRefName: $base) { totalCount } }
+        }
+        """;
+
+    static int OpenTotal(Session session)
+    {
+        var (owner, name) = Split(session.Slug);
+        using var doc = session.GraphQL(OpenTotalQuery, new Dictionary<string, object> { ["owner"] = owner, ["name"] = name, ["base"] = session.Config.Base });
+        return doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequests").GetProperty("totalCount").GetInt32();
     }
 
     // The rules the plan was judged by: main's merge-rule.yml and catalog.yml, byte for byte.

@@ -64,6 +64,26 @@ public partial class MergeRuleTests
         finally { File.Delete(config); File.Delete(plan); }
     }
 
+    // A list that holds fewer pull requests than GitHub says are open proves nothing: no manifest, and a failing exit.
+    [Fact]
+    public void A_plan_with_fewer_listed_than_open_pull_requests_has_no_manifest()
+    {
+        var github = new FakeGitHub(GraphQLPullRequest(Head)) { OpenTotal = 2 };
+        var config = WriteConfig();
+        var plan = Path.Combine(Path.GetTempPath(), $"plan-{Guid.NewGuid():N}.json");
+        try
+        {
+            // The generation's checkpoint, so only the short list stands between this plan and a manifest.
+            MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--config", config], new StringWriter(), github, OnMain);
+            Assert.Equal(1, MergeRuleCommand.Run(["--all", "--plan", plan, "--config", config], new StringWriter(), github, OnMain,
+                variable: name => name switch { "GITHUB_RUN_ID" => "4242", "GITHUB_RUN_ATTEMPT" => "1", _ => null }));
+            using var doc = JsonDocument.Parse(File.ReadAllText(plan));
+            Assert.False(doc.RootElement.GetProperty("Complete").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, doc.RootElement.GetProperty("Manifest").ValueKind);
+        }
+        finally { File.Delete(config); File.Delete(plan); }
+    }
+
     [Theory]
     [InlineData("--sha")]
     [InlineData("--post")]
