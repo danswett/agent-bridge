@@ -164,6 +164,28 @@ public sealed class McpServerTests
         Assert.Equal("unknown", (string?)replies[2]["result"]!["structuredContent"]!["status"]);
     }
 
+    // Owner (Dec 14): launch_agent_session can start a headless Copilot session, as fleet launch --headless: the native launch carries
+    // headless, and the host applies its own rules (copilot, a plain workspace, agents.headless.copilot). A non-boolean is refused before any
+    // call, and effort or context with headless is refused as the CLI refuses it (the ACP runtime applies only the model).
+    [Fact]
+    public async Task A_headless_launch_carries_headless_and_bad_headless_arguments_are_refused_before_any_call()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+        conn.Answer = op => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(Guid.Parse((string)conn.Data.Last()!["request"]!), Guid.Empty, 0,
+            new(LaunchOutcome.Started) { Session = "s9" }, "allowAll", true, null, null), ProtocolJson.Options);
+        var replies = await RunAsync(With(conn),
+            Call(1, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"permissions":"Allow all","prompt":"Say PILOT UP."}"""),
+            Call(2, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":"yes"}"""),
+            Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"effort":"high"}"""),
+            Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":false}"""));
+        Assert.Equal(["session.launch", "session.launch"], conn.Ops);
+        Assert.True((bool?)conn.Data[0]!["headless"]);
+        Assert.Null(conn.Data[1]!["headless"]);
+        Assert.Equal("started", (string?)replies[0]["result"]!["structuredContent"]!["outcome"]);
+        Assert.Contains("headless must be a boolean", replies[1].ToJsonString());
+        Assert.Contains("takes no effort or context", replies[2].ToJsonString());
+    }
+
     // Chief P0 (Dec 13): find_fleet_session by an exact name reads every fleet.list page, as sessions find --name does; never fleet.find.
     [Theory]
     [InlineData("SG Lead", null, "ambiguous")]

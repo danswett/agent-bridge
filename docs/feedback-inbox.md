@@ -140,3 +140,30 @@ Nothing from the event reaches GitHub. A failed dispatch throws, so Event Grid r
 inbox is idempotent and single-writer, so a repeat does nothing. Settings: `DISPATCH_APP_ID`, `DISPATCH_INSTALLATION_ID`,
 `DISPATCH_KEY_ID` (the Key Vault key URI) and `AZURE_CLIENT_ID`, none secret. The infrastructure (S2) and its deploy
 workflow (S3) follow.
+
+## Public text check (#7456)
+
+Before the feedback triage creates or edits a public `agent-bridge` issue, it runs
+`agent-bridge-host feedback-check --file <json> [--deny <file>] [--known-ids <file>]` on the exact
+final public text: a JSON object of exactly `title`, `body`, `labels`, `repro` and `reportId`. It
+prints `allow` (exit 0) or `block <code>` (exit 1); anything unexpected, a usage error or an
+unreadable file included, blocks. A blocked report stays private and is labelled `needs-owner`.
+`PublicFeedbackCheck` (Host.Core Diagnostics) is deterministic and fails closed:
+
+- The body is fields only, one fixed template per line or blank: `Version:`, `OS:`, `Area:`,
+  `Reason:`, `Symptom:`, `Exception:` (System, Microsoft or AgentBridge types), `Count:`, the
+  headings `## Summary`, `## Details`, `## Frames` and `## Report`, frames `at AgentBridge.<...>`
+  (our namespaces, no paths or arguments) and exactly one `Report: <reportId>`.
+- The title and each triager-written repro step are generic words. In order, each has its own code:
+  `quoted-text` (any quote or a `>` quote), `url`, `path`, `email`, `foreign-guid` (any GUID not on
+  `--known-ids`), `name` (a `--deny` entry, or this machine's name or user, as whole words, also inside
+  our identifiers; a listed number of four or more digits anywhere in the digits of the text, even padded or split between adjacent digits),
+  `machine-name`, `opaque-token` (16 or more characters with a digit), `character` for anything
+  outside letters, digits, spaces and `.,:;()?!+-`, then `unknown-word` for any word not on the reviewed
+  list (`PublicFeedbackWords`), so an alias nobody listed, a secret or encoded data cannot pass. Labels
+  and the Area, Symptom and Reason values get the same rules; each part of a frame or exception name
+  must be a reviewed word.
+- `non-ascii` blocks any character outside printable ASCII anywhere, which takes Unicode
+  lookalikes and invisible characters with it; `length`, `label`, `report-id` (`fb-<private issue
+  number>`, no reporter, host or path), `body-line`, `foreign-frame`, `malformed` and `internal`
+  complete the codes. The `--deny` list is private and never committed.

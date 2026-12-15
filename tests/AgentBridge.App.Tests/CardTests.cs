@@ -1762,6 +1762,24 @@ public sealed class CardTests : IAsyncLifetime
         finally { r.Detach(); }
     }
 
+    [Theory, InlineData("inbox:queued"), InlineData("inbox:provider-admitted")]
+    public async Task A_reply_queued_in_a_headless_sessions_inbox_says_so_not_that_it_will_type(string reason)
+    {
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Queued, reason));
+        var r = new ReplyViewModel(Make.Session() with { Status = SessionStatus.Working }, attach: false, deliveries, connection);
+        try
+        {
+            r.Text = "carry on";
+            r.Send();
+            await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
+
+            Assert.Equal("queued, delivered to its inbox", r.StatusText);
+            Assert.Equal((ReceiptMark.None, Tone.Progress), (r.StatusMark, r.StatusTone));
+            Assert.Equal("", r.Text);
+        }
+        finally { r.Detach(); }
+    }
+
     [Fact]
     public void A_reply_the_host_would_refuse_is_refused_here_first()
     {
