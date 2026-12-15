@@ -5,16 +5,18 @@ internal static partial class MergeRuleCommand
     // Publication barrier slice 2: every head verdict names the main generation it was judged against, in its target_url
     // and nothing else there but the run's link, so a reader can tell a success judged against a main that has moved on.
     // Exactly one generation parameter, in the query and before any fragment: a URL that already names one never keeps it.
-    internal static string? WithGeneration(string? url, string generation)
+    // A null generation (the checkpoint's status budget is spent, so no current generation can be named) leaves none.
+    internal static string? WithGeneration(string? url, string? generation)
     {
         if (string.IsNullOrEmpty(url)) return url;
         var hash = url.IndexOf('#');
         var (head, fragment) = hash < 0 ? (url, "") : (url[..hash], url[hash..]);
         var query = head.IndexOf('?');
         var parameters = (query < 0 ? [] : head[(query + 1)..].Split('&'))
-            .Where(p => p.Length > 0 && !p.StartsWith("generation=", StringComparison.Ordinal))
-            .Append("generation=" + generation[..16]);
-        return (query < 0 ? head : head[..query]) + "?" + string.Join('&', parameters) + fragment;
+            .Where(p => p.Length > 0 && !p.StartsWith("generation=", StringComparison.Ordinal));
+        if (generation is not null) parameters = parameters.Append("generation=" + generation[..16]);
+        var kept = string.Join('&', parameters);
+        return (query < 0 ? head : head[..query]) + (kept.Length > 0 ? "?" + kept : "") + fragment;
     }
 
     internal static string? GenerationTag(string? url) =>

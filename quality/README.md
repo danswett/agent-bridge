@@ -1994,7 +1994,9 @@ its target_url's `generation=` tag must be main's current generation, the `merge
 head (the snapshot's `repository.main`, so FILE is the whole `data.repository` response) from the `status_poster`,
 pending or success (publication barrier slice 3, Engineering ruling A, Dec 14). A missing, foreign, failed or malformed
 checkpoint refuses too, so nothing arms between a main push and the sweep that judges it, and an armed pull request is
-disarmed until a success tagged with the new generation lands; with a closing reference
+disarmed until a success tagged with the new generation lands. On a main commit whose checkpoint status budget is spent
+(merge-rule warns `status budget`), the retained checkpoint no longer names the current generation, so merge-rule posts
+its verdicts untagged and nothing arms there until main moves; with a closing reference
 but no `auto_arm.last_slice_label` (`last-slice`); when either receipt present (`independent-review`,
 `independent-review-2`) isn't clean, or an unresolved review thread's first comment
 contains `P1`; for a new, copied or renamed-in `.ps1`, or a `.ps1` edit that adds lines; over 460

@@ -564,7 +564,13 @@ static partial class MergeRuleCommand
             {
                 if (origin.BaseCommit is null) throw new InvalidOperationException("main's commit is not fetched");
                 var history = ReadCheckpointHistory(session, origin.BaseCommit, "merge-rule-generation");
-                if (RetainPendingCheckpoint(history, state, "merge-rule-generation", output)) return true;
+                if (RetainPendingCheckpoint(history, state, "merge-rule-generation", output))
+                {
+                    // The retained checkpoint no longer names main's current generation, and arm-check reads it as current:
+                    // post verdicts untagged, which arm-check refuses, so nothing arms on this main commit by the tag.
+                    postUrl = WithGeneration(options.GetValueOrDefault("target-url"), null);
+                    return true;
+                }
                 var current = history.Current;
                 if (current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
                     && current.GetProperty("state").GetString() is "pending" or "success"
@@ -1728,7 +1734,7 @@ static partial class MergeRuleCommand
     // A success judged against another main generation (its target_url's tag) is not the same success: post it again.
     static bool Unchanged(MergeRuleConfig config, PullRequestFacts pr, MergeVerdict verdict, string? postUrl = null) =>
         Previous(config, pr) is { } current && current.State == verdict.State && current.Description == verdict.Description
-        && !(verdict.State == "success" && GenerationTag(postUrl) is { } tag && GenerationTag(current.TargetUrl) != tag);
+        && !(verdict.State == "success" && postUrl is not null && GenerationTag(current.TargetUrl) != GenerationTag(postUrl));
 
     // The head's latest merge-rule status, if the workflow's own poster posted it.
     static StatusFact? Previous(MergeRuleConfig config, PullRequestFacts pr) =>

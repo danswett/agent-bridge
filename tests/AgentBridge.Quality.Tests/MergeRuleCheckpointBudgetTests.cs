@@ -26,6 +26,27 @@ public partial class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    // Barrier slice 3: a retained checkpoint no longer names main's current generation, and arm-check reads it as current.
+    // Verdicts are posted untagged instead (arm-check refuses them), and a success tagged earlier is replaced, never left to arm.
+    [Fact]
+    public void A_spent_checkpoint_budget_posts_verdicts_untagged_so_nothing_arms_on_a_stale_tag()
+    {
+        const string Success = "Copilot reviewed abcdef0; every check passed; independent review on file";
+        var pr = GraphQLPullRequest(Head, extraStatuses: [new { context = "merge-rule", state = "SUCCESS", description = Success,
+            createdAt = "2026-11-03T20:09:00Z", targetUrl = "https://run/0?generation=0123456789abcdef", creator = new { login = "github-actions" } }]);
+        var github = new FakeGitHub(pr) { CheckpointLimit = 1000 };
+        github.Checkpoints.AddRange(Enumerable.Repeat((MainCommit, "pending", "old"), 999));
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--target-url", "https://run/1", "--config", config], output, github, OnMain);
+            Assert.Contains("status budget", output.ToString(), StringComparison.Ordinal);
+            Assert.Equal($"{Head} success merge-rule {Success} https://run/1", Assert.Single(github.Posted, p => p.StartsWith(Head, StringComparison.Ordinal)));
+        }
+        finally { File.Delete(config); }
+    }
+
     [Theory]
     [InlineData(998, "success", true)]
     [InlineData(999, "success", true)]
