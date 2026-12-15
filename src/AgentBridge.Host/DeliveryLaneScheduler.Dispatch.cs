@@ -114,13 +114,22 @@ internal sealed partial class DeliveryLaneScheduler
             // Sized with the shortest priority tag, so a refusal here never precedes one the handoff would not also make.
             // #5865: filed mail is never typed; only an agent's urgent request, which a grant may keep typed, stays bounded.
             // The one route decision: sizing and filing never see different proof.
-            var choice = durable is { Owner: null } ? Mailbox?.Choose(durable) : null;
+            string Sized(string text) => verifiedPrincipal is null
+                ? Framed(new(header with { Priority = "fyi" }, text, DeliveryClass.Agent))
+                : Lite.LiteDeliver.Framed(verifiedPrincipal, id, DeliveryEnvelope.NormalizeBody(text));
+            bool? unfit = null;
+            bool Unfit() => unfit ??= composerFit is { } fits && !fits(Sized(body));
+            // #6215: a queued owner reply the composer cannot show is filed as owner mail where the mailbox covers its session,
+            // so it is never queued only to be refused at handoff; its restart authority is the owner queue's fence (OwnerRecovery).
+            var ownerUnfit = durable is { Owner: not null } && sender.Owner && Mailbox is not null && Unfit();
+            var choice = durable is { Owner: null } || ownerUnfit ? Mailbox?.Choose(durable!) : null;
             var filed = (sender.Owner || priority?.Priority != "urgent") && choice?.Route == MessageRoute.Mailbox;
             if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full); }
-            if (!filed && composerFit is { } fits && !fits(verifiedPrincipal is null
-                ? Framed(new(header with { Priority = "fyi" }, body, DeliveryClass.Agent))
-                : Lite.LiteDeliver.Framed(verifiedPrincipal, id, DeliveryEnvelope.NormalizeBody(body))))
-            { return Refuse("the message is too large to verify in the target's visible composer", "tooLargeToVerify"); }
+            if (!filed && (ownerUnfit || Unfit()))
+            {
+                return Refuse($"the message is too large to verify in the target's visible composer (about {Room(composerFit!, Sized, DeliveryEnvelope.NormalizeBody(body))} " +
+                    "characters fit now); send a shorter message or widen the window", "tooLargeToVerify");
+            }
             GrantAudience? granted = null;
             // Owner urgent and plain normal offers keep their existing path with no capability or quota.
             if (!sender.Owner && priority is not null && priority.Priority != "normal")
@@ -164,6 +173,20 @@ internal sealed partial class DeliveryLaneScheduler
             return Query(request, target, sender);
         } }
         finally { foreach (var n in notices) { notice(n); } }
+    }
+
+    // #6215: about how much of the body the composer can show now, so a refusal names the real limit, not the documented one.
+    // Cut only between Unicode scalars: half a surrogate pair cannot be normalized.
+    static int Room(Func<string, bool> fits, Func<string, string> sized, string body)
+    {
+        var cuts = Enumerable.Range(1, body.Length).Where(i => i == body.Length || !char.IsLowSurrogate(body[i])).ToArray();
+        int low = 0, high = cuts.Length;
+        while (low < high)
+        {
+            var mid = (low + high + 1) / 2;
+            if (fits(sized(body[..cuts[mid - 1]]))) { low = mid; } else { high = mid - 1; }
+        }
+        return low == 0 ? 0 : cuts[low - 1];
     }
 
     public string? BoundTarget(Guid request, DeliverySender sender)
