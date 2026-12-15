@@ -73,6 +73,7 @@ using AgentBridge.Transport;
 //   agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]
 //                                               print this session's unread mailbox page, then commit it
 //   agent-bridge-host sends list [--since <time>] [--json] [--profile <name>]
+//   agent-bridge-host doctor [--json]
 //                                               report agent.send audit records and per-outcome counts
 //   agent-bridge-host migrate [--dry-run] | rollback [--dry-run] | migration status
 //                                               move this machine's hooks and settings from
@@ -174,6 +175,8 @@ if (command == "audit")
     return AuditCommands.Run(arguments, Identity.DefaultRoot, Console.Out, Console.Error);
 }
 if (command == "sends") { return SendsCommands.Run(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
+// #1528: which Slipgates scheduled tasks can open a console window; read-only.
+if (command == "doctor") { return DoctorCommand.Run(arguments, Console.Out, Console.Error); }
 
 if (command == "approve")
 {
