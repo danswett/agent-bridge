@@ -337,16 +337,26 @@ public static class SendCommands
                         }
                     }
                 }
+                // u69 PR2b: to another machine the raw text is saved for this host, which checks it and sends it as a sealed relay blob.
+                object? longText = null;
                 if (text.Length > LiteAgentSend.MaxText)
                 {
-                    if (longMessages is null || self is null || machine != self)
+                    if (longMessages is null || self is null)
                     {
                         error.WriteLine($"send: refused; textTooLong: text over {LiteAgentSend.MaxText} characters goes only to a session on this machine; nothing was sent");
                         return new("refused", "textTooLong", AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: true);
                     }
                     var length = text.Length;
-                    var saved = LongMessages.Stage(longMessages, machine + "/" + session, text, DateTimeOffset.UtcNow);
-                    text = LongMessages.Note(saved, length);
+                    if (machine == self)
+                    {
+                        var saved = LongMessages.Stage(longMessages, machine + "/" + session, text, DateTimeOffset.UtcNow);
+                        text = LongMessages.Note(saved, length);
+                    }
+                    else
+                    {
+                        var saved = LongMessages.StageRaw(longMessages, machine + "/" + session, text, DateTimeOffset.UtcNow);
+                        longText = new { name = Path.GetFileNameWithoutExtension(saved), chars = length };
+                    }
                 }
                 // #5412: a busy refusal is retried, and only it, at most three times, like the retired reply-session.ps1;
                 // retries carry the first send time. Any other outcome or code is final.
@@ -357,9 +367,17 @@ public static class SendCommands
                 for (var attempt = 0; ; attempt++)
                 {
                     var sentAt = attempt == 0 ? (long?)null : firstSent;
-                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo, roleId = seatId, epoch = seatEpoch } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId, replyTo, roleId = seatId, epoch = seatEpoch, sessionId = seatId is null ? checkedFull : sessionId };
+                    object body = expects ? new { machine, session, text = longText is null ? text : null, longText, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo, roleId = seatId, epoch = seatEpoch } : new { machine, session, text = longText is null ? text : null, longText, priority, reason, topic, sentAt, request = requestId, replyTo, roleId = seatId, epoch = seatEpoch, sessionId = seatId is null ? checkedFull : sessionId };
                     sent = true;
-                    var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
+                    JsonElement reply;
+                    try { reply = await exchange(LiteAgentSend.Op, body); }
+                    // A host before u69 PR2b ignores longText and refuses the missing text before anything is sent.
+                    catch (HostErrorException e) when (longText is not null && e.Message.StartsWith("refused: badText: text is required", StringComparison.Ordinal))
+                    {
+                        error.WriteLine($"send: refused; textTooLong: text over {LiteAgentSend.MaxText} characters to another machine: this host must be upgraded to send long text to another machine; nothing was sent");
+                        return new("refused", "textTooLong", AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: true);
+                    }
+                    var response = reply.Deserialize<LiteSendReply>(ProtocolJson.Options)
                         ?? throw new JsonException();
                     if ((response.Outcome != "off" || response.Request != "") &&
                         (!Guid.TryParseExact(response.Request, "D", out var request) || request == Guid.Empty)) { throw new JsonException(); }

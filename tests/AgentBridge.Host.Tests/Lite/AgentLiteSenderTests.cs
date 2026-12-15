@@ -552,4 +552,96 @@ public partial class AgentLiteSenderTests
         Assert.NotEqual(a.Request, b.Request);
         Assert.Equal(2, r.Link.Opened);
     }
-}
+
+    // u69 PR2b: a long send, uploaded as a relay blob over the link the sender already has.
+    sealed class BlobLink(Link link, byte[] bytes) : ILiteLink, ILiteBlobLink
+    {
+        public long BlobMaxBytes { get; set; } = 200L * 1024 * 1024;
+        public readonly List<string> Deleted = [];
+        public int Puts;
+        public string Self => link.Self;
+        public string Account => link.Account;
+        public IReadOnlyList<PresenceEntry> Presence => link.Presence;
+        public Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct) => link.SendAsync(peerId, account, request, ct);
+        public Task<LiteBlob> PutAsync(string peerId, string path, CancellationToken ct) { Puts++; return Task.FromResult(new LiteBlob("ticket-" + Puts, new byte[32], SHA256.HashData(bytes), bytes.Length)); }
+        public Task DeleteAsync(string blobId) { Deleted.Add(blobId); return Task.CompletedTask; }
+    }
+
+    const string LongId = "3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b";
+    static readonly byte[] LongBytes = Encoding.UTF8.GetBytes(new string('x', 5000));
+    static LiteSendInput LongInput(byte[]? bytes = null) => new(Other, "agent-b2", "long text: 5000 characters", Request: LongId)
+    { LongText = new LiteLongText("unused.txt", (bytes ?? LongBytes).Length, AgentBridge.Roster.Codec.Base64Url(SHA256.HashData(bytes ?? LongBytes)), 5000) };
+    static AgentLiteSender LongSender(Rig r, ILiteLink link) => new(r.Mode, link, _ => r.Live, () => r.Signer, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20));
+
+    [Theory]
+    [InlineData("refused", LiteReceiver.Malformed, "", LiteKind.Refused, AgentLiteSender.UpgradeRequired, true)]  // an older receiver: no text, nothing typed
+    [InlineData("refused", LiteReceiver.BlobUnavailable, LongId, LiteKind.Refused, LiteReceiver.BlobUnavailable, true)]
+    [InlineData("queued", LiteReceiver.BlobFetching, LongId, LiteKind.Queued, LiteReceiver.BlobFetching, false)]
+    [InlineData("delivered", null, LongId, LiteKind.Delivered, null, false)]
+    [InlineData("timeout", null, LongId, LiteKind.Unconfirmed, AgentLiteSender.TimedOut, true)]
+    public async Task A_long_send_carries_its_blob_not_text_and_deletes_the_blob_unless_the_receiver_took_it(string status, string? code, string ackRequest, LiteKind kind, string? outcome, bool deleted)
+    {
+        using var r = new Rig();
+        var link = new BlobLink(r.Link, LongBytes);
+        r.Link.Reply = status == "timeout" ? async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); throw new InvalidOperationException(); }
+            : (_, _) => Task.FromResult(new LiteAck(status, code, ackRequest, 0));
+        var result = await LongSender(r, link).SendAsync(Caller, LongInput(), default);
+        Assert.Equal((kind, outcome), (result.Kind, result.Code));
+        if (status == "refused" && code == LiteReceiver.Malformed) { Assert.True(result.NothingSent); }
+        Assert.Equal(deleted ? ["ticket-1"] : [], link.Deleted);
+        var sent = Assert.IsType<Dictionary<string, object?>>(r.Link.Request);
+        Assert.False(sent.ContainsKey("text"));
+        Assert.Contains("blob", sent.Keys);
+    }
+
+    [Fact]
+    public async Task A_long_send_needs_a_target_online_now_and_a_relay_blob_store_and_otherwise_uploads_nothing()
+    {
+        using var r = new Rig();
+        var link = new BlobLink(r.Link, LongBytes);
+        r.Link.Present = false;
+        var offline = await LongSender(r, link).SendAsync(Caller, LongInput(), default);
+        Assert.Equal(LiteKind.Refused, offline.Kind);
+        Assert.Contains(AgentLiteSender.LongNeedsOnline, offline.Code);
+        Assert.True(offline.NothingSent);
+        r.Link.Present = true;
+        Assert.Equal((LiteKind.Refused, AgentLiteSender.BlobUnavailable), ((await LongSender(r, r.Link).SendAsync(Caller, LongInput(), default)) is var plain ? (plain.Kind, plain.Code) : default));
+        link.BlobMaxBytes = 0;
+        Assert.Equal(AgentLiteSender.BlobUnavailable, (await LongSender(r, link).SendAsync(Caller, LongInput(), default)).Code);
+        Assert.Equal(0, link.Puts);
+        Assert.Equal(0, r.Link.Opened);
+    }
+
+    [Fact]
+    public async Task A_long_send_reaches_a_receiver_that_fetches_checks_and_delivers_a_note_for_the_signed_text()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-long-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var r = new Rig();
+            var link = new BlobLink(r.Link, LongBytes);
+            var blobs = new LongBlobs(LongBytes);
+            r.Deliver = new Deliver(new LiteDelivery(true, null));
+            var receiver = new LiteReceiver(new Mode(), r.Deliver) { Blobs = blobs, LongMessagesFolder = folder };
+            var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
+            r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
+            var result = await LongSender(r, link).SendAsync(Caller, LongInput(), default);
+            Assert.Equal((LiteKind.Queued, LiteReceiver.BlobFetching), (result.Kind, result.Code));
+            await receiver.LastBlobWork;
+            Assert.Empty(link.Deleted);
+            Assert.Equal(["ticket-1"], blobs.Forgotten);
+            var saved = Assert.Single(Directory.GetFiles(folder, "*.md"));
+            Assert.Equal(LongMessages.Note(saved, 5000), r.Deliver.Text);
+            Assert.Equal(r.Deliver.Text, r.Deliver.Envelope!.StagedNote);
+            Assert.EndsWith(new string('x', 5000), File.ReadAllText(saved));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    sealed class LongBlobs(byte[] bytes) : AgentBridge.Host.Delivery.Staging.IBlobSource
+    {
+        public long MaxBytes => LongMessages.MaxBytes;
+        public readonly List<string> Forgotten = [];
+        public Task FetchAsync(AgentBridge.Protocol.BlobRef blob, long size, Stream output, Action<long> progress, CancellationToken ct) => output.WriteAsync(bytes, ct).AsTask();
+        public Task ForgetAsync(AgentBridge.Protocol.BlobRef blob) { Forgotten.Add(blob.Id); return Task.CompletedTask; }
+    }}

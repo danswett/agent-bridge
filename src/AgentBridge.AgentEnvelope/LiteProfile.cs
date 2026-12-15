@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using AgentBridge.Roster;
 namespace AgentBridge.AgentEnvelope;
 
@@ -38,7 +39,17 @@ public static class LiteProfile
     public static byte[] SealReceipt(LiteSender sender, LiteTarget target, string request, long nowSeconds, IEnvelopeSigner signer, int lifetimeSeconds = EnvelopeBody.MaxLifetimeSeconds) =>
         SealAs(ReceiptAction, sender, target, request, [], nowSeconds, signer, lifetimeSeconds);
 
-    static byte[] SealAs(string action, LiteSender sender, LiteTarget target, string request, ReadOnlySpan<byte> data, long nowSeconds, IEnvelopeSigner signer, int lifetimeSeconds)
+    // A long send (u69 PR2b): the data travels apart (a relay blob) and only its SHA-256, base64url, is signed.
+    public static byte[] SealHashed(LiteSender sender, LiteTarget target, string request, string dataSha256, long nowSeconds, IEnvelopeSigner signer, int lifetimeSeconds = EnvelopeBody.MaxLifetimeSeconds)
+    {
+        if (!Codec.TryBase64Url(dataSha256, out var hash) || hash.Length != 32) { throw new EnvelopeException(Refusal.Data, "dataSha256"); }
+        return SealAs(Action, sender, target, request, dataSha256, nowSeconds, signer, lifetimeSeconds);
+    }
+
+    static byte[] SealAs(string action, LiteSender sender, LiteTarget target, string request, ReadOnlySpan<byte> data, long nowSeconds, IEnvelopeSigner signer, int lifetimeSeconds) =>
+        SealAs(action, sender, target, request, EnvelopeBody.HashOf(data), nowSeconds, signer, lifetimeSeconds);
+
+    static byte[] SealAs(string action, LiteSender sender, LiteTarget target, string request, string dataSha256, long nowSeconds, IEnvelopeSigner signer, int lifetimeSeconds)
     {
         if (lifetimeSeconds is < 1 or > EnvelopeBody.MaxLifetimeSeconds) { throw new EnvelopeException(Refusal.Lifetime, "expiresAt"); }
         var body = new EnvelopeBody(
@@ -48,7 +59,7 @@ public static class LiteProfile
             new AgentProvenance(null, OEligible.No, null),
             action,
             new AgentTarget(sender.Account, target.Machine, target.Session, target.Instance),
-            EnvelopeBody.HashOf(data), nowSeconds, nowSeconds + lifetimeSeconds);
+            dataSha256, nowSeconds, nowSeconds + lifetimeSeconds);
         return Envelope.Seal(body, signer);
     }
 
@@ -62,7 +73,24 @@ public static class LiteProfile
     public static VerifiedEnvelope CheckReceipt(UnverifiedEnvelope envelope, ReadOnlySpan<byte> senderPoint, string receiverAccount, long nowSeconds) =>
         CheckAs(ReceiptAction, envelope, senderPoint, receiverAccount, [], nowSeconds);
 
+    // A long send's checks: every Check but the data, which the receiver has not fetched yet, so the body must sign this hash
+    // (base64url SHA-256) instead; the receiver fetches the data later and delivers it only if it hashes to the same.
+    public static VerifiedEnvelope CheckHashed(UnverifiedEnvelope envelope, ReadOnlySpan<byte> senderPoint, string receiverAccount, string dataSha256, long nowSeconds)
+    {
+        var verified = CheckAs(Action, envelope, senderPoint, receiverAccount, nowSeconds);
+        if (!Codec.TryBase64Url(dataSha256, out var given) || given.Length != 32 || !Codec.TryBase64Url(verified.Body.DataSha256, out var signed)
+            || !CryptographicOperations.FixedTimeEquals(given, signed)) { throw new EnvelopeException(Refusal.Data, "dataSha256"); }
+        return verified;
+    }
+
     static VerifiedEnvelope CheckAs(string action, UnverifiedEnvelope envelope, ReadOnlySpan<byte> senderPoint, string receiverAccount, ReadOnlySpan<byte> data, long nowSeconds)
+    {
+        var verified = CheckAs(action, envelope, senderPoint, receiverAccount, nowSeconds);
+        if (!verified.Body.BindsData(data)) { throw new EnvelopeException(Refusal.Data, "dataSha256"); }
+        return verified;
+    }
+
+    static VerifiedEnvelope CheckAs(string action, UnverifiedEnvelope envelope, ReadOnlySpan<byte> senderPoint, string receiverAccount, long nowSeconds)
     {
         var b = envelope.Body;
         if (!IsLite(b)) { throw new EnvelopeException(LiteRefusal.Markers, "generation"); }
@@ -71,7 +99,6 @@ public static class LiteProfile
         if (b.Provenance.OEligible != OEligible.No || b.Provenance.Origins is not null) { throw new EnvelopeException(LiteRefusal.OEligible, "provenance"); }
         var verified = envelope.Verify(senderPoint, nowSeconds);
         if (b.IssuedAt > nowSeconds + MaxClockSkewSeconds) { throw new EnvelopeException(Refusal.Lifetime, "issuedAt"); }
-        if (!b.BindsData(data)) { throw new EnvelopeException(Refusal.Data, "dataSha256"); }
         return verified;
     }
 

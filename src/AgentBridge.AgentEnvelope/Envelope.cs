@@ -72,6 +72,8 @@ public sealed record VerifiedEnvelope(EnvelopeBody Body, byte[] BodyBytes, long?
     public string RequestedPriority { get; init; } = "normal";
     public string? PriorityReason { get; init; }
     public string? Topic { get; init; }
+    // The note the receiver delivers in place of data it fetched and checked itself; set only by LiteReceiver.
+    public string? StagedNote { get; init; }
 }
 
 public static class Envelope

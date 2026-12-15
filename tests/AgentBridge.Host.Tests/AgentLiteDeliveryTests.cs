@@ -31,6 +31,21 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
         Assert.False(lane.HasPending(Target));
     }
+
+    // u69 PR2b: a long send's receiver delivers the note naming the text it fetched and checked, in place of the signed data.
+    [Fact]
+    public async Task A_staged_note_stands_in_for_the_signed_data_only_when_the_receiver_set_it()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        const string note = "[long message saved: C:\\long\\x.md]";
+        Assert.Equal(LiteCodes.NotReplyTarget, (await f.Build().DeliverAsync(Envelope("the long text"), note, default)).Code);
+        Assert.Equal(LiteCodes.NotReplyTarget, (await f.Build().DeliverAsync(Envelope("the long text") with { StagedNote = note }, "the long text", default)).Code);
+        Assert.Empty(f.Typed);
+        var result = await f.Build().DeliverAsync(Envelope("the long text") with { StagedNote = note }, note, default);
+        Assert.NotEqual(LiteCodes.NotReplyTarget, result.Code);
+        Assert.True(result.Typed);
+        Assert.Contains(note, Assert.Single(f.Typed).Text);
+    }
     const string Target = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", Req = "22222222-2222-2222-2222-222222222222";
     static readonly string[] EmptyBox = ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", "\u2503", "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580", " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 tab next tab"];
     // What a screen read sees for EmptyBox: the same empty composer, roomy enough for any ReplyText-sized send (#5876 reads it at send time).

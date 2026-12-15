@@ -645,6 +645,8 @@ async Task<int> ServeAsync(HostHandover handover)
     await source.StartAsync(stop.Token);
     // Files over 256 KiB come from the relay's blob store, through whichever connection is up.
     using var relayBlobs = new RelayBlobs();
+    // u69: long agent text, saved where `send` saves it (its root is this profile folder's parent).
+    var longMessages = Path.Combine(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, LongMessages.Folder);
     // Set once the hook intake starts; until then, and until it has settled the markers, a Codex
     // approval on a migrated machine is not answered.
     HookIntake? runningIntake = null;
@@ -1001,7 +1003,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Diagnostics = diagnostics,
         LiteReceiver = new AgentBridge.Host.Lite.LiteReceiver(liteMode, liteDeliver, log: Log)
         { ClaimReply = (reply, marker, replay) => replyMarkers.Claim(marker, reply, source.ProcessOf, replay),
-            AuthenticatedActivity = recentFleetActivity.Observe },
+            AuthenticatedActivity = recentFleetActivity.Observe, Blobs = relayBlobs, LongMessagesFolder = longMessages },
         LiteKill = liteKill,
         FleetFlags = fleetFlags,
     };
@@ -1311,7 +1313,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed)), Log); }
+                committed: headless.Committed), longMessages: longMessages), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);

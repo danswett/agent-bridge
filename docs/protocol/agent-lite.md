@@ -69,7 +69,8 @@ before its separate publication; a mismatch requires a new scope decision.
 [--request-id <id>] [--urgent --reason <text>] [--topic <word>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
 `--text-file <path>` reads a UTF-8 file instead. Choose exactly one text source.
 The control-character limits still apply. Text over 4096 characters (u69), up to 104,857,600 characters,
-goes whole only to a session on this host (the target's device ID is the one this host's `hello` names).
+goes whole to a session on this host (the target's device ID is the one this host's `hello` names), or, as below,
+to one on another machine online now.
 The command saves it as UTF-8 in the `long-messages` folder of the data root, which it first makes
 private to this user (`PrivateFolder`: an owner-only DACL on Windows, 0700 elsewhere, never a link),
 else nothing is sent. The file is named by a hash of the target and the text, so a retry under the same
@@ -82,8 +83,19 @@ normalization would change, by whitespace runs, NFKC or an `[ab:` marker, goes a
 same user on the same machine, so it can normally read the file, but a sandboxed or workspace-confined
 agent may be blocked or asked first, and a delivered note does not show the file was read. The message
 stays on disk in plaintext, private to the user, until a later long send finds it over a week old (not
-sooner: sends of the same text share one file). Over 4096 to another machine is refused `textTooLong` with
-`nothingSent: true` and nothing saved; the MCP tool and the `agent.send` op keep the 4096 limit.
+sooner: sends of the same text share one file). Over 4096 to another machine (u69 PR2b) the command saves the raw
+UTF-8 text, with no header, as `<hash>.txt` in the same folder and `agent.send` names it as `longText` in place of
+`text`; the host checks the file (name, size, hash), audits only `long text: N characters, sha256 <hex>`, and sends it
+only to a machine online now: no relay lane route and no custody, so an absent target is refused
+`longNeedsOnline` with `nothingSent: true`. The host uploads it as a sealed relay blob for that host alone
+(`blobUnavailable` when the relay has no blob store or too little room), signs an envelope over its SHA-256, and
+sends the blob's ticket, key, size and hash instead of text. The receiver answers `queued` with code `blobFetching`,
+fetches and checks the blob, saves it with the header above in its own `long-messages` folder and delivers a note naming
+that file ([v1-sessions](v1-sessions.md#agentlitesend-own-agents-messaging-1351)). The sender deletes the blob on
+every outcome except the receiver's `queued`, `pending` or `delivered` for this request, after which the receiver
+deletes it once fetched; the relay's lifecycle removes any left within a day. An older receiver is reported as
+`upgradeRequired` (nothing typed), and an older host as `textTooLong` with "this host must be upgraded" (nothing
+sent). The MCP tool keeps the 4096 limit.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published
 canonical UUID. After authenticating, the command calls `fleet.find` once,
 validates its live own-account match (including an optional exact device pin),
@@ -285,7 +297,7 @@ shared cross-node storage; no live probe is added.
 - Same machine means local delivery through the same signed receiver checks (owner-approved 14:34 PT Nov 21, 2026). A target device id equal to the sending host's own id routes locally, even without relay presence for itself. The host passes the signed envelope through the same receiver, replay/rate limits and reply-target gates, bound to its own device key and current signed-in account; it never opens a remote channel to itself. Unknown other host IDs refuse loudly as `noSuchMachine`. With `laneDelivery` off a busy local Copilot target (including one in the [background-only wait](#copilot-background-only-wait)) is refused as `busy`, not `offline`; with it on, an authorized busy Copilot offer follows the host `pending` path above.
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
-- Text only, at most 4096 characters (a longer CLI send to this host goes as a saved file, above). Delivery uses the same typing routine the Home Assistant reply path
+- Text only, at most 4096 characters (a longer CLI send goes as a saved file to this host, or as a sealed relay blob to another, above). Delivery uses the same typing routine the Home Assistant reply path
   uses, and text goes only into an idle session (capability-authorized Copilot urgent too; a queueable send is held through the [background-only wait](#copilot-background-only-wait); a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
   prefix line naming the sending machine and session on legacy and live lane paths; restart recovery retains the canonical journal frame as noted above.
 - Launched sessions in any permission mode (#6159): with messaging explicitly on (`remote: "own-account"` or `scope: "same-person"`), a session receives only if this host launched it (in `ask` or allow-all mode) and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or `agentMessaging.allowAllLaunchedTargets` is on for this machine. That switch is on when absent (#5884), so with messaging explicitly on (a fresh install seeds `scope`) every live session this host launched receives with nothing set by hand; an explicit `false` or an invalid/non-boolean value is off, off and kill still refuse, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
@@ -492,6 +504,7 @@ Receiver refusals, in the order they are checked:
 | `notSameAccount` | the sender is not a host the relay lists as present on this signed-in account |
 | `notPeer` | the channel's static key does not hash to the sender's device id |
 | `malformed`, envelope codes | no `signPoint` (the sender's agent signing key); unsigned, bad signature, expired, from the future, another account, not the reply action, lacks the lite markers, or the text is not bound or too long (each has its own code) |
+| `blobMalformed`, `blobUnavailable` | a long send (u69 PR2b) whose `blob` is out of shape, or a receiver with no blob store or long-messages folder; never plain `malformed`. A failed fetch or check later records `blobFailed` for the receipt lookup |
 | `replay` | this request was already seen |
 | `rate` | the pair went over its limit |
 | `notReplyTarget` | the target is not a session this host can type into. The lane supports Copilot, Claude and Codex under the same signed account, launch/grant and process-incarnation fences. With the lane off, legacy delivery still supports only Copilot and Claude; unknown adapters always refuse. Claude lane composers must be strictly empty; legacy suggestions/commands retain their existing rules. A lost grant, kill switch or account stops the final keys |

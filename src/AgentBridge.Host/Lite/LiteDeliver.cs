@@ -92,7 +92,7 @@ public sealed class LiteDeliver(
         if (query && inboxTarget is null && Lane is null && Composition?.Enabled() != true) { return Refused(LiteReceiver.Replay); }
         string safe;
         string? preview = null;
-        if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(Encoding.UTF8.GetBytes(text)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
+        if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !(envelope.StagedNote is { } note ? string.Equals(text, note, StringComparison.Ordinal) : body.BindsData(Encoding.UTF8.GetBytes(text))) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
         if (inboxTarget is not null) { return await InboxAsync(envelope, text, target, inboxTarget, InputOwnership!, InboxReply!, ct); }
         var id = target;
         Session? session = null;

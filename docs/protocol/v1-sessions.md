@@ -1703,6 +1703,21 @@ The sender turns that into exactly one outcome:
 
 Each attempt uses a fresh request id. A resend is a new message and is never automatic.
 
+**Long text, a sealed relay blob (u69 PR2b).** Text over 4096 characters, at most 104,857,600 characters and
+100 MiB of UTF-8, goes as `{ "envelope", "blob": { "id": "<relay ticket>", "key": "<base64url 32 bytes>",
+"size": <bytes>, "sha256": "<base64url 32 bytes>" }, "killEpoch", "signPoint", ... }` with no `text`. The envelope's
+`dataSha256` is `blob.sha256` (`LiteProfile.SealHashed`), so the signature binds exactly the bytes the receiver
+fetches. The sender uploads the file with the relay's blob store for that one peer host, sealed with a fresh key that
+travels only in this channel request. The receiver checks the envelope against `blob.sha256` and answers
+`{ "status": "queued", "code": "blobFetching" }` at once (the 10 s acknowledgement wait still applies); it then
+fetches the blob (20-minute bound), checks its SHA-256 and strict UTF-8, saves it with its framing header as
+`<data root>\long-messages\<hash>.md`, deletes the blob, and delivers only a note naming the file. That later
+outcome is recorded for the receipt lookup, not acknowledged. Receiver codes of its own: `blobMalformed` (a `blob`
+out of shape), `blobUnavailable` (it has no blob store or long-messages folder) and `blobFailed` (the fetch, hash
+or decode failed; nothing was delivered). A receiver never answers a long send plain `malformed`, because an older
+receiver refuses a request without `text` that way, before it reads a request id; the sender reports that as
+`refused: upgradeRequired` with `nothingSent: true`.
+
 ### `agent.fleet.flags` (fleet flags propagation, #6873)
 
 Host to host only, like `agent.lite.kill`: a present same-account host whose channel key hashes to its id, else `{ "applied": false }`.

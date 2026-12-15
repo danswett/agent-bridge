@@ -42,10 +42,10 @@ public class LiteReceiverTests
         public readonly LiteReceiver Receiver;
         public readonly List<string> Log = [];
         public LiteChannel Channel = new(Peer, "host", PeerStatic, Self, Account, true);
-        public Rig(LiteDelivery? delivery = null, ILiteDeliver? custom = null, Func<VerifiedEnvelope, Guid, bool, string?>? claimReply = null)
+        public Rig(LiteDelivery? delivery = null, ILiteDeliver? custom = null, Func<VerifiedEnvelope, Guid, bool, string?>? claimReply = null, AgentBridge.Host.Delivery.Staging.IBlobSource? blobs = null, string? longMessages = null)
         {
             Deliver = new(delivery ?? new LiteDelivery(true, null));
-            Receiver = new(Mode, custom ?? Deliver, Time, Log.Add) { ClaimReply = claimReply };
+            Receiver = new(Mode, custom ?? Deliver, Time, Log.Add) { ClaimReply = claimReply, Blobs = blobs, LongMessagesFolder = longMessages };
         }
 
         public byte[] Point { get { var q = Key.ExportParameters(false).Q; return [0x04, .. q.X!, .. q.Y!]; } }
@@ -57,6 +57,18 @@ public class LiteReceiverTests
             var sealedBytes = LiteProfile.Seal(sender, new LiteTarget(target ?? Self, targetSession, Codec.Base64Url(new byte[12])), id ?? Id("1"),
                 Encoding.UTF8.GetBytes(signedText ?? text), Time.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(Key));
             return JsonSerializer.SerializeToElement(new { envelope = Codec.Base64Url(sealedBytes), text, killEpoch, signPoint = Codec.Base64Url(point ?? Point) });
+        }
+
+        // u69 PR2b: a long send, sealed over the hash of signed and carrying a blob that claims blobSha (default: the same hash).
+        public JsonElement LongRequest(byte[] signed, string? id = null, string? blobSha = null, object? blob = null)
+        {
+            var sender = new LiteSender(Account, Peer, Codec.Base64Url(SHA256.HashData(PeerStatic)), "agent-a1",
+                Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
+            var sha = Codec.Base64Url(SHA256.HashData(signed));
+            var sealedBytes = LiteProfile.SealHashed(sender, new LiteTarget(Self, "agent-b2", Codec.Base64Url(new byte[12])), id ?? Id("1"),
+                sha, Time.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(Key));
+            return JsonSerializer.SerializeToElement(new { envelope = Codec.Base64Url(sealedBytes), killEpoch = 0, signPoint = Codec.Base64Url(Point),
+                blob = blob ?? new { id = "ticket-1", key = Codec.Base64Url(new byte[32]), size = signed.Length, sha256 = blobSha ?? sha } });
         }
 
         public Task<LiteAck> Send(JsonElement data) => Receiver.ReceiveAsync(Channel, data, default);
@@ -1014,4 +1026,87 @@ public class LiteReceiverTests
         Refused(await r.Send(tampered), Refusal.Signature);
         Assert.Equal(1, r.Deliver.Calls);
     }
-}
+
+    // u69 PR2b: a long send's blob, fetched by the receiver.
+    sealed class Blobs(byte[] bytes) : AgentBridge.Host.Delivery.Staging.IBlobSource
+    {
+        public long MaxBytes => LongMessages.MaxBytes;
+        public readonly List<string> Fetched = [], Forgotten = [];
+        public async Task FetchAsync(AgentBridge.Protocol.BlobRef blob, long size, Stream output, Action<long> progress, CancellationToken ct)
+        { Fetched.Add(blob.Id); await output.WriteAsync(bytes, ct); }
+        public Task ForgetAsync(AgentBridge.Protocol.BlobRef blob) { Forgotten.Add(blob.Id); return Task.CompletedTask; }
+    }
+
+    static string LongFolder() => Path.Combine(Path.GetTempPath(), "ab-long-" + Guid.NewGuid().ToString("N"));
+
+    [Fact]
+    public async Task A_long_send_is_queued_then_fetched_saved_with_its_header_and_delivered_as_a_note_and_its_blob_forgotten()
+    {
+        var folder = LongFolder();
+        try
+        {
+            var text = new string('x', 5000) + " é";
+            var blobs = new Blobs(Encoding.UTF8.GetBytes(text));
+            using var r = new Rig(blobs: blobs, longMessages: folder);
+            var ack = await r.Send(r.LongRequest(Encoding.UTF8.GetBytes(text)));
+            Assert.Equal(("queued", LiteReceiver.BlobFetching, Id("1")), (ack.Status, ack.Code, ack.Request));
+            await r.Receiver.LastBlobWork;
+            Assert.Equal(["ticket-1"], blobs.Forgotten);
+            Assert.Equal(1, r.Deliver.Calls);
+            var saved = Assert.Single(Directory.GetFiles(folder, "*.md"));
+            Assert.Equal(LongMessages.Note(saved, text.Length), r.Deliver.Text);
+            Assert.Equal(LongMessages.Header(Self + "/agent-b2") + text, File.ReadAllText(saved));
+            Assert.Empty(Directory.GetFiles(folder, "*.part"));
+            Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+            // A repeat is never fetched again.
+            Refused(await r.Send(r.LongRequest(Encoding.UTF8.GetBytes(text))), LiteReceiver.Replay);
+            Assert.Single(blobs.Fetched);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    [Fact]
+    public async Task A_long_send_whose_blob_is_not_the_signed_text_delivers_nothing_and_still_forgets_the_blob()
+    {
+        var folder = LongFolder();
+        try
+        {
+            var signed = Encoding.UTF8.GetBytes(new string('x', 5000));
+            var blobs = new Blobs(Encoding.UTF8.GetBytes(new string('y', 5000)));
+            using var r = new Rig(blobs: blobs, longMessages: folder);
+            Assert.Equal("queued", (await r.Send(r.LongRequest(signed))).Status);
+            await r.Receiver.LastBlobWork;
+            Assert.Equal(0, r.Deliver.Calls);
+            Assert.Equal(["ticket-1"], blobs.Forgotten);
+            Assert.Empty(Directory.GetFiles(folder));
+            Receipt(await r.Send(r.Probe()), "refused:" + LiteReceiver.BlobFailed, Id("1"));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    [Fact]
+    public async Task A_long_send_is_refused_with_its_own_codes_never_plain_malformed()
+    {
+        var signed = Encoding.UTF8.GetBytes(new string('x', 5000));
+        using (var r = new Rig())
+        {
+            var ack = await r.Send(r.LongRequest(signed));
+            Refused(ack, LiteReceiver.BlobUnavailable);
+            Assert.Equal(Id("1"), ack.Request);
+        }
+        var folder = LongFolder();
+        try
+        {
+            using var r = new Rig(blobs: new Blobs(signed), longMessages: folder);
+            var bad = await r.Send(r.LongRequest(signed, blob: new { id = "ticket-1", key = "short", size = signed.Length, sha256 = Codec.Base64Url(SHA256.HashData(signed)) }));
+            Refused(bad, LiteReceiver.BlobMalformed);
+            Assert.Equal(Id("1"), bad.Request);
+            // The blob claims other text than the envelope signed.
+            Refused(await r.Send(r.LongRequest(signed, id: Id("2"), blobSha: Codec.Base64Url(new byte[32]))), Refusal.Data);
+            Assert.Equal(0, r.Deliver.Calls);
+            // Text still goes as text.
+            Assert.Equal("delivered", (await r.Send(r.Request(id: Id("3")))).Status);
+            Assert.Equal("hello", r.Deliver.Text);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }}

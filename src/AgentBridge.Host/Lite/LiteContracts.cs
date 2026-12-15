@@ -18,7 +18,11 @@ public sealed record LiteSendInput(string Machine, string Session, string Text, 
 {
     // send --role (#6866, R2b): the seat this send was resolved through, so the relay route can have the put admitted by that seat.
     public RoleSeatPut? Seat { get; init; }
+    // u69 PR2b: a long send to another machine. Text is then only a short description; the sender uploads the checked file as a blob.
+    public LiteLongText? LongText { get; init; }
 }
+// Path: the host's checked raw text file; Sha256: base64url SHA-256 of its bytes; Chars: its length in UTF-16 characters.
+public sealed record LiteLongText(string Path, long Bytes, string Sha256, int Chars);
 // Holder: the seat holder's full session id, which the relay admits against; the put still routes to its node.
 public sealed record RoleSeatPut(string RoleId, int Epoch, string Holder);
 public interface ILiteMode { bool On { get; } long KillEpoch { get; } void TurnOff(string why); void RaiseEpoch(long epoch); } // wraps L1 settings; never turns itself ON from a peer

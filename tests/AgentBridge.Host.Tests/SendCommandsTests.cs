@@ -1254,8 +1254,8 @@ public sealed class SendCommandsTests
         Assert.Equal(expected == 2 ? "unconfirmed" : "refused", SingleReply(output).GetProperty("outcome").GetString());
     }
 
-    // u69: over 4096 characters, the text is saved whole and a note naming the file is sent, only to a session on this host;
-    // to another machine, or a host that names no device id, it is refused with nothing sent and no file left.
+    // u69: over 4096 characters, the text is saved whole: to a session on this host a note naming the file is sent; to another
+    // machine (PR2b) the raw text is saved for the host, which agent.send names as longText in place of text.
     [Theory]
     [InlineData("inline", true, true)]
     [InlineData("stdin", true, true)]
@@ -1263,7 +1263,7 @@ public sealed class SendCommandsTests
     [InlineData("inline", true, false)]
     [InlineData("stdin", false, false)]
     [InlineData("file", true, false)]
-    public async Task Long_text_goes_whole_as_a_saved_file_to_this_host_and_is_refused_for_another(string source, bool byId, bool local)
+    public async Task Long_text_goes_whole_as_a_saved_file_to_this_host_and_as_raw_text_for_the_host_to_send_to_another(string source, bool byId, bool local)
     {
         var text = string.Concat(Enumerable.Repeat("line of a long message\n", 400)) + "the end";
         var self = new string('3', 32);
@@ -1276,6 +1276,7 @@ public sealed class SendCommandsTests
             var selector = byId ? new[] { "send", "--session-id", "0123456789abcdef" } : Normal[..^2];
             var args = selector.Concat(source == "inline" ? ["--text=" + text] : new[] { "--text-file", source == "stdin" ? "-" : path }).ToArray();
             string? sentText = null;
+            JsonElement? longText = null;
             using var input = new StringReader(text);
             using var output = new StringWriter();
             using var error = new StringWriter();
@@ -1285,7 +1286,9 @@ public sealed class SendCommandsTests
                 if (op == FleetList.FindOp) { return Task.FromResult(Found()); }
                 if (op == LiteAgentSend.Op)
                 {
-                    sentText = JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("text").GetString();
+                    var body = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+                    sentText = body.TryGetProperty("text", out var t) ? t.GetString() : null;
+                    longText = body.TryGetProperty("longText", out var l) ? l : null;
                     return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
                 }
                 return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
@@ -1301,15 +1304,39 @@ public sealed class SendCommandsTests
             }
             else
             {
-                Assert.Equal(1, exit);
+                Assert.Equal(0, exit);
                 Assert.Null(sentText);
-                Assert.False(Directory.Exists(saved));
-                var reply = SingleReply(output);
-                Assert.Equal("textTooLong", reply.GetProperty("code").GetString());
-                Assert.True(reply.GetProperty("nothingSent").GetBoolean());
-                Assert.StartsWith("send: refused; textTooLong: text over 4096 characters goes only to a session on this machine", error.ToString());
+                var file = Assert.Single(Directory.GetFiles(saved));
+                Assert.Equal(".txt", Path.GetExtension(file));
+                Assert.Equal(text, await File.ReadAllTextAsync(file));
+                Assert.Equal(LongMessages.Name(self + "/agent_bridge_0123456789abcdef", text), longText!.Value.GetProperty("name").GetString());
+                Assert.Equal(Path.GetFileNameWithoutExtension(file), longText.Value.GetProperty("name").GetString());
+                Assert.Equal(text.Length, longText.Value.GetProperty("chars").GetInt32());
             }
             Assert.DoesNotContain(text, output + error.ToString());
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // u69 PR2b: a host before PR2b ignores longText and refuses the missing text: nothing was sent, and the host must be upgraded.
+    [Fact]
+    public async Task A_long_send_to_another_machine_through_an_older_host_is_refused_as_needing_an_upgrade()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "lm-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Assert.Equal(1, await SendCommands.RunAsync(Normal[..^2].Concat(["--text=" + new string('x', 5000)]).ToArray(), root, output, error, "fixture-only", (op, _) =>
+                op == Ops.Hello ? Task.FromResult(JsonSerializer.SerializeToElement(new { machine = new { id = new string('4', 32) } }))
+                    : op == FleetList.FindOp ? Task.FromResult(Found())
+                    : op == LiteAgentSend.Op ? throw new HostErrorException("refused: badText: text is required")
+                    : Task.FromResult(JsonSerializer.SerializeToElement(new { }))));
+            var reply = SingleReply(output);
+            Assert.Equal(("refused", "textTooLong"), (reply.GetProperty("outcome").GetString(), reply.GetProperty("code").GetString()));
+            Assert.True(reply.GetProperty("nothingSent").GetBoolean());
+            Assert.Contains("this host must be upgraded to send long text to another machine; nothing was sent", error.ToString());
         }
         finally { Directory.Delete(root, true); }
     }

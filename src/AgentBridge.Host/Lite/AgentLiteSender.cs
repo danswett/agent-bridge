@@ -32,6 +32,16 @@ public interface ILiteLink
     Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct);
 }
 
+// u69 PR2b: what a long send needs of the link besides ILiteLink: the relay's blob store. The real one is RelayLiteLink.
+public interface ILiteBlobLink
+{
+    // The largest stored blob the relay takes now; 0 when it has no blob store.
+    long BlobMaxBytes { get; }
+    Task<LiteBlob> PutAsync(string peerId, string path, CancellationToken ct);
+    Task DeleteAsync(string blobId);
+}
+public sealed record LiteBlob(string Id, byte[] Key, byte[] Sha256, long Size);
+
 // AP5-lite L3 (#728, #1351): sends a signed own-agent envelope to a present host of the same account (no pin) and reports
 // one typed outcome. Never resends, and never reports delivered without the receiver's acknowledgement.
 public sealed class AgentLiteSender(
@@ -45,6 +55,8 @@ public sealed class AgentLiteSender(
     public static readonly TimeSpan Remembered = TimeSpan.FromHours(24);
     public const string NoCredential = "credential", NoSigner = "no-sign-key", NotPeer = LiteReceiver.NotPeer, Malformed = LiteReceiver.Malformed, BadMachine = "badMachine", NoSuchMachine = "noSuchMachine";
     public const string TimedOut = "timeout", ModeSwitchedOff = "mode switched off", ChannelLost = "channel lost", BadAck = "unreadable acknowledgement";
+    // u69 PR2b: a long send's own refusals, all made before the receiver saw anything.
+    public const string UpgradeRequired = "upgradeRequired", LongNeedsOnline = "longNeedsOnline", BlobUnavailable = LiteReceiver.BlobUnavailable, LongTextChanged = "longTextChanged";
 
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly string machine = Wire.DeviceId(staticPublic);
@@ -99,6 +111,7 @@ public sealed class AgentLiteSender(
         var relayed = input.Machine != link.Self;
         bool Open() => relayed && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
         if (!Open()) { return Out(LiteKind.Off, "off"); }
+        if (input.LongText is { } longText) { return await SendLongAsync(caller, input, longText, request, account, script, Open, ct).ConfigureAwait(false); }
         // X2b: a composed relay route takes another machine's plain agent message whether or not the target is present now.
         // O1: it carries the same signed lite envelope a direct send would, so the receiver checks it against this host's pinned key.
         if (Relay is { } relay && !script && input is { Priority: "normal", Reason: null, Topic: null, SentAt: null, ReplyTo: null } && input.Machine != link.Self && !string.IsNullOrEmpty(account))
@@ -139,6 +152,46 @@ public sealed class AgentLiteSender(
         return await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter).ConfigureAwait(false);
     }
 
+    // u69 PR2b: a long send goes only to another machine present now, straight over its channel: no relay lane route and no custody,
+    // whose resend would need the file. The text is uploaded as a sealed relay blob for that host alone, and the envelope signs its hash.
+    async Task<LiteOutcome> SendLongAsync(AgentCredential caller, LiteSendInput input, LiteLongText longText, string request, string account, bool script,
+        Func<bool> Open, CancellationToken ct)
+    {
+        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
+        if (script || longText.Bytes is < 1 or > LongMessages.MaxBytes) { return Out(LiteKind.Refused, Malformed); }
+        if (input.Machine == link.Self) { return Out(LiteKind.Refused, "badRequest"); }
+        if (string.IsNullOrEmpty(account)) { return Out(LiteKind.Undeliverable, OfflineText); }
+        Observe();
+        if (!link.Presence.Any(p => p.Kind == "host" && p.Id == input.Machine))
+        { return Out(LiteKind.Refused, MachineRefusal(input.Machine, LongNeedsOnline, "is offline; long text goes only to a machine online now; nothing was sent")); }
+        var direct = link is CustodialLiteLink custodial ? custodial.Inner : link;
+        if (direct is not ILiteBlobLink blobs || blobs.BlobMaxBytes <= 0 || blobs.BlobMaxBytes < BlobFormat.StoredSize(longText.Bytes)) { return Out(LiteKind.Refused, BlobUnavailable); }
+        var signed = signer();
+        if (!Open()) { return Out(LiteKind.Off, "off"); }
+        if (signed is not { } key) { return Out(LiteKind.Refused, NoSigner); }
+        if (!credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
+        LiteBlob blob;
+        try { blob = await blobs.PutAsync(input.Machine, longText.Path, ct).ConfigureAwait(false); }
+        catch (Exception) when (!ct.IsCancellationRequested) { return Out(LiteKind.Refused, BlobUnavailable); }
+        // The file may have changed since agent.send checked it: only the bytes it checked are sent.
+        var changed = blob.Size != longText.Bytes || Codec.Base64Url(blob.Sha256) != longText.Sha256;
+        if (changed || !Open() || !credentialLive(caller))
+        {
+            await DeleteAsync(blobs, blob).ConfigureAwait(false);
+            return changed ? Out(LiteKind.Refused, LongTextChanged) : !Open() ? Out(LiteKind.Off, "off") : Out(LiteKind.Refused, NoCredential);
+        }
+        LiteAck? answer = null;
+        try { return await FlyAsync(From(account, caller, script), input, request, input.Machine, account, key, Open, direct.SendAsync, ct, blob: blob, answered: a => answer = a).ConfigureAwait(false); }
+        // The receiver owns the blob once it answers queued, pending or delivered for this request; on every other outcome it is deleted here.
+        finally { if (answer is not { Status: "queued" or "pending" or "delivered" } owned || owned.Request != request) { await DeleteAsync(blobs, blob).ConfigureAwait(false); } }
+    }
+
+    static async Task DeleteAsync(ILiteBlobLink blobs, LiteBlob blob)
+    {
+        try { await blobs.DeleteAsync(blob.Id).ConfigureAwait(false); }
+        catch (Exception) { }
+    }
+
     LiteSender From(string account, AgentCredential caller, bool script) =>
         new(account, link.Self, Codec.Base64Url(SHA256.HashData(staticPublic)), caller.Session, script ? "" : instance,
             Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(caller.Id))[..16]), script ? "" : "agent", script ? "" : "agent-bridge",
@@ -159,13 +212,17 @@ public sealed class AgentLiteSender(
     }
 
     async Task<LiteOutcome> FlyAsync(LiteSender from, LiteSendInput input, string request, string peerId, string account, (IEnvelopeSigner Sign, byte[] Point) key,
-        Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct, string heldText = HeldText, int? retryAfter = null)
+        Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct, string heldText = HeldText, int? retryAfter = null,
+        LiteBlob? blob = null, Action<LiteAck>? answered = null)
     {
         LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
-        var data = Encoding.UTF8.GetBytes(input.Text);
         byte[] envelope;
         var issuedAt = time.GetUtcNow().ToUnixTimeSeconds();
-        try { envelope = LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, data, issuedAt, key.Sign); }
+        try
+        {
+            envelope = blob is not null ? LiteProfile.SealHashed(from, new LiteTarget(peerId, input.Session, Zero12), request, Codec.Base64Url(blob.Sha256), issuedAt, key.Sign)
+                : LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, Encoding.UTF8.GetBytes(input.Text), issuedAt, key.Sign);
+        }
         catch (EnvelopeException) { return Out(LiteKind.Refused, Malformed); }
 
         using var timeout = new CancellationTokenSource(ackTimeout, time);
@@ -191,14 +248,20 @@ public sealed class AgentLiteSender(
         {
             var message = new Dictionary<string, object?>
             {
-                ["envelope"] = Codec.Base64Url(envelope), ["text"] = input.Text, ["killEpoch"] = mode.KillEpoch,
+                ["envelope"] = Codec.Base64Url(envelope), ["killEpoch"] = mode.KillEpoch,
                 ["signPoint"] = Codec.Base64Url(key.Point), ["sentAt"] = Math.Min(input.SentAt ?? issuedAt, issuedAt),
                 ["priority"] = input.Priority, ["reason"] = input.Reason, ["topic"] = input.Topic,
             };
+            // u69 PR2b: a long send carries its blob, never text; the key, true size and hash travel only inside this channel.
+            if (blob is null) { message["text"] = input.Text; }
+            else { message["blob"] = new Dictionary<string, object> { ["id"] = blob.Id, ["key"] = Codec.Base64Url(blob.Key), ["size"] = blob.Size, ["sha256"] = Codec.Base64Url(blob.Sha256) }; }
             if (input.ReplyTo is { } replyTo) { message["replyTo"] = replyTo; }
             var ack = await send(peerId, account, message, flight.Token).ConfigureAwait(false);
+            answered?.Invoke(ack);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
             if (switchedOff || !Open()) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
+            // An older receiver refuses a request without text as malformed before parsing it, so with no request id: nothing was typed.
+            if (blob is not null && ack is { Status: "refused", Code: Malformed, Request: "" }) { return Out(LiteKind.Refused, UpgradeRequired); }
             // An off receiver refuses before parsing the envelope, so it has no verified request id.
             // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
             if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
@@ -264,12 +327,28 @@ public sealed class AgentLiteSender(
 }
 
 // The link on the live relay connection, attached and detached as the host connects and disconnects.
-public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? localStatic = null, Func<string>? localAccount = null) : ILiteLink, IFleetLaunchLink
+public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? localStatic = null, Func<string>? localAccount = null) : ILiteLink, IFleetLaunchLink, ILiteBlobLink
 {
     sealed record Current(RelayClient Relay, ChannelHub Hub);
     Current? now;
     readonly byte[]? localStatic = localStatic?.ToArray();
     readonly string localId = localStatic is null ? "" : Wire.DeviceId(localStatic);
+    static readonly HttpClient BlobClient = BlobHttp.CreateClient();
+
+    public long BlobMaxBytes => Volatile.Read(ref now)?.Relay.BlobMaxBytes ?? 0;
+
+    // u69 PR2b: a long send's text, sealed into the relay's blob store for one peer host as it is uploaded.
+    public async Task<LiteBlob> PutAsync(string peerId, string path, CancellationToken ct)
+    {
+        var l = Volatile.Read(ref now) ?? throw new LitePeerOfflineException("not connected to the relay");
+        var sent = await BlobTransfer.SendFileAsync(l.Relay, BlobClient, peerId, path, ct);
+        return new LiteBlob(sent.Blob, sent.Key, sent.Sha256, sent.Size);
+    }
+
+    public async Task DeleteAsync(string blobId)
+    {
+        if (Volatile.Read(ref now) is { } l) { await l.Relay.BlobDeleteAsync(blobId, CancellationToken.None); }
+    }
 
     public void Attach(RelayClient? relay, ChannelHub? hub) => Volatile.Write(ref now, relay is null || hub is null ? null : new Current(relay, hub));
     public string Self => now?.Relay.DeviceId ?? localId;

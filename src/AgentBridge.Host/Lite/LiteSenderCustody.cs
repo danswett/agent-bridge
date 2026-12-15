@@ -289,6 +289,8 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     public string Self => inner.Self;
     public string Account => inner.Account;
     public IReadOnlyList<PresenceEntry> Presence => inner.Presence;
+    // u69 PR2b: a long send bypasses custody; it goes only to a host present now, and its blob, not custody, carries the text.
+    internal ILiteLink Inner => inner;
 
     public Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct) => Send(peerId, account, request, false, ct);
 

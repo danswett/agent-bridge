@@ -9,9 +9,13 @@ and short-lived URLs; it never sees the bytes, and storage sees only ciphertext.
 `AttachmentStore` and the PWA's `js/blobs.js`.
 
 Used for **reply attachments over 256 KiB** (`sessions.attach.blob` in
-[v1-sessions.md](v1-sessions.md#attachments)), from a device to a host, and for **session
-transfer** ([v1-transfer.md](v1-transfer.md)), from one host to another: the same format and
-relay messages, with nothing specific to either.
+[v1-sessions.md](v1-sessions.md#attachments)), from a device to a host, for **session
+transfer** ([v1-transfer.md](v1-transfer.md)), from one host to another, and for **long agent
+text** (u69 PR2b, [agent-lite.md](agent-lite.md)), from one host to another: the same format and
+relay messages, with nothing specific to any. A long agent send's blob is deleted by the receiving
+host once it has fetched it (whether or not it checked out), or by the sending host on any outcome
+other than the receiver's `queued`, `pending` or `delivered`; the storage lifecycle removes any
+left within a day.
 
 ## Paths
 

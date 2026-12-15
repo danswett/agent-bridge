@@ -715,6 +715,48 @@ public sealed class LiteAgentSendTests : IDisposable
         Assert.Equal(damaged, File.ReadAllBytes(path));
     }
 
+    // u69 PR2b: a long send to another machine names the raw text file the CLI saved; the host checks it before anything is sent.
+    string LongFolder => Path.Combine(root, LongMessages.Folder);
+    Task<object?> SendLong(string json, bool folder = true) =>
+        LiteAgentSend.HandleAsync(store, sender, hello, JsonDocument.Parse(json).RootElement, windows: true, appendAttempt: audit.Append, longMessages: folder ? LongFolder : null);
+    static string LongBody(string name, int chars = 5000, bool withText = false) =>
+        "{\"machine\":\"" + Device + "\",\"session\":\"" + Sess + "\"," + (withText ? "\"text\":\"hi\"," : "") + "\"longText\":{\"name\":\"" + name + "\",\"chars\":" + chars + "}}";
+
+    [Fact]
+    public async Task A_long_text_file_whose_name_and_size_check_out_goes_to_the_sender_with_a_short_description_as_its_text()
+    {
+        var text = new string('x', 4999) + "é";
+        var saved = LongMessages.StageRaw(LongFolder, Device + "/" + Sess, text, DateTimeOffset.UtcNow);
+        await SendLong(LongBody(Path.GetFileNameWithoutExtension(saved)));
+        var input = Assert.Single(sender.Calls).Input;
+        var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+        Assert.Equal(new LiteLongText(saved, bytes.Length, AgentBridge.Roster.Codec.Base64Url(System.Security.Cryptography.SHA256.HashData(bytes)), 5000), input.LongText);
+        Assert.Equal($"long text: 5000 characters, sha256 {Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes))}", input.Text);
+        Assert.NotEmpty(AuditLines());
+
+    }
+
+    [Theory]
+    [InlineData("name")]
+    [InlineData("chars")]
+    [InlineData("missing")]
+    [InlineData("changed")]
+    [InlineData("otherSession")]
+    [InlineData("both")]
+    [InlineData("noFolder")]
+    public async Task A_long_text_that_does_not_check_out_is_refused_and_nothing_is_sent(string fault)
+    {
+        var text = new string('x', 5000);
+        var saved = LongMessages.StageRaw(LongFolder, Device + "/" + (fault == "otherSession" ? "agent_bridge_fedcba9876543210" : Sess), text, DateTimeOffset.UtcNow);
+        var name = Path.GetFileNameWithoutExtension(saved);
+        if (fault == "changed") { File.WriteAllText(saved, new string('y', 5000)); }
+        if (fault == "missing") { File.Delete(saved); }
+        var json = LongBody(fault == "name" ? "zz" + name[2..] : name, fault == "chars" ? 4096 : 5000, fault == "both");
+        var e = await Assert.ThrowsAnyAsync<Exception>(() => SendLong(json, fault != "noFolder"));
+        Assert.Matches(fault switch { "name" or "chars" => "^refused: badRequest:", "both" => "^refused: badText:", "noFolder" => "^refused: longTextUnavailable:", _ => "^refused: badLongText:" }, e.Message);
+        Assert.Empty(sender.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
+    }
     sealed class Sender : ILiteSender
     {
         public List<(AgentCredential Caller, LiteSendInput Input)> Calls { get; } = [];

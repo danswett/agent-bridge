@@ -8,7 +8,8 @@ namespace AgentBridge.Host;
 // u69: a send over agent.send's 4096 characters to a session on this machine. The text is saved whole in the user's own data folder,
 // which the receiving agent (this user, this machine) can read, and a short note naming the file is what is sent. Files older than
 // a week go whenever another is saved, and only then: one file can be named by several sends of the same text, so none is removed
-// sooner. Another machine cannot read the file, so a long send there is refused, never cut.
+// sooner. Another machine cannot read the file, so a long send there goes as a sealed relay blob its host fetches, checks and saves
+// the same way (u69 PR2b, agent-lite.md), never cut.
 public static class LongMessages
 {
     public const string Folder = "long-messages";
@@ -19,19 +20,28 @@ public static class LongMessages
     // The folder is private to this user (PrivateFolder: owner-only DACL or 0700, never a link) or nothing is sent; each save
     // writes the file anew aside and moves it in, so a file already there is never trusted, and a reader never sees half a file.
     // The file opens with the untrusted-agent framing the note's delivery header gives (agent-lite.md), since its reader sees no header.
-    public static string Stage(string folder, string target, string text, DateTimeOffset now)
+    public static string Stage(string folder, string target, string text, DateTimeOffset now) => Save(folder, target, text, now, ".md", Header(target));
+
+    // u69 PR2b: a long send to another machine. The CLI saves the raw text (UTF-8, no header, no BOM) for its host, which checks it
+    // against the name and sends it as a sealed relay blob; the receiving host saves it again with the header (Stage) and sends the note.
+    public const long MaxBytes = 100 * 1024 * 1024;
+    public static string StageRaw(string folder, string target, string text, DateTimeOffset now) => Save(folder, target, text, now, ".txt", "");
+
+    // What a file's name is: the first 32 hex digits of SHA-256(target + "\n" + text), UTF-8.
+    public static string Name(string target, string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(target + "\n" + text)))[..32];
+
+    static string Save(string folder, string target, string text, DateTimeOffset now, string extension, string header)
     {
         folder = PrivateFolder.Ensure(folder, "the long-messages folder", "nothing is sent");
         Sweep(folder, now);
-        var name = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(target + "\n" + text)))[..32];
-        var path = Path.Combine(folder, name + ".md");
+        var path = Path.Combine(folder, Name(target, text) + extension);
         var part = path + "." + Guid.NewGuid().ToString("N") + ".part";
         try
         {
             using (var file = PrivateFolder.CreateNew(part))
             using (var writer = new StreamWriter(file, new UTF8Encoding(false)))
             {
-                writer.Write(Header(target));
+                writer.Write(header);
                 writer.Write(text);
             }
             File.Move(part, path, overwrite: true);

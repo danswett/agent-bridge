@@ -129,4 +129,18 @@ public class LiteProfileTests
         Assert.NotNull(Record.Exception(() => LiteProfile.CheckReceipt(env, Sample.Point(other), Account, Now + 1)));
         Assert.NotNull(Record.Exception(() => LiteProfile.CheckReceipt(env, Sample.Point(key), Account, Now + 121)));
     }
-}
+
+    // u69 PR2b: a long send signs the hash of text the receiver fetches itself.
+    [Fact]
+    public void A_hashed_seal_passes_only_the_check_for_its_own_hash()
+    {
+        using var key = Sample.NewKey();
+        var sha = Codec.Base64Url(System.Security.Cryptography.SHA256.HashData(Text));
+        var env = Envelope.Parse(LiteProfile.SealHashed(Sender, Target, Request, sha, Now, new EcdsaEnvelopeSigner(key)));
+        Assert.Equal(sha, LiteProfile.CheckHashed(env, Sample.Point(key), Account, sha, Now + 1).Body.DataSha256);
+        LiteProfile.Check(env, Sample.Point(key), Account, Text, Now + 1);
+        Assert.Equal(Refusal.Data, Code(() => LiteProfile.CheckHashed(env, Sample.Point(key), Account, Codec.Base64Url(new byte[32]), Now + 1)));
+        Assert.Equal(Refusal.Data, Code(() => LiteProfile.CheckHashed(env, Sample.Point(key), Account, "not base64url!", Now + 1)));
+        Assert.Equal(Refusal.Data, Code(() => LiteProfile.SealHashed(Sender, Target, Request, Codec.Base64Url(new byte[31]), Now, new EcdsaEnvelopeSigner(key))));
+        Assert.Equal(LiteRefusal.Account, Code(() => LiteProfile.CheckHashed(env, Sample.Point(key), "87654321", sha, Now + 1)));
+    }}

@@ -3,6 +3,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.AgentEnvelope;
+using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Protocol;
 using Codec = AgentBridge.Roster.Codec;
 using AgentBridge.Transport;
 
@@ -46,6 +48,9 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     public const int MaxText = 4096;
     public const string Off = "off", NotSameAccount = "notSameAccount", NotPeer = "notPeer", Replay = "replay", Busy = "busy",
         Malformed = "malformed", Rate = "rate", Sender = "lite-sender", AddMismatch = "lite-add", Target = "lite-target", DeliveryFailed = "deliveryFailed";
+    // u69 PR2b, a long send (a sealed relay blob): its own codes, never plain malformed, which a sender reads as an older receiver.
+    public const string BlobFetching = "blobFetching", BlobMalformed = "blobMalformed", BlobUnavailable = "blobUnavailable", BlobFailed = "blobFailed";
+    public static readonly TimeSpan BlobWait = TimeSpan.FromMinutes(20);
 
     readonly TimeProvider time = time ?? TimeProvider.System;
     public ReplayStore Replays { get; } = new(time ?? TimeProvider.System);
@@ -53,6 +58,11 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     readonly RateCap receiptRates = new(time ?? TimeProvider.System);
     internal Action<LiteChannel, VerifiedEnvelope>? AuthenticatedActivity { get; set; }
     internal Func<VerifiedEnvelope, Guid, bool, string?>? ClaimReply { get; init; }
+    // Where a long send's blob comes from and where its text is saved; without both, a long send is refused blobUnavailable.
+    public IBlobSource? Blobs { get; init; }
+    public string? LongMessagesFolder { get; init; }
+    // The last long send's fetch and delivery, which runs after the queued answer.
+    internal Task LastBlobWork { get; private set; } = Task.CompletedTask;
 
     public async Task<object?> ServeAsync(SecureChannel channel, JsonElement data, CancellationToken ct)
     {
@@ -76,19 +86,29 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
 
         // signPoint is the sender's agent signing key. It is believed only because it arrived on this channel, which the
         // sender's device static key authenticates, and the envelope it verifies must still name that device and key.
-        string? text; UnverifiedEnvelope envelope;
+        string? text = null; UnverifiedEnvelope envelope; JsonElement blobValue = default;
         if (data.ValueKind != JsonValueKind.Object
             || !data.TryGetProperty("envelope", out var e) || e.ValueKind != JsonValueKind.String
-            || !data.TryGetProperty("text", out var t) || t.ValueKind != JsonValueKind.String
+            // u69 PR2b: a request with a blob and no text is a long send; with text it is what it always was.
+            || (data.TryGetProperty("text", out var t) ? t.ValueKind != JsonValueKind.String || (text = t.GetString()) is null || text.Length > MaxText : !data.TryGetProperty("blob", out blobValue))
             || !data.TryGetProperty("signPoint", out var p) || p.ValueKind != JsonValueKind.String
-            || (text = t.GetString()) is null || text.Length > MaxText
             || !Codec.TryBase64Url(e.GetString()!, out var bytes) || !Codec.TryBase64Url(p.GetString()!, out var signPoint)) { return Refuse(Malformed); }
         try { envelope = Envelope.Parse(bytes); }
         catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
 
         var probe = envelope.Body.Action == LiteProfile.ReceiptAction;
-        if (probe && text.Length != 0) { return Refuse(Malformed, envelope.Body.Request); }
-        VerifiedEnvelope verified; try { verified = probe ? LiteProfile.CheckReceipt(envelope, signPoint, channel.Account, time.GetUtcNow().ToUnixTimeSeconds()) : LiteProfile.Check(envelope, signPoint, channel.Account, Encoding.UTF8.GetBytes(text), time.GetUtcNow().ToUnixTimeSeconds()); }
+        if (probe && text is not "") { return Refuse(Malformed, envelope.Body.Request); }
+        // From here a long send's refusal names its request: a sender reads plain malformed with no request id as an older receiver
+        // that refused a request without text.
+        LongBlob? blob = null;
+        if (text is null && (blob = LongBlob.Read(blobValue)) is null) { return Refuse(BlobMalformed, envelope.Body.Request); }
+        VerifiedEnvelope verified; try
+        {
+            var now = time.GetUtcNow().ToUnixTimeSeconds();
+            verified = probe ? LiteProfile.CheckReceipt(envelope, signPoint, channel.Account, now)
+                : blob is not null ? LiteProfile.CheckHashed(envelope, signPoint, channel.Account, blob.Sha256, now)
+                : LiteProfile.Check(envelope, signPoint, channel.Account, Encoding.UTF8.GetBytes(text!), now);
+        }
         catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
         // When the sender first asked to send (#4435): additive, optional and unsigned, so it only orders and prints, never authorizes, expires or
         // dedupes. Believed within two minutes after and a day before the envelope's own issuedAt, else ignored and said so.
@@ -106,6 +126,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (body.Target.Machine != channel.Self) { return Refuse(Target, body.Request); }
         // Verification is the acceptance boundary: a kill before it refuses; an accepted delivery may finish.
         if (!mode.On) { return Refuse(Off, body.Request); }
+        if (blob is not null && (Blobs is null || LongMessagesFolder is null)) { return Refuse(BlobUnavailable, body.Request); }
         var key = body.Account + "/" + channel.PeerId + "/" + body.Request;
         // The journal answers only the same principal about the same target session: a reused id never reports another session's attempt (#3891).
         var owner = body.Principal.SenderId + ">" + body.Target.Session;
@@ -132,7 +153,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         switch (Replays.Add(key, out var generation, owner, body.DataSha256))
         {
             case ReplayStore.Result.Seen:
-                if (query is null) { return Stopped(Refuse(Replay, body.Request)); }
+                // A long send's repeat is never fetched again: its first attempt owns the blob.
+                if (query is null || blob is not null) { return Stopped(Refuse(Replay, body.Request)); }
                 replay = true; break;
             // Another sender or other text reusing an id is not a replay: refuse it before any query, so it can never answer for or advance the first receipt.
             case ReplayStore.Result.Conflict: return Stopped(Refuse(Replay, body.Request));
@@ -146,7 +168,19 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         {
             if (replyTo is { } marker && (ClaimReply is { } claim ? claim(verified, marker, replay) : "replyUnavailable") is { } refused)
             { if (!replay) { Replays.Record(key, generation, "unconfirmed", refused); } return Refuse(refused, body.Request); }
-            result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct);
+            // Queued before the fetch, which may take minutes: the sender's acknowledgement wait is seconds. From here this host owns the blob.
+            if (blob is { } fetch)
+            {
+                var queued = Done(key, generation, new LiteAck("queued", BlobFetching, body.Request, mode.KillEpoch, ReplyTo: replyTo));
+                var (work, request) = (verified, body.Request);
+                LastBlobWork = Task.Run(async () =>
+                {
+                    try { await FetchAndDeliverAsync(work, fetch, key, generation); }
+                    catch (Exception x) { log?.Invoke($"lite: long send {request} failed: {x.GetType().Name}"); }
+                });
+                return Stopped(queued);
+            }
+            result = replay ? await query!.QueryAsync(verified, text!, ct) : await deliver.DeliverAsync(verified, text!, ct);
         }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
@@ -176,6 +210,75 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
 
     // What this id's first attempt became, for a later receipt lookup.
     LiteAck Done(string key, long generation, LiteAck ack) { Replays.Record(key, generation, ack.Status, ack.Code); return ack; }
+
+    static readonly UTF8Encoding Strict = new(false, true);
+
+    // u69 PR2b: fetches a long send's blob into a fresh private file, and only if its bytes hash to what the sender signed and are UTF-8
+    // saves the text with its header (LongMessages.Stage) and delivers the note naming it. The blob is forgotten whatever happens; the
+    // outcome is recorded for a receipt lookup while the id is remembered (it may have expired by then).
+    async Task FetchAndDeliverAsync(VerifiedEnvelope verified, LongBlob blob, string key, long generation)
+    {
+        var body = verified.Body;
+        void Fail(string state, string code, string why)
+        {
+            Replays.Record(key, generation, state, code);
+            log?.Invoke($"lite: long send {body.Request} {state}: {code} ({why})");
+        }
+        string? part = null;
+        string text;
+        try
+        {
+            var folder = PrivateFolder.Ensure(LongMessagesFolder!, "the long-messages folder", "nothing is delivered");
+            part = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".part");
+            using (var fetching = new CancellationTokenSource(BlobWait, time))
+            {
+                await using var file = PrivateFolder.CreateNew(part);
+                await Blobs!.FetchAsync(blob.Ref, blob.Size, file, _ => { }, fetching.Token);
+            }
+            var bytes = await File.ReadAllBytesAsync(part);
+            if (bytes.Length != blob.Size || !CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), blob.Hash))
+            { throw new InvalidDataException("the fetched text is not the text the sender signed"); }
+            text = Strict.GetString(bytes);
+            if (text.Length is 0 or > LongMessages.MaxChars) { throw new InvalidDataException("the fetched text is empty or too long"); }
+        }
+        catch (Exception x) { Fail("refused", BlobFailed, x.GetType().Name); return; }
+        finally
+        {
+            try { await Blobs!.ForgetAsync(blob.Ref); } catch (Exception) { }
+            if (part is not null) { try { File.Delete(part); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { } }
+        }
+        if (!mode.On) { Fail("refused", Off, "messaging was turned off during the fetch"); return; }
+        string note;
+        try { note = LongMessages.Note(LongMessages.Stage(LongMessagesFolder!, body.Target.Machine + "/" + body.Target.Session, text, time.GetUtcNow()), text.Length); }
+        catch (Exception x) { Fail("refused", BlobFailed, x.GetType().Name); return; }
+        LiteDelivery result;
+        try
+        {
+            using var delivering = new CancellationTokenSource(BlobWait, time);
+            result = await deliver.DeliverAsync(verified with { StagedNote = note }, note, delivering.Token);
+        }
+        catch (Exception x) { Fail("unconfirmed", DeliveryFailed, x.GetType().Name); return; }
+        (string State, string? Code) done = result.Typed && result.Outcome is null or LiteKind.Delivered ? ("delivered", null)
+            : !result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed ? (result.Outcome.Value.ToString().ToLowerInvariant(), result.Code)
+            : (result.MayHaveTyped ? "unconfirmed" : "refused", result.Code ?? DeliveryFailed);
+        Replays.Record(key, generation, done.State, done.Code);
+        log?.Invoke($"lite: long send {body.Request} {done.State}{(done.Code is null ? "" : ": " + done.Code)}");
+    }
+
+    // A long send's blob as agent.lite.send carries it: the relay's ticket, the 32-byte key it is sealed with, the text's size in bytes and
+    // its SHA-256 (both base64url). Null when any part is missing or out of range.
+    internal sealed record LongBlob(BlobRef Ref, long Size, string Sha256, byte[] Hash)
+    {
+        public static LongBlob? Read(JsonElement v)
+        {
+            if (v.ValueKind != JsonValueKind.Object || !v.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String || id.GetString() is not { Length: >= 1 and <= 256 } ticket
+                || !v.TryGetProperty("key", out var k) || k.ValueKind != JsonValueKind.String || k.GetString() is not { } key || !Codec.TryBase64Url(key, out var keyBytes) || keyBytes.Length != 32
+                || !v.TryGetProperty("size", out var s) || s.ValueKind != JsonValueKind.Number || !s.TryGetInt64(out var size) || size is < 1 or > LongMessages.MaxBytes
+                || !v.TryGetProperty("sha256", out var h) || h.ValueKind != JsonValueKind.String || h.GetString() is not { } sha || !Codec.TryBase64Url(sha, out var hash) || hash.Length != 32)
+            { return null; }
+            return new(new BlobRef { Id = ticket, Key = key }, size, sha, hash);
+        }
+    }
 }
 
 // Verified request ids, in memory (a restart forgets them; the 120 s envelope lifetime bounds that; durable store is R6).
