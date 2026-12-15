@@ -374,9 +374,10 @@ export function readSession(raw) {
       oldestPendingAt: str(s.queueDeferral.oldestPendingAt),
       oldestAgeSeconds: num(s.queueDeferral.oldestAgeSeconds),
     } : null,
-    // A held count and a time, else none: the row (details-rows.js) shows nothing it can't say.
-    mailboxStuck: obj(s.mailboxStuck) && num(s.mailboxStuck.held) > 0 && str(s.mailboxStuck.since) ? {
-      reason: str(s.mailboxStuck.reason),
+    // A whole held count and a readable time, else none: the row (details-rows.js) shows nothing it can't say.
+    mailboxStuck: obj(s.mailboxStuck) && Number.isSafeInteger(s.mailboxStuck.held) && s.mailboxStuck.held > 0 &&
+      str(s.mailboxStuck.since) && !Number.isNaN(Date.parse(s.mailboxStuck.since)) ? {
+      reason: str(s.mailboxStuck.reason) ?? '',
       held: s.mailboxStuck.held,
       since: s.mailboxStuck.since,
     } : null,

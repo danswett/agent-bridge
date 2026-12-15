@@ -154,7 +154,8 @@ public static class SendCommands
             {
                 await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
                 exchange ??= async (op, data) => op == Ops.Hello
-                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
+                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
+                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout : null);
                 if (token is not null)
                 {
                     await exchange(Ops.Hello, null);
@@ -199,6 +200,9 @@ public static class SendCommands
                         (seatId, seatEpoch) = Seat(found);
                     }
                     var target = Target(found);
+                    // A registry read that misses during publication answers from remembered activity (RecentFleetActivity): a session
+                    // that messaged this host, with no published execution. It names the session, never an execution.
+                    var hinted = Hint(found);
                     if (await RecheckAsync() is { } changed) { return changed; }
                     recheckTarget = RecheckAsync;
                     machine = target.Machine;
@@ -224,22 +228,34 @@ public static class SendCommands
                     // execution may take over the same node. Deliver only if a fresh read still names the exact same execution.
                     async Task<LiteSendReply?> RecheckAsync()
                     {
-                        JsonElement? again;
-                        try { again = await exchange(FleetList.FindOp, Selector(fresh: true)); }
-                        catch (HostErrorException e) when (Unavailable(e) || NoHolder(e)) { again = null; }
-                        // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
-                        if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
-                            && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified")
+                        for (var look = 0; ; look++)
                         {
-                            error.WriteLine($"send: refused; fleet.find {reason} on the fresh re-check");
-                            return new("refused", reason, "");
-                        }
-                        if (again is not { } fresh || !Same(fresh))
-                        {
+                            JsonElement? again;
+                            try { again = await exchange(FleetList.FindOp, Selector(fresh: true)); }
+                            catch (HostErrorException e) when (Unavailable(e) || NoHolder(e)) { again = null; }
+                            // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
+                            if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
+                                && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified")
+                            {
+                                error.WriteLine($"send: refused; fleet.find {reason} on the fresh re-check");
+                                return new("refused", reason, "");
+                            }
+                            if (again is { } fresh && Same(fresh)) { return null; }
+                            if (again is { } other && SameSession(other))
+                            {
+                                // The published row of the hinted session is no change: its execution is pinned from here on.
+                                if (hinted && !Hint(other)) { target = Target(other); hinted = false; return null; }
+                                // A hint where a published execution was resolved checks nothing: read again while publication settles.
+                                if (!hinted && Hint(other) && look < 2)
+                                {
+                                    var delay = TimeSpan.FromSeconds(1);
+                                    await (lookupRetryDelay is null ? Task.Delay(delay, ct) : lookupRetryDelay(delay));
+                                    continue;
+                                }
+                            }
                             error.WriteLine("send: refused; targetChanged: the session moved, ended or was replaced after it was resolved");
                             return new("refused", "targetChanged", "");
                         }
-                        return null;
                     }
 
                     // startedAt is the host's published process start: a resume as a new process under the same session ID changes it,
@@ -267,12 +283,26 @@ public static class SendCommands
                         { return false; }
                     }
 
+                    // The same scope, machine, node, session ID and seat, whatever either read says of the execution.
+                    bool SameSession(JsonElement reply)
+                    {
+                        try
+                        {
+                            return SessionsFindCommands.Text(reply, "result") == "found" && Target(reply) is var t
+                                && (t.Scope, t.Machine, t.Node, t.SessionId) == (target.Scope, target.Machine, target.Node, target.SessionId)
+                                && (role is null || Seat(reply) == (seatId, seatEpoch));
+                        }
+                        catch (Exception e) when (e is InvalidDataException or HostErrorException or KeyNotFoundException or InvalidOperationException)
+                        { return false; }
+                    }
+
                     // By role, every look names the role, never the holder it last named, so each one asks the seat again.
+                    // The first look rides out a host restart or relay blip like `sessions find` (#6877); the fresh re-check reads once.
                     object Selector(bool fresh) => (role, fresh) switch
                     {
-                        (null, false) => new { sessionId, machine = pin },
+                        (null, false) => new { sessionId, machine = pin, waitMs = FleetList.ClientFindWaitMs },
                         (null, true) => new { sessionId, machine = pin, fresh = true },
-                        (_, false) => new { role, machine = pin },
+                        (_, false) => new { role, machine = pin, waitMs = FleetList.ClientFindWaitMs },
                         _ => new { role, machine = pin, fresh = true },
                     };
 
@@ -363,6 +393,13 @@ public static class SendCommands
 
     // Raw JSON so an absent, null or retyped field on the fresh read never compares equal to a published value.
     static string? Optional(JsonElement row, string field) => row.TryGetProperty(field, out var value) ? value.GetRawText() : null;
+
+    // fleet.find's row for remembered activity (#6397 Decision 4): an activity hint from an authenticated message and no published start.
+    static bool Hint(JsonElement reply) =>
+        reply.TryGetProperty("session", out var row) && row.ValueKind == JsonValueKind.Object
+        && row.TryGetProperty("activity", out var activity) && activity.ValueKind == JsonValueKind.Object
+        && activity.TryGetProperty("source", out var source) && source.ValueKind == JsonValueKind.String && source.GetString() == RecentFleetActivity.Source
+        && (!row.TryGetProperty("startedAt", out var started) || started.ValueKind == JsonValueKind.Null);
 
     internal static async Task<int> PriorityAsync(string[] args, string folder, Func<bool> refused, TextWriter output, TextWriter error)
     {

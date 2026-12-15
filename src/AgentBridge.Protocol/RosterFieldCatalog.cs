@@ -33,6 +33,7 @@ public static class RosterFieldCatalog
     public static readonly RosterFieldGroup Health = new("sessionHealth", RosterSessionHealth.RelayCapability);
     public static readonly RosterFieldGroup DurableError = new("durableError", RosterDurableError.RelayCapability);
     public static readonly RosterFieldGroup Wait = new("wait", RosterWait.RelayCapability);
+    public static readonly RosterFieldGroup ExecutionIdentity = new("executionIdentity", RosterExecutionIdentity.RelayCapability);
 
     // Whole-row readers check cross-member rules, so every member of a group shares one instance and runs it once.
     // They refuse rather than throw; the base checks below throw as the relay always has, so their order is kept.
@@ -42,6 +43,7 @@ public static class RosterFieldCatalog
     static readonly Func<JsonElement, bool> ObservedAtValid = Guard(row => RosterFieldObservedAt.Read(row) is var _);
     static readonly Func<JsonElement, bool> ScreenProofValid = Guard(row => RosterScreenProof.Read(row) is var _);
     static readonly Func<JsonElement, bool> DurableErrorValid = Guard(RosterDurableError.ValidRow);
+    static readonly Func<JsonElement, bool> ExecutionIdentityValid = Guard(RosterExecutionIdentity.ValidRow);
 
     // In check order.
     public static IReadOnlyList<RosterField> Fields { get; } =
@@ -65,6 +67,7 @@ public static class RosterFieldCatalog
         new("error", Errors, 'E', Host, EvidenceValid),
         new("fieldObservedAt", ObservedAt, 'E', Host, ObservedAtValid),
         .. RosterScreenProof.Members.Select(m => new RosterField(m, ScreenProof, 'S', Host, ScreenProofValid)),
+        .. RosterExecutionIdentity.Members.Select(m => new RosterField(m, ExecutionIdentity, 'E', Host, ExecutionIdentityValid)),
         new("metadata", Metadata, 'V', Host, Guard(row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m) is var _)),
         // GetString throws on a lone surrogate, which must refuse the record, not drop the socket.
         new("claim", Claim, 'V', Host, Guard(row => !row.TryGetProperty("claim", out var c) || c.ValueKind == JsonValueKind.String && LaunchClaims.Valid(c.GetString()))),

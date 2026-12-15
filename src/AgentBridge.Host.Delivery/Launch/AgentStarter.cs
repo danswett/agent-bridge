@@ -9,7 +9,13 @@ namespace AgentBridge.Host.Delivery.Launch;
 
 // What to start: the program, its arguments, and where; Environment is added to (or replaces
 // what) the host's own environment the agent inherits. A null value removes a variable.
-public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null);
+public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null)
+{
+    // S3 row 3: asked after the starter's own waits, before the agent runs; a reason refuses the start (StartLapsedException).
+    public Func<string?>? StillFresh { get; init; }
+}
+
+public sealed class StartLapsedException(string reason) : Exception(reason);
 
 internal sealed class SessionConsoleUnavailableException(Exception inner) : IOException($"session console runtime is unavailable ({inner.GetType().Name})", inner);
 
@@ -76,6 +82,7 @@ public interface IAgentStarter
         creation?.Wait();
         try
         {
+            if (spec.StillFresh?.Invoke() is { } lapsed) { throw new StartLapsedException(lapsed); }
             var started = Start(spec);
             register(started);
             return Task.FromResult(started);
@@ -137,7 +144,8 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
             var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
-            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation); }
+            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation, spec.StillFresh); }
+            catch (StartLapsedException) { throw; } // the console ends its unresumed agent itself; killing it first would orphan it
             catch { TerminateProcess(started.Process, 1); throw; }
             finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }
