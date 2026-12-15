@@ -265,7 +265,8 @@ public sealed class PublishPendingCommandTests
     sealed class Train
     {
         public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = """{"status":"completed","conclusion":"success"}""",
-            Full = $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"success"}""", Daily = """{"conclusion":"success"}""", Tagged = Sha;
+            Full = $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"success"}""", Daily = """{"conclusion":"success"}""", Tagged = Sha,
+            Plan = """{"name":"plan","conclusion":"success"}""";
         public List<string[]> Calls = [];
         public string Check(string train = "true")
         {
@@ -279,6 +280,7 @@ public sealed class PublishPendingCommandTests
             var path = args[1] == "-X" ? args[3] : args[1];
             return (0, path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
                 path.Contains("event=workflow_dispatch", StringComparison.Ordinal) ? Dispatches :
+                path.StartsWith("repos/o/r/actions/runs/7/jobs?", StringComparison.Ordinal) ? Plan :
                 path == "repos/o/r/commits/main" ? Main :
                 path.Contains("head_sha=", StringComparison.Ordinal) ? R0 :
                 path.Contains("/full.yml/", StringComparison.Ordinal) ? Full :
@@ -287,8 +289,8 @@ public sealed class PublishPendingCommandTests
         }
         public void Waits(string expected) { Assert.Equal(expected, Check()); Assert.DoesNotContain(Calls, c => c.Contains("POST")); }
     }
-    static string Dispatch(string title, string status = "completed", string conclusion = "failure") =>
-        JsonSerializer.Serialize(new { id = 7, display_title = title, status, conclusion });
+    static string Dispatch(string title, string status = "completed", string conclusion = "failure", double hours = 2) =>
+        JsonSerializer.Serialize(new { id = 7, display_title = title, status, conclusion, created_at = Now.AddHours(-hours) });
     [Fact]
     public void Train_dispatches_main_head_once_the_newest_release_is_four_hours_old_and_its_rings_passed()
     {
@@ -297,6 +299,8 @@ public sealed class PublishPendingCommandTests
         Assert.Equal(["api", "-X", "POST", "repos/o/r/actions/workflows/ci.yml/dispatches", "-f", "ref=main", "-f", "inputs[release]=train"], f.Calls[^1]);
         Assert.Single(f.Calls, c => c.Contains("POST"));
         Assert.Contains(f.Calls, c => c[1] == $"repos/o/r/actions/workflows/ci.yml/runs?head_sha={Head}&branch=main&event=push&per_page=1");
+        // Every page of the last 24 hours' dispatches.
+        Assert.Contains(f.Calls, c => c[1] == "repos/o/r/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&created=%3E%3D2026-11-30T20:00:00Z&per_page=100" && c[2] == "--paginate");
         // No release yet: the first train leaves too.
         Assert.StartsWith("dispatched the release train", new Train { Releases = "" }.Check());
     }
@@ -306,6 +310,10 @@ public sealed class PublishPendingCommandTests
         new Train { Releases = Release("v0.1.19", minutes: 3 * 60) }.Waits("the train waits: v0.1.19 was published 3.0 hours ago; the next may leave from 2026-12-01 21:00Z");
         new Train { Dispatches = Dispatch("Release critical " + Sha, "in_progress") }.Waits($"release run 7 (Release critical {Sha}) is still going");
         new Train { Dispatches = Dispatch("Release train " + Head) }.Waits($"the train ran for {Head} already (run 7, failure); it waits for main's next head");
+        new Train { Dispatches = Dispatch("Release train " + Head, hours: 0.5), Plan = "" }.Waits($"the train ran for {Head} less than an hour ago (run 7, failure)");
+        // The guard refused that head's train (main had moved on when it was dispatched): it may go again.
+        var refused = new Train { Dispatches = Dispatch("Release train " + Head), Plan = """{"name":"plan","conclusion":"failure"}""" };
+        Assert.StartsWith("dispatched the release train", refused.Check());
         new Train { R0 = """{"status":"in_progress","conclusion":null}""" }.Waits($"main's head {Head}: R0 is in_progress; the train waits for a head R0 and R1 passed");
         new Train { R0 = "" }.Waits($"main's head {Head}: R0 is none; the train waits for a head R0 and R1 passed");
         new Train { Full = $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"cancelled"}""" + "\n" + $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"failure"}""" }

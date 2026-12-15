@@ -1501,7 +1501,8 @@ connector's Install button on a machine the dashboard drives.
   can delay that schedule by hours on a busy repository). On the release train (`AB_CI_RELEASE_TRAIN`, with
   `--release-train true`; Full finishing on main wakes it too) a push publishes nothing, so it instead dispatches `ci.yml`
   with `release=train` at main's head once the newest release is 4 hours old, that head's R0 and R1 passed, the daily
-  ring isn't red, the head isn't the latest release, no release run is going and no train ran for that head. Otherwise
+  ring isn't red, the head isn't the latest release, no release run is going and no train for that head got past
+  the plan guard (one the guard refused may go again after an hour). Otherwise
   it takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,
