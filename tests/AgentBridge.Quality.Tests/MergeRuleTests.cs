@@ -4442,6 +4442,14 @@ public partial class MergeRuleTests
                     Assert.Equal(")", tokens[position++]);
                     return string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args.ToArray());
                 }
+                if (token == "fromJSON")
+                {
+                    // Enough of GitHub's fromJSON for a number held in a variable.
+                    Assert.Equal("(", tokens[position++]);
+                    var json = Assert.IsType<string>(Or());
+                    Assert.Equal(")", tokens[position++]);
+                    return int.Parse(json, System.Globalization.CultureInfo.InvariantCulture);
+                }
                 if (token == "contains")
                 {
                     // GitHub's contains on two strings: a substring, ignoring case.

@@ -554,8 +554,9 @@ jobs:
     if: "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped') && (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true')"
     strategy:
       fail-fast: false
-      # Leave hosted capacity for main and app jobs; every selected shard still runs.
-      max-parallel: ${{ github.event_name == 'pull_request' && 7 || 13 }}
+      # Leave hosted capacity for main and app jobs; every selected shard still runs. AB_CI_PR_MAX_PARALLEL (1-13, unset 7)
+      # sheds a burst: Dec 15, 41 hosted jobs (the cap of 40) starved Merge rule's hosted evaluate (docs/design/ci-runners.md).
+      max-parallel: ${{ github.event_name == 'pull_request' && fromJSON(vars.AB_CI_PR_MAX_PARALLEL || '7') || 13 }}
       matrix:
         os: ${{ fromJSON(needs.plan.outputs.product-os) }}
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
