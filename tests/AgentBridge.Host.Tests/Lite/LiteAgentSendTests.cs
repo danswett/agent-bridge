@@ -760,10 +760,13 @@ public sealed class LiteAgentSendTests : IDisposable
     {
         var text = new string('y', 5000);
         var first = LongMessages.Stage(LongFolder, Device + "/" + Sess, text, DateTimeOffset.UtcNow);
+        var later = DateTimeOffset.UtcNow.AddDays(3);
         using (new FileStream(first, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            Assert.Equal(first, LongMessages.Stage(LongFolder, Device + "/" + Sess, text, DateTimeOffset.UtcNow));
+            Assert.Equal(first, LongMessages.Stage(LongFolder, Device + "/" + Sess, text, later));
         }
+        // Reused, it is kept a week from this send, as if written anew.
+        Assert.Equal(later.UtcDateTime, File.GetLastWriteTimeUtc(first));
         Assert.Equal(LongMessages.Header(Device + "/" + Sess) + text, File.ReadAllText(first));
         Assert.Empty(Directory.GetFiles(LongFolder, "*.part"));
         // A held file whose bytes were changed is never named for this text.

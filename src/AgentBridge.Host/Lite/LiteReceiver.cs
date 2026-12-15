@@ -371,7 +371,16 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     // again as it was accepted (its signature, at the time it was accepted, and the channel that brought it). One saved while delivering
     // may have typed, so it is never delivered again; one past the blob's lifetime or its attempts is dropped. One that finds both fetch
     // slots taken stays saved until a slot frees. Returns how many resumed. A new relay connection tries interrupted ones at once.
-    public int ResumeLongSends() => ResumeSaved(early: true);
+    // A jobs folder that cannot be listed costs only the long sends, never the relay connection that calls this.
+    public int ResumeLongSends()
+    {
+        try { return ResumeSaved(early: true); }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException)
+        {
+            log?.Invoke($"lite: saved long sends could not be listed ({x.GetType().Name})");
+            return 0;
+        }
+    }
 
     // One pass at a time: a pass that held a job only to find no slot has let it go before the next pass, started by the job that frees
     // a slot, looks for it.

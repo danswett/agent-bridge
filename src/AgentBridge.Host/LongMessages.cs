@@ -46,8 +46,9 @@ public static class LongMessages
             }
             File.Move(part, path, overwrite: true);
         }
-        // Another send of the same text moved in first and holds the file open: it is used only if it holds exactly these bytes.
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException && Holds(path, header + text))
+        // Another send of the same text moved in first and holds the file open: it is used only if it holds exactly these bytes, and
+        // kept a full week from now like a file written anew.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException && Holds(path, header + text) && Touch(path, now))
         {
             try { File.Delete(part); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { }
         }
@@ -57,6 +58,12 @@ public static class LongMessages
             throw;
         }
         return path;
+    }
+
+    static bool Touch(string path, DateTimeOffset now)
+    {
+        try { File.SetLastWriteTimeUtc(path, now.UtcDateTime); return true; }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { return false; }
     }
 
     static bool Holds(string path, string content)
