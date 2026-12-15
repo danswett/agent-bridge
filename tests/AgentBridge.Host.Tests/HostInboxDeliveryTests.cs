@@ -13,13 +13,19 @@ using Xunit;
 public sealed class HostInboxDeliveryTests : IDisposable
 {
     readonly string root = Path.Combine(AppContext.BaseDirectory, "host-inbox-delivery-tests", Guid.NewGuid().ToString("N"));
+    // Under temp, as every other staging test's: PrivateFolder narrows it to this user, which failed in a hosted runner's checkout (main, Dec 15).
+    readonly string staging = Path.Combine(Path.GetTempPath(), "abhid-" + Guid.NewGuid().ToString("N"));
     readonly List<string> woken = [];
     readonly List<string> logged = [];
     DateTimeOffset now = new(2026, 12, 14, 3, 0, 0, TimeSpan.Zero);
     string? account = "acct";
     string? readOnly;
 
-    public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    public void Dispose()
+    {
+        if (Directory.Exists(root)) { Directory.Delete(root, true); }
+        if (Directory.Exists(staging)) { Directory.Delete(staging, true); }
+    }
 
     HostInboxDelivery Open(HostInbox inbox, params string[] owned)
     {
@@ -156,7 +162,7 @@ public sealed class HostInboxDeliveryTests : IDisposable
     public async Task A_replys_attachments_are_staged_and_named_in_its_append_and_a_retry_is_the_same_operation()
     {
         using var inbox = new HostInbox(root, () => account, () => now);
-        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = Path.Combine(root, "staging") }, sweep: false);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
         var delivery = Open(inbox, "s1");
         var png = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3 };
         var id = Upload(files, png, "phone", "Screen Shot.png");
@@ -172,7 +178,7 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(used, "phone", default)).Outcome);
         Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"), await delivery.ReplyAsync(reply with { Request = used.Request }, "phone", default));
         Assert.Equal(1, files.Count);
-        Assert.Empty(Directory.GetFiles(Path.Combine(root, "staging")));
+        Assert.Empty(Directory.GetFiles(staging));
 
         Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
         Assert.Equal(0, files.Count);
