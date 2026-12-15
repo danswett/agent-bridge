@@ -55,6 +55,51 @@ public sealed class MachineNameScanCommandTests
         Assert.Equal(0, Scan(Diff("src/a.cs", 1, "nothing here")).Code);
     }
 
+    [Theory]
+    [InlineData("b/src/a.cs", "src/a.cs")]
+    [InlineData("b/tests/AgentBridge.App.Tests/a b.cs\t", "tests/AgentBridge.App.Tests/a b.cs")]
+    [InlineData("\"b/tests/AgentBridge.App.Tests/a\\tb.cs\"", "tests/AgentBridge.App.Tests/a\tb.cs")]
+    [InlineData("\"b/src/q\\\"x\\\\y.cs\"", "src/q\"x\\y.cs")]
+    [InlineData("\"b/src/caf\\303\\251.cs\"", "src/caf\u00e9.cs")]
+    [InlineData("/dev/null", null)]
+    [InlineData("\"b/unterminated", null)]
+    public void Git_header_paths_are_read_quoted_or_tab_ended(string header, string? path) =>
+        Assert.Equal(path, MachineNameScan.NewPath(header));
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void A_real_git_diff_of_awkward_paths_is_scanned()
+    {
+        var dir = Directory.CreateTempSubdirectory("ab-mn-scan-").FullName;
+        try
+        {
+            string Git(params string[] args)
+            {
+                var start = new System.Diagnostics.ProcessStartInfo("git") { WorkingDirectory = dir, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = System.Text.Encoding.UTF8 };
+                foreach (var a in (string[])["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false", .. args]) start.ArgumentList.Add(a);
+                using var p = System.Diagnostics.Process.Start(start)!;
+                var o = p.StandardOutput.ReadToEnd(); p.WaitForExit();
+                Assert.Equal(0, p.ExitCode);
+                return o;
+            }
+            Git("init", "-q");
+            File.WriteAllText(Path.Combine(dir, "base.txt"), "x\n");
+            Git("add", "."); Git("commit", "-q", "-m", "base");
+            var folder = Directory.CreateDirectory(Path.Combine(dir, "tests", "AgentBridge.App.Tests")).FullName;
+            File.WriteAllText(Path.Combine(folder, "a b.cs"), "ok\n" + Cloud + "\n");
+            File.WriteAllText(Path.Combine(folder, "caf\u00e9.cs"), Cloud + "\n");
+            Git("add", "."); Git("commit", "-q", "-m", "change");
+            var diff = Git("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff", "HEAD^1", "HEAD", "--");
+            Assert.Equal([("tests/AgentBridge.App.Tests/a b.cs", 2), ("tests/AgentBridge.App.Tests/caf\u00e9.cs", 1)],
+                MachineNameScan.Added(diff).Where(l => MachineNameScan.Names(l.Path, l.Text)).Select(l => (l.Path, l.Number)).ToArray());
+        }
+        finally
+        {
+            foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
+            Directory.Delete(dir, true);
+        }
+    }
+
     [Fact]
     public void A_diff_git_cannot_produce_warns_and_passes_and_bad_arguments_fail()
     {

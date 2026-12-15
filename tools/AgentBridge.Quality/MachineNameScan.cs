@@ -71,7 +71,7 @@ static class MachineNameScan
             if (line.StartsWith("diff --git ", StringComparison.Ordinal)) { header = true; path = null; number = 0; continue; }
             if (header && line.StartsWith("+++ ", StringComparison.Ordinal))
             {
-                path = line.StartsWith("+++ b/", StringComparison.Ordinal) ? line[6..] : null;
+                path = NewPath(line[4..]);
                 continue;
             }
             if (header && !line.StartsWith("@@ ", StringComparison.Ordinal)) continue;
@@ -88,9 +88,43 @@ static class MachineNameScan
         }
     }
 
+    // A "+++" header's path: git C-quotes one with a tab, quote, backslash or control character ("b/a\tb.cs", octal for other
+    // bytes even with core.quotePath=false), and follows an unquoted one that has a space with a tab.
+    internal static string? NewPath(string header)
+    {
+        if (header.StartsWith('"'))
+        {
+            if (!header.EndsWith('"') || header.Length < 2) return null;
+            var bytes = new List<byte>();
+            var body = header[1..^1];
+            for (var i = 0; i < body.Length; i++)
+            {
+                if (body[i] != '\\')
+                {
+                    var length = char.IsHighSurrogate(body[i]) && i + 1 < body.Length ? 2 : 1;
+                    bytes.AddRange(System.Text.Encoding.UTF8.GetBytes(body.Substring(i, length)));
+                    i += length - 1;
+                    continue;
+                }
+                if (++i == body.Length) return null;
+                var c = body[i];
+                if (i + 2 < body.Length && body.Substring(i, 3).All(d => d is >= '0' and <= '7'))
+                {
+                    bytes.Add(Convert.ToByte(body.Substring(i, 3), 8));
+                    i += 2;
+                    continue;
+                }
+                bytes.Add(c switch { 'a' => 7, 'b' => 8, 't' => 9, 'n' => 10, 'v' => 11, 'f' => 12, 'r' => 13, '"' => 34, '\\' => 92, _ => (byte)c });
+            }
+            header = System.Text.Encoding.UTF8.GetString(bytes.ToArray());
+        }
+        else if (header.EndsWith('\t')) header = header[..^1];
+        return header.StartsWith("b/", StringComparison.Ordinal) ? header[2..] : null;
+    }
+
     static string? Diff(string from, string to)
     {
-        var start = new ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        var start = new ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = System.Text.Encoding.UTF8 };
         foreach (var arg in new[] { "-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff", from, to, "--" })
             start.ArgumentList.Add(arg);
         try
