@@ -51,6 +51,36 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(session, """{"sessionId":"sess_1"}""");
         return await negotiate;
     }
+    // A keeper spawned again after an app update loads its session (session/load) rather than starting one. The history the load replays
+    // is never a turn's content; prompts then go to the loaded session. An agent without loadSession, or a load that fails, leaves no session.
+    [Theory]
+    [InlineData("loaded")]
+    [InlineData("unsupported")]
+    [InlineData("failed")]
+    public async Task A_resumed_session_is_loaded_and_a_load_that_cannot_happen_leaves_no_session(string how)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: "sess_1");
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":""" + (how == "unsupported" ? "{}" : """{"loadSession":true}""") + "}");
+        if (how != "unsupported")
+        {
+            var (load, p) = await agent.Next() is var l ? (l, l.GetProperty("params")) : default;
+            Assert.Equal(("session/load", "sess_1", @"C:\work", 0), (load.GetProperty("method").GetString(), p.GetProperty("sessionId").GetString(),
+                p.GetProperty("cwd").GetString(), p.GetProperty("mcpServers").GetArrayLength()));
+            agent.Update("agent_message_chunk");
+            var id = load.GetProperty("id").GetInt64();
+            agent.Say(how == "loaded" ? $$"""{"jsonrpc":"2.0","id":{{id}},"result":null}""" : $$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32002,"message":"not found"}""" + "}");
+        }
+        await negotiate;
+        Assert.Equal(how == "loaded" ? "sess_1" : null, adapter.SessionId);
+        Assert.Equal(how switch { "loaded" => null, "unsupported" => "acp:load-unsupported", _ => "acp:load-failed:" },
+            adapter.ResumeFailure?[..Math.Min(adapter.ResumeFailure.Length, how == "failed" ? 16 : 99)]);
+        if (how != "loaded") { Assert.True(await agent.Silent()); return; }
+        var sent = adapter.SendAsync(Env("hello"), default);
+        await Prompted("hello");
+        Assert.False(sent.IsCompleted && (await sent).Outcome != Outcome.Admitted);
+    }
+
     async Task<JsonElement> Prompted(string text)
     {
         var (prompt, p) = await agent.Next() is var m ? (m, m.GetProperty("params")) : default;

@@ -34,7 +34,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -139,13 +139,15 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             // An older relay refuses the unknown laneDelivery member, so it goes only to one that offers rosterLaneDeliveryV1.
             if (observedHealth is not null && !relaySupportsLaneDelivery) { observedHealth = observedHealth with { LaneDelivery = null }; }
             if (observedHealth is not null && !relaySupportsDevBoxKeepAwake) { observedHealth = observedHealth with { DevBoxKeepAwake = null }; }
+            if (observedHealth is not null && !relaySupportsHostBuild) { observedHealth = observedHealth with { HostChannel = null, HostArch = null }; }
             var invalidHealth = observedHealth?.Fresh(clock.GetUtcNow()) is { } freshHealth && JsonSerializer.SerializeToElement(freshHealth, ProtocolJson.Options) is var sentHealth
                 && sentHealth.EnumerateObject().Any() && MachineHealth.Read(sentHealth) is null;
             if (invalidHealth) { observedHealth = null; }
             if (invalidHealth && !invalidHealthReported) { log?.Invoke("fleet machine health: invalid health omitted"); }
             invalidHealthReported = invalidHealth;
             var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value,
-                laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null, devBoxKeepAwake = observedHealth.DevBoxKeepAwake?.Value };
+                laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null, devBoxKeepAwake = observedHealth.DevBoxKeepAwake?.Value,
+                hostChannel = observedHealth.HostChannel?.Value, hostArch = observedHealth.HostArch?.Value };
             var truncated = held is not null;
             var content = JsonSerializer.Serialize(new { truncated, sessions, launch, health = healthContent }, ProtocolJson.Options);
             if (!force && content == lastContent && elapsed < TimeSpan.FromSeconds(20)) { return false; }

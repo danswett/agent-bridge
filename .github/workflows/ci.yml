@@ -368,6 +368,8 @@ jobs:
             $recorded = git rev-parse $base
             if ($LASTEXITCODE -ne 0) { throw "git rev-parse $base failed ($LASTEXITCODE)" }
             "::notice title=plan-base::base=$recorded relied-parent=$reliedOn"
+            # Whether this push ran the whole ring, so the release dispatch of this commit can leave the x64 jobs it ran to it (release-evidence).
+            "::notice title=plan-ring::whole-ring=$($whole.ToString().ToLowerInvariant())"
           }
           if ($known -and $touched.Count -gt 0) {
             $shown = ($touched | Select-Object -First 10 | ForEach-Object { '`' + ($_ -replace '[\x00-\x1f\x7f`]', '?') + '`' }) -join ', '
@@ -401,6 +403,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           AB_CI_MAIN_SPILL_AHEAD: ${{ vars.AB_CI_MAIN_SPILL_AHEAD }}
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll main-spill
+      # Records the decision where a later run's main-spill reads it (the jobs API lists steps): a run that didn't spill
+      # holds the pool until product-complete, which runs there, even while its shards run hosted.
+      - name: Main spilled this run hosted
+        if: steps.main-spill.outputs.main-spill == 'true'
+        timeout-minutes: 1
+        run: echo "main-spill=true"
       - name: Shadow PR-result reuse (never skips tests)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
@@ -424,6 +432,19 @@ jobs:
           # 60 s is skipped, and the tool then says what it could not check; the tool has its own caps (--max-seconds is checked only between git calls, --max-lines bounds the blame), so this step's 5-minute timeout is the only hard bound and a killed step prints no note.
           timeout 60 git fetch --no-tags --depth=1000 origin "$(git rev-parse HEAD^1)" || echo "::notice title=silent-revert::history fetch skipped: older lines are not checked"
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --base HEAD^1 --head HEAD --pr "$PR" --summary "$GITHUB_STEP_SUMMARY" --max-seconds 90 --max-lines 20000
+      # The release ring's x64 evidence (validation-rings design §3.10 E, Quality's strict rule): which x64 job families this
+      # commit's R0 ran whole and green. For now the summary only lists them; nothing is skipped until a later slice reads
+      # release-skip. Never for a critical release, which keeps the whole ring. A failure here gives no evidence, never a red plan.
+      - name: Release evidence from R0
+        id: release-evidence
+        if: github.event_name == 'workflow_dispatch' && !inputs.critical-release && (inputs.release == 'dev' || inputs.release == 'train')
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-evidence --sha $env:SHA
       - name: What runs and why
         id: select
         shell: pwsh
