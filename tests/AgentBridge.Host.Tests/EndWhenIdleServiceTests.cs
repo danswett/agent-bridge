@@ -156,7 +156,21 @@ public sealed class EndWhenIdleServiceTests
         else { Assert.False(Assert.Single(rig.Stops).Dispatched); }
     }
 
-    public static TheoryData<string> Holds => ["question", "background agent", "not launched to end", "switch off", "never worked"];
+    // Chief S54 (Dec 14): a finished reader whose last turn ended in an agent error is idle at its prompt and ends like any other.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_idle_session_whose_turn_ended_in_an_agent_error_is_ended(bool reviewer)
+    {
+        var rig = new Rig { EndsWhenIdle = !reviewer, Reviewer = reviewer };
+        await rig.After(TimeSpan.Zero);
+        rig.Row = Make(SessionStatus.Idle) with { Attention = new Attention { Kind = AttentionKind.Error, Since = DateTimeOffset.UnixEpoch } };
+        await rig.After(TimeSpan.Zero);
+        await rig.After(reviewer ? EndWhenIdleService.ReviewerGrace : EndWhenIdleService.Grace);
+        Assert.True(Assert.Single(rig.Stops).Dispatched);
+    }
+
+    public static TheoryData<string> Holds => ["question", "background agent", "not launched to end", "switch off", "never worked", "sign-in needed", "not responding"];
 
     [Theory, MemberData(nameof(Holds))]
     public async Task Nothing_is_ended_while_a_hold_lasts_however_long_it_is_idle(string hold)
@@ -168,6 +182,8 @@ public sealed class EndWhenIdleServiceTests
         {
             "question" => Make(SessionStatus.Idle, new Question { Id = "q", Kind = QuestionKind.Approval, Message = "Run it?", AskedAt = DateTimeOffset.UnixEpoch }),
             "background agent" => Make(SessionStatus.Idle, background: new Background { Agents = 1 }),
+            "sign-in needed" => Make(SessionStatus.Idle) with { Attention = new Attention { Kind = AttentionKind.SignInNeeded, Since = DateTimeOffset.UnixEpoch } },
+            "not responding" => Make(SessionStatus.Idle) with { Attention = new Attention { Kind = AttentionKind.NotResponding, Since = DateTimeOffset.UnixEpoch } },
             _ => Make(SessionStatus.Idle),
         };
         (rig.EndsWhenIdle, rig.Enabled) = (hold != "not launched to end", hold != "switch off");

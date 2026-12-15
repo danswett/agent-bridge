@@ -78,8 +78,11 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
     TimeSpan? GraceOf(string session) => enabled() && eligible(session) ? Grace
         : (reviewersOn ?? enabled)() && idleReviewer?.Invoke(session) == true ? ReviewerGrace : null;
 
-    static bool Quiet(Session s) => s.Status == SessionStatus.Idle && s.Question is null && s.Attention is null
-        && s.Activity.Background is null && s.QueueDeferral is null;
+    // An agent error that ended the turn (attention Error) leaves the session idle at its prompt with nothing running, so it is
+    // quiet too: a finished reader whose last turn errored would otherwise hold its slot forever (Chief S54, Dec 14). Sign-in
+    // needed and not responding still hold it.
+    internal static bool Quiet(Session s) => s.Status == SessionStatus.Idle && s.Question is null
+        && s.Attention?.Kind is null or AttentionKind.Error && s.Activity.Background is null && s.QueueDeferral is null;
 
     async Task EndAsync(string session, Watch watch)
     {
