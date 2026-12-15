@@ -109,8 +109,10 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(2, f.Dispatches);
     }
 
-    [Fact]
-    public async Task A_typed_send_recorded_while_still_parked_is_delivered_without_waiting_for_an_empty_box()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_typed_send_recorded_while_still_parked_is_delivered_without_waiting_for_an_empty_box_unless_first_read_never(bool never)
     {
         bool? taken = null;
         using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Unconfirmed, "unrecorded") { Recorded = () => taken } };
@@ -120,10 +122,20 @@ public sealed partial class DeliveryLaneSchedulerTests
         f.Screen = (false, false);
         f.Clock.Advance(TimeSpan.FromSeconds(4));
         Assert.Equal(LaneResult.Waiting, await f.Next());
+        if (never)
+        {
+            // A "never" (another prompt first, an unreadable transcript) is final: a later read cannot deliver it.
+            taken = false;
+            Assert.Equal(LaneResult.Waiting, await f.Next());
+        }
         taken = true;
+        Assert.Equal(never ? LaneResult.Waiting : LaneResult.HandedOff, await f.Next());
+        Assert.Equal(never, f.Scheduler.CanResume("target"));
+        Assert.Equal(never ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered, f.Scheduler.Query(first, "target", agent).State);
+        if (!never) { Assert.False(f.Scheduler.HasPending("target")); return; }
+        f.Screen = (true, true); f.Clock.Advance(TimeSpan.FromSeconds(4));
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.False(f.Scheduler.CanResume("target"));
-        Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(first, "target", agent).State);
         Assert.False(f.Scheduler.HasPending("target"));
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(first, "target", agent).State);
     }
 }

@@ -831,19 +831,22 @@ public sealed partial class ReplyService : ISessionReplier
         // Only the first prompt past `from` can be ours: a later identical one (a person's copy) never delivers it.
         bool? Verdict(CopilotPromptsSince since) =>
             since.Prompts.Count > 0 ? Took(since.Prompts[0]) : since.SessionEnded || !since.Readable ? false : null;
-        // #6858: the lane's keyless probe resumes each read where the last found no prompt, so a day's watch rereads no tail.
+        // #6858: the lane's keyless probe resumes each read where the last found no prompt, so a day's watch rereads no tail;
+        // its first answer is final, so a later read never turns a "never" into delivered.
         Func<bool?> Keyless()
         {
             var start = from;
+            bool? final = null;
             var gate = new object();
             return () =>
             {
                 lock (gate)
                 {
+                    if (final is not null) { return final; }
                     var since = CopilotPrompts.Since(transcript, start);
-                    var verdict = Verdict(since);
-                    if (verdict is null) { start = since.ScannedTo; }
-                    return verdict;
+                    final = Verdict(since);
+                    if (final is null) { start = since.ScannedTo; }
+                    return final;
                 }
             };
         }

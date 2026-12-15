@@ -26,11 +26,17 @@ internal sealed partial class DeliveryLaneScheduler
     Func<Task<string?>> Settled(string session, long at, Func<bool?>? recorded = null)
     {
         var released = false;
+        var never = false;
         return () =>
         {
-            bool? seen;
-            try { seen = recorded?.Invoke(); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { seen = false; }
+            bool? seen = false;
+            // A "never" is final: the box still decides when the lane goes on, but no later read delivers these sends.
+            if (!never)
+            {
+                try { seen = recorded?.Invoke(); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { seen = false; }
+                never = recorded is not null && seen == false;
+            }
             if (seen == true) { return Task.FromResult<string?>(ReplyResult.ResumeDelivered); }
             if (!released)
             {
