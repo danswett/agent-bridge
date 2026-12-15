@@ -180,10 +180,19 @@ public sealed class LaunchScanTests : LaunchFlowFixture
     [InlineData(false)]
     public async Task A_cut_Agency_list_is_topped_up_from_Copilots_store_under_Agency(bool cut)
     {
-        Resumable(First, app, "Long running");
+        const string Empty = "66666666-6666-4666-8666-666666666666", Refused = "77777777-7777-4777-8777-777777777777";
+        foreach (var (id, transcript) in new[] { (First, "{}\n"), (Empty, ""), (Refused, "{}\n") })
+        {
+            Resumable(id, app, "Stored " + id[..4]);
+            File.WriteAllText(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"), transcript);
+        }
         var output = JsonSerializer.Serialize(new
         {
-            sessions = new[] { new { session_id = Second, can_resume = true, summary = "Listed", folder = app } },
+            sessions = new[]
+            {
+                new { session_id = Second, can_resume = true, summary = "Listed", folder = app },
+                new { session_id = Refused, can_resume = false, summary = "Refused", folder = app },
+            },
             next_cursor = cut ? "more" : null,
         });
         var agency = new Scans { Answer = () => Task.FromResult(new CommandResult(true, false, 0, output)) };

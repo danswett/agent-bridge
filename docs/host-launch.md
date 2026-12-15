@@ -256,7 +256,8 @@ scan starts no sooner than 30 s after the previous one ended: a burst of session
 ending waits for that gap instead of keeping Agency rebuilding back to back. Agency ranks by its own
 `updated_at`, which can stay at a session's start, so a cut list (Agency printed a next cursor) is
 topped up with Copilot's own store's newest 200 by transcript activity, offered under Agency after
-Agency's own entries; a session older than both is still found by its id. A scan that times
+Agency's own entries, leaving out any Agency's page marked not resumable and any with an empty or
+missing transcript; a session older than both is still found by its id. A scan that times
 out or fails keeps the last good list. A resume, a restore and handing a session to another machine
 wait for a scan (its cap is 20 s), unless one was waited for within the last minute, and are
 validated against the list held then, the one `launch.options` answers with (#4104).

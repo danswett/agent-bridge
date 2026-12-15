@@ -25,8 +25,8 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     readonly Action<string> log = log ?? (_ => { });
     // The newest-started scan that worked, and whether a background scan must run again.
     readonly object scanLock = new();
-    // Cut: Agency had more than the limit (it printed a next cursor).
-    (string Exe, IReadOnlyList<ResumeEntry> Entries, bool Cut)? scanned;
+    // Cut: null unless Agency had more than the limit (it printed a next cursor); then the ids its page listed as not resumable.
+    (string Exe, IReadOnlyList<ResumeEntry> Entries, IReadOnlySet<string>? Cut)? scanned;
     long nextScan, publishedScan;
     bool scanning, again;
     long? backgroundEnded;
@@ -79,11 +79,12 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         finally { sessionsGate.Release(); }
     }
 
-    // Whether the held list is only Agency's newest SessionLimit. Agency ranks by its own updated_at, which can
-    // stay at a session's start, so the caller tops it up from Copilot's store, ranked by transcript activity.
-    public bool Cut(string agency)
+    // Null unless the held list is only Agency's newest SessionLimit; then the ids that page listed as not resumable.
+    // Agency ranks by its own updated_at, which can stay at a session's start, so the caller tops a cut list up from
+    // Copilot's store, ranked by transcript activity, leaving out what Agency said cannot be resumed.
+    public IReadOnlySet<string>? Cut(string agency)
     {
-        lock (scanLock) { return scanned is { } s && s.Exe == agency && s.Cut; }
+        lock (scanLock) { return scanned is { } s && s.Exe == agency ? s.Cut : null; }
     }
 
     IReadOnlyList<ResumeEntry>? Held(string agency)
@@ -155,7 +156,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         }
         var ms = (long)time.GetElapsedTime(started).TotalMilliseconds;
         IReadOnlyList<ResumeEntry>? entries = null;
-        var cut = false;
+        IReadOnlySet<string>? cut = null;
         var failure = r.TimedOut ? "timed out" : "failed";
         if (r.Ran && !r.TimedOut && r.ExitCode == 0)
         {
@@ -200,7 +201,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
 
     internal static IReadOnlyList<ResumeEntry> ParseSessions(string output) => ParseSessions(output, out _);
 
-    internal static IReadOnlyList<ResumeEntry> ParseSessions(string output, out bool cut)
+    internal static IReadOnlyList<ResumeEntry> ParseSessions(string output, out IReadOnlySet<string>? cut)
     {
         // Agency prints a banner and a log path before the payload.
         var start = output.IndexOf('{');
@@ -211,16 +212,17 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         {
             throw new JsonException("Agency session list is missing or invalid.");
         }
-        cut = doc.RootElement.TryGetProperty("next_cursor", out var next) && next.ValueKind == JsonValueKind.String && next.GetString() is { Length: > 0 };
+        var refused = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in items.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) { continue; }
-            if (!item.TryGetProperty("can_resume", out var can) || can.ValueKind != JsonValueKind.True) { continue; }
             var id = Str(item, "session_id");
             if (id is null || !Guid.TryParseExact(id, "D", out _)) { continue; }
+            if (!item.TryGetProperty("can_resume", out var can) || can.ValueKind != JsonValueKind.True) { refused.Add(id); continue; }
             DateTimeOffset? updated = Str(item, "updated_at") is { } u && DateTimeOffset.TryParse(u, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var t) ? t : null;
             list.Add(new ResumeEntry(id.ToLowerInvariant(), AgentKind.Copilot, "agency", Str(item, "summary") ?? "", Str(item, "folder"), updated));
         }
+        cut = doc.RootElement.TryGetProperty("next_cursor", out var next) && next.ValueKind == JsonValueKind.String && next.GetString() is { Length: > 0 } ? refused : null;
         return list;
     }
 
