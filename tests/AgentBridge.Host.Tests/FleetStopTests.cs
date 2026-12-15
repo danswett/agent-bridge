@@ -1060,6 +1060,23 @@ public sealed partial class FleetStopTests : IDisposable
         var receipt = await EndByRecord(Provenance((_, _) => false));
         Assert.Equal(("ended", null, 0), (receipt.Outcome, receipt.Reason, injector.Calls));
     }
+    // Self-review (Dec 15): the rule is rechecked at every fence. A session that turns working once authorized is refused (only an
+    // explicit force ends it), and one that stops being idle just before /exit is ended without a key typed.
+    [Fact]
+    public async Task A_session_turning_working_after_authorization_is_refused_without_force()
+    {
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Waiting };
+        control.Before = () => source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
+        var receipt = await EndByRecord(Provenance((_, _) => false));
+        Assert.Equal(("refused", 0, 0), (receipt.Outcome, control.Terminations, injector.Calls));
+    }
+    [Fact]
+    public async Task A_session_that_stops_being_idle_before_exit_is_typed_is_ended_untyped()
+    {
+        injector.BeforeSlot = () => { source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Waiting }; return Task.CompletedTask; };
+        var receipt = await EndByRecord(Provenance((_, _) => false));
+        Assert.Equal(("ended", null, 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
     [Fact]
     public async Task Force_is_only_for_an_end_by_the_record()
     {

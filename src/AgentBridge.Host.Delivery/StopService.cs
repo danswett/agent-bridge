@@ -374,6 +374,7 @@ public sealed class StopService : ISessionStopper
                         log($"{Short(session.Id)} (pid {pid}) has an occupied or unverified input box and was started by an agent, so /exit is not typed");
                         return null;
                     }
+                    var untyped = false;
                     ConsoleScreen? screen = null;
                     try { screen = await injector.ReadScreenAsync(pid, deadline.Token); }
                     catch (Exception e) { log($"end of {Short(session.Id)} could not verify its input box: {e.GetType().Name}"); }
@@ -386,6 +387,9 @@ public sealed class StopService : ISessionStopper
                         string? Proceed()
                         {
                             fenceRefusal = CheckAgent();
+                            // An agent's end types /exit only into a box still idle; one no longer idle (and not working) is ended untyped.
+                            if (fenceRefusal is null && agentEnd && source.GetForStop(session.Id) is not { Status: SessionStatus.Idle })
+                            { untyped = true; return "agent-stop-untyped"; }
                             // CheckAgent refuses an ordinary end's lane error; recovery accepts one, but must never type into it.
                             if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
                             { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
@@ -404,7 +408,9 @@ public sealed class StopService : ISessionStopper
                             typing = new InjectionResult(InjectionStatus.Interrupted, e.Message);
                         }
                         if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
-                        if (typing is { Status: InjectionStatus.NothingTyped, Detail: Windows.WorkerInjector.ScreenChanged } && pendingWorker is null)
+                        if (untyped && typing.Status == InjectionStatus.NothingTyped)
+                        { log($"{Short(session.Id)} (pid {pid}) stopped being idle before /exit, so it is not typed"); }
+                        else if (typing is { Status: InjectionStatus.NothingTyped, Detail: Windows.WorkerInjector.ScreenChanged } && pendingWorker is null)
                         {
                             if (Occupied() is { } occupied) { return occupied; }
                         }
@@ -519,7 +525,7 @@ public sealed class StopService : ISessionStopper
     // What holds an end for a second press. An agent's fleet end its rule allowed (agentEnd, owner Dec 15) is held only by a working session,
     // and not even that when forced; any other end by the usual hints, none when forced.
     static string? Hold(Session session, bool force, bool agentEnd, Func<string?> hint) =>
-        agentEnd ? !force && session.Status == SessionStatus.Working ? "this session is still working" : null
+        agentEnd ? !force && session.Status == SessionStatus.Working && !Recoverable(session) ? "this session is still working" : null
         : force ? null : hint();
 
     string? ConfirmationHint(Session session, bool? asking = null, bool unaged = false, bool recovery = false) =>

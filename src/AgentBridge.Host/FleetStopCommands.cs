@@ -283,9 +283,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 try { recovery = sessions.IsAgentLaunched(target!); }
                 catch (InvalidOperationException) { recovery = false; }
             }
-            // Past the rule above, an end by the record is not held for confirmation: a session not idle (forced while working, or asking,
-            // waiting or errored) is ended without typing into it. An idle one is ended as ever, /exit typed. A recovery keeps its own path.
-            var forced = byRecord && !recovery && recoverySession is { Status: not SessionStatus.Idle };
+            // Past the rule above, an agent's end by the record (agentEnd) is held only while the session is working, and not even then when the
+            // caller said force; nothing is typed into a session that is not idle. A recovery keeps its own path.
+            var forced = byRecord && !recovery && input.Force == true;
             var heldBefore = false;
             bool Dispatch(int pid, DateTimeOffset at, bool rootExited)
             {
