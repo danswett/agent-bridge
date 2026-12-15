@@ -9,7 +9,8 @@ namespace AgentBridge.Host;
 // keeper.register, and persists the session's input as inbox-owned (HeadlessLaunch.CommitSession) before acking. A refusal means the keeper
 // ends its runtime. agents.headless.copilot admits new launches only (session-adoption.md section 4): an admitted keeper names, and
 // re-names after a host restart, its session while it is off. Until the path is composed the op refuses, naming the setting while it is off.
-public sealed class KeeperSessionOp(Func<bool> enabled, Func<HeadlessLaunch?> launch, Func<IProtocolChannel, KeeperProcess?>? client = null)
+public sealed class KeeperSessionOp(Func<bool> enabled, Func<HeadlessLaunch?> launch, Func<IProtocolChannel, KeeperProcess?>? client = null,
+    Action<Guid, string>? committed = null)
 {
     public const string Op = "keeper.session";
 
@@ -30,7 +31,10 @@ public sealed class KeeperSessionOp(Func<bool> enabled, Func<HeadlessLaunch?> la
         }
         if (this.client(channel) is not { } keeper) { return Refused(KeeperRegistration.NotSpawned, "the keeper process could not be read"); }
         var refused = headless.CommitSession(request, keeper.Identity, session);
-        return refused is null ? new { result = "committed" } : Refused(refused, "the session was refused");
+        if (refused is not null) { return Refused(refused, "the session was refused"); }
+        // L3c-2: the launch waiting for this keeper learns its session (HeadlessLauncher), after the session is inbox-owned.
+        committed?.Invoke(request, session);
+        return new { result = "committed" };
     }
 
     static object Refused(string reason, string message) => new { result = "refused", reason, message };
