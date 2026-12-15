@@ -240,7 +240,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 // A held tree's recovery whose root has exited (proven on its held handle) keeps the exact target it bound.
                 var found = sessions.GrantTarget(selected) ?? (rootExited && intent is not null ? target : null);
                 if (found is null || target is not null && target != found || source.Held is not null
-                    || string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase) || input.Target is not null && input.Target != device) { return "scope"; }
+                    || string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase) || !FleetGrantLaunch.Local(input.Target, device)) { return "scope"; }
                 target = found;
                 if (Machine() is { } machine) { return machine; }
                 if (Placed(found.Session, rootExited).Denied is { } placed) { return placed; }
@@ -274,7 +274,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 target = candidates[0];
                 var currentTarget = sessions.GrantTarget(target.Session);
                 if (target != currentTarget && !(rootExited && intent is not null && currentTarget is null)
-                    || source.Held is not null || input.Target is not null && input.Target != device)
+                    || source.Held is not null || !FleetGrantLaunch.Local(input.Target, device))
                 { return "scope"; }
                 if (Machine() is { } machine) { return machine; }
                 var (denied, agent, approved) = Placed(target.Session, rootExited);
