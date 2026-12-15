@@ -60,10 +60,10 @@ public sealed class MailboxFlagReceiverTests
     public async Task Not_an_object_or_missing_fields_is_malformed(string body) => Assert.Equal("malformed", await Send(body));
 
     public static TheoryData<string> Bad => [
-        Body(extra: ",\"name\":\"VM4\""), Body(extra: ",\"v\":1"), Body(v: "2"), Body(session: "abc"), Body(reason: "\"other\""), Body(reason: "1"),
+        Body(extra: ",\"name\":\"host-b\""), Body(extra: ",\"v\":1"), Body(v: "2"), Body(session: "abc"), Body(reason: "\"other\""), Body(reason: "1"),
         Body(held: "0"), Body(held: "10001"), Body(held: "\"2\""), Body(epoch: "0"), Body(since: "\"2026-12-13T02:00:00-08:00\""),
         Body(since: "\"2026-12-14T10:06:00+00:00\""), Body(since: "\"yesterday\""), Body().Replace("\"roleId\"", "\"RoleId\""),
-        Body().Replace(RoleId, "chief"), Body().Replace(Chief, "VM4")];
+        Body().Replace(RoleId, "chief"), Body().Replace(Chief, "host-b")];
 
     [Theory]
     [MemberData(nameof(Bad))]
