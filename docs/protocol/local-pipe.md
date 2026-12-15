@@ -445,6 +445,10 @@ tokenless hello `revoked`. A revoke whose block can't be saved still ends the cr
 but is answered with an error saying it holds only until the host restarts. A Copilot CLI (`copilot` image) in the chain whose session the host has not discovered yet, or a
 launch whose process is not bound yet, gets `{ "retryAfterMs": 2000, "pending": true }` and nothing is granted.
 
+The MCP server (`agent-bridge-host mcp`) with no `AGENT_BRIDGE_TOKEN` sends this hello when the host advertises it. A
+refusal leaves it unattributed as before. On `pending` it serves the unattributed tools, asks again on the same connection
+as told (at most 60 times), and once attributed sends `notifications/tools/list_changed` (it declares `tools.listChanged`).
+
 ### Renewing: `agent.renew`
 
 `{ "id": 3, "op": "agent.renew", "data": {} }` after `agent.hello` replies `{ "principal", "scope", "expiresAt", "renewed" }`,

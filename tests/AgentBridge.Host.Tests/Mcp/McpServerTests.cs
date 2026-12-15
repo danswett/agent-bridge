@@ -55,9 +55,49 @@ public sealed class McpServerTests
             """{"jsonrpc":"2.0","method":"notifications/initialized"}""");
         var result = replies.Single()["result"]!;
         Assert.Equal("2025-03-26", (string?)result["protocolVersion"]);
-        Assert.NotNull(result["capabilities"]!["tools"]);
+        Assert.True((bool?)result["capabilities"]!["tools"]!["listChanged"]);
         Assert.Equal("slipgates", (string?)result["serverInfo"]!["name"]);
         Assert.Contains("refused", (string?)result["instructions"]);
+    }
+
+    // #7427: a tokenless hello the host answered pending. The server lists the unattributed tools, asks again as told, and once the
+    // host attributes the session tells the client its tools changed.
+    sealed class Pending : IMcpConnection
+    {
+        public int Retries;
+        public string? Principal { get; private set; }
+        public bool IsOpen => true;
+        public bool Has(string capability) => capability == "sessions.read";
+        public TimeSpan? RetryAttributionAfter { get; private set; } = TimeSpan.FromMilliseconds(20);
+        public Task<bool> RetryAttributionAsync(CancellationToken ct = default)
+        {
+            if (++Retries < 2) { return Task.FromResult(false); }
+            (Principal, RetryAttributionAfter) = ("agent:m/s", null);
+            return Task.FromResult(true);
+        }
+        public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>
+            Task.FromResult(JsonSerializer.SerializeToElement(new JsonObject()));
+    }
+
+    [Fact]
+    public async Task A_pending_attribution_is_asked_again_and_the_client_is_told_when_its_tools_change()
+    {
+        var conn = new Pending();
+        var input = new Pipe();
+        var output = new Pipe();
+        var server = new McpServer(() => Task.FromResult<IMcpConnection?>(conn)).RunAsync(input.Reader.AsStream(), output.Writer.AsStream());
+        using var reader = new StreamReader(output.Reader.AsStream());
+        await input.Writer.WriteAsync(Encoding.UTF8.GetBytes(List + "\n"));
+        var lines = new[] { await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)), await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)) }
+            .Select(l => JsonNode.Parse(l!)!).ToArray();
+        Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(lines.Single(l => l["id"] is not null)));
+        var notice = lines.Single(l => l["id"] is null);
+        Assert.Equal("notifications/tools/list_changed", (string?)notice["method"]);
+        Assert.Equal(2, conn.Retries);
+        await input.Writer.WriteAsync(Encoding.UTF8.GetBytes(List.Replace("\"id\":1", "\"id\":2") + "\n"));
+        Assert.Contains("send_to_agent_session", Names(JsonNode.Parse((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!));
+        await input.Writer.CompleteAsync();
+        await server.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     [Fact]

@@ -399,7 +399,7 @@ session's process id and start time. Nothing the caller claims is read. The host
 bound to that process (no token matches it), so expiry, one credential per session (a resume replaces it), process end and
 revocation work as for any other. A person's `agent.revoke` also stops that process from being attributed again until it
 ends, the session resumes, or the person adopts it; that list is fail-closed. A Copilot CLI in the chain whose session is
-not discovered yet gets `pending` and asks again. The same safety
+not discovered yet gets `pending`, and the MCP server asks again and tells its client the tools changed. The same safety
 rail as step 2 applies: a same-user process that spoofs its parent gets through. Claude and Codex sessions are not
 attributed this way. Wire details: [local-pipe.md](../protocol/local-pipe.md#without-a-token-attribution-by-ancestry-7427).
 
