@@ -93,10 +93,11 @@ static class RunnerPoolPolicy
                 $eligible = @(7, 5, 6, 8, 9, 3, 4, 1, 2)
                 $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
                 # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
-                # most the cap minus the VM's busy Windows runners (any pool) of its idle ones (ab-ci-vmN-*), and route the rest hosted.
-                # Linux runners (ab-ci-linux-vmN-*) are bounded by their own idle count, so a PR's Linux shards cannot shut a push out
-                # of a VM. A runner whose name names no VM is not capped. GitHub picks which idle runner takes a job, so the cap per VM
-                # is approximate; the total admitted is exact.
+                # most the cap minus the VM's busy runners, Windows (any pool) and Linux (ab-ci-linux-vmN-*) alike, of its idle Windows
+                # ones (ab-ci-vmN-*), and route the rest hosted. Linux shards then take only what the VM has left (#7594: one VM's Linux
+                # runners timed out Host.Tests while its Windows runners ran beside them). A main push with static shard lists skips
+                # this check (#7498), so a pull request's Linux shards cannot shut a push out. A runner whose name names no VM is not
+                # capped. GitHub picks which idle runner takes a job, so the cap per VM is approximate; the total admitted is exact.
                 $cap = if ($env:PER_VM_CAP -match '^\d{1,2}$' -and [int]$env:PER_VM_CAP -ge 1 -and [int]$env:PER_VM_CAP -le 16) { [int]$env:PER_VM_CAP } else { 3 }
                 $idle = @($pages.runners | Where-Object {
                   $labels = @($_.labels.name)
@@ -104,11 +105,26 @@ static class RunnerPoolPolicy
                     @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0
                 })
                 $admitted = @($idle | Where-Object { "$($_.name)" -notmatch '^ab-ci-vm\d+-' }).Count
+                $used = @{}
+                function Busy($vm) { @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-(?:linux-)?$vm-" -and "$($_.name)" -ne $ownPlan }).Count }
                 foreach ($vm in @($idle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
-                  $busy = @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-$vm-" -and "$($_.name)" -ne $ownPlan }).Count
+                  $busy = Busy $vm
                   $free = @($idle | Where-Object { "$($_.name)" -match "^ab-ci-$vm-" }).Count
-                  $admitted += [Math]::Min($free, [Math]::Max(0, $cap - $busy))
+                  $take = [Math]::Min($free, [Math]::Max(0, $cap - $busy))
+                  $admitted += $take
+                  $used[$vm] = $busy + $take
                 }
+                $linuxIdle = @($pages.runners | Where-Object {
+                  $labels = @($_.labels.name)
+                  $_.status -eq 'online' -and $_.busy -eq $false -and
+                    @('self-hosted', 'linux', 'x64', 'ab-ci-linux').Where({ $_ -notin $labels }).Count -eq 0
+                })
+                $linux = @($linuxIdle | Where-Object { "$($_.name)" -notmatch '^ab-ci-linux-vm\d+-' }).Count
+                foreach ($vm in @($linuxIdle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-linux-(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
+                  $base = if ($used.ContainsKey($vm)) { $used[$vm] } else { Busy $vm }
+                  $linux += [Math]::Min(@($linuxIdle | Where-Object { "$($_.name)" -match "^ab-ci-linux-$vm-" }).Count, [Math]::Max(0, $cap - $base))
+                }
+                $ubuntu = @(2..4 | Select-Object -First $linux)
                 $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
                 $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
               } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
