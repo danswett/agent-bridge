@@ -137,7 +137,15 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
                     or InvalidOperationException or TimeoutException or OperationCanceledException)
                 {
-                    if (read == 2 || deadline.IsCancellationRequested) { cause.Value = RosterCause(e); return Refuse("roster-unavailable"); }
+                    var why = RosterCause(e);
+                    // VM5 to HOME, Dec 15: a host that has just restarted or updated is briefly still publishing its own registry update.
+                    // That is waited out, a read every PendingRetry until the same 30 s deadline, not counted as one of the two failures.
+                    if (why is "roster-publicationPending" or "roster-registryUnavailable" && !deadline.IsCancellationRequested)
+                    {
+                        try { await Task.Delay(PendingRetry, time, deadline.Token); read--; continue; }
+                        catch (OperationCanceledException) { }
+                    }
+                    if (read >= 2 || deadline.IsCancellationRequested) { cause.Value = why; return Refuse("roster-unavailable"); }
                 }
             }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
@@ -243,6 +251,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
 
     // Which roster refusal stopped a launch, as a fixed word for the sending host's log line (HOME, Dec 15: the type alone,
     // roster-InvalidOperationException, could not say which of eight refusals it was). Never the message, which can name accounts.
+    internal static readonly TimeSpan PendingRetry = TimeSpan.FromMilliseconds(250);
+
     internal static string RosterCause(Exception e) => "roster-" + (e.Message switch
     {
         var m when m.StartsWith("refused: off:", StringComparison.Ordinal) => "off",
@@ -252,6 +262,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var m when m.Contains("connection changed", StringComparison.Ordinal) => "connectionChanged",
         var m when m.Contains("account changed", StringComparison.Ordinal) || m.Contains("no authenticated account scope", StringComparison.Ordinal) => "accountChanged",
         var m when m.Contains("still being published", StringComparison.Ordinal) => "publicationPending",
+        var m when m.Contains("local fleet registry unavailable", StringComparison.Ordinal) => "registryUnavailable",
         var m when m.Contains("membership changed", StringComparison.Ordinal) => "membershipChanged",
         var m when m.Contains("retained fleet", StringComparison.Ordinal) => "retainedChanged",
         _ => e.GetType().Name,
