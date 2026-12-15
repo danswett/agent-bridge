@@ -199,7 +199,9 @@ public static class McpTools
             answer["outcome"] = receipt.Result.Outcome.ToString().ToLowerInvariant();
             answer["registered"] = receipt.Registered;
             answer["permissions"] = receipt.Permissions;
-            if ((receipt.Reason ?? receipt.Result.Reason) is { } reason) { answer["reason"] = reason; }
+            // #7524: on a started, registered launch the audit reason is a note that its proof is pending, not a refusal.
+            if (receipt.Registered && receipt.Reason == FleetGrantLaunch.AuditPending) { answer["audit"] = "pending"; }
+            else if ((receipt.Reason ?? receipt.Result.Reason) is { } reason) { answer["reason"] = reason; }
             if (receipt.Result.Session is { } session) { answer["session"] = session; }
         }
         catch (McpToolException e)

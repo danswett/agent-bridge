@@ -1243,7 +1243,7 @@ async Task<int> ServeAsync(HostHandover handover)
             : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, TimeProvider.System);
         grantPipe = new AgentPipeLaunch(identity.Folder, grantCredentials, service, agentAudit, grantRequests, grantRequestsProblem,
             fleetGrants: new FleetGrantLaunch(identity.Folder, identity.Key, () => identity.Account?.AccountId,
-                Wire.DeviceId(identity.Key.Public), grantCredentials, launcher));
+                Wire.DeviceId(identity.Key.Public), grantCredentials, launcher) { Log = Log });
         // #5551 S3 row 3 (owner, Dec 12): a remote launch starts only after its source host signs, at the start slot, that the
         // original caller is still live and permitted (fleet.launch.revalidate); otherwise it is refused and nothing starts.
         grantPipe.RemoteSlotProof = new AgentBridge.Host.Lite.LaunchSlotChallenger(liteLink, liteMode, hostSigner).ProveAsync;

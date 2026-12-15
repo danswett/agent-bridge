@@ -323,11 +323,13 @@ public sealed class AgentPipeLaunch
 
     void Pending(Guid id, string principal, string request, string key, FleetLaunchContext? fleet) { lock (unconfirmed) { unconfirmed[id] = (principal, request, key, fleet); } }
 
+    // A grant's launch settles only on its durable terminal row. An ungranted (Phase 1) one also settles on the launcher's own word, which comes
+    // after its terminal row's append, so a session that started is launched even when that append failed (#7524: a started launch says started).
     (string Principal, string Request, string Key, FleetLaunchContext? Fleet)? Take(Guid id, bool unverifiedRegistration = false)
     {
         lock (unconfirmed)
         {
-            if (!unconfirmed.TryGetValue(id, out var p) || unverifiedRegistration && p.Fleet is not null) { return null; }
+            if (!unconfirmed.TryGetValue(id, out var p) || unverifiedRegistration && p.Fleet is { Ungranted: false }) { return null; }
             unconfirmed.Remove(id);
             return p;
         }
