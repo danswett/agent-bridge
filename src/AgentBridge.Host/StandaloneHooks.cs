@@ -484,6 +484,9 @@ public sealed partial class StandaloneHooks(
         }
         using var held = Lock(profile);
         if (active() is { } why) { throw new InvalidOperationException($"MCP setup is unavailable while this host is read-only: {why}"); }
+        // Turning messaging off removes the host's entry without an opt-out, but an owned entry the person had already
+        // taken out by hand is their choice: record it before the claim goes, so serve start does not add it back.
+        if (!enabled && OwnedEntryRemovedByHand()) { SetMcpOptOut("the person removed the slipgates entry the host registered"); }
         var plan = McpPlan(enabled, refreshOnly: ownedOnly);
         plan.Apply();
         // A person's own press (Settings messaging on, with its confirm) is a fresh consent: it clears an earlier opt-out.
@@ -514,7 +517,25 @@ public sealed partial class StandaloneHooks(
     internal string? AutoRegisterMcp()
     {
         using var held = Lock(profile);
-        if (active() is not null || !AgentBridge.Host.Lite.LiteKill.IsOn(profile)) { return null; }
+        if (active() is not null) { return null; }
+        var config = Path.Combine(homes.Copilot, "mcp-config.json");
+        try
+        {
+            // Whatever messaging and setup now say, an owned entry the person took out is their choice: remember it
+            // first, so a failure part way leaves the ownership record and the next start tries again, then drop the
+            // host's claim.
+            if (OwnedEntryRemovedByHand())
+            {
+                SetMcpOptOut("the person removed the slipgates entry the host registered");
+                McpPlan(false).Apply();
+                return $"[{AutoMcpCode}] slipgates was removed from {config} by hand, so it is not added again; turning agent messaging on in Settings registers it";
+            }
+        }
+        catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return $"[{AutoMcpCode}] could not record that slipgates was removed by hand: {e.Message}";
+        }
+        if (!AgentBridge.Host.Lite.LiteKill.IsOn(profile)) { return null; }
         var copilotOwner = Path.Combine(homes.Copilot, OwnerFile);
         try
         {
@@ -524,19 +545,9 @@ public sealed partial class StandaloneHooks(
         // A record this cannot read or validate is not "set up": leave it to the person's own setup or repair.
         catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException or FormatException
             or ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException) { return null; }
-        var config = Path.Combine(homes.Copilot, "mcp-config.json");
-        var ownership = Path.Combine(homes.Copilot, "agent-bridge-mcp.json");
         try
         {
-            if (File.Exists(ownership))
-            {
-                if (McpEntryPresent(config)) { return null; }
-                // The host registered it and the person took it out: remember the choice first, so a failure part way
-                // leaves the ownership record and the next start tries again, then drop the host's claim.
-                SetMcpOptOut("the person removed the slipgates entry the host registered");
-                McpPlan(false).Apply();
-                return $"[{AutoMcpCode}] slipgates was removed from {config} by hand, so it is not added again; turning agent messaging on in Settings registers it";
-            }
+            if (File.Exists(Path.Combine(homes.Copilot, "agent-bridge-mcp.json"))) { return null; }
             if (File.Exists(McpOptOut)) { return $"[{AutoMcpCode}] not registered: the person removed slipgates earlier ({McpOptOut}); turning agent messaging on in Settings registers it"; }
             var plan = McpPlan(true);
             plan.Apply();
@@ -548,6 +559,9 @@ public sealed partial class StandaloneHooks(
             return $"[{AutoMcpCode}] not registered: {e.Message}";
         }
     }
+
+    bool OwnedEntryRemovedByHand() =>
+        File.Exists(Path.Combine(homes.Copilot, "agent-bridge-mcp.json")) && !McpEntryPresent(Path.Combine(homes.Copilot, "mcp-config.json"));
 
     static bool McpEntryPresent(string config)
     {

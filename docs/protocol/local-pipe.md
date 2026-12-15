@@ -1153,10 +1153,11 @@ Copilot set up for this profile (its ownership record names the profile, `setupC
 owned registration gets the same entry as consented setup writes (the shim, or the host itself while the shim is
 off), and the host logs one line starting `[mcp-auto-register]`. It never writes over a foreign or edited
 `slipgates`/`agent-bridge` entry (it logs why and leaves the file alone) and never re-adds one the person removed:
-an owned entry gone from the file drops the host's ownership record and writes `<profile>\mcp-optout.json`, as
+an owned entry gone from the file (found at start, whatever messaging and setup say, or when messaging is turned
+off) drops the host's ownership record and writes `<profile>\mcp-optout.json`, as
 does removing Copilot's setup. While that marker exists startup registers nothing; only a person's own
 registration (Settings messaging on with its confirm, or Copilot setup with the MCP tick) removes it. Turning
-messaging off writes no marker.
+messaging off while the entry is still there writes no marker.
 Existing stdio MCP children, and readable `agent-bridge-host` runs of `send`, `inbox read`, `fleet list` and `fleet end`,
 are clients, not serving-host update blockers; the app waits up to 10 s for non-MCP ones to end.
 

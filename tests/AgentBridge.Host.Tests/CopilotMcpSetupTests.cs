@@ -354,6 +354,23 @@ public sealed class CopilotMcpSetupTests : IDisposable
     }
 
     [Fact]
+    public async Task An_entry_removed_by_hand_stays_out_after_messaging_goes_off_and_on_again()
+    {
+        PersonalConfig();
+        Assert.True((await Install(false)).Completed);
+        Assert.NotNull(setup.AutoRegisterMcp());
+        PersonalConfig();
+        var control = Control();
+
+        await Scope(control, "off");
+        Assert.False(File.Exists(Ownership));
+        await Scope(control, "same-person");
+
+        Assert.Contains("removed slipgates earlier", setup.AutoRegisterMcp());
+        Assert.Null(Slipgates());
+    }
+
+    [Fact]
     public async Task Removing_Copilots_setup_keeps_slipgates_out_of_a_later_setup_without_the_MCP_tick()
     {
         PersonalConfig();
