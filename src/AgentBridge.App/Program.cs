@@ -18,6 +18,13 @@ public static class Program
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not cleared: {error.GetType().Name}"); }
     }
 
+    // Closing for another profile's update, whose Update.exe may end this process before its quit completes the run.
+    internal static void EndingForUpdate()
+    {
+        try { Marker?.EndingForUpdate(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not marked for the update: {error.GetType().Name}"); }
+    }
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -215,7 +222,14 @@ static class Lifecycle
     // they took (HostManager.StopAndApplyAsync), so nothing is begun here. One started otherwise
     // finds it running: it is stopped only if its probes are done within HookProbeWait; if not, it
     // is left to Velopack, which ends it with the package (docs/app-windows.md says what that leaves).
-    public static void BeforeUpdate() => StopForHook("update");
+    public static void BeforeUpdate()
+    {
+        if (Refused("update")) { return; }
+        // First, while every profile's app is still running: Update.exe ends them all after this hook, so their runs are not crashes.
+        try { AppLog.Write($"update: {RunMarker.MarkLiveRunsForUpdate(Path.Combine(Paths.AppData, "runs"))} running app(s) marked as ending for it"); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"update: running apps not marked as ending for it: {e.GetType().Name}"); }
+        StopForHook("update");
+    }
 
     static void StopForHook(string what)
     {

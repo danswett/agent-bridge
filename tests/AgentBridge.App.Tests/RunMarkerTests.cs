@@ -76,6 +76,51 @@ public sealed class RunMarkerTests : IDisposable
         Assert.False(RunMarker.ReadPrevious(folder).Unclean);
     }
 
+    // slipgates-feedback recovery reports (Dec 14): Update.exe also ends the app for an update it did not start (its host's, another profile's), and
+    // one that fails restarts the same version. A run still going when the update began is not a crash; one already gone still is.
+    [Fact]
+    public void A_run_still_going_when_an_update_began_is_not_unclean_at_the_same_version()
+    {
+        var live = Start("1.2.3");
+        var gone = RunMarker.Start(Path.Combine(folder, "other"), "1.2.3", clock);
+        gone.Dispose();
+
+        Assert.Equal(1, RunMarker.MarkLiveRunsForUpdate(folder));
+        live.Dispose();
+        clock.Advance(TimeSpan.FromMinutes(1));
+
+        var next = Start("1.2.3");
+        Assert.Equal((false, "1.2.3"), (next.Previous.Unclean, next.EndedForUpdate));
+        Assert.False(next.Reports.HasReports);
+        Assert.Empty(Directory.GetFiles(folder, "*.update"));
+        var other = RunMarker.Start(Path.Combine(folder, "other"), "1.2.3", clock);
+        markers.Add(other);
+        Assert.True(other.Previous.Unclean);
+    }
+
+    [Theory, InlineData("none", false), InlineData("crash", true)]
+    public void A_run_closing_for_another_profiles_update_is_not_unclean_unless_it_crashed(string evidence, bool unclean)
+    {
+        var closing = Start("1.2.3");
+        closing.EndingForUpdate();
+        if (evidence == "crash") { closing.RecordCrash(new InvalidOperationException("x")); }
+        closing.Dispose();
+
+        Assert.Equal(unclean, Start("1.2.3").Previous.Unclean);
+    }
+
+    [Fact]
+    public void A_run_that_completes_after_an_update_began_leaves_nothing_for_the_next_start()
+    {
+        var run = Start("1.2.3");
+        run.EndingForUpdate();
+        run.Complete();
+
+        Assert.Empty(Directory.GetFiles(folder, "*.update"));
+        Start("1.2.3").Dispose();
+        Assert.True(Start("1.2.3").Previous.Unclean);
+    }
+
     // #6741: each unclean run counts once against its version, so a report says how often that version failed on this profile.
     [Fact]
     public void Unclean_exits_count_per_version_once_each_and_never_for_an_update()
