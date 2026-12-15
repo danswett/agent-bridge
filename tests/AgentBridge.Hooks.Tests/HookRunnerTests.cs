@@ -445,6 +445,8 @@ public sealed class HookRunnerTests : IDisposable
     [InlineData("""{"v":1,"type":"System.Exception","type":"System.Exception"}""")]
     [InlineData("[]")]
     [InlineData("not json")]
+    [InlineData("""{"v":1,"type":"System.Exception"}garbage""")]
+    [InlineData("""{"v":1,"type":"System.Exception"}{}""")]
     public void A_note_the_hook_did_not_write_is_refused(string note) =>
         Assert.Null(SpoolContract.ParseFailure(Encoding.UTF8.GetBytes(note)));
 

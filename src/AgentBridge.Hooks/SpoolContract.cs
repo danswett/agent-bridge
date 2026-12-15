@@ -320,7 +320,8 @@ public static class SpoolContract
                 for (var slot = 0; slot < MaxFailures; slot++)
                 {
                     try { File.Move(temp, FailureSlot(directory, slot), overwrite: false); return; }
-                    catch (IOException) when (File.Exists(FailureSlot(directory, slot))) { }
+                    // Taken, or taken and already removed by the intake: try the next slot while the note is still ours to move.
+                    catch (IOException) when (File.Exists(temp)) { }
                 }
             }
             finally { File.Delete(temp); }
@@ -335,8 +336,8 @@ public static class SpoolContract
         if (utf8.Length > MaxFailureBytes) { return null; }
         try
         {
-            var reader = new Utf8JsonReader(utf8, new JsonReaderOptions { MaxDepth = 2 });
-            using var doc = JsonDocument.ParseValue(ref reader);
+            // Parse, not ParseValue: the whole note must be the one object, with nothing after it.
+            using var doc = JsonDocument.Parse(utf8.ToArray(), new JsonDocumentOptions { MaxDepth = 2 });
             if (doc.RootElement.ValueKind != JsonValueKind.Object) { return null; }
             int? v = null;
             string? version = null, type = null;
