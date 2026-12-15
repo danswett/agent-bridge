@@ -150,10 +150,12 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         bool limited;
         lock (scanLock) { limited = unlimited != agency; }
         var r = await runner.RunAsync(agency, limited ? Limited : Full, ScanTimeout, ct);
-        // A usage error (exit 2) is how an Agency that has no --limit refuses it.
+        // A usage error (exit 2) is how an Agency that has no --limit refuses it. The full list gets only what is
+        // left of the one 20 s budget, so a slow refusal cannot stretch a scan a resume waits for past the cap.
         if (limited && r.Ran && !r.TimedOut && r.ExitCode == 2)
         {
-            r = await runner.RunAsync(agency, Full, ScanTimeout, ct);
+            var left = ScanTimeout - time.GetElapsedTime(started);
+            r = left > TimeSpan.Zero ? await runner.RunAsync(agency, Full, left, ct) : new CommandResult(true, true, -1, "");
             if (r.Ran && !r.TimedOut && r.ExitCode == 0) { lock (scanLock) { unlimited = agency; } }
         }
         var ms = (long)time.GetElapsedTime(started).TotalMilliseconds;
