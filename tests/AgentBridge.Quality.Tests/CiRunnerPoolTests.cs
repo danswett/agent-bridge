@@ -151,8 +151,13 @@ public class CiRunnerPoolTests
     [InlineData("push", "refs/heads/main", "", true)]
     [InlineData("push", "refs/heads/other", "7", true)]
     [InlineData("pull_request", "refs/pull/1/merge", "7", true)]
-    [InlineData("schedule", "refs/heads/main", "7", true)]
-    public void Only_a_main_push_with_static_shards_skips_the_hosted_pool_check(string eventName, string gitRef, string shards, bool runs)
+    [InlineData("pull_request", "refs/pull/1/merge", "", true)]
+    // Dec 15: only a push or pull request can read the pools, so a release dispatch and the schedule never wait for a hosted runner here.
+    [InlineData("schedule", "refs/heads/main", "7", false)]
+    [InlineData("schedule", "refs/heads/main", "", false)]
+    [InlineData("workflow_dispatch", "refs/heads/main", "", false)]
+    [InlineData("workflow_dispatch", "refs/heads/main", "7,5", false)]
+    public void Only_a_push_or_pull_request_without_static_shards_runs_the_hosted_pool_check(string eventName, string gitRef, string shards, bool runs)
         => Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(Text(Pool(), "if"), new Dictionary<string, string?>
         {
             ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = shards,

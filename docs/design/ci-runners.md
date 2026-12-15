@@ -118,7 +118,9 @@ the self-hosted NuGet cache writer. The list bounds Windows admission only while
 without it every main-push Windows shard goes to `ab-ci-main` as before, and the variable only drops the hosted check.
 Pull requests and other events are unchanged. `AB_CI_MAIN_PUSH_SHARDS` unset or empty is the one kill switch: `runner-pool`
 runs and admits from inventory as above, and the Linux list is ignored. A value that names no shard admits no Windows
-shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, whole ring or not.
+shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, whole ring or not. Only a push or a pull
+request can read the pools, so a critical-release dispatch and the schedule skip `runner-pool` too and run every shard
+hosted as before, without waiting for a hosted runner to learn that (Dec 15: a release dispatch waited 17 minutes for it).
 
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only

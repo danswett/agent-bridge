@@ -406,7 +406,9 @@ jobs:
     # list leaves this job, and the token and inventory steps fail open to hosted.
     # A main push with AB_CI_MAIN_PUSH_SHARDS set skips it: product takes that static list instead (docs/design/ci-runners.md),
     # so it never waits for a hosted runner here (Dec 14: 17 minutes queued for this 20-second check).
-    if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '')"
+    # Only a push or pull request reads the pools (pool-credentials below), so a release dispatch or the schedule skips it too and
+    # product runs hosted as before (Dec 15: a critical release waited 17 minutes for this no-op).
+    if: "(github.event_name == 'push' || github.event_name == 'pull_request') && !(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '')"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -2265,7 +2267,7 @@ jobs:
           # Selected: every job when the whole ring runs, otherwise those the plan gave true.
           # App packaging and both test paths always use their own outputs, on main too (#1910).
           # Each selected job must have succeeded; a skipped one was meant to run and didn't.
-          # Except runner-pool: it has no needs, so only its own if skips it (static main-push admission), whole ring or not.
+          # Except runner-pool: it has no needs, so only its own if skips it (static main-push admission, or a release dispatch or the schedule), whole ring or not.
           missing=$(echo "$NEEDS" | jq -r --arg off "$PR_OFF" '
             (.plan.outputs // {}) as $plan
             | ($plan["whole-ring"] == "true") as $all
