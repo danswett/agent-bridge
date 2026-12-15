@@ -673,8 +673,8 @@ See [the audit log](../host-config.md#the-agent-audit-log).
 
 ### `agent.receipt` (AP5-lite)
 
-Pipe foundation A is merged; sender B is **NOT YET BUILT**, so normal hosts refuse this op as unavailable.
-The lookup/result contract below specifies the separate sender slice, not rollout clearance.
+Pipe foundation A and sender B (`AgentLiteSender` implements `ILiteReceipts`) are built; a host without Lite messaging
+refuses this op as unavailable.
 
 Windows only, pipe only, after `agent.hello` with a live session credential;
 script credentials are refused. The connection alone selects the principal:
@@ -687,7 +687,7 @@ a connection without a live hello credential is refused before lookup.
 ```
 
 `request` must be a canonical lowercase hyphenated GUID, else `refused: badRequest`.
-Sender B must look up only this credential's still-retained unconfirmed send; an
+Sender B looks up only this credential's still-retained (24 h, memory only) unconfirmed send; an
 unknown, expired or other credential's id is refused locally as `refused: unknownRequest`.
 No text may be retained or resent. Reply: `{ "outcome", "code", "request" }`, with
 `delivered`, `refused` (the recorded nonempty refusal code), `pending`, `queued`,
