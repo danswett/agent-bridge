@@ -17,6 +17,9 @@ public interface IHeadlessLauncher
     // proves it, as for a console launch). False when it cannot be told.
     bool Owns(Guid key, SessionProcess process) => false;
 
+    // Whether the keeper this launch's row registered still runs (after a host restart, one not yet named may still name its session).
+    bool KeeperAlive(Guid key) => false;
+
     // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
     bool Composed { get; }
 }

@@ -741,6 +741,7 @@ public sealed partial class SettingsViewModel : Observable
         }
     }
     public bool AutoUpdate { get => prefs().AutoUpdate; set { if (value != AutoUpdate) { Save(prefs() with { AutoUpdate = value }); } } }
+    public bool AutoSendCrashReports { get => prefs().AutoSendCrashReports; set { if (value != AutoSendCrashReports) { Save(prefs() with { AutoSendCrashReports = value }); } } }
     // When an update is ready (#689, 6674007815; Product's names, 6674016765): the options in the
     // order Settings lists them, Restart to update first. Kept for this machine and profile; the
     // AutoUpdater reads it at its next look (the app asks for one at once).

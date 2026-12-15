@@ -6,8 +6,20 @@ using Xunit;
 
 // Keeper reconnect (DARK): when the host's connection closes (a host restart), the keeper connects again with backoff, registers with the
 // same request and nonce, names its session again once it was named, and its host events flow from the new connection. A refusal is final.
-public sealed class KeeperLinkTests
+// Time is a FakeTimeProvider stepped a second at a time (#7424, #7572 P3): the link's own 1 s to 30 s backoff runs as it does in production,
+// in logical time, with no wall-clock delay to race.
+public sealed class KeeperLinkTests : IDisposable
 {
+    readonly Microsoft.Extensions.Time.Testing.FakeTimeProvider clock = new();
+    readonly CancellationTokenSource stepping = new();
+
+    public KeeperLinkTests() => _ = Task.Run(async () =>
+    {
+        while (!stepping.IsCancellationRequested) { clock.Advance(TimeSpan.FromSeconds(1)); await Task.Yield(); await Task.Delay(1); }
+    });
+
+    public void Dispose() { stepping.Cancel(); stepping.Dispose(); }
+
     sealed class Conn : IClientChannel
     {
         public readonly Channel<ChannelEvent> Sent = Channel.CreateUnbounded<ChannelEvent>();
@@ -43,15 +55,14 @@ public sealed class KeeperLinkTests
             return connections.TryDequeue(out var next) ? Task.FromResult<IClientChannel>(next()) : throw new IOException("no host yet");
         },
         async (channel, c) => { lock (steps) { steps.Add("register"); } if (registering is { } wait) { await wait(c); } return registerRefuses; },
-        line => { lock (log) { log.Add(line); } })
-    { FirstRetry = TimeSpan.FromMilliseconds(5), LongestRetry = TimeSpan.FromMilliseconds(20) };
+        line => { lock (log) { log.Add(line); } }, clock);
 
     static async Task<string> Next(KeeperLink link) => await link.Events.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
 
     static async Task WaitFor(Func<bool> done)
     {
         var until = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-        while (!done()) { if (DateTime.UtcNow > until) { throw new TimeoutException(); } await Task.Delay(10); }
+        while (!done()) { if (DateTime.UtcNow > until) { throw new TimeoutException(); } await Task.Delay(1); }
     }
 
     [Fact]

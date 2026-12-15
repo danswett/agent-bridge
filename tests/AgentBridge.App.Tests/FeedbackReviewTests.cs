@@ -86,6 +86,43 @@ public sealed class FeedbackReviewTests
     }
 
     [Fact]
+    public async Task With_automatic_crash_reports_off_recovery_waits_for_send_and_closing_unsent_declines_it()
+    {
+        foreach (var press in new[] { false, true })
+        {
+            var sender = new FakeSender();
+            var send = new FeedbackSendViewModel(sender);
+            var source = new Source();
+            var declined = new List<FeedbackBundle>();
+            var vm = new FeedbackReviewViewModel(source, send, ui: source, recovery: new PreviousRun(true), autoSend: false, declined: declined.Add);
+            vm.Start();
+            var bundle = Bundle("Previous app run");
+            await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(bundle)));
+            Assert.Empty(sender.Sent);
+            Assert.Equal(FeedbackSendState.Ready, send.State);
+            Assert.True(send.CanSend);
+            if (press) { await send.SendAsync(); Assert.Same(bundle, Assert.Single(sender.Sent)); }
+            vm.Close();
+            Assert.Equal(press ? [] : [bundle], declined);
+        }
+    }
+
+    [Fact]
+    public async Task Closing_an_automatic_recovery_report_never_declines_it()
+    {
+        var sender = new FakeSender { Hold = new() };
+        var send = new FeedbackSendViewModel(sender);
+        var source = new Source();
+        var declined = new List<FeedbackBundle>();
+        var vm = new FeedbackReviewViewModel(source, send, ui: source, recovery: new PreviousRun(true), declined: declined.Add);
+        vm.Start();
+        await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(Bundle("Previous app run"))));
+        vm.Close();
+        Assert.Empty(declined);
+        sender.Hold.TrySetResult(new FeedbackSendResult.Sent(DateTimeOffset.UnixEpoch));
+    }
+
+    [Fact]
     public async Task Closing_recovery_during_its_automatic_upload_lets_the_upload_finish()
     {
         var sender = new FakeSender { Hold = new() };

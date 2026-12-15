@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentBridge.Host.Core.Diagnostics;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core.Feedback;
@@ -9,7 +10,7 @@ namespace AgentBridge.App.Core.Feedback;
 // Builds the allow-listed, bounded bundle. Nothing is read that is not named here: free text from
 // a source (config values, journal, crash records, turns) is redacted and cut before it is written,
 // and the bytes written are the bytes previewed and sent.
-public sealed class FeedbackBundleSource : IFeedbackBundleSource
+public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
 {
     // Config keys whose values are safe to show once redacted; every other key is only counted.
     public static readonly IReadOnlySet<string> ConfigAllowList = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -25,6 +26,12 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
     internal const string JournalOmitted = "Recent activity log left out: it may contain passwords or tokens, or could not be checked completely.";
     internal const string CrashOmitted = "Crash records left out: they may contain passwords or tokens, or could not be checked completely.";
     internal const string TextOmitted = "Text left out: it may contain passwords or tokens.";
+    internal const string LineTooLong = "Line left out: too long to mask.";
+    // A log entry that names a credential, in place of all its lines (Eng ruling m266). Free of the words the sender refuses.
+    internal const string LineMasked = "<line masked: sensitive>";
+    const int MaxCrashFrames = 20;
+    const int MaxCrashTypes = 10;
+    const int MaxFrameChars = 256;
     internal const string NoteOmitted = "Your note was left out: it may contain passwords or tokens. Reword it and preview again.";
     internal const string TurnsOmitted = "Session turns left out: they may contain passwords or tokens, or could not be checked completely. Deselect them, or choose another session.";
 
@@ -34,12 +41,19 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
     readonly Func<DateTimeOffset> now;
     readonly TimeSpan timeout;
     readonly IReadOnlyList<string> privateNames;
+    readonly IReadOnlyList<string> users;
+    readonly IReadOnlyList<string> machines;
 
     internal Func<byte[]> NewBundleId { get; init; } = () => RandomNumberGenerator.GetBytes(16);
+
+    // The public masking (Eng ruling m242) every log line goes through; a test can make it fail.
+    internal Func<string, string>? Masker { get; init; }
 
     public FeedbackBundleSource(IFeedbackSources sources, Func<DateTimeOffset>? now = null, TimeSpan? timeout = null, IReadOnlyList<string>? privateNames = null)
     {
         this.privateNames = privateNames ?? [System.Environment.UserName, System.Environment.MachineName];
+        users = privateNames ?? [System.Environment.UserName];
+        machines = privateNames is null ? [System.Environment.MachineName] : [];
         this.sources = sources;
         this.now = now ?? (() => DateTimeOffset.UtcNow);
         this.timeout = timeout ?? FeedbackLimits.GatherTimeout;
@@ -76,7 +90,8 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
     async Task<FeedbackGatherResult> BuildAsync(FeedbackRequest request, string note, IProgress<FeedbackGatherStage>? progress, CancellationToken ct)
     {
         var items = new List<FeedbackItem>();
-        var createdAt = now();
+        var gatheredAt = now();
+        var createdAt = request.ReportedAt ?? gatheredAt;
         var bundleId = CreateBundleId();
 
         progress?.Report(FeedbackGatherStage.Versions);
@@ -90,9 +105,24 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
         progress?.Report(FeedbackGatherStage.Config);
         var config = await Safe(sources.ConfigAsync, ct).ConfigureAwait(false);
         progress?.Report(FeedbackGatherStage.Journal);
-        var journal = await Safe(c => sources.JournalTailAsync(FeedbackLimits.MaxJournalLines, c), ct).ConfigureAwait(false);
+        var window = await Safe(c => sources.LogWindowAsync(createdAt, c), ct).ConfigureAwait(false);
+        // Sampled after the read, so no entry the read could have seen is later than the window's recorded end.
+        var logEnd = Min(createdAt + FeedbackLimits.LogAfter, now());
+        IReadOnlyList<string>? journal;
+        string? lastState;
+        // Eng ruling m266: every line is masked before anything else sees it; if masking fails, nothing is sent.
+        try
+        {
+            // Entries are judged whole before the line cap, so a cut never separates a credential's name from its value.
+            journal = window is null ? null : [.. MaskEntries(window.Lines).TakeLast(FeedbackLimits.MaxJournalLines)];
+            lastState = window?.LastState is { } state ? (state == LineMasked ? state : MaskLine(state)) : null;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return new FeedbackGatherResult.Refused(FeedbackRefusalReason.RedactionFailed);
+        }
         progress?.Report(FeedbackGatherStage.Crashes);
-        var crashes = await Safe(c => sources.CrashRecordsAsync(FeedbackLimits.MaxCrashRecords, c), ct).ConfigureAwait(false);
+        var crashes = (await Safe(c => sources.CrashRecordsAsync(FeedbackLimits.MaxCrashRecords, c), ct).ConfigureAwait(false))?.Select(c => c == CrashOmitted ? c : CrashFields(c)).ToList();
         var diagnostics = await Safe(c => sources.DiagnosticsAsync(FeedbackLimits.MaxDiagnosticsEntries, c), ct).ConfigureAwait(false);
 
         IReadOnlyList<FeedbackSessionTurn>? turns = null;
@@ -171,19 +201,29 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
             items.Add(Item("config", "Settings summary", MetadataSummary(config is null ? "Unavailable" : "A short list of safe settings; the rest are not sent"), w, buffer, ref mark, false));
 
             w.WritePropertyName("journal");
-            var journalLines = journal?.TakeLast(FeedbackLimits.MaxJournalLines).ToArray();
-            var journalOmitted = journal is not null && (journal.Count > FeedbackLimits.MaxJournalLines
-                || journal.Any(line => line == JournalOmitted || line.Length > MaxLineChars || FeedbackRedactor.MentionsSensitiveField(line))
-                || FeedbackRedactor.MentionsSensitiveField(string.Concat(journal)));
+            var journalLines = journal is null or [JournalOmitted] ? null : journal.Select(line => line == LineMasked ? line : CleanLog(line, MaxLineChars)).ToList();
+            // The sender joins the kept lines and refuses if that names a credential; such a log is left out whole.
+            var journalOmitted = journal is [JournalOmitted] || (journalLines is not null && FeedbackRedactor.MentionsSensitiveField(
+                string.Concat(journalLines.Where(l => l != TextOmitted)).Replace(FeedbackRedactor.EscapedMark, "", StringComparison.Ordinal)));
             if (journal is null) { w.WriteStringValue("unavailable"); }
             else if (journalOmitted) { w.WriteStringValue(JournalOmitted); }
             else
             {
                 w.WriteStartArray();
-                foreach (var line in journalLines!) { w.WriteStringValue(CleanLog(line, MaxLineChars)); }
+                foreach (var line in journalLines!) { w.WriteStringValue(line); }
                 w.WriteEndArray();
             }
-            items.Add(Item("journal", "Recent activity log", journal is null ? "Unavailable" : journalOmitted ? JournalOmitted : $"The last {journalLines!.Length} lines, redacted", w, buffer, ref mark, false));
+            // The window the log was read for: it ends when the log was read if that came before LogAfter had passed.
+            w.WriteStartObject("logWindow");
+            w.WriteString("from", (createdAt - FeedbackLimits.LogBefore).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"));
+            w.WriteString("to", logEnd.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"));
+            w.WriteEndObject();
+            items.Add(Item("journal", "Recent activity log", journal is null ? "Unavailable" : journalOmitted ? JournalOmitted
+                : $"{journalLines!.Count} of up to {FeedbackLimits.MaxJournalLines} lines ({MaxLineChars} characters each), from {FeedbackLimits.LogBefore.TotalSeconds:0} s before you asked to report to {FeedbackLimits.LogAfter.TotalSeconds:0} s after, or to when it was gathered if sooner; paths, names, emails, addresses, ids and secrets masked",
+                w, buffer, ref mark, false));
+
+            w.WriteString("lastState", lastState is null ? "none recorded" : lastState == LineMasked ? lastState : CleanLog(lastState, MaxLineChars));
+            items.Add(Item("lastState", "Last UI state", lastState is null ? "None recorded" : "The last state the app recorded before a freeze, masked", w, buffer, ref mark, false));
 
             w.WritePropertyName("crashes");
             var crashRecords = crashes?.Take(FeedbackLimits.MaxCrashRecords).ToArray();
@@ -200,7 +240,7 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
             }
             items.Add(Item("crashes", "Crash records", crashes is null ? "Unavailable" : crashesOmitted
                 ? CrashOmitted
-                : $"{crashRecords!.Length} recent, redacted", w, buffer, ref mark, false));
+                : $"{crashRecords!.Length} recent: when, each exception's type and code, and up to {MaxCrashFrames} frames in the app's own code; nothing else from the record", w, buffer, ref mark, false));
 
             // #737: the journal's records exactly as its codec writes them, newest first. One the sender's checks would refuse
             // (a name that reads as a credential field, or one Redact would change) is left out and counted, never sent.
@@ -324,6 +364,86 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
         catch (Exception) { return fallback; }
     }
 
+    // AppLog starts an entry with its time and continues a long one on lines without it, so a name and its value
+    // can sit on different lines. An entry that names a credential anywhere, even across its lines, is masked in place
+    // as one LineMasked line, and so is the entry after it, since a bare value can be logged as its own entry (or on a
+    // continuation line that starts with a time). Other entries are masked line by line like the rest (Eng ruling m266).
+    IReadOnlyList<string> MaskEntries(IReadOnlyList<string> lines)
+    {
+        if (lines is [JournalOmitted]) { return lines; }
+        var kept = new List<string>();
+        var start = 0;
+        var afterName = false;
+        while (start < lines.Count)
+        {
+            var end = start + 1;
+            while (end < lines.Count && !EntryStart().IsMatch(lines[end]) && lines[end] is not (TextOmitted or LineMasked)) { end++; }
+            // A line the source already masked or left out stands alone.
+            if (lines[start] is TextOmitted or LineMasked) { kept.Add(lines[start]); start++; continue; }
+            var entry = lines.Skip(start).Take(end - start).ToList();
+            var names = NamesCredential(entry);
+            if (names || afterName) { kept.Add(LineMasked); }
+            else { kept.AddRange(entry.Select(MaskLine)); }
+            afterName = names;
+            start = end;
+        }
+        return kept;
+    }
+
+    internal static bool NamesCredential(IReadOnlyList<string> entry) =>
+        FeedbackRedactor.MentionsSensitiveField(string.Concat(entry)) || FeedbackRedactor.MentionsSensitiveField(string.Join('\n', entry));
+
+    [GeneratedRegex(@"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")]
+    private static partial Regex EntryStart();
+
+    static DateTimeOffset Min(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
+
+    // The default report keeps a crash record as closed fields only (Eng ruling m266): when, each exception's type and
+    // code, and the frames in the app's own code as type and method. Other frames and any other text are not kept.
+    internal static string CrashFields(string record)
+    {
+        var lines = record.Split('\n');
+        var space = lines[0].IndexOf(' ');
+        var fields = new List<string> { space > 0 && DateTimeOffset.TryParse(lines[0][..space], System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var at)
+            ? at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") : "time unknown" };
+        if (space > 0) { lines[0] = lines[0][(space + 1)..]; }
+        var (frames, types) = (0, 0);
+        foreach (var raw in lines)
+        {
+            var line = raw.TrimEnd('\r');
+            if (CrashHeader().Match(line) is { Success: true } header && types++ < MaxCrashTypes)
+            {
+                var type = header.Groups[1].Value;
+                var known = type.StartsWith("System.", StringComparison.Ordinal) || type.StartsWith("Microsoft.", StringComparison.Ordinal)
+                    || type.StartsWith("Windows.", StringComparison.Ordinal) || type.StartsWith("AgentBridge.", StringComparison.Ordinal);
+                fields.Add($"{(known && !FeedbackRedactor.MentionsSensitiveField(type) ? type : "<type masked>")} {header.Groups[2].Value}");
+            }
+            else if (OwnFrame().Match(line) is { Success: true } frame && frames++ < MaxCrashFrames)
+            {
+                var name = frame.Groups[1].Value;
+                fields.Add("  at " + (name.Length > MaxFrameChars || FeedbackRedactor.MentionsSensitiveField(name) ? "<frame masked>" : name));
+            }
+        }
+        if (fields.Count == 1) { fields.Add("no exception recognized"); }
+        return string.Join('\n', fields);
+    }
+
+    [GeneratedRegex(@"^([A-Za-z_][A-Za-z0-9_.`+]{0,127}) (0x[0-9A-F]{8})$")]
+    private static partial Regex CrashHeader();
+
+    [GeneratedRegex(@"^\s+at (AgentBridge(?:\.{1,2}[A-Za-z_<][A-Za-z0-9_<>`|$]*){1,12})[\[(]")]
+    private static partial Regex OwnFrame();
+
+    // Masked with the public rules (m242). A secret becomes the client's own [redacted] mark, which the sender's
+    // last check accepts; the typed placeholders for the rest stay as they are.
+    string MaskLine(string line)
+    {
+        if (line == JournalOmitted) { return line; }
+        if (line.Length > PublicFeedbackCheck.MaskMaxChars) { return LineTooLong; }
+        var masked = Masker is { } masker ? masker(line) : PublicFeedbackCheck.Mask(line, users, machines);
+        return masked.Replace("<secret>", FeedbackRedactor.Mark, StringComparison.Ordinal);
+    }
+
     string CleanLog(string text, int max) => Clean(FeedbackRedactor.RedactLogLines(text, privateNames), max);
 
     internal string Clean(string? text, int max)
@@ -350,11 +470,11 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
 
     const string TruncatedMark = "[redacted: truncated]";
 
-    // Start of a trailing piece of a redaction placeholder ([redacted], <user>, <host>) that the cut
+    // Start of a trailing piece of a redaction or mask placeholder ([redacted], <user>, <path>, ...) that the cut
     // interrupted, or -1.
     static int DanglingPlaceholder(string text)
     {
-        foreach (var placeholder in new[] { FeedbackRedactor.Mark, FeedbackRedactor.EscapedMark, "<user>", "<host>" })
+        foreach (var placeholder in new[] { FeedbackRedactor.Mark, FeedbackRedactor.EscapedMark, "<user>", "<host>", "<path>", "<machine>", "<email>", "<url>", "<ip>", "<id>" })
         {
             var open = placeholder[0];
             var start = text.LastIndexOf(open);
