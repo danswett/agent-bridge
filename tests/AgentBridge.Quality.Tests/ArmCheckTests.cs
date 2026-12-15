@@ -79,6 +79,22 @@ public sealed class ArmCheckTests : IDisposable
             }
         }));
 
+    // Dec 15: a newer duplicate run, cancelled, never hides the older run's green required check; a newer one that failed does.
+    [Theory]
+    [InlineData("CANCELLED", 0)]
+    [InlineData("FAILURE", 1)]
+    public void A_newer_cancelled_required_check_never_hides_the_older_green_one(string newer, int exit)
+    {
+        var result = Run(pr =>
+        {
+            var suites = pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!;
+            suites["totalCount"] = 2;
+            suites["nodes"]!.AsArray().Add(JsonNode.Parse("""{"app":{"slug":"github-actions","databaseId":15368},"workflowRun":{"databaseId":10,"event":"pull_request","workflow":{"name":"CI"}},"status":"COMPLETED","conclusion":"NEWER","checkRuns":{"totalCount":1,"nodes":[{"databaseId":91,"name":"quality-gate","status":"COMPLETED","conclusion":"NEWER"}]}}""".Replace("NEWER", newer, StringComparison.Ordinal)));
+        });
+        if (exit == 1) No("required-check", result);
+        else Clear(result);
+    }
+
     [Fact]
     public void Guard1_a_closing_reference_arms_only_with_the_last_slice_label()
     {

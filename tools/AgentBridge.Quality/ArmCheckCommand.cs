@@ -149,7 +149,10 @@ static class ArmCheckCommand
                         && a.TryGetProperty("databaseId", out var id) && id.GetInt64() == app)
                     .SelectMany(s => s.GetProperty("checkRuns").GetProperty("nodes").EnumerateArray())
                     .Where(r => r.GetProperty("name").GetString() == context)
-                    .OrderByDescending(r => r.GetProperty("databaseId").GetInt64()).FirstOrDefault() is { ValueKind: JsonValueKind.Object } run
+                    // The newest that didn't finish cancelled (Dec 15: a cancelled duplicate run hid the older run's green one),
+                    // as merge-rule reads the head's runs; the newest when every one was cancelled.
+                    .OrderBy(r => r.GetProperty("status").GetString() == "COMPLETED" && r.GetProperty("conclusion").GetString() == "CANCELLED" ? 1 : 0)
+                    .ThenByDescending(r => r.GetProperty("databaseId").GetInt64()).FirstOrDefault() is { ValueKind: JsonValueKind.Object } run
                     && run.GetProperty("status").GetString() == "COMPLETED" && run.GetProperty("conclusion").GetString() == "SUCCESS";
             if (!green)
                 no.Add($"{(context == MergeRule.StatusContext ? context : "required-check")} {context} is not success on {head}");

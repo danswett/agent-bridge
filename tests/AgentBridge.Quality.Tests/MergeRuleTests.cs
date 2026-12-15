@@ -1675,6 +1675,20 @@ public partial class MergeRuleTests
         Assert.Equal(expected, string.Join(", ", facts.Checks.Where(c => c.Name is "CI" or "product").Select(c => $"{c.Name} {c.State}").Order(StringComparer.Ordinal)));
     }
 
+    [Theory]
+    [InlineData("CANCELLED", "SUCCESS")]
+    [InlineData("SUCCESS", "SUCCESS")]
+    [InlineData("FAILURE", "FAILURE")]
+    public void A_newer_cancelled_codeql_run_never_hides_an_older_runs_result(string newer, string judged)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, extraSuites:
+            [Suite("github-actions", Workflow(9000, "CodeQL"), "COMPLETED", "SUCCESS"), Suite("github-actions", Workflow(9001, "CodeQL"), "COMPLETED", newer)]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(judged, facts.CodeQlRun!.Conclusion);
+    }
+
     [Fact]
     public void The_second_review_receipt_is_judged_as_a_receipt_not_counted_as_a_check()
     {

@@ -2057,8 +2057,11 @@ static partial class MergeRuleCommand
                 if (workflow == config.Codeql.Workflow)
                 {
                     // The latest pull_request run: a ready-for-review rerun supersedes the draft's,
-                    // which skipped everything.
-                    if (wr.GetProperty("event").GetString() == "pull_request" && id > codeqlRunId)
+                    // which skipped everything. One that finished cancelled never hides an older one that didn't (Dec 15).
+                    var cancelled = suite.GetProperty("status").GetString() == "COMPLETED" && suite.GetProperty("conclusion").GetString() == "CANCELLED";
+                    var heldCancelled = codeqlRun is { Status: "COMPLETED", Conclusion: "CANCELLED" };
+                    if (wr.GetProperty("event").GetString() == "pull_request"
+                        && (codeqlRun is null || (cancelled == heldCancelled ? id > codeqlRunId : heldCancelled)))
                     {
                         codeqlRunId = id;
                         codeqlRun = new RunFact(suite.GetProperty("status").GetString() ?? "", suite.GetProperty("conclusion").GetString());
