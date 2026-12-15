@@ -178,7 +178,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         return response.GetProperty("result");
     }
 
-    private protected sealed record Outcome(string Outcome_, string? Reason, string? Session, JsonElement Launched);
+    private protected sealed record Outcome(string Outcome_, string? Reason, string? Session, JsonElement Launched, string? Code = null);
 
     private protected static async Task<Outcome> LaunchAsync(SecureChannel ch, object? settings = null, string? request = null)
     {
@@ -186,7 +186,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         data["request"] = request ?? Guid.NewGuid().ToString();
         var r = await RequestAsync(ch, LaunchProtocol.Launch, data);
         string? S(string name) => r.TryGetProperty(name, out var v) ? v.GetString() : null;
-        return new Outcome(S("outcome")!, S("reason"), S("session"), r.TryGetProperty("launched", out var l) ? l.Clone() : default);
+        return new Outcome(S("outcome")!, S("reason"), S("session"), r.TryGetProperty("launched", out var l) ? l.Clone() : default, S("code"));
     }
 
     private protected static async Task<string[]> CapabilitiesAsync(SecureChannel ch) =>
@@ -1315,6 +1315,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         finally { release.TrySetResult(); }
 
         Assert.Equal(("unconfirmed", "Copilot started in App, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window"), Pair(o));
+        Assert.Equal("target-not-ready", o.Code);
         Assert.Equal(starter.Specs[0].Arguments[1], o.Session);
         Assert.Empty(screens.Typed);
     }
@@ -1443,6 +1444,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var o = await LaunchAsync(ch, new { workspace = "App" });
 
         Assert.Equal(("unconfirmed", "Copilot started in App, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window"), Pair(o));
+        Assert.Equal("target-not-ready", o.Code);
     }
 
     [Fact]
@@ -1513,6 +1515,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var o = await LaunchAsync(ch, new { prompt = "go" });
         Assert.Equal("unconfirmed", o.Outcome_);
         Assert.Contains("had not appeared after 0 s", o.Reason);
+        Assert.Equal("target-not-registered", o.Code);
         Assert.Equal(starter.Specs[0].Arguments[1], o.Session);
     }
 

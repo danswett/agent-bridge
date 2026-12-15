@@ -27,7 +27,7 @@ public static class FleetLaunchCommands
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
         "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
-        "caller-ended", "workspace"];
+        "caller-ended", "workspace", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed"];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In,
@@ -298,7 +298,7 @@ public static class FleetLaunchCommands
         return (new(input.Request, input.Grant, receipt.Generation > 0 ? receipt.Generation : null,
             input.Target == "auto" ? receipt.Target ?? "auto" : input.Target ?? "local",
             outcome, session is null ? null : Guid.Parse(session).ToString("N")[..16], session, receipt.Permissions,
-            confirmed, confirmed ? null : receipt.Reason ?? "policy", uncertain, remaining, receipt.PlacementReason),
+            confirmed, confirmed ? null : receipt.Reason ?? (uncertain ? "unconfirmed" : "policy"), uncertain, remaining, receipt.PlacementReason),
             confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
     }
 
