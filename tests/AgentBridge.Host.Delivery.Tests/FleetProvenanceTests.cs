@@ -187,7 +187,32 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Preparing(fleet, Session, "fleet");
         store.Bound(fleet, Session, Process);
         store.Preparing(Guid.NewGuid(), pendingSession);
-        Assert.Throws<InvalidOperationException>(() => Open().IsFleetWorker(Session, Process));
+        Assert.Throws<InvalidOperationException>(() => store.IsFleetWorker(Session, Process));
+        // Named for this session, it blocks the proof whichever host run reads it.
+        if (pendingSession.Length > 0) { Assert.Throws<InvalidOperationException>(() => Open().IsFleetWorker(Session, Process)); }
+    }
+
+    // Chief S54, Dec 15: a launch an earlier host run prepared and never bound (VM4's from Nov 22) silenced every --end-when-idle end on its
+    // host. Nothing resumes it, so it can never bind: it no longer blocks a process another record holds, and still blocks every one none holds.
+    [Fact]
+    public void A_sessionless_launch_no_follow_can_bind_blocks_only_processes_no_record_holds()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var store = new LaunchProvenance(Path, _ => { }, time: time);
+        var fleet = Guid.NewGuid();
+        store.Preparing(fleet, Session, "fleet");
+        store.Bound(fleet, Session, Process);
+        store.Preparing(Guid.NewGuid(), "");
+        Assert.Throws<InvalidOperationException>(() => store.IsFleetWorker(Session, Process));
+        time.Advance(LaunchProvenance.FleetReservationLifetime - TimeSpan.FromSeconds(1));
+        Assert.Throws<InvalidOperationException>(() => store.LaunchedBy(fleet, Session, Process));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(store.LaunchedBy(fleet, Session, Process));
+        var reopened = Open();
+        Assert.True(reopened.IsFleetWorker(Session, Process));
+        Assert.True(reopened.LaunchedBy(fleet, Session, Process));
+        Assert.Throws<InvalidOperationException>(() => reopened.Contains("88888888-8888-4888-8888-888888888888", Process with { Id = 703 }));
+        Assert.Throws<InvalidOperationException>(() => reopened.IsFleetWorker(Session, Process with { Id = 701 }));
     }
 
     [Fact]
