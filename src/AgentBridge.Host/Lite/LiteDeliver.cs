@@ -86,9 +86,12 @@ public sealed class LiteDeliver(
         var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}");
         var target = body.Target.Session ?? "";
         var bound = lane.BoundTarget(request, sender);
-        var status = lane.Query(request, bound is not null && (bound == target || HaContract.NodeId(bound) == target) ? bound : target, sender);
+        var status = lane.Query(request, bound is not null && (bound == target || NamesNode(bound, target)) ? bound : target, sender);
         return status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped ? null : FromLane(status);
     }
+
+    // A lane binding is history: it still answers for the node id it was addressed by.
+    static bool NamesNode(string bound, string target) => HaContract.NodeId(bound) == target;
 
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
         DecideAsync(envelope, text, envelope.Body.Target.Session ?? "", ct, query: true);
@@ -168,7 +171,7 @@ public sealed class LiteDeliver(
         if (lane is { } history)
         {
             // A known UUID's authenticated target is history, not renewed node routing.
-            if (history.BoundTarget(request, sender) is { } bound && HaContract.NodeId(bound) == target) { id = bound; }
+            if (history.BoundTarget(request, sender) is { } bound && NamesNode(bound, target)) { id = bound; }
             var prior = history.Query(request, id, sender);
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
             if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
