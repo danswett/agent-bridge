@@ -98,6 +98,10 @@ public sealed partial class AgentCredentialsTests
         Assert.Contains("until the host restarts", e.Message);
         Assert.Equal(0, store.Count);
         Assert.Equal("revoked", store.Attribute(Under(100, Started), live, true).Refusal);
+        Assert.Throws<InvalidOperationException>(() => store.Revoke(Sess, "again", new SessionProcess(100, Started)));
+        Directory.Delete(Path.Combine(root, AgentCredentials.RevokedFileName));
+        store.Revoke(Sess, "again", new SessionProcess(100, Started));
+        Assert.Equal("revoked", new AgentCredentials(root, "machine1").Attribute(Under(100, Started), live, true).Refusal);
     }
 
     [Fact]

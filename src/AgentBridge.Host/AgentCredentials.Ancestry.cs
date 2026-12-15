@@ -134,7 +134,7 @@ public sealed partial class AgentCredentials
             blocked.Add(new RevokedIncarnation(session, pid, at));
             added = true;
         }
-        if (!added) { return (false, null); }
+        if (!added && !revokedUnsaved) { return (false, null); }
         if (blocked.Count > MaxRevoked) { return (true, $"too many live revoked sessions to save ({blocked.Count})"); }
         return (true, SaveRevoked() ? null : $"{RevokedFileName} could not be saved");
     }
@@ -145,14 +145,19 @@ public sealed partial class AgentCredentials
         if (RevokedNow() is { } blocked && blocked.RemoveAll(b => b.Session == session) > 0) { _ = SaveRevoked(); }
     }
 
+    // A block not yet saved is saved again at the next revoke, which reports it until it is.
+    bool revokedUnsaved;
+
     bool SaveRevoked()
     {
+        revokedUnsaved = true;
         if (revoked!.Count > MaxRevoked) { return false; }
         var file = Path.Combine(Path.GetDirectoryName(path)!, RevokedFileName);
         try
         {
             File.WriteAllBytes(file + ".tmp", JsonSerializer.SerializeToUtf8Bytes(new SavedRevoked(1, [.. revoked!]), Json));
             File.Move(file + ".tmp", file, overwrite: true);
+            revokedUnsaved = false;
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
