@@ -1043,7 +1043,7 @@ public partial class MergeRuleTests
     [Theory]
     [InlineData("light-node", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-node@*" })]
     [InlineData("light-pwa", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-node@*" })]
-    [InlineData("light-dotnet", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-dotnet@*", ".NET for the native Quality command callers" })]
+    [InlineData("light-dotnet", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-dotnet@*", "Run actions/setup-node@*", ".NET for the native Quality command callers" })]
     public void The_jobs_split_out_of_light_excuse_only_their_setup_and_teardown_steps(string job, string[] steps)
     {
         var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
