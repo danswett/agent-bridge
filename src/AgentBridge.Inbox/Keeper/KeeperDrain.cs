@@ -46,9 +46,12 @@ public sealed class KeeperDrain : IDisposable
     // its first dispatch is this ordered pass.
     public async Task StartAsync(CancellationToken ct = default)
     {
-        await host.StartAsync(ct);
+        await OpenAsync(ct);
         await DrainAsync(ct);
     }
+
+    // The start without its first pass: KeeperServe runs that pass itself, so a pass waiting on an admission never holds back its wakes and timer.
+    public Task OpenAsync(CancellationToken ct = default) => host.StartAsync(ct);
 
     // Dispatches the session's queued operations in admission order. A call while a pass runs only marks it: the running pass, on release,
     // sees the mark and takes the pass again, so a wake that lands mid-pass always gets one more pass.

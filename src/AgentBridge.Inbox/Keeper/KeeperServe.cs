@@ -7,7 +7,7 @@ public sealed record KeeperDrainHandle(Func<CancellationToken, Task> Start, Func
     IDisposable Owner)
 {
     public static KeeperDrainHandle Of(KeeperDrain drain, TimeSpan interval, Action<Exception>? failed = null) =>
-        new(drain.StartAsync, drain.DrainAsync, ct => drain.RunAsync(interval, ct, failed), drain);
+        new(drain.OpenAsync, drain.DrainAsync, ct => drain.RunAsync(interval, ct, failed), drain);
 }
 
 // L3c of headless launch (inbox-contract §6; Eng's L5 ruling, Dec 13: InboxHost runs in the keeper). What the keeper does once its runtime has
@@ -79,14 +79,10 @@ public static class KeeperServe
                 passes.Add(startFailed);
                 // First a pass of its own: the host appends a launch's first prompt and wakes the keeper as soon as keeper.session commits,
                 // before this drain is open, so that wake is dropped; without this pass the prompt would wait for the timer.
-                passes.Add(Pass(async () =>
-                {
-                    if (!await Succeeded(started)) { return; }
-                    // A failed pass is reported; the timer keeps draining after it, as after any wake's.
-                    try { await open.Drain(stop.Token); }
-                    catch (Exception e) when (e is not OperationCanceledException) { failed?.Invoke(e); }
-                    await open.Timer(stop.Token);
-                }, failed));
+                passes.Add(Pass(async () => { if (await Succeeded(started)) { await open.Drain(stop.Token); } }, failed));
+                // The timer runs beside that pass, never after it: a pass waiting on an admission must not hold back the passes that persist
+                // progress (#7218 F1). A failed pass is reported; the timer keeps draining after it.
+                passes.Add(Pass(async () => { if (await Succeeded(started)) { await open.Timer(stop.Token); } }, failed));
             }
             Volatile.Write(ref wake, () =>
             {

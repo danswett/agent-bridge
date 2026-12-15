@@ -319,6 +319,39 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal((S.ProviderAdmitted, 2), (host.Outcome(b)!.Value.Receipt.State, live.Sends));
     }
 
+    // Self-review: a reconciliation and a dispatch never act on one operation at once. While a pass reconciles a claim, a dispatch of it
+    // sends nothing; the reconciliation's proof then clears it, and the next dispatch sends it once.
+    [Fact]
+    public async Task A_dispatch_during_a_reconciliation_of_the_same_operation_sends_nothing()
+    {
+        var store = Store();
+        var id = Admit(store, E());
+        Assert.Null(store.Transition(id, store.Outcome(id)!.Value.Revision, store.Outcome(id)!.Value.Receipt.Uncertain(InboxHost.Dispatching)));
+        (runtime.Query, runtime.FailQueries) = (true, 1); // the start's query fails, so the claim waits for a pass
+        using var host = new InboxHost(store, "acct", runtime, () => now, "ls");
+        await host.StartAsync();
+        var sentDuring = -1;
+        host.Fault = point => { if (point == "reconcile-owned") { host.DispatchAsync(id).GetAwaiter().GetResult(); sentDuring = runtime.Sends(id); } };
+        await host.ReconcileAsync();
+        host.Fault = null;
+        Assert.Equal(0, sentDuring);
+        Assert.Equal((S.Queued, false), (store.Outcome(id)!.Value.Receipt.State, store.Outcome(id)!.Value.Receipt.Reconciling));
+        await host.DispatchAsync(id);
+        Assert.Equal(1, runtime.Sends(id));
+    }
+
+    // Self-review: the keeper's handle opens the drain's host without a dispatch pass, so a pass waiting on an admission never holds back the
+    // wakes and the timer that persist progress; KeeperServe's own first pass dispatches.
+    [Fact]
+    public async Task The_keepers_start_opens_the_host_and_dispatches_nothing()
+    {
+        using var host = Store();
+        Admit(host, E());
+        using var drain = Drain(Store(), runtime: live)!;
+        await KeeperDrainHandle.Of(drain, TimeSpan.FromHours(1)).Start(default);
+        Assert.Equal((HostPhase.Running, 0), (drain.Phase, live.Sends));
+    }
+
     static async Task WaitUntil(Func<bool> done)
     {
         for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(20); }

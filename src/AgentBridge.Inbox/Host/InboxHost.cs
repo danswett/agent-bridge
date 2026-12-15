@@ -179,10 +179,26 @@ public sealed class InboxHost : IDisposable
     }
 
     // §7.5: queried evidence moves reconciling claims and retained admitted progress forward only; a live claim of this incarnation is skipped.
-    // False only when the query threw, so a retrying caller asks again.
+    // False only when the query threw, so a retrying caller asks again. #7218 F1: a keeper may reconcile while a pass dispatches, so the
+    // reconciliation owns the operation as a dispatch does (the same set, under the gate) from its read through its settlement.
     async Task<bool> ReconcileAsync(Guid id, CancellationToken ct)
     {
-        if (Live(id) || store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision }
+        if (!Reconcilable(id)) { return true; }
+        lock (gate) { if (!live.Add(id)) { return true; } }
+        try
+        {
+            Fault?.Invoke("reconcile-owned");
+            return await ReconcileOwned(id, ct);
+        }
+        finally { lock (gate) { live.Remove(id); } }
+    }
+
+    bool Reconcilable(Guid id) => !Live(id) && store.Outcome(id) is { Receipt: { IsTerminal: false } r }
+        && (r.Reconciling || r.State is ProviderAdmitted or RuntimeIngested or Applied);
+
+    async Task<bool> ReconcileOwned(Guid id, CancellationToken ct)
+    {
+        if (store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision }
             || !r.Reconciling && r.State is not (ProviderAdmitted or RuntimeIngested or Applied)) { return true; }
         AdapterResult q;
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
