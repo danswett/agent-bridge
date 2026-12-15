@@ -754,6 +754,21 @@ suites:
     where: ci.yml product; rerun-known-flakes.yml rerun
     status: exists
 
+  - id: ci-cluster
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    # The shared-failure detector (C1a): clustering, TRX parsing, main classification and the download
+    # caps, against stand-ins for gh and artifact downloads. Nothing reaches GitHub.
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/CiCluster.cs, tests/AgentBridge.Quality.Tests/CiClusterTests.cs, .github/workflows/ci-cluster.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~CiClusterTests"
+    where: ci.yml product; ci-cluster.yml cluster
+    status: exists
+
   - id: main-red
     validation_plan: native
     kind: unit

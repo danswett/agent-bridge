@@ -1,0 +1,6 @@
+{"Order":100,"Args":["--repository","not a repo"],"Code":1,"Text":"Give --repository OWNER/REPO","Usage":[
+  "  ci-cluster [--repository OWNER/REPO] [--hours 3] [--out FILE]",
+  "      Report tests failing on two or more auto-merge-armed pull requests' product",
+  "      shards in the last HOURS, each classified MAIN-RED, PR-LOCAL or UNKNOWN against",
+  "      main's newest 10 CI push runs. Read only; read failures warn and exit 0."
+]}
