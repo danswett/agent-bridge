@@ -123,6 +123,48 @@ public sealed class CiRunnerRoutingTests
         => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, "", false, os, "true", false, "[]",
             extra: new() { ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = windows, ["vars.AB_CI_MAIN_PUSH_LINUX_SHARDS"] = linux }));
 
+    // Burst spill (Dec 15): a main push plan spilled sends its Windows shards and product-complete hosted, whether the
+    // shard came from the static list, runner-pool's admission or no AB_CI_RUNNER_POOLS; Linux lists, pull requests and an unspilled push are unchanged.
+    [Theory]
+    [InlineData("push", "true", "7,5,6,8", "", 7, "windows-latest", false, "true", "windows-latest")]
+    [InlineData("push", "true", "7,5,6,8", "", 7, "windows-latest", false, "", "ab-ci-main")]
+    [InlineData("push", "true", "7,5,6,8", "", 7, "windows-latest", false, "false", "ab-ci-main")]
+    [InlineData("push", "true", "", "", 7, "windows-latest", true, "true", "windows-latest")]
+    [InlineData("push", "true", "", "", 7, "windows-latest", true, "", "ab-ci-main")]
+    [InlineData("push", "", "", "", 7, "windows-latest", false, "true", "windows-latest")]
+    [InlineData("push", "", "", "", 7, "windows-latest", false, "", "ab-ci-main")]
+    [InlineData("push", "true", "7", "2,3", 2, "ubuntu-latest", false, "true", "ab-ci-linux")]
+    [InlineData("pull_request", "", "", "", 8, "windows-latest", false, "", "ab-ci-pr")]
+    [InlineData("pull_request", "true", "", "", 8, "windows-latest", true, "", "ab-ci-pr")]
+    public void A_spilled_main_push_runs_its_windows_shards_hosted(
+        string eventName, string pools, string windows, string linux, int shard, string os, bool admitted, string spill, string expected)
+        => Assert.Equal(expected, ProductRoute(eventName, shard, "true", "true", false, os, pools, admitted, "[]",
+            extra: new()
+            {
+                ["github.ref"] = eventName == "push" ? "refs/heads/main" : "refs/pull/1/merge", ["vars.AB_CI_MAIN_PUSH_SHARDS"] = windows,
+                ["vars.AB_CI_MAIN_PUSH_LINUX_SHARDS"] = linux, ["needs.plan.outputs.main-spill"] = spill,
+            }));
+
+    [Theory]
+    [InlineData("push", "true", "ubuntu-latest")]
+    [InlineData("push", "", "ab-ci-main")]
+    [InlineData("pull_request", "", "ubuntu-latest")]
+    public void A_spilled_main_push_runs_product_complete_hosted(string eventName, string spill, string expected)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        var route = ((YamlMappingNode)jobs["product-complete"])["runs-on"].ToString()[3..^2]
+            .Replace("fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]')", "'ab-ci-main'", StringComparison.Ordinal);
+        Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
+        Assert.Equal(expected, MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
+        {
+            ["github.event_name"] = eventName, ["github.ref"] = eventName == "push" ? "refs/heads/main" : "refs/pull/1/merge",
+            ["github.repository"] = "owner/repo", ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? "owner/repo" : null,
+            ["vars.AB_CI_SELF_HOSTED"] = "true", ["needs.plan.outputs.main-spill"] = spill,
+        }));
+    }
+
     static object? ProductRoute(string eventName, int shard, string enabled, string prShards, bool fork,
         string os, string reserved, bool idle, string linux, string linuxEnabled = "true", Dictionary<string, string?>? extra = null)
     {

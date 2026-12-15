@@ -433,8 +433,7 @@ ordinary session credential bound to that process, with a random hash no token m
 expires, ends with its process, is replaced when the session resumes under a new process, and is revoked by
 `agent.revoke` like any other. A credential already bound to a process in the chain (the session's own, or the launcher or
 keeper it runs under) is the one the caller gets, with its own scope, depth and expiry, never a wider one. A launched or
-adopted credential bound to a process outside the chain is never replaced: the hello is refused `outside-session`. One
-that expires while its process runs blocks attribution of the session until that process ends or a person adopts it. An adoption waiting to be claimed sets the
+adopted credential bound to a process outside the chain is never replaced: the hello is refused `outside-session`. An adoption waiting to be claimed sets the
 terms: its scope, `launchId` `adopted`, for its process only. A new record writes one audit row (`agent.hello`,
 `accepted`, `attributed by process ancestry`) before it is saved or used; if the row cannot be written nothing is saved
 and the hello is refused `audit-unavailable`.
@@ -826,10 +825,11 @@ from the process the launch row already holds. `version` is the keeper protocol 
 `{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
 secret, the launch's account is put in the keeper's environment at spawn) or `{ "result": "refused", "reason", "message" }`.
 The switch `agents.headless.copilot` admits new launches only: an admitted keeper registers, and replays its ack, while it is off.
-Reasons: `version`, `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message
+Reasons: `version` (also for a keeper that sends no `version`), `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message
 names it), `unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each
-a UUID, and a numeric `version`), `keeper-not-spawned`, and the
-launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
+a UUID, and a numeric `version`), `keeper-not-spawned` (not the process this host spawned, or the client process could not be read; checked
+before `unavailable` from a composed path), and the launch row's own `unknown-request`, `stale-nonce`, `wrong-keeper` or `invalid-keeper` (an
+identity the row cannot hold). Windows only.
 
 The keeper keeps that connection open. The host's events to it there are `keeper.wake` (its session has new work; a hint, since the keeper also
 drains on a timer and on reconnect) and `keeper.end` (end the runtime). A closed connection does not end the keeper.
@@ -950,7 +950,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `host.restart` | none | `{ "restarting": true }`, then the host stops, and once it has finished (every disposal done, the profile's lock let go, however long that takes) is replaced and exits. Started any earlier, the replacement could give up waiting for the lock and leave no host at all (#239). A host run by the logon task's launcher (`agent-bridge-hostw`) exits with code 75 and the launcher starts the replacement, which it keeps watching for crashes (#106); any other host starts its own replacement |
 | `host.stop` | `{ "abandonUsageProbes"?: bool, "plannedReplacement"?: bool }` (both default false) | `{ "stopping": true }`, then the host exits. Only an update sets `abandonUsageProbes`: after the delivery/typing stop lease is acquired, shutdown skips waiting for standalone usage probes. Ordinary Stop retains its drain. Older hosts ignore this field and can still exceed the app's 10 s exit timeout while a probe drains. `plannedReplacement` (an update whose host the app starts again) has the host hand its hook-intake cursor to the replacement ([v1-update.md](v1-update.md)); with a withdrawal pending, a handled event undeleted, an intake gap or a stale heartbeat no handover is written, so its Codex approvals stay fail-closed (answered at the machine); the stop itself goes ahead, and older hosts ignore the field |
 | `host.probes.hold` | none | `{ "busy": bool, "why"?: string }`. For the next 15 minutes, extended by each call, the host starts no usage probe whose process goes with it (Codex's standalone app-server), and `busy` says whether one is still answering or within its grace after the last answer. Ordinary Stop, Restart and unverified-owner installs wait until it is not; a failed or refused call, or a host still busy after 11 minutes, is not stopped at all. Only `unknown op` (an older host, which runs no such probe) lets that stop go on. Installs, including local Restart to update, skip this call and other profiles' probe holds only with verified installation ownership (#6482); missing, stale or mixed ownership retains the live hold. Older hosts' shutdown drain can still make an install fail and retry ([app-windows.md](../app-windows.md)). Refused to anything but the app |
-| `host.crashes` | none | `{ "records": [...] }`: the host's newest crash records (#742), at most 3 and none older than 7 days, newest first, each exactly as `JournalCodec` writes it ([v1-diagnostics.md](v1-diagnostics.md)): an `UnhandledException` the host's handler kept, a `HostStopped` that failed, or a `HookFailed` the hook intake journaled from a hook's note. Closed fields only: no message, path or argument. The app offers the newest one it has not offered before on its next launch ([crash-reports.md](../design/crash-reports.md)). The host reads its journal for this at most once per 30 s; a call inside that answers what the last read found. An older host answers `unknown op`, and nothing is offered. Refused to anything but the app |
+| `host.crashes` | none | `{ "records": [...] }`: the host's newest crash records (#742), at most 3 and none older than 7 days, newest first, each exactly as `JournalCodec` writes it ([v1-diagnostics.md](v1-diagnostics.md)): an `UnhandledException` the host's handler kept, or a `HostStopped` that failed. Closed fields only: no message, path or argument. The app offers the newest one it has not offered before on its next launch ([crash-reports.md](../design/crash-reports.md)). The host reads its journal for this at most once per 30 s; a call inside that answers what the last read found. An older host answers `unknown op`, and nothing is offered. Refused to anything but the app |
 | `host.relay.account` | `{ "device"?: device id }`: the app's own relay device id, so the host never accepts a management command from the app beside it (#801); an older app sends nothing | `{ "relay", "token", "accountId", "login" }`: the account this host signed in to, and the relay that issued it, so the app can reach the account's other machines through the relay as a device of its own (kind `app`, with its own key) without a second sign-in. `token` is a bearer credential for that relay only. Fails with `this host is not signed in to the relay` before a sign-in, and on a `--local-only` host |
 | `manage.*` | any | Refused to every caller, the app included: `managing a machine from another device goes through the relay; on this machine, use the app's Settings`. Managing a machine from another device ([v1-sessions.md](v1-sessions.md#managing-a-machine)) is through the relay only, so the #67 guard on `host.restart` and `host.stop` gains no way around it |
 | `host.update.report` | `{ "state": UpdateState, "taken"?: [request], "carriesUpdateNow"?: bool }`: what the app's updater is doing, the presses in `updateAsks` it has taken on, and whether it can carry out an Update now (#1159; absent from an older app, whose machine then offers none, `updateNowWhy` `old-app`) ([v1-update.md](v1-update.md)) | `{ "ok": true }`. The host serves the state to the account's other devices (`update.*`) until the app's connection closes, then says the app is not running, and drops the presses taken from `updateAsks`. `canUpdateNow`, `updateNowWhy`, `updateNowAt` and `busy` are the host's own, and dropped from what the app reports. Refused to anything but the app: `only the Slipgates app beside this host reports its updates, and takes other devices' presses of Install` |
@@ -1147,19 +1147,29 @@ and older apps never implicitly opt in. `host.settings` accepts the same explici
 when messaging is on. Messaging off removes only this profile's owned Copilot MCP entry.
 Setup/settings results and `host.status.mcpRegistration` expose `{configPath, backupPath?,
 migrated}` only after a changed registration; repeated/no-op operations clear the notice.
-Registration uses the packaged `agent-bridge-host.exe mcp`, never a repository or Node script.
+Registration uses the packaged host, never a repository or Node script: an installed host (one running from
+`<root>\current` or `<root>\slots\<name>`, with `<root>\Update.exe`) registers the MCP shim below; anything else
+registers `agent-bridge-host.exe mcp` as before, as does an installed host whose shim cannot be staged (the
+host's log says why).
 On startup/update only a previously owned registration is refreshed, subject to read-only
 and messaging/kill guards; a deleted entry requires fresh setup consent, not automatic recreation.
 Existing stdio MCP children are not serving-host update blockers.
 
 The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
-is not registered yet. Run from outside the installation, it relays stdio to `agent-bridge-host mcp`, started
-only from the host its pointer names inside `--install`, with every recorded SHA-256 matching and the files held
-open until the start. When an update ends that server, its unanswered calls get an error saying they may have
-taken effect, as does a call whose write to it failed, which is never sent again; the next call starts it again,
-replaying the client's `initialize` first. The token reaches the
-server only through inherited environment. A host whose parent is the shim and that has no agent above it is
-classed Other, never the host's command line.
+is what Copilot, Claude and Codex run, from a copy outside the installation, since Update.exe ends every
+process inside it: `<profile>\runtime\mcp`, private to the user (a protected DACL granting only them), holds
+`<sha256>\agent-bridge-mcp.exe`, replaced only when it no longer matches its name or is not private to the user
+(a copy that cannot be replaced is never registered; the host then registers itself), and `host.json`, the pointer: the serving host's path and
+the SHA-256 of `agent-bridge-host.exe` and `agent-bridge-host.dll`. Each host start rewrites the pointer when the
+folder exists, and deletes older copies no ownership record names and no CLI still runs; it deletes none when a
+record cannot be read. The startup refresh
+moves an owned Copilot entry to the shim; Claude and Codex entries move at their next setup, which also adopts an
+unowned entry that runs the host directly, as before. The shim relays
+stdio to `agent-bridge-host mcp`, started only from the host its pointer names inside `--install`, with every
+recorded SHA-256 matching and the files held open until the start. When an update ends that server, its
+unanswered calls get an error saying they may have taken effect, as does a call whose write to it failed, which is
+never sent again; the next call starts it again, replaying the client's `initialize` first. The token reaches the server only through inherited environment. A host whose
+parent is the shim and that has no agent above it is classed Other, never the host's command line.
 
 ## The host without the relay
 

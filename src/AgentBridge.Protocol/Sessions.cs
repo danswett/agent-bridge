@@ -420,6 +420,9 @@ public sealed record Session
     // Host-only, never sent: when the model was last seen answering (the #800 rule), the durable-error recovery observation (#6398).
     [JsonIgnore]
     public DateTimeOffset? AnsweredAt { get; init; }
+    // Host-only, never sent here: when activity.turn's record was written, the fleet roster's turn.startedAt (#5728). Null with no turn id.
+    [JsonIgnore]
+    public DateTimeOffset? TurnStartedAt { get; init; }
     // Host-only, never sent here: the title a person gave the session (Copilot's workspace.yaml name with user_named: true,
     // Claude's custom title), never one made from the conversation. The fleet roster publishes it as the session's name when
     // no fleet name is set (owner P0, Dec 13 19:05).

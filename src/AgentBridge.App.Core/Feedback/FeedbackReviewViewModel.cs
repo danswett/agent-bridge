@@ -23,6 +23,7 @@ public sealed class FeedbackReviewViewModel : Observable
     string note = "";
     byte[]? screenshot;
     bool includeTurns;
+    readonly DateTimeOffset reportedAt = DateTimeOffset.Now;
     bool rowsExpanded;
     string previewText = "";
     IReadOnlyList<FeedbackReviewRow> rows = Array.Empty<FeedbackReviewRow>();
@@ -116,7 +117,7 @@ public sealed class FeedbackReviewViewModel : Observable
             cancel = running = new CancellationTokenSource();
             request = recovery is not null
                 ? new FeedbackRequest { Recovery = new(recovery, "", null, []) }
-                : new FeedbackRequest { Note = note, ScreenshotPng = screenshot, SessionTurnsFor = includeTurns ? SessionId : null };
+                : new FeedbackRequest { Note = note, ScreenshotPng = screenshot, SessionTurnsFor = includeTurns ? SessionId : null, ReportedAt = reportedAt };
         }
         try { previous?.Cancel(); } catch (ObjectDisposedException) { }
         send.BeginGathering();

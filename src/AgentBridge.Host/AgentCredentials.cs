@@ -869,9 +869,8 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     bool Remove(Predicate<Record> which, string why)
     {
         var gone = records.Where(r => which(r)).ToList();
-        if (why == EndedCredentials.Expired) { gone = gone.Except(BlockExpired(gone)).ToList(); }
         if (gone.Count == 0) { return false; }
-        records.RemoveAll(gone.Contains);
+        records.RemoveAll(which);
         // Revoke, expiry and rotation all end here: a script whose credentials changed is not what an earlier confirmation was asked for.
         foreach (var r in gone.Where(r => r.Credential.Kind == "script" && r.Credential.Principal is not null)) { BumpGeneration(NameOf(r.Credential.Principal!)); }
         foreach (var r in gone) { log($"agent credentials: revoked {r.Credential.Id} for {PrincipalOf(r.Credential)}: {why}"); }

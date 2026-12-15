@@ -70,7 +70,8 @@ public sealed partial class InboxStore
     // acks again only for the same nonce and identity; a replaced nonce or another identity is refused.
     public string? Register(Guid requestId, Guid nonce, string keeper)
     {
-        if (string.IsNullOrEmpty(keeper) || !Fits(keeper, MaxNameBytes)) { return "invalid-keeper"; }
+        // The row joins the keeper and its session with a space (NameSession), so an identity with one is never registered.
+        if (string.IsNullOrEmpty(keeper) || keeper.Contains(' ') || !Fits(keeper, MaxNameBytes)) { return "invalid-keeper"; }
         return Progress(() =>
         {
             using var t = Begin();
