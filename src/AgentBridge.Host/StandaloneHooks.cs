@@ -372,9 +372,9 @@ public sealed partial class StandaloneHooks(
         var owner = Path.Combine(Home(agent), OwnerFile);
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, MigrationRecord.Hash(owner));
-        mcp?.Apply(output);
-        // A person removing Copilot's setup removed slipgates with it; a later setup without the MCP tick must not bring it back at serve start.
+        // A person removing Copilot's setup removes slipgates with it; a later setup without the MCP tick must not bring it back at serve start.
         if (agent == "copilot") { SetMcpOptOut("the person removed Copilot's setup"); }
+        mcp?.Apply(output);
         if (agent == "codex")
         {
             if (present)
@@ -516,10 +516,14 @@ public sealed partial class StandaloneHooks(
         using var held = Lock(profile);
         if (active() is not null || !AgentBridge.Host.Lite.LiteKill.IsOn(profile)) { return null; }
         var copilotOwner = Path.Combine(homes.Copilot, OwnerFile);
-        JsonObject? setup;
-        try { setup = File.Exists(copilotOwner) ? Read(copilotOwner) : null; }
-        catch (Exception e) when (e is JsonException or InvalidDataException or IOException or UnauthorizedAccessException) { setup = null; }
-        if (setup is null || (bool?)setup["setupCompleted"] != true || (string?)setup["profile"] is not { } owner || !Same(owner, profile)) { return null; }
+        try
+        {
+            var setup = File.Exists(copilotOwner) ? Read(copilotOwner) : null;
+            if (setup is null || (bool?)setup["setupCompleted"] != true || (string?)setup["profile"] is not { } owner || !Same(owner, profile)) { return null; }
+        }
+        // A record this cannot read or validate is not "set up": leave it to the person's own setup or repair.
+        catch (Exception e) when (e is JsonException or InvalidDataException or InvalidOperationException or FormatException
+            or ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException) { return null; }
         var config = Path.Combine(homes.Copilot, "mcp-config.json");
         var ownership = Path.Combine(homes.Copilot, "agent-bridge-mcp.json");
         try
@@ -527,9 +531,10 @@ public sealed partial class StandaloneHooks(
             if (File.Exists(ownership))
             {
                 if (McpEntryPresent(config)) { return null; }
-                // The host registered it and the person took it out: drop the host's claim and remember the choice.
-                McpPlan(false).Apply();
+                // The host registered it and the person took it out: remember the choice first, so a failure part way
+                // leaves the ownership record and the next start tries again, then drop the host's claim.
                 SetMcpOptOut("the person removed the slipgates entry the host registered");
+                McpPlan(false).Apply();
                 return $"[{AutoMcpCode}] slipgates was removed from {config} by hand, so it is not added again; turning agent messaging on in Settings registers it";
             }
             if (File.Exists(McpOptOut)) { return $"[{AutoMcpCode}] not registered: the person removed slipgates earlier ({McpOptOut}); turning agent messaging on in Settings registers it"; }
@@ -538,7 +543,7 @@ public sealed partial class StandaloneHooks(
             McpRegistration = plan.Notice;
             return $"[{AutoMcpCode}] slipgates registered as Copilot's MCP server in {config}, running {Mcp().Command}, as agent messaging is on";
         }
-        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
         {
             return $"[{AutoMcpCode}] not registered: {e.Message}";
         }

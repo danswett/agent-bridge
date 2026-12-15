@@ -308,6 +308,18 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal(original, File.ReadAllBytes(Config));
     }
 
+    [Theory]
+    [InlineData("{\"profile\":\"a\",\"profile\":\"b\",\"setupCompleted\":true}")]
+    [InlineData("{\"profile\":\"C:\\\\bad\\u0000\",\"setupCompleted\":true}")]
+    public void A_setup_record_that_cannot_be_validated_skips_registration_without_failing_serve(string record)
+    {
+        PersonalConfig();
+        var original = File.ReadAllBytes(Config);
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-owner.json"), record);
+        Assert.Null(setup.AutoRegisterMcp());
+        Assert.Equal(original, File.ReadAllBytes(Config));
+    }
+
     [Fact]
     public async Task Serve_start_never_writes_over_a_foreign_slipgates_entry()
     {
