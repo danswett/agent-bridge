@@ -16,9 +16,11 @@ public sealed class LaunchRequestStoreTests : IDisposable
 
     string FilePath => Path.Combine(_folder, LaunchRequestStore.FileName);
 
-    LaunchRequestStore Open(int maxPending = 8)
+    readonly List<string> _logged = [];
+
+    LaunchRequestStore Open()
     {
-        var (store, problem) = LaunchRequestStore.Open(_folder, _time, maxPending);
+        var (store, problem) = LaunchRequestStore.Open(_folder, _time, _logged.Add);
         Assert.Null(problem);
         return store!;
     }
@@ -309,21 +311,14 @@ public sealed class LaunchRequestStoreTests : IDisposable
             "used":[{"id":"used","textHash":"{{Hash("two")}}","finishedAt":"{{finishedAt}}"}]}
             """);
 
+    // Owner (Dec 14, 2026): a launch is never refused for the host's own bookkeeping; queued requests no longer fill the store.
     [Fact]
-    public void A_full_queue_refuses_a_new_id_until_one_finishes()
+    public void Many_queued_requests_never_refuse_a_new_id()
     {
-        var store = Open(maxPending: 2);
-        store.Enqueue("req-1", "one");
-        store.Enqueue("req-2", "two");
-
-        var full = store.Enqueue("req-3", "three");
-        store.Begin("req-1");
-        store.Refuse("req-1", "busy");
-        var after = store.Enqueue("req-3", "three");
-
-        Assert.Equal(EnqueueStatus.Full, full.Status);
-        Assert.Null(full.Record);
-        Assert.Equal(EnqueueStatus.Added, after.Status);
+        var store = Open();
+        for (var i = 0; i < 40; i++) { Assert.Equal(EnqueueStatus.Added, store.Enqueue($"req-{i}", "text").Status); }
+        Assert.Equal(40, store.All().Count);
+        Assert.Empty(_logged);
     }
 
     [Fact]
@@ -449,21 +444,60 @@ public sealed class LaunchRequestStoreTests : IDisposable
     }
 
     [Fact]
-    public void At_the_used_id_cap_a_new_id_is_refused_until_the_oldest_are_past_the_age_bound()
+    public void At_the_used_id_cap_a_new_id_launches_and_the_oldest_used_id_without_an_intent_is_forgotten()
     {
-        var at = _time.GetUtcNow().AddDays(-1).ToString("o");
-        var used = Enumerable.Range(0, LaunchRequestStore.MaxUsedIds).Select(i => $$"""{"id":"u{{i}}","textHash":"{{Hash("x")}}","finishedAt":"{{at}}"}""");
-        File.WriteAllText(FilePath, $$"""{"version":1,"requests":[],"used":[{{string.Join(",", used)}}]}""");
+        var start = _time.GetUtcNow().AddDays(-2);
+        var used = Enumerable.Range(0, LaunchRequestStore.MaxUsedIds)
+            .Select(i => $$"""{"id":"u{{i}}","textHash":"{{Hash("x")}}","finishedAt":"{{start.AddMinutes(i):o}}"}""");
+        // The oldest holds a kept intent (perhaps a live process): it is never the one forgotten.
+        File.WriteAllText(FilePath, $$"""{"version":2,"requests":[],"used":[{{string.Join(",", used)}}],"intents":[{"id":"u0","principal":"agent:h/s"}]}""");
 
         var store = Open();
-        Assert.Equal(new EnqueueResult(EnqueueStatus.Full, null), store.Enqueue("new", "one"));
+        Assert.Equal(EnqueueStatus.Added, store.Enqueue("new", "one").Status);
+
+        var line = Assert.Single(_logged);
+        Assert.Contains("u1 ", line);
+        Assert.Contains("forgotten", line);
         Assert.Equal(EnqueueStatus.Used, store.Enqueue("u0", "x").Status);
+        Assert.Equal(EnqueueStatus.Used, store.Enqueue("u2", "x").Status);
+        Assert.Equal(EnqueueStatus.Added, store.Enqueue("u1", "x").Status);
+        // The file stays whole: the next start reads it and still knows the kept intent.
+        Assert.NotNull(Open().Intent("u0"));
+    }
 
-        _time.Advance(LaunchRequestStore.UsedKept - TimeSpan.FromDays(1) - TimeSpan.FromMinutes(1));
-        Assert.Equal(EnqueueStatus.Full, Open().Enqueue("new", "one").Status);
+    [Fact]
+    public void At_the_record_cap_the_oldest_finished_outcome_becomes_a_used_id_and_a_queued_one_stays()
+    {
+        var now = _time.GetUtcNow();
+        var rows = Enumerable.Range(0, LaunchRequestStore.MaxRecords - 1)
+            .Select(i => $$"""{"id":"r{{i}}","state":"refused","textHash":"{{Hash("x")}}","code":"x","queuedAt":"{{now.AddHours(-12):o}}","changedAt":"{{now.AddHours(-12).AddSeconds(i):o}}"}""")
+            .Prepend($$"""{"id":"waiting","state":"queued","textHash":"{{Hash("w")}}","queuedAt":"{{now.AddDays(-3):o}}","changedAt":"{{now.AddDays(-3):o}}"}""");
+        File.WriteAllText(FilePath, $$"""{"version":1,"requests":[{{string.Join(",", rows)}}],"used":[]}""");
 
-        _time.Advance(TimeSpan.FromMinutes(1));
-        Assert.Equal(EnqueueStatus.Added, Open().Enqueue("new", "one").Status);
+        var store = Open();
+        Assert.Equal(EnqueueStatus.Added, store.Enqueue("new", "one").Status);
+
+        var line = Assert.Single(_logged);
+        Assert.Contains("r0 ", line);
+        Assert.Null(store.Get("r0"));
+        Assert.Equal(EnqueueStatus.Used, store.Enqueue("r0", "x").Status);
+        Assert.Equal(LaunchRequestState.Queued, store.Get("waiting")!.State);
+        Assert.NotNull(store.Get("r1"));
+    }
+
+    [Fact]
+    public void With_nothing_finished_to_drop_the_store_runs_over_its_cap_and_still_launches()
+    {
+        var now = _time.GetUtcNow().ToString("o");
+        var rows = Enumerable.Range(0, LaunchRequestStore.MaxRecords)
+            .Select(i => $$"""{"id":"q{{i}}","state":"queued","textHash":"{{Hash("x")}}","queuedAt":"{{now}}","changedAt":"{{now}}"}""");
+        File.WriteAllText(FilePath, $$"""{"version":1,"requests":[{{string.Join(",", rows)}}],"used":[]}""");
+
+        var store = Open();
+        Assert.Equal(EnqueueStatus.Added, store.Enqueue("new", "one").Status);
+
+        Assert.Contains("launching anyway", Assert.Single(_logged));
+        Assert.Equal(LaunchRequestStore.MaxRecords + 1, Open().All().Count);
     }
 
     // Documented: past the age bound an id is forgotten and may be used again.
