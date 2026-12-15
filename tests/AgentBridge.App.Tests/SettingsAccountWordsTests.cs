@@ -2,7 +2,7 @@ using AgentBridge.App.Core;
 using AgentBridge.Local;
 using Xunit;
 
-// #7608 / VM6: a relay sign-in lasts 30 days and a host connected past its end is refused at its next reconnect, so the account line
+// #7608: a relay sign-in lasts 30 days and a host connected past its end is refused at its next reconnect, so the account line
 // says to sign in again a week ahead, and plainly once it has ended.
 public sealed class SettingsAccountWordsTests
 {
