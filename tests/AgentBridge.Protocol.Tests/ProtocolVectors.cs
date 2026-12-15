@@ -760,6 +760,18 @@ public static class ProtocolVectors
             .Valid("failed", new ShowWindowResult(ShowWindowOutcome.Failed, "the console window helper failed or stopped responding"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
             .Refused("not-an-object", "[]");
+        f.Record<ClearInputRequest>(Client)
+            .Valid("a-session", new ClearInputRequest(SessionId))
+            .Valid("confirmed", new ClearInputRequest(SessionId, "3f2a9c41d07b5e18"))
+            .Refused("not-an-object", "[]");
+        f.Record<ClearInputResult>(Host)
+            .Valid("cleared", new ClearInputResult(ClearInputOutcome.Cleared, Chars: 94))
+            .Valid("empty", new ClearInputResult(ClearInputOutcome.Empty))
+            .Valid("confirm", new ClearInputResult(ClearInputOutcome.Confirm, Confirm: "3f2a9c41d07b5e18", Chars: 27))
+            .Valid("refused", new ClearInputResult(ClearInputOutcome.Refused, "the session is busy or asking; nothing was typed"))
+            .Valid("failed", new ClearInputResult(ClearInputOutcome.Failed, "the input box did not read empty afterward"))
+            .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
+            .Refused("not-an-object", "[]");
     }
 
     // ---- attachments ----

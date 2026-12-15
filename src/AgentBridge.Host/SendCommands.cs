@@ -13,7 +13,7 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [--priority normal|urgent | --urgent] [--reason <text>] [--topic <word>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [(--urgent | --priority urgent) --reason <text> | --priority normal] [--topic <word>] [--profile <name>]";
 
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
@@ -91,8 +91,13 @@ public static class SendCommands
                 root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay);
             return Finish(result.Reply);
         }
-        catch (ArgumentException)
-        { error.WriteLine("usage: " + Usage); return Finish(new("refused", "invalidArgument", "")); }
+        catch (ArgumentException e)
+        {
+            // Name a priority or topic rule the arguments broke (urgent with no --reason), not only the usage.
+            if (e.Message.StartsWith("refused: ", StringComparison.Ordinal)) { error.WriteLine("send: " + e.Message); }
+            error.WriteLine("usage: " + Usage);
+            return Finish(new("refused", "invalidArgument", ""));
+        }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException)
         {
             error.WriteLine($"send: not sent; {e.GetType().Name}");

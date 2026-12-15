@@ -123,17 +123,23 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
             using var fresh = RegistryReads.Scope(true);
-            try
+            // Eng (#7524 follow-up): a failed roster read is read once more within the same 30 s, then refused with the roster's own code.
+            for (var read = 1; available is null; read++)
             {
-                var snapshot = await roster.ReadScopedAsync(deadline.Token);
-                deadline.Token.ThrowIfCancellationRequested();
-                if (snapshot.FleetScope != account) { return Refuse("policy"); }
-                available = (HashSet<string>)snapshot.CompleteRead(() => snapshot.Machines.Where(m => m.Online)
-                    .Select(m => m.Id).ToHashSet(StringComparer.Ordinal));
+                try
+                {
+                    var snapshot = await roster.ReadScopedAsync(deadline.Token);
+                    deadline.Token.ThrowIfCancellationRequested();
+                    if (snapshot.FleetScope != account) { return Refuse("policy"); }
+                    available = (HashSet<string>)snapshot.CompleteRead(() => snapshot.Machines.Where(m => m.Online)
+                        .Select(m => m.Id).ToHashSet(StringComparer.Ordinal));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
+                    or InvalidOperationException or TimeoutException or OperationCanceledException)
+                {
+                    if (read == 2 || deadline.IsCancellationRequested) { cause.Value = "roster-" + e.GetType().Name; return Refuse("roster-unavailable"); }
+                }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
-                or InvalidOperationException or TimeoutException or OperationCanceledException)
-            { return Refuse("unavailable"); }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
             if (!On()) { return Refuse("kill-switch"); }
             if (link.Account != account || link.Self != source) { return Refuse("policy"); }
@@ -217,8 +223,10 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         if (r.Registered && (r.Result.Outcome != LaunchOutcome.Started || session is null || r.Permissions is null)) { return null; }
         var caps = r.Caps is { } c && c.Hourly is > 0 and <= 1000 && c.Daily is > 0 and <= 5000 && c.Live is > 0 and <= 100 ? c : null;
         var usage = r.Usage is { } u && u.Hourly >= 0 && u.Daily >= 0 && u.Live >= 0 ? u : null;
-        // A reason outside the fixed refusal codes is never shown: any unknown one becomes the one generic code, "policy".
-        var code = r.Reason is null ? null : FleetLaunchCommands.Reasons.Contains(r.Reason, StringComparer.Ordinal) ? r.Reason : "policy";
+        // A reason outside the fixed codes is never shown: an unknown one becomes the generic code, "unconfirmed" for an
+        // unconfirmed result and "policy" for any other.
+        var code = r.Reason is null ? null : FleetLaunchCommands.Reasons.Contains(r.Reason, StringComparer.Ordinal) ? r.Reason
+            : r.Result.Outcome == LaunchOutcome.Unconfirmed ? "unconfirmed" : "policy";
         return new(input.Request, input.Grant, r.Generation, new(r.Result.Outcome) { Session = session }, r.Permissions, r.Registered, usage, caps, code);
     }
 

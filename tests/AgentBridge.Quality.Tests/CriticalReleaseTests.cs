@@ -6,9 +6,12 @@ namespace AgentBridge.Quality.Tests;
 // The critical-fix override (docs/app-windows.md, "Spacing"): a run of ci.yml by hand passes the
 // plan job's guard as a critical release only on main and only with a reason, before anything is
 // read or built; and the publish path it opens keeps publish-gate's form (CiPlan: no ||).
+// The release dispatch (release: dev or train, docs/design/validation-rings-and-release-train.md §3.10) passes it only for a
+// commit main's R0 and R1 passed, after a daily ring that wasn't red, not released yet, and (dev) inside 4 a day.
 public class CriticalReleaseTests
 {
-    const string Override = "!(github.event_name == 'workflow_dispatch' && !inputs.critical-release)";
+    const string Override = "!(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train')";
+    static readonly string Sha = new('a', 40);
 
     static string Root => ChangedFiles.RepoRoot(AppContext.BaseDirectory);
 
@@ -24,17 +27,24 @@ public class CriticalReleaseTests
     static YamlMappingNode Step(string job, string namePrefix) => ((YamlSequenceNode)Job(job)["steps"]).Children.Cast<YamlMappingNode>()
         .Single(s => s.Children.TryGetValue(new YamlScalarNode("name"), out var n) && n.ToString().StartsWith(namePrefix, StringComparison.Ordinal));
 
-    static (int Code, string Output) RunGuard(string critical, string reason, string reference, string force = "false")
+    static (int Code, string Output) RunGuard(string critical, string reason, string reference, string force = "false",
+        string release = "none", Dictionary<string, string>? api = null) => RunStep("plan", "A run by hand", api,
+            ("CRITICAL", critical), ("REASON", reason), ("REF", reference), ("FORCE", force), ("RELEASE", release), ("RUN_ID", "42"));
+
+    static (int Code, string Output) RunStep(string job, string step, Dictionary<string, string>? api, params (string, string)[] env)
     {
         // Git's bash on Windows, as GitHub's Windows runners have it; the guard itself runs on Ubuntu.
         var bash = OperatingSystem.IsWindows()
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe")
             : "/bin/bash";
-        // gh, if the guard reaches it, says so and fails: a critical release decides before reading anything.
-        var script = "gh() { echo 'gh was called'; return 1; }\n" + Step("plan", "A run by hand")["run"];
+        // gh, if the guard reaches it, says so and fails: a critical release decides before reading anything. With api, it
+        // answers each read (after --jq) from the first key its path contains, and fails a read no key names.
+        var fake = api is null ? "gh() { echo 'gh was called'; return 1; }\n"
+            : "gh() { echo \"gh $2\" >&2; case \"$2\" in " + string.Concat(api.Select(a => $"*'{a.Key}'*) echo '{a.Value}' ;; ")) + "*) return 1 ;; esac; }\n";
+        // git answers main's head from MAIN_HEAD, as the publish job's main-head checkout would.
+        var script = fake + "git() { echo \"$MAIN_HEAD\"; }\n" + Step(job, step)["run"];
         var start = new ProcessStartInfo(bash, ["-c", script]) { RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var (key, value) in new[] { ("CRITICAL", critical), ("REASON", reason), ("REF", reference), ("FORCE", force),
-                     ("SHA", new string('a', 40)), ("REPO", "danswett/agent-bridge"), ("RUNNER_TEMP", Path.GetTempPath()) })
+        foreach (var (key, value) in env.Concat([("SHA", Sha), ("REPO", "danswett/agent-bridge"), ("RUNNER_TEMP", Path.GetTempPath())]))
             start.Environment[key] = value;
         using var p = Process.Start(start)!;
         var output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
@@ -55,12 +65,118 @@ public class CriticalReleaseTests
     [InlineData("true", " \t\n", "refs/heads/main", "false", "critical-release needs critical-reason")]
     [InlineData("true", "a reason", "refs/heads/fix", "false", "critical-release only on main")]
     [InlineData("false", "a reason", "refs/heads/main", "false", "a run by hand is only for critical-release=true")]
-    public void Any_other_run_by_hand_on_main_is_refused_before_the_build(string critical, string reason, string reference, string force, string says)
+    [InlineData("true", "a reason", "refs/heads/main", "false", "critical-release and release=dev are two releases", "dev")]
+    [InlineData("false", "", "refs/heads/fix", "false", "release=train only on main", "train")]
+    [InlineData("false", "", "refs/heads/main", "false", "release is none, dev or train, not beta", "beta")]
+    public void Any_other_run_by_hand_on_main_is_refused_before_the_build(string critical, string reason, string reference, string force, string says,
+        string release = "none")
     {
-        var (code, output) = RunGuard(critical, reason, reference, force);
+        var (code, output) = RunGuard(critical, reason, reference, force, release);
         Assert.True(code != 0, output);
         Assert.Contains(says, output, StringComparison.Ordinal);
         Assert.DoesNotContain("gh was called", output, StringComparison.Ordinal);
+    }
+
+    static Dictionary<string, string> Green() => new()
+    {
+        ["ci.yml/runs?head_sha="] = "success", ["full.yml/runs"] = "success", ["event=schedule"] = "success",
+        ["/releases?"] = "v0.1.100", ["/commits/v0.1.100"] = new string('b', 40),
+        ["event=workflow_dispatch"] = "101 completed success\n102 in_progress null\n103 completed success",
+    };
+
+    [Theory]
+    [InlineData("dev")]
+    [InlineData("train")]
+    public void A_release_dispatch_of_a_validated_unreleased_commit_passes_the_plan_guard(string release)
+    {
+        var (code, output) = RunGuard("false", "", "refs/heads/main", release: release, api: Green());
+        Assert.True(code == 0, output);
+        Assert.Contains($"release={release} of {Sha}: R0 and R1 green", output, StringComparison.Ordinal);
+        // Only dev counts today's dispatches; the train's 4-hour cadence is publish-pending's.
+        Assert.Equal(release == "dev", output.Contains("event=workflow_dispatch", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("ci.yml/runs?head_sha=", "failure", "dev", "R0 (ci.yml's push run) for")]
+    [InlineData("ci.yml/runs?head_sha=", "none", "train", "R0 (ci.yml's push run) for")]
+    [InlineData("full.yml/runs", "none", "train", "R1 (full.yml, Full")]
+    [InlineData("full.yml/runs", "failure", "dev", "R1 (full.yml, Full")]
+    [InlineData("event=schedule", "failure", "train", "the latest daily whole ring is failure")]
+    [InlineData("/commits/v0.1.100", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "train", "is already released as v0.1.100")]
+    [InlineData("/commits/v0.1.100", "", "dev", "v0.1.100's commit is '', not a commit")]
+    [InlineData("event=workflow_dispatch", "101 completed success\n102 queued null\n103 completed success\n104 in_progress null", "dev", "4 dev or critical releases in the last 24 hours")]
+    [InlineData("full.yml/runs", null, "dev", "couldn't read R1")]
+    public void A_release_dispatch_is_refused_before_the_build_unless_main_validated_it(string read, string? answer, string release, string says)
+    {
+        var api = Green();
+        if (answer is null) api.Remove(read); else api[read] = answer;
+        var (code, output) = RunGuard("false", "", "refs/heads/main", release: release, api: api);
+        Assert.True(code != 0, output);
+        Assert.Contains(says, output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_train_dispatch_is_not_counted_against_the_daily_cap()
+    {
+        var api = Green();
+        api["event=workflow_dispatch"] = string.Join('\n', Enumerable.Range(101, 9).Select(id => $"{id} completed success"));
+        var (code, output) = RunGuard("false", "", "refs/heads/main", release: "train", api: api);
+        Assert.True(code == 0, output);
+    }
+
+    // A red dispatch whose publish job succeeded released all the same (attest failed after it, or a waived Arm64 leg).
+    [Theory]
+    [InlineData("777", false)]
+    [InlineData("", true)]
+    public void A_red_dev_dispatch_counts_against_the_cap_when_its_publish_job_succeeded(string publishJobs, bool passes)
+    {
+        var api = Green();
+        api["event=workflow_dispatch"] = "101 completed success\n102 in_progress null\n103 completed success\n104 completed failure";
+        api["runs/104/jobs"] = publishJobs;
+        var (code, output) = RunGuard("false", "", "refs/heads/main", release: "dev", api: api);
+        Assert.True(passes == (code == 0), output);
+        Assert.Contains("runs/104/jobs", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("runs/101/jobs", output, StringComparison.Ordinal);
+    }
+
+    static (int Code, string Output) RunFence(string mainHead, Dictionary<string, string> api) =>
+        RunStep("publish", "A release dispatch publishes only", api, ("MAIN_HEAD", mainHead), ("MODE", "dev"));
+
+    [Theory]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    [InlineData("cccccccccccccccccccccccccccccccccccccccc")]
+    public void Under_the_publish_lock_a_dispatch_publishes_while_main_is_its_commit_or_a_validated_one(string mainHead)
+    {
+        var (code, output) = RunFence(mainHead, Green());
+        Assert.True(code == 0, output);
+        Assert.Equal(mainHead != Sha, output.Contains("head_sha=", StringComparison.Ordinal));
+    }
+
+    // Main moved to an unvalidated tip, or another run released this commit, after the plan guard passed (§3.10).
+    [Theory]
+    [InlineData("ci.yml/runs?head_sha=", "in_progress", "whose R0 is in_progress, not green")]
+    [InlineData("full.yml/runs", "none", "whose R1 (Full cccccccccccccccccccccccccccccccccccccccc) is none")]
+    [InlineData("full.yml/runs", null, "couldn't read R1 for main's head")]
+    [InlineData("/commits/v0.1.100", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "was released as v0.1.100 after this dispatch's plan")]
+    [InlineData("/commits/v0.1.100", "", "v0.1.100's commit is '', not a commit")]
+    public void Under_the_publish_lock_a_dispatch_publishes_nothing_when_main_moved_unvalidated_or_it_was_released(string read, string? answer, string says)
+    {
+        var api = Green();
+        if (answer is null) api.Remove(read); else api[read] = answer;
+        var (code, output) = RunFence(new string('c', 40), api);
+        Assert.True(code != 0, output);
+        Assert.Contains(says, output, StringComparison.Ordinal);
+        Assert.Contains("nothing publishes", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_publish_fence_runs_only_for_a_release_dispatch_and_before_the_publish()
+    {
+        var steps = ((YamlSequenceNode)Job("publish")["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        var fence = Step("publish", "A release dispatch publishes only");
+        Assert.Equal("github.event_name == 'workflow_dispatch' && (inputs.release == 'dev' || inputs.release == 'train')", fence["if"].ToString());
+        Assert.True(steps.IndexOf(fence) < steps.IndexOf(Step("publish", "Publish the pre-release")));
+        Assert.Equal("publish-prerelease", ((YamlMappingNode)Job("publish")["concurrency"])["group"].ToString());
     }
 
     [Fact]

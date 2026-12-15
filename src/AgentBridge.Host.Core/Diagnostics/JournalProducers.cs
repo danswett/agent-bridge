@@ -41,6 +41,9 @@ public static class ExceptionShape
     }
 }
 
+// UpdateStep's code: the step of the app's update flow (AutoUpdater). Numbers are kept as they are once shipped.
+public enum UpdateStepCode { Check = 1, Download = 2, Install = 3, HostRestart = 4 }
+
 // Records for the journal's producers, from typed values only.
 public static class JournalEvents
 {
@@ -105,11 +108,65 @@ public static class JournalEvents
         }, agentIndex);
     }
 
+    // An update step (#737 S5): which, as its closed code, how it ended, how long it took and the release it is for, and a
+    // failure's exception type and frames. Never the feed, a path or the exception's message.
+    public static JournalEntry UpdateStep(UpdateStepCode step, JournalOutcome outcome, TimeSpan took, string? version, Exception? failure = null) =>
+        JournalContract.Draft(JournalKind.UpdateStep, outcome, (int)step, JournalContract.IsVersion(version) ? version : null, Millis(took),
+            exception: failure is null ? null : ExceptionShape.Project(failure));
+
     // An assembly's release, as its informational version without build metadata; null when it
     // has none the journal can keep.
     public static string? Version(Assembly assembly)
     {
         var v = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+')[0];
         return JournalContract.IsVersion(v) ? v : null;
+    }
+}
+
+// #742: the host's crash records the app offers on its next launch: an unhandled exception, or a serve loop an exception
+// ended. The newest Max, none older than Within or from the future, each as JournalCodec writes it.
+public static class HostCrashes
+{
+    public const int Max = 3;
+    public static readonly TimeSpan Within = TimeSpan.FromDays(7);
+
+    // The fatal handler's record: on the thread pool, waited for at most bound (2 s), so a journal stuck (its gate held by
+    // the very code that failed, or its file) never holds the dying process. Never throws. False when it did not finish.
+    public static bool RecordFatal(IDiagnosticsJournal journal, object? thrown, string? version, TimeSpan? bound = null)
+    {
+        try
+        {
+            var entry = JournalEvents.Crash(thrown, version);
+            return Task.Run(() => journal.Record(entry)).Wait(bound ?? TimeSpan.FromSeconds(2));
+        }
+        catch (Exception) { return false; }
+    }
+
+    public static IReadOnlyList<System.Text.Json.JsonElement> From(IEnumerable<JournalEntry> newestFirst, DateTimeOffset now) =>
+        [.. newestFirst
+            .Where(e => (e.Kind is JournalKind.UnhandledException or JournalKind.HookFailed || e.Kind == JournalKind.HostStopped && e.Outcome == JournalOutcome.Failed)
+                && e.AtUtc <= now && now - e.AtUtc <= Within)
+            .Take(Max)
+            .Select(e => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(JournalCodec.Write(e)))];
+
+    // Eng m92: host.crashes reads the journal at most once per Every, however often it is asked; a call inside that
+    // answers what the last read found.
+    public static readonly TimeSpan Every = TimeSpan.FromSeconds(30);
+
+    public static Func<IReadOnlyList<System.Text.Json.JsonElement>> Throttled(Func<IReadOnlyList<System.Text.Json.JsonElement>> read, TimeProvider clock)
+    {
+        var gate = new object();
+        (DateTimeOffset At, IReadOnlyList<System.Text.Json.JsonElement> Records)? last = null;
+        return () =>
+        {
+            lock (gate)
+            {
+                var now = clock.GetUtcNow();
+                if (last is { } l && now - l.At < Every && now >= l.At) { return l.Records; }
+                var records = read();
+                last = (now, records);
+                return records;
+            }
+        };
     }
 }

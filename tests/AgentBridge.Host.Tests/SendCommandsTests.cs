@@ -1108,6 +1108,17 @@ public sealed class SendCommandsTests
             "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
     }
 
+    [Fact]
+    public async Task Urgent_without_a_reason_names_the_missing_reason()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(Normal.Concat(["--urgent"]).ToArray(), "unused", output, error,
+            "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
+        Assert.Contains("send: refused: badPriority: urgent needs a nonblank reason", error.ToString());
+        Assert.Contains("--reason <text>", error.ToString());
+    }
+
     [Theory]
     [InlineData("--force is the flag to use", null)]
     [InlineData("--urgent=a=b", "--reason=why")]

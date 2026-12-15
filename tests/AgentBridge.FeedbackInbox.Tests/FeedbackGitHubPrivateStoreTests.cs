@@ -253,6 +253,179 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.Equal(marker, api.Comments[2]);
     }
 
+    // Owner ask (Dec 14): a private issue says what it is: kind, version, run start, report time, exception and the person's note.
+    [Fact]
+    public async Task A_crash_report_issue_says_its_kind_version_times_and_exception()
+    {
+        var api = new FakeGitHub();
+        using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api);
+        var crash = """{"schema":"slipgates-feedback.v1","bundleId":"x","createdAt":"2026-12-15T05:09:12Z","recovery":{"Version":"0.1.13795","Stage":"crash","StartedAt":"2026-12-15T00:39:03Z","HangAt":null,"SecondsStalled":null,"ExceptionType":"System.Runtime.InteropServices.COMException","HResult":-2013261912,"UncleanExits":2}}""";
+        await store.StoreUnclassifiedAsync(Record(crash), CancellationToken.None);
+        var issue = Assert.Single(api.Issues);
+        Assert.Equal("[crash] 0.1.13795 · 2026-12-15 05:09Z · COMException 0x88000FA8", issue.Title);
+        Assert.StartsWith($"<!-- slipgates-feedback-group:unclassified-{BundleHash(Record(crash))} -->\n", issue.Body);
+        foreach (var part in new[] { "the app crashed", "`0.1.13795`", "2026-12-15 00:39:03Z", "2026-12-15 05:09:12Z", "`System.Runtime.InteropServices.COMException`",
+            "`0x88000FA8` (LAYOUT_CYCLE)", "**Unclean exits in a row:** 2", "**Note:** none" })
+        { Assert.Contains(part, issue.Body); }
+        Assert.Equal(3, api.Comments.Count);
+    }
+
+    [Fact]
+    public async Task A_note_is_fenced_and_no_sender_text_reaches_the_title()
+    {
+        var api = new FakeGitHub();
+        using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api);
+        var note = "it froze ```` then\n@someone [link] <b>";
+        var sent = JsonSerializer.Serialize(new { schema = "slipgates-feedback.v1", createdAt = "2026-12-15T05:09:12Z",
+            versions = new { app = "0.1.13795 <i>" }, note });
+        await store.StoreUnclassifiedAsync(Record(sent), CancellationToken.None);
+        var issue = Assert.Single(api.Issues);
+        Assert.Equal("[feedback] unknown · 2026-12-15 05:09Z", issue.Title);
+        Assert.Contains("\n\n`````text\nit froze ```` then\n@someone [link] <b>\n`````\n", issue.Body);
+        Assert.Equal("[feedback] unreadable report (unclassified)",
+            FeedbackIssueSummary.Of(Record("not json") with { UnclassifiedReason = "unclassified" }).Title);
+        var hostile = """{"createdAt":"x","recovery":{"Version":"1.0](http://x)","Stage":"crash","ExceptionType":"a b","HResult":"0x1"}}""";
+        var (title, header) = FeedbackIssueSummary.Of(Record(hostile));
+        Assert.Equal("[crash] unknown", title);
+        Assert.Contains("**Exception:** none recorded", header);
+        Assert.DoesNotContain("http", header);
+        // An undecodable string is no value, never an exception that would stop the sweep.
+        var broken = FeedbackIssueSummary.Of(Record("""{"createdAt":"\uD800","note":"\uD800","recovery":{"Version":"\uD800","Stage":"\uD800","ExceptionType":"\uD800"}}"""));
+        Assert.Equal("[unknown] unknown", broken.Title);
+        var brokenTimes = FeedbackIssueSummary.Of(Record("""{"createdAt":"2026-01-01T00:00:00\uD800","recovery":{"Stage":"hang","StartedAt":"2026-01-01T00:00:00\uD800","HangAt":"2026-01-01T00:00:00\uD800"}}"""));
+        Assert.Equal("[hang] unknown", brokenTimes.Title);
+        Assert.Contains("**Run started:** unknown", brokenTimes.Header);
+    }
+
+    [Fact]
+    public async Task An_issue_filed_with_only_its_hash_is_retitled_once()
+    {
+        var api = new FakeGitHub();
+        using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api);
+        var record = Record("""{"createdAt":"2026-12-15T05:09:12Z","recovery":{"Version":"0.1.1","Stage":"unclean-exit"}}""");
+        var group = "unclassified-" + BundleHash(record);
+        api.Issues.Add(new FakeGitHub.Issue(1, $"<!-- slipgates-feedback-group:{group} -->\nPrivate feedback.", "[feedback] " + group));
+        await store.StoreUnclassifiedAsync(record, CancellationToken.None);
+        await store.StoreUnclassifiedAsync(record, CancellationToken.None);
+        Assert.Equal([1], api.Patched);
+        Assert.Equal("[unclean-exit] 0.1.1 · 2026-12-15 05:09Z", api.Issues[0].Title);
+        Assert.StartsWith($"<!-- slipgates-feedback-group:{group} -->\n- **What:**", api.Issues[0].Body);
+        Assert.Equal(3, api.Comments.Count);
+    }
+
+    // Eng ruling m242: the note reads as the person wrote it, with paths, names, emails, secrets, addresses and ids masked by type.
+    [Fact]
+    public async Task A_notes_identifying_words_are_masked_by_type_and_its_sentence_still_reads()
+    {
+        var api = new FakeGitHub();
+        using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api, ["zelda"], ["DESK7"]);
+        var note = "It froze after I opened C:\\Users\\zelda\\repo\\a.txt on ZELDA-HOME. Mail dana@example.com; "
+            + "Authorization: Bearer s3cr3tv4l; api_key=zz9; see https://x.test/a?sig=1 from 10.0.0.12, session 0f0e0d0c0b0a4908. zelda on desk7 too.";
+        await store.StoreUnclassifiedAsync(Record(JsonSerializer.Serialize(new { createdAt = "2026-12-15T05:09:12Z", note })), CancellationToken.None);
+        var body = Assert.Single(api.Issues).Body;
+        Assert.Contains("It froze after I opened <path> on <machine>. Mail <email>; Authorization: Bearer <secret>; api_key=<secret>; "
+            + "see <url> from <ip>, session <id>. <user> on <machine> too.", body);
+        foreach (var original in new[] { "zelda", "ZELDA", "desk7", "DESK7", "dana@", "s3cr3t", "zz9", "sig=1", "10.0.0.12", "0f0e0d0c" })
+        { Assert.DoesNotContain(original, body); }
+        Assert.Contains("version 0.1.13795 at 2026-12-15 10:30:00",
+            AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask("version 0.1.13795 at 2026-12-15 10:30:00", [], []));
+    }
+
+    [Theory]
+    [InlineData("api_key: z9 then", "api_key: <secret> then")]
+    [InlineData("(Bearer short-value)", "(Bearer <secret>)")]
+    [InlineData("password: monkey, Bearer mysecrettoken", "password: <secret>, Bearer <secret>")]
+    [InlineData("{\"password\": \"monkey\"} and password=\"correct horse battery staple\" ok", "{\"password\": \"<secret>\"} and password=\"<secret>\" ok")]
+    [InlineData("\"token\": 12345 at 10:30, e.g.: ratio=2", "\"token\": <secret> at 10:30, e.g.: ratio=2")]
+    [InlineData("{\"password\": \"correct horse's battery staple\"}, password= monkey, password = donkey", "{\"password\": \"<secret>\"}, password= <secret>, password = <secret>")]
+    [InlineData("{\"password\":\"a \\\"b\\\" c\"} {\"password\":     \"x y\"} api_key =shortsecret", "{\"password\":\"<secret>\"} {\"password\":     \"<secret>\"} api_key =<secret>")]
+    [InlineData("Authorization:Basic dXNlcjpwYXNz from [fd00::7]:443; I can't open \"C:\\John's Files\\Plan.docx\" today.", "Authorization:Basic <secret> from <ip>; I can't open \"<path>\" today.")]
+    [InlineData("api_key:alphabeticvalue and \"api_key\":\"alphabeticvalue\"", "api_key:<secret> and \"api_key\":\"<secret>\"")]
+    [InlineData("I opened path=/home/alice/Plans.txt and file:///C:/Users/x/a.txt", "I opened path=<path> and <path>")]
+    [InlineData("Opened \"C:\\John's Files\\Confidential Plan.docx\" yesterday.", "Opened \"<path>\" yesterday.")]
+    [InlineData("key AKIAABCDEFGHIJKLMNOP and ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ", "key <secret> and <secret>")]
+    [InlineData("blob YWJjZGVmZ2g= here", "blob <secret> here")]
+    [InlineData("Opened \"C:\\Program Files\\Private Plans.txt\" yesterday.", "Opened \"<path>\" yesterday.")]
+    [InlineData("in /home/dana@example.com/private and dana@example.com/next", "in <path> and <email>")]
+    [InlineData("from 1:2:3:4:5:6:7:8, fe80::1%12 and 2001:db8::.", "from <ip>, <ip> and <ip>.")]
+    [InlineData("alice2 on myALICEhost at 10:30:00, version 0.1.13795", "<user>2 on my<machine> at 10:30:00, version 0.1.13795")]
+    public void Each_identifying_shape_is_masked_and_the_sentence_reads(string note, string masked) =>
+        Assert.Equal(masked, AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask(note, ["alice"], ["ALICEhost"]));
+
+    // A quoted value is masked whole however long it is: at the old 256-character bound, one past it and far past it, no word of a
+    // quoted path, URL or credential reaches the note, and an email in quotes is masked as the word it is.
+    [Theory]
+    [InlineData(256)]
+    [InlineData(257)]
+    [InlineData(1000)]
+    public void A_quoted_value_past_the_bound_is_masked_whole(int inside)
+    {
+        static string Quoted(string head, string tail, int length) => "\"" + head + new string('a', length - head.Length - tail.Length) + tail + "\"";
+        var cases = new (string Note, string[] Fragments)[]
+        {
+            ("I opened " + Quoted(@"C:\Users\zelda\", @"\Acme Merger Plan.docx", inside) + " today.", ["zelda", "Merger", "Plan.docx"]),
+            ("Mail " + Quoted("me at zelda.quux@contoso-private.example about ", " ok", inside) + " please.", ["zelda.quux", "contoso-private"]),
+            ("{\"password\": " + Quoted("horse battery staple ", " zzcorrect", inside) + "}", ["horse", "battery", "zzcorrect"]),
+            ("See " + Quoted("https://contoso-private.example/share/My Files/", "/Merger Plan.docx?sig=zzsig", inside) + " now.",
+                ["contoso-private", "Merger", "zzsig"]),
+            ("See " + Quoted(" https://contoso-private.example/My ", " Merger Plan.docx?sig=zzsig", inside) + " now.",
+                ["contoso-private", "Merger", "zzsig"]),
+            ("password=" + Quoted("horse battery\nstaple ", " zzcorrect", inside) + " ok", ["horse", "battery", "staple", "zzcorrect"]),
+            ("password:\n" + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
+            ("password\r\n=\r\n\t" + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
+            ("Authorization: Bearer " + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
+            ("Basic\n" + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
+            ("password:" + new string(' ', 64) + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
+            ("password" + new string(' ', 65) + ":" + new string(' ', 65) + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
+            ("'password': " + new string('\n', 65) + "'correct horse battery " + new string('a', inside) + " staple' ok", ["horse", "battery", "staple"]),
+            ("Bearer" + new string('\n', 65) + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
+        };
+        foreach (var (note, fragments) in cases)
+        {
+            var masked = AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask(note, [], []);
+            foreach (var fragment in fragments) { Assert.DoesNotContain(fragment, masked); }
+        }
+    }
+
+    [Fact]
+    public void A_quoted_path_cut_by_the_note_limit_is_masked_whole()
+    {
+        var note = new string('x', 3900) + " \"C:\\Users\\zelda\\Acme Merger Plan " + new string('a', 200) + ".docx\"";
+        var (_, header) = FeedbackIssueSummary.Of(Record(JsonSerializer.Serialize(new { createdAt = "2026-12-15T05:09:12Z", note })));
+        Assert.DoesNotContain("zelda", header);
+        Assert.DoesNotContain("Merger", header);
+    }
+
+    [Fact]
+    public void Sender_fields_carry_no_name_and_a_long_note_masks_quickly()
+    {
+        var sent = JsonSerializer.Serialize(new { createdAt = "2026-12-15T05:09:12Z", versions = new { app = "alice", os = "ALICE-LAPTOP" },
+            recovery = (object?)null });
+        var (title, header) = FeedbackIssueSummary.Of(Record(sent), ["alice"], []);
+        Assert.DoesNotContain("alice", title + header, StringComparison.OrdinalIgnoreCase);
+        var (crashTitle, _) = FeedbackIssueSummary.Of(Record("""{"recovery":{"Stage":"crash","Version":"1.0","ExceptionType":"Contoso.aliceException"}}"""));
+        Assert.Equal("[crash] 1.0", crashTitle);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask(string.Concat(Enumerable.Repeat("secret", 1300)), [], []);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), clock.Elapsed.ToString());
+    }
+
+    [Fact]
+    public async Task A_note_that_cannot_be_masked_posts_nothing()
+    {
+        var api = new FakeGitHub();
+        using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api);
+        FeedbackIssueSummary.FailMasking.Value = true;
+        try
+        {
+            await Assert.ThrowsAsync<FeedbackRedactionException>(() =>
+                store.StoreUnclassifiedAsync(Record("""{"createdAt":"2026-12-15T05:09:12Z","note":"C:\\Users\\dswett"}"""), CancellationToken.None));
+        }
+        finally { FeedbackIssueSummary.FailMasking.Value = false; }
+        Assert.Empty(api.Issues);
+        Assert.Empty(api.Comments);
+    }
+
     static FeedbackPrivateRecord Record(string text) => new(
         "synthetic-bundle", DateTimeOffset.UnixEpoch, Fingerprint, "fixture", text, null, null);
 
@@ -269,7 +442,8 @@ public sealed class FeedbackGitHubPrivateStoreTests
 
     sealed class FakeGitHub : HttpMessageHandler
     {
-        public sealed record Issue(int Number, string Body);
+        public sealed record Issue(int Number, string Body, string Title = "");
+        public List<int> Patched { get; } = [];
         public List<Issue> Issues { get; } = [];
         public List<string> Comments { get; } = [];
         public List<string> RequestPaths { get; } = [];
@@ -305,12 +479,21 @@ public sealed class FeedbackGitHubPrivateStoreTests
                 if (IssueStatus is { } issueStatus) { return new HttpResponseMessage(issueStatus); }
                 if (request.Method == HttpMethod.Get)
                 {
-                    return Json(Page(request, Issues.Select(i => new { number = i.Number, body = i.Body })));
+                    return Json(Page(request, Issues.Select(i => new { number = i.Number, body = i.Body, title = i.Title })));
                 }
                 using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
-                var issue = new Issue(Issues.Count + 1, body.RootElement.GetProperty("body").GetString()!);
+                var issue = new Issue(Issues.Count + 1, body.RootElement.GetProperty("body").GetString()!, body.RootElement.GetProperty("title").GetString()!);
                 Issues.Add(issue);
                 return Json(new { number = issue.Number });
+            }
+            if (path.StartsWith("/repos/danswett/slipgates-feedback/issues/", StringComparison.Ordinal) && request.Method == HttpMethod.Patch)
+            {
+                var number = int.Parse(path[(path.LastIndexOf('/') + 1)..]);
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                var index = Issues.FindIndex(i => i.Number == number);
+                Issues[index] = new Issue(number, body.RootElement.GetProperty("body").GetString()!, body.RootElement.GetProperty("title").GetString()!);
+                Patched.Add(number);
+                return Json(new { number });
             }
             if (path.EndsWith("/comments", StringComparison.Ordinal))
             {
