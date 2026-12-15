@@ -70,7 +70,7 @@ public sealed partial class FeedbackDialog : ContentDialog
         if (recovery) { RecoveryNotice.Text = RecoveryOffer.Notice(send is { Failed: false }, availability, component, autoSend, send is { State: FeedbackSendState.Sending or FeedbackSendState.Sent }); }
         ReviewControls.Visibility = Ui.Show(review is not null);
         var editable = !recovery && send is { IsSending: false, State: not FeedbackSendState.Sent };
-        Note.Visibility = Screenshot.Visibility = Turns.Visibility = Ui.Show(!recovery);
+        Note.Visibility = Screenshot.Visibility = Turns.Visibility = Additional.Visibility = AdditionalHelp.Visibility = Ui.Show(!recovery);
         Note.IsEnabled = RemoveScreenshot.IsEnabled = editable;
         Send.Visibility = Ui.Show((!recovery || !autoSend) && send is not null && send.State is FeedbackSendState.Gathering or FeedbackSendState.Ready);
         Send.IsEnabled = send?.CanSend == true;
@@ -83,12 +83,16 @@ public sealed partial class FeedbackDialog : ContentDialog
         Turns.Content = review?.HasSession == true ? review.TurnsLabel : "No session selected";
         AutomationProperties.SetName(Turns, Turns.Content.ToString());
         Turns.IsEnabled = editable && review?.HasSession == true;
+        Additional.Content = FeedbackReviewViewModel.AdditionalLabel;
+        AdditionalHelp.Text = FeedbackReviewViewModel.AdditionalHelp;
+        Additional.IsEnabled = editable;
         Screenshot.IsEnabled = editable && pickScreenshot is not null;
         RemoveScreenshot.Visibility = Ui.Show(review?.ScreenshotPng is not null);
     }
 
     void OnNote(object sender, TextChangedEventArgs e) { if (!closed && review is not null) { review.Note = Note.Text; } }
     void OnTurns(object sender, RoutedEventArgs e) { if (!closed && review is not null) { review.IncludeSessionTurns = Turns.IsChecked == true; } }
+    void OnAdditional(object sender, RoutedEventArgs e) { if (!closed && review is not null) { review.IncludeAdditional = Additional.IsChecked == true; } }
     async void OnSend(object sender, RoutedEventArgs e) { if (send is not null) { await send.SendAsync(); } }
     async void OnRetry(object sender, RoutedEventArgs e) { if (send is not null) { await send.RetryAsync(); } }
     void OnRemoveScreenshot(object sender, RoutedEventArgs e)
