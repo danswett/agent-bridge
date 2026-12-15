@@ -76,6 +76,20 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         Assert.Null(await PublishedNameAsync());
     }
 
+    // A headless session's fleet name titles it while no one named it (Program gates the lookup to headless launches), and follows a rename.
+    [Fact]
+    public async Task A_fleet_name_the_source_is_given_titles_the_session_until_cleared()
+    {
+        callers.Current = new FixedCallerGuard(new Caller(CallerKind.App, "person at the machine"));
+        source.FleetName = service.FleetNames!.Get;
+        service.FleetNames.Renamed += id => _ = source.DisplayTitleChangedAsync(id);
+        await CallAsync(new { id = Id, name = "SG Headless Worker" });
+        Assert.True(SpinWait.SpinUntil(() => source.Get(Id)!.Title == "SG Headless Worker", TimeSpan.FromSeconds(5)));
+        Assert.Null(source.Get(Id)!.NamedTitle);
+        await CallAsync(new { id = Id, name = "" });
+        Assert.True(SpinWait.SpinUntil(() => source.Get(Id)!.Title == "Served session", TimeSpan.FromSeconds(5)));
+    }
+
     [Theory]
     [InlineData(CallerKind.Agent)]
     [InlineData(CallerKind.Other)]

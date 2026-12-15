@@ -105,6 +105,22 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
 
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> launched = new(StringComparer.Ordinal);
+
+    // Whether a headless launch on this host named the session. Either answer is kept once the store read it: a session one launch named
+    // stays that launch's (InboxStore.NameSession), and it is named before its launch's fleet name is saved. No store, or one that cannot
+    // be read, is no, asked again.
+    public bool Launched(string session)
+    {
+        if (launched.TryGetValue(session, out var known)) { return known; }
+        try
+        {
+            if (Existing() is not { } current) { return false; }
+            return launched[session] = current.LaunchOf(session) is not null;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+    }
+
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
     public bool Owns(Guid key, SessionProcess process)

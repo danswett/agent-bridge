@@ -131,6 +131,9 @@ public sealed class HeadlessLauncherTests : IDisposable
         var again = Open(composed: composed);
         Assert.Equal(session, again.Named(key));
         Assert.Null(again.Named(Guid.NewGuid()));
+        // The session is known as headless after the restart too (its fleet name titles it); a session no launch named is not.
+        Assert.True(again.Launched(session));
+        Assert.False(again.Launched(Guid.NewGuid().ToString("D")));
         var replay = await again.LaunchAsync(Start(key), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Started, session), (replay.Outcome, replay.Session));
         Assert.Single(spawned);

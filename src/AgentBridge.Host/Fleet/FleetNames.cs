@@ -17,6 +17,8 @@ public sealed class FleetNames
     readonly HashSet<string> edited = new(StringComparer.Ordinal);
     // Signal-only handlers: commits notify under the store gate.
     public event Action? Committed;
+    // The session whose name a commit changed; signal-only too.
+    public event Action<string>? Renamed;
 
     public FleetNames(string folder)
     {
@@ -69,6 +71,7 @@ public sealed class FleetNames
             // A clear must also fence any initial label still waiting on registration.
             edited.Add(id);
             Committed?.Invoke();
+            Renamed?.Invoke(id);
         }
         return new { id, name = value };
     }

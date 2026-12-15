@@ -965,6 +965,10 @@ async Task<int> ServeAsync(HostHandover handover)
         errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, TimeProvider.System, Log));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetNames.Committed += fleetPublication.MetadataCommitted;
+    // Only a headless session's: a console launch's fleet name is already its `--name`, and a later rename never retitles one.
+    source.FleetName = id => fleetNames.Get(id) is { } fleetName && headless.Launched(id) ? fleetName : null;
+    // Off the store's gate: the source's commit reads the name back.
+    fleetNames.Renamed += id => _ = Task.Run(() => source.DisplayTitleChangedAsync(id));
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
     var recentFleetActivity = new AgentBridge.Host.Fleet.RecentFleetActivity(() => identity.Account?.AccountId, samePcPin.AccountGate);
