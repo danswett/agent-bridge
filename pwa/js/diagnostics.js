@@ -41,9 +41,9 @@ const CHECKS = ['installation', 'versionCheck', 'hooks', 'authentication', 'acti
 // The #737 journal's entries as JournalCodec writes them (src/AgentBridge.Protocol/Journal.cs):
 // enum names as declared, not camelCase; a name outside the declared set reads as 'unknown'. Its
 // omissions are flags.
-const FAMILY = ['RelayConnect', 'RelayDrop', 'Delivery', 'HookIntake', 'Launch', 'Update', 'HostLifecycle', 'Crash'];
+const FAMILY = ['RelayConnect', 'RelayDrop', 'Delivery', 'HookIntake', 'Launch', 'Update', 'HostLifecycle', 'Crash', 'SignIn'];
 const KIND = ['RelayConnected', 'RelayConnectFailed', 'RelayClosed', 'DeliveryStage', 'DeliveryRefused', 'HookPassFailed', 'HookSpoolRetry', 'HookSpoolDropped',
-  'HookIntakePaused', 'HookIntakeResumed', 'LaunchRequested', 'UpdateStep', 'HostStarted', 'HostStopped', 'UnhandledException'];
+  'HookIntakePaused', 'HookIntakeResumed', 'LaunchRequested', 'UpdateStep', 'HostStarted', 'HostStopped', 'UnhandledException', 'SignInEnded'];
 const STAGE = ['Received', 'Queued', 'Typed', 'Submitted', 'Confirmed', 'Spooled', 'Handled', 'Connect', 'Handshake', 'Other'];
 const OUTCOME = ['Ok', 'Refused', 'Failed', 'Cancelled', 'TimedOut', 'Unavailable'];
 const OMISSIONS = ['VersionInvalid', 'ExceptionTypeUnrecognized', 'FramesTruncated', 'StagesTruncated', 'CodeOutOfRange', 'DurationClamped', 'FrameUnrecognized'];

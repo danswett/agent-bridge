@@ -146,6 +146,12 @@ The same file holds `UpdateStep` records from the app's updater (#737 S5), one f
 
 Each has its duration. A wait (for quiet, a usage probe, a delivery or the host's status) is not a step and adds nothing.
 The journal never records the feed, a path or an exception's message.
+It also holds one `SignInEnded` record (family `SignIn`, #7608) for each device-flow sign-in the app saw its host run:
+`Ok` when it signed in; `Unavailable` when the relay did not answer; `Refused` with the relay's HTTP status as the code
+when it answered with an error, or with no code when the device flow was refused (GitHub's or the relay's answer to the code);
+`TimedOut` when the code ran out; `Cancelled` when the person cancelled or the host's 20 minutes ran out; `Failed` for
+anything else. The host classifies the failure (`signIn.failure` and `signIn.httpStatus` on its status); the journal never
+records the code, the account, the relay or the error's text.
 Send feedback carries that file's records instead, in the bundle's `diagnostics` item ([feedback-bundle.md](../feedback-bundle.md)).
 
 ## Bounds

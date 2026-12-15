@@ -25,7 +25,7 @@ namespace AgentBridge.Protocol;
 // a stored record that does not meet the same rules is not read back. One journal: the feedback
 // report (#738) and remote diagnostics (#802) read these records, and nothing sends them anywhere
 // by itself.
-public enum JournalFamily { RelayConnect, RelayDrop, Delivery, HookIntake, Launch, Update, HostLifecycle, Crash }
+public enum JournalFamily { RelayConnect, RelayDrop, Delivery, HookIntake, Launch, Update, HostLifecycle, Crash, SignIn }
 
 public enum JournalOutcome { Ok, Refused, Failed, Cancelled, TimedOut, Unavailable }
 
@@ -49,6 +49,8 @@ public enum JournalKind
     UnhandledException,
     // #742: the hook's own failure, as the hook left it for the host (SpoolContract.RecordFailure).
     HookFailed,
+    // #7608: a device-flow sign-in's end, as the app saw it from its host.
+    SignInEnded,
 }
 
 // What a record had to leave out, so a missing field never reads as a field that was empty.
@@ -126,6 +128,7 @@ public static partial class JournalContract
         JournalKind.UpdateStep => JournalFamily.Update,
         JournalKind.HostStarted or JournalKind.HostStopped => JournalFamily.HostLifecycle,
         JournalKind.UnhandledException or JournalKind.HookFailed => JournalFamily.Crash,
+        JournalKind.SignInEnded => JournalFamily.SignIn,
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 

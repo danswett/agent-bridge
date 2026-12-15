@@ -369,6 +369,12 @@ public partial class App : Application
         if (!options.Background && !options.ToastActivated) { window.Activate(); }
         if (!options.Demo) { _ = StartHostAsync(); }
 
+        // How a sign-in ended, in the journal a feedback report carries (#7608); not the demo's pretend host.
+        if (!options.Demo && options.SelfTest is null)
+        {
+            var signInJournal = new SignInJournal(CrashLog.Journal.Value);
+            connection.Changed += () => { if (connection.Status is { } status) { signInJournal.Observe(status.SignIn, status.StartedAt); } };
+        }
         // Updates without being asked (AutoUpdater): any installed copy of the real app, whatever
         // its profile, never the demo or a development copy. The first start after one says what
         // changed.

@@ -516,12 +516,13 @@ public sealed class HostControl
         if (options.LocalOnly) { throw new InvalidOperationException("this host was started with --local-only and does not use the relay"); }
         var relayUri = request.Relay is { Length: > 0 } r ? ParseRelay(r) : options.Relay() ?? throw new ArgumentException("which relay? give its URL");
         CancellationTokenSource stop;
+        int attempt;
         lock (gate)
         {
             // One at a time: a second press while the person is entering the code shows that code.
             if (signIn.State == SignInState.Pending && signInStop is not null) { return signIn; }
             signInStop = stop = new CancellationTokenSource(TimeSpan.FromMinutes(20));
-            signIn = new SignInStatus(SignInState.Pending);
+            signIn = new SignInStatus(SignInState.Pending, Attempt: attempt = signIn.Attempt + 1);
         }
         Changed();
         var shown = new TaskCompletionSource<SignInStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -532,7 +533,7 @@ public sealed class HostControl
                 var result = await options.SignIn(relayUri, (code, uri) =>
                 {
                     SignInStatus now;
-                    lock (gate) { now = signIn = new SignInStatus(SignInState.Pending, code, uri); }
+                    lock (gate) { now = signIn = new SignInStatus(SignInState.Pending, code, uri, Attempt: attempt); }
                     Changed();
                     shown.TrySetResult(now);
                 }, stop.Token);
@@ -540,15 +541,16 @@ public sealed class HostControl
                 log($"signed in as {result.Login} through {relayUri.Host}");
                 lock (gate)
                 {
-                    signIn = new SignInStatus(SignInState.Idle);
+                    signIn = new SignInStatus(SignInState.Idle, Attempt: attempt);
                     Volatile.Write(ref relay, new RelayStatus(RelayState.Connecting, relayUri.ToString(), null, options.Time.GetUtcNow()));
                 }
             }
             catch (Exception e)
             {
                 var why = stop.IsCancellationRequested ? "sign-in was cancelled or the code expired" : e.Message;
-                log($"sign-in failed: {why}");
-                lock (gate) { signIn = new SignInStatus(SignInState.Failed, Error: why); }
+                var (failure, status) = SignInFailureOf(e, stop.IsCancellationRequested);
+                log($"sign-in failed ({failure}{(status is { } code ? $" {code}" : "")}): {why}");
+                lock (gate) { signIn = new SignInStatus(SignInState.Failed, Error: why, Failure: failure, HttpStatus: status, Attempt: attempt); }
                 shown.TrySetResult(signIn);
             }
             finally
@@ -560,6 +562,19 @@ public sealed class HostControl
         });
         return await shown.Task.WaitAsync(TimeSpan.FromSeconds(30));
     }
+
+    // Why a device flow failed, as a closed reason: from the exception's type, the relay's status and the device flow's own OAuth
+    // error (SignInRefusedException: an expired code is Expired, any other refusal Denied), never any text.
+    internal static (SignInFailure Failure, int? HttpStatus) SignInFailureOf(Exception e, bool cancelled) => e switch
+    {
+        _ when cancelled => (SignInFailure.Cancelled, null),
+        TimeoutException => (SignInFailure.Expired, null),
+        HttpRequestException { StatusCode: { } code } => (SignInFailure.Refused, (int)code),
+        HttpRequestException or TaskCanceledException { InnerException: TimeoutException } => (SignInFailure.Unreachable, null),
+        SignInRefusedException { Error: "expired_token" } => (SignInFailure.Expired, null),
+        SignInRefusedException => (SignInFailure.Denied, null),
+        _ => (SignInFailure.Other, null),
+    };
 
     void CancelSignIn()
     {
