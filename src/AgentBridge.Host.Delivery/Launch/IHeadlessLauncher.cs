@@ -1,4 +1,5 @@
 using AgentBridge.Protocol;
+using AgentBridge.Host.Core;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
@@ -9,6 +10,13 @@ public interface IHeadlessLauncher
 {
     Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct);
 
+    // The session this launch's keeper already named (a replay after a host restart), else null: nothing is prepared again for it.
+    string? Named(Guid key) => null;
+
+    // Whether a registered process is the one this launch's keeper runs: under that keeper in the process tree (no console starter
+    // proves it, as for a console launch). False when it cannot be told.
+    bool Owns(Guid key, SessionProcess process) => false;
+
     // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
     bool Composed { get; }
 }
@@ -16,4 +24,10 @@ public interface IHeadlessLauncher
 // What a keeper is started with: the settled launch. Environment is the session's (the account's token included, never logged); Copilot is
 // the CLI the keeper runs over ACP.
 public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer, string Directory, string Copilot, string? Model,
-    bool AllowAll, IReadOnlyDictionary<string, string?> Environment);
+    bool AllowAll, IReadOnlyDictionary<string, string?> Environment)
+{
+    // The keeper named its session (its first keeper.session ack, a late one too): LaunchService follows the session's registration.
+    public Action<string>? Committed { get; init; }
+    // The keeper is gone without naming a session: nothing was started, and what the launch prepared is given up.
+    public Action? Ended { get; init; }
+}

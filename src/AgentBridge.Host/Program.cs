@@ -663,7 +663,7 @@ async Task<int> ServeAsync(HostHandover handover)
             using var keeper = AgentBridge.Inbox.Launch.KeeperProcesses.Start(Environment.ProcessPath!, ["keeper", "--profile", profile, .. arguments],
                 start.Environment, start.Directory);
             return keeper.Process;
-        }, log: Log);
+}, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; });
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
     var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log);
     headless.HoldFirstPrompt = inboxDelivery.Hold;
@@ -758,6 +758,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // Bound to the readiness scan once that exists: a launch asks the cached scan and never reads an agent's files.
     Func<string, bool> hooksNotSetUp = static _ => false;
     var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id), Fenced, inputOwnership, headless);
+    // A headless launch a restart left unfinished is bound once its session registers, or given up (its audit's replay never reaches it).
+    launcher.RecoverHeadless();
     launcher.SessionStarted += restore.Launched;
     // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
     source.PendingCodexLaunches = launcher.PendingCodexLaunches;

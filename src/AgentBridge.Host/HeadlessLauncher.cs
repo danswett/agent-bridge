@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -21,6 +23,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly string root;
     readonly Func<string?> copilot;
     readonly Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper;
+    readonly Func<KeeperProcess, bool>? alive;
+    readonly Func<int, ProcessAncestry> ancestry;
+    // Every keeper this host started, by launch: the process its session must run under (Owns).
+    readonly ConcurrentDictionary<Guid, KeeperProcess> keepers = new();
     readonly Func<DateTimeOffset> clock;
     readonly Action<string> log;
     readonly Lock gate = new();
@@ -28,10 +34,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly ConcurrentDictionary<Guid, Pending> pending = new();
     (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? composed;
 
-    sealed record Pending(HeadlessStart Start, TaskCompletionSource<string> Session);
+    sealed record Pending(HeadlessStart Start, TaskCompletionSource<string> Session)
+    {
+        public volatile KeeperProcess? Keeper;
+        public volatile bool SpawnFailed;
+    }
 
     // The keeper starts Copilot and ACP negotiates before it can name a session; past this the launch answers unconfirmed.
     public TimeSpan CommitWait { get; init; } = TimeSpan.FromSeconds(90);
+    // Past CommitWait, how often the keeper is looked at until it names a session or is gone (HeadlessStart.Ended).
+    public TimeSpan KeeperCheck { get; init; } = TimeSpan.FromSeconds(2);
 
     // A session's keeper channel (L4): StopOptions.InboxEnd and the inbox's wake reach the keeper through it.
     public KeeperChannels Channels { get; }
@@ -43,9 +55,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public bool Composed => HoldFirstPrompt is not null && DeliverFirstPrompt is not null;
 
     // store: the signed-in account's store, opened on demand; copilot: the Copilot CLI this host launches; startKeeper: starts
-    // `agent-bridge-host keeper <arguments>` for a launch and returns the process it started (KeeperProcesses.Start).
+    // `agent-bridge-host keeper <arguments>` for a launch and returns the process it started (KeeperProcesses.Start); alive: whether that
+    // keeper still runs (null: not known, so a launch that never names a session is not given up).
     public HeadlessLauncher(Func<bool> enabled, Func<InboxStore?> store, Func<string?> account, string root, Func<string?> copilot,
-        Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper, Func<DateTimeOffset>? clock = null, Action<string>? log = null)
+        Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper, Func<DateTimeOffset>? clock = null, Action<string>? log = null,
+        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null)
     {
         this.enabled = enabled;
         this.store = store;
@@ -53,6 +67,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         this.root = root;
         this.copilot = copilot;
         this.startKeeper = startKeeper;
+        this.alive = alive;
+        this.ancestry = ancestry ?? ProcessChain.Read;
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
         this.log = log ?? (_ => { });
         Channels = new(session => Existing()?.LaunchOf(session));
@@ -85,6 +101,27 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public KeeperHostDetails? Details() =>
         account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
 
+    public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
+
+    // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
+    // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
+    public bool Owns(Guid key, SessionProcess process)
+    {
+        if ((keepers.GetValueOrDefault(key) ?? Stored(key)) is not { } keeper || process.StartedAt is not { } at) { return false; }
+        static bool Near(DateTimeOffset a, DateTimeOffset b) => (a - b).Duration() <= TimeSpan.FromSeconds(1);
+        var chain = ancestry(process.Id).Processes;
+        return chain is [var self, ..] && self.Id == process.Id && self.StartedAt is { } own && Near(own, at)
+            && chain.Skip(1).Any(p => p.Id == keeper.Pid && p.StartedAt is { } started && Near(started, keeper.StartedAt));
+    }
+
+    KeeperProcess? Stored(Guid key)
+    {
+        if (Existing()?.Launch(key)?.Keeper is not { } identity) { return null; }
+        var parts = identity.Split(' ')[0].Split(':');
+        return parts.Length == 2 && int.TryParse(parts[0], out var pid) && long.TryParse(parts[1], out var ticks) && ticks is >= 0 and <= 3155378975999999999
+            ? new(pid, new DateTimeOffset(ticks, TimeSpan.Zero)) : null;
+    }
+
     public async Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
     {
         if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
@@ -97,6 +134,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }
         var reply = await headless.LaunchAsync(start.Key, ct);
+        if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
             pending.TryRemove(new(start.Key, waiting));
@@ -106,6 +144,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         catch (TimeoutException)
         {
             log($"launch {start.Key.ToString("D")[..8]}: headless keeper named no session within {CommitWait.TotalSeconds:0} s");
+            _ = WatchAsync(start.Key, waiting);
             return new(LaunchOutcome.Unconfirmed, "the headless keeper started, but its session was not seen in time; check the host log");
         }
     }
@@ -113,7 +152,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // keeper.session acked (each ack, a retry's too): the session is inbox-owned now, and its held first prompt is delivered.
     public void Committed(Guid request, string session)
     {
-        if (pending.TryRemove(request, out var waiting)) { waiting.Session.TrySetResult(session); }
+        if (pending.TryRemove(request, out var waiting))
+        {
+            waiting.Session.TrySetResult(session);
+            try { waiting.Start.Committed?.Invoke(session); }
+            catch (Exception e) { log($"headless session {session[..Math.Min(8, session.Length)]}: its launch could not be told: {e.GetType().Name}"); }
+        }
         if (DeliverFirstPrompt is not { } deliver) { return; }
         _ = Task.Run(async () =>
         {
@@ -127,6 +171,37 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!pending.TryGetValue(request, out var waiting)) { throw new InvalidOperationException("no launch is waiting for this keeper"); }
         var start = waiting.Start;
         var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model);
-        return startKeeper(start, arguments.ToArguments());
+        KeeperProcess keeper;
+        try { keeper = startKeeper(start, arguments.ToArguments()); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            // Nothing was started: the launch is told now, not left waiting on a keeper that never ran.
+            if (pending.TryRemove(new(request, waiting)))
+            {
+                waiting.SpawnFailed = true;
+                log($"launch {request.ToString("D")[..8]}: the headless keeper could not be started: {e.GetType().Name}");
+                try { start.Ended?.Invoke(); } catch (Exception told) { log($"launch {request.ToString("D")[..8]}: its launch could not be told: {told.GetType().Name}"); }
+            }
+            throw;
+        }
+        keepers[request] = keeper;
+        return waiting.Keeper = keeper;
+    }
+
+    // A launch past CommitWait: once its keeper is gone without naming a session, the launch is told (HeadlessStart.Ended) and forgotten.
+    async Task WatchAsync(Guid request, Pending waiting)
+    {
+        if (alive is null) { return; }
+        while (pending.TryGetValue(request, out var still) && ReferenceEquals(still, waiting))
+        {
+            if (waiting.Keeper is { } keeper && !alive(keeper) && pending.TryRemove(new(request, waiting)))
+            {
+                log($"launch {request.ToString("D")[..8]}: the headless keeper ended without naming a session");
+                try { waiting.Start.Ended?.Invoke(); }
+                catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told: {e.GetType().Name}"); }
+                return;
+            }
+            await Task.Delay(KeeperCheck);
+        }
     }
 }
