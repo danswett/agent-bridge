@@ -363,7 +363,17 @@ timing for now, not its design. With the variable unset, nothing changes.
   same publish-gate, sign and publish jobs. It publishes only the commit it validated, re-reads main's head at publish
   and publishes nothing if main moved to an unvalidated tip, refuses a commit already released, and refuses one whose
   x64 R0 or R1 (`full.yml`) isn't green or after a red daily whole ring. `dev` and `critical` count against 4 a day;
-  `train`, dispatched by `publish-pending` once the newest release is 4 hours old, doesn't.
+  `train`, dispatched by `publish-pending` once the newest release is 4 hours old, doesn't. `publish-pending
+  --release-train true` (the variable's value) dispatches it at main's head only when that head would pass the guard,
+  no release run is going and no train for that head got past the guard (a
+  refused one, as when main moved after the check, may go again after an hour); it wakes on its schedule and when CI or Full finishes on main.
+- **The release ring's x64 evidence** (part E; Quality, Dec 15: option (i) strict, critical releases keep the whole
+  ring). A main push's plan records `plan-ring` (`whole-ring=true|false`) beside `plan-base`. A `dev` or `train` dispatch's
+  plan runs `release-evidence`: an x64 family (product's ubuntu and windows shards, light-node, light-dotnet, light-pwa,
+  ha-integration) has evidence only when the commit's newest R0 run is green, every job in it is on this commit, its plan
+  ran the whole ring, and every job of the family is there once and succeeded; anything else, or a failed read, gives
+  none, and the release runs that family. The summary lists each family's verdict with the R0 run. Slice E1 only
+  reports; E2 skips the evidenced families (job conditions, `product-os`, quality-gate and the catalog check).
 - **Flip order.** The variable stays unset until the release dispatch has shipped and Quality or the Chief has read
   one dispatched release end to end, and until ACP #7218's dev pre-release has shipped through today's per-push path.
 

@@ -181,8 +181,8 @@ public sealed class McpServerTests
 
     const string OtherHost = "0123456789abcdef0123456789abcdef";
 
-    // Chief P0 (Dec 13): a machine pin sends the launch to that device through the same grantless route as fleet launch --target, held
-    // as long as the CLI holds a remote launch; read_launch_result honours the pin; without one the launch stays on this machine as before.
+    // Chief P0 (Dec 13): a machine pin sends the launch to that device through the same grantless route as fleet launch --target;
+    // read_launch_result honours the pin; without one the launch stays on this machine. Either is held as long as the CLI holds a launch (Dec 15).
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -196,7 +196,7 @@ public sealed class McpServerTests
             Call(2, "read_launch_result", $$"""{"request":"k1"{{pin}}}"""), Call(3, "read_launch_result", """{"request":"k1","machine":"fedcba9876543210fedcba9876543210"}"""));
         Assert.Equal(["session.launch"], conn.Ops);
         Assert.Equal(pinned ? OtherHost : null, (string?)conn.Data[0]!["target"]);
-        Assert.Equal(pinned ? Lite.FleetRemoteLaunchSender.CallerWait : null, conn.Timeouts[0]);
+        Assert.Equal(Lite.FleetRemoteLaunchSender.CallerWait, conn.Timeouts[0]);
         var launched = replies[0]["result"]!["structuredContent"]!;
         Assert.Equal("started", (string?)launched["outcome"]);
         Assert.Equal(pinned ? OtherHost : null, (string?)launched["machine"]);
@@ -274,7 +274,8 @@ public sealed class McpServerTests
                 Call(3, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","context":"long_context"}"""));
             Assert.Contains("role reviewer launches with effort high, not low", (string?)replies[0]["result"]!["content"]![0]!["text"]);
             Assert.Contains("not in the role catalog", (string?)replies[1]["result"]!["content"]![0]!["text"]);
-            var sent = conn.Data.Single()!;
+            Assert.Single(conn.Ops, op => op == "session.launch");
+            var sent = conn.Data[conn.Ops.IndexOf("session.launch")]!;
             Assert.Equal(("gpt-6.1-sol", "high", "long_context", "reviewer"),
                 ((string?)sent["model"], (string?)sent["effort"], (string?)sent["context"], (string?)sent["displayRole"]));
             Assert.Null(sent["role"]);
@@ -300,7 +301,8 @@ public sealed class McpServerTests
                 Call(1, "launch_agent_session", $$"""{"agent":"claude","workspace":"App","role":"reviewer","prompt":"{{tooLong}}"}"""),
                 Call(2, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","prompt":"PR 42"}"""));
             Assert.Contains("role brief and prompt together are over", (string?)replies[0]["result"]!["content"]![0]!["text"]);
-            Assert.Equal("Read it whole.\n\nPR 42", (string?)conn.Data.Single()!["prompt"]);
+            Assert.Single(conn.Ops, op => op == "session.launch");
+            Assert.Equal("Read it whole.\n\nPR 42", (string?)conn.Data[conn.Ops.IndexOf("session.launch")]!["prompt"]);
             Assert.Equal(1, connects);
         }
         finally { Directory.Delete(folder, true); }

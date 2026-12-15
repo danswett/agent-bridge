@@ -105,10 +105,12 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
         progress?.Report(FeedbackGatherStage.Config);
         var config = await Safe(sources.ConfigAsync, ct).ConfigureAwait(false);
         progress?.Report(FeedbackGatherStage.Journal);
-        var window = await Safe(c => sources.LogWindowAsync(createdAt, c), ct).ConfigureAwait(false);
+        var window = await Safe(c => sources.LogWindowAsync(createdAt, false, c), ct).ConfigureAwait(false);
         // Sampled after the read, so no entry the read could have seen is later than the window's recorded end.
         var logEnd = Min(createdAt + FeedbackLimits.LogAfter, now());
+        var wideWindow = request.IncludeAdditional ? await Safe(c => sources.LogWindowAsync(createdAt, true, c), ct).ConfigureAwait(false) : null;
         IReadOnlyList<string>? journal;
+        IReadOnlyList<string>? additionalLog = null;
         string? lastState;
         // Eng ruling m266: every line is masked before anything else sees it; if masking fails, nothing is sent.
         try
@@ -116,6 +118,7 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
             // Entries are judged whole before the line cap, so a cut never separates a credential's name from its value.
             journal = window is null ? null : [.. MaskEntries(window.Lines).TakeLast(FeedbackLimits.MaxJournalLines)];
             lastState = window?.LastState is { } state ? (state == LineMasked ? state : MaskLine(state)) : null;
+            if (wideWindow is not null) { additionalLog = [.. MaskEntries(wideWindow.Lines).TakeLast(FeedbackLimits.MaxAdditionalLogLines)]; }
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -153,6 +156,8 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
             w.WriteString("bundleId", Base64Url(bundleId));
             w.WriteString("createdAt", createdAt.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"));
             w.WriteString("platform", "Windows");
+            // The person's choice for this report alone (Eng ruling m266, consent recorded in the report).
+            w.WriteBoolean("additionalDiagnostics", request.IncludeAdditional);
 
             long mark = Mark(w, buffer);
             w.WriteStartObject("versions");
@@ -200,26 +205,14 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
             }
             items.Add(Item("config", "Settings summary", MetadataSummary(config is null ? "Unavailable" : "A short list of safe settings; the rest are not sent"), w, buffer, ref mark, false));
 
-            w.WritePropertyName("journal");
-            var journalLines = journal is null or [JournalOmitted] ? null : journal.Select(line => line == LineMasked ? line : CleanLog(line, MaxLineChars)).ToList();
-            // The sender joins the kept lines and refuses if that names a credential; such a log is left out whole.
-            var journalOmitted = journal is [JournalOmitted] || (journalLines is not null && FeedbackRedactor.MentionsSensitiveField(
-                string.Concat(journalLines.Where(l => l != TextOmitted)).Replace(FeedbackRedactor.EscapedMark, "", StringComparison.Ordinal)));
-            if (journal is null) { w.WriteStringValue("unavailable"); }
-            else if (journalOmitted) { w.WriteStringValue(JournalOmitted); }
-            else
-            {
-                w.WriteStartArray();
-                foreach (var line in journalLines!) { w.WriteStringValue(line); }
-                w.WriteEndArray();
-            }
+            var journalCount = WriteLog(w, "journal", journal, int.MaxValue);
             // The window the log was read for: it ends when the log was read if that came before LogAfter had passed.
             w.WriteStartObject("logWindow");
             w.WriteString("from", (createdAt - FeedbackLimits.LogBefore).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"));
             w.WriteString("to", logEnd.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"));
             w.WriteEndObject();
-            items.Add(Item("journal", "Recent activity log", journal is null ? "Unavailable" : journalOmitted ? JournalOmitted
-                : $"{journalLines!.Count} of up to {FeedbackLimits.MaxJournalLines} lines ({MaxLineChars} characters each), from {FeedbackLimits.LogBefore.TotalSeconds:0} s before you asked to report to {FeedbackLimits.LogAfter.TotalSeconds:0} s after, or to when it was gathered if sooner; paths, names, emails, addresses, ids and secrets masked",
+            items.Add(Item("journal", "Recent activity log", journal is null ? "Unavailable" : journalCount < 0 ? JournalOmitted
+                : $"{journalCount} of up to {FeedbackLimits.MaxJournalLines} lines ({MaxLineChars} characters each), from {FeedbackLimits.LogBefore.TotalSeconds:0} s before you asked to report to {FeedbackLimits.LogAfter.TotalSeconds:0} s after, or to when it was gathered if sooner; {MaskedKinds}",
                 w, buffer, ref mark, false));
 
             w.WriteString("lastState", lastState is null ? "none recorded" : lastState == LineMasked ? lastState : CleanLog(lastState, MaxLineChars));
@@ -314,6 +307,14 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
                 items.Add(Item("sessionTurns", "Session turns", turnsOmitted ? TurnsOmitted : $"The last {Math.Min(turns.Count, FeedbackLimits.MaxSessionTurns)} turns of the session you chose, redacted", w, buffer, ref mark, true));
             }
 
+            if (request.IncludeAdditional)
+            {
+                var count = WriteLog(w, "additionalLog", additionalLog, FeedbackLimits.MaxAdditionalLogBytes);
+                items.Add(Item("additionalLog", "Additional activity log", additionalLog is null ? "Unavailable" : count < 0 ? JournalOmitted
+                    : $"{count} of up to {FeedbackLimits.MaxAdditionalLogLines} lines and {FeedbackLimits.MaxAdditionalLogBytes / 1024} KB of the activity log before this report; {MaskedKinds}",
+                    w, buffer, ref mark, true));
+            }
+
             w.WriteEndObject();
         }
 
@@ -362,6 +363,34 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
         try { return await read(ct).WaitAsync(ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception) { return fallback; }
+    }
+
+    const string MaskedKinds = "paths, names, emails, addresses, ids and secrets masked";
+
+    // Quotes, comma, newline and the four-space indent of an array element in the bundle.
+    const int JsonLineOverhead = 8;
+    // The array's "[", and its closing newline, two-space indent and "]".
+    const int JsonArrayOverhead = 5;
+
+    // Writes a masked log as cleaned lines, the newest whose indented JSON fits in maxBytes; the count written, or -1 when it was left out whole.
+    int WriteLog(Utf8JsonWriter w, string name, IReadOnlyList<string>? log, int maxBytes)
+    {
+        w.WritePropertyName(name);
+        if (log is null) { w.WriteStringValue("unavailable"); return 0; }
+        var lines = log is [JournalOmitted] ? null : log.Select(line => line == LineMasked ? line : CleanLog(line, MaxLineChars)).ToList();
+        // The sender joins the kept lines and refuses if that names a credential; such a log is left out whole.
+        if (lines is null || FeedbackRedactor.MentionsSensitiveField(
+            string.Concat(lines.Where(l => l != TextOmitted)).Replace(FeedbackRedactor.EscapedMark, "", StringComparison.Ordinal)))
+        {
+            w.WriteStringValue(JournalOmitted);
+            return -1;
+        }
+        var bytes = JsonArrayOverhead;
+        var newest = lines.AsEnumerable().Reverse().TakeWhile(l => (bytes += JsonEncodedText.Encode(l, System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping).EncodedUtf8Bytes.Length + JsonLineOverhead) <= maxBytes).Reverse().ToList();
+        w.WriteStartArray();
+        foreach (var line in newest) { w.WriteStringValue(line); }
+        w.WriteEndArray();
+        return newest.Count;
     }
 
     // AppLog starts an entry with its time and continues a long one on lines without it, so a name and its value

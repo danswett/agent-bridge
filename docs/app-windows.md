@@ -237,8 +237,9 @@ there is no terminal step, relay approval or config writer in the app. A disconn
 read-only or older host cannot offer approval. Refusals are shown without claiming success.
 If the host rejects the folder details, replace the optional label with a simple name.
 Replies from an earlier host run cannot restore restart guidance after a restart.
-After a saved approval, use **Restart** under **Host on this machine** when safe, then
-reload launch choices; approval does not restart the host or existing sessions for you.
+After a saved approval, reload launch choices: the host applies the approval to the next
+launch without a restart (an older host that answers `restartRequired` still asks for
+**Restart** under **Host on this machine**). Approval does not restart existing sessions.
 CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
 person-owned decisions. Listing/removing folders and subfolder scope are not added here.
 
@@ -1497,7 +1498,12 @@ connector's Install button on a machine the dashboard drives.
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle:
   `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO` when each push run of CI on main finishes
   (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
-  can delay that schedule by hours on a busy repository). It takes main's newest finished CI run whose
+  can delay that schedule by hours on a busy repository). On the release train (`AB_CI_RELEASE_TRAIN`, with
+  `--release-train true`; Full finishing on main wakes it too) a push publishes nothing, so it instead dispatches `ci.yml`
+  with `release=train` at main's head once the newest release is 4 hours old, that head's R0 and R1 passed, the daily
+  ring isn't red, the head isn't the latest release, no release run is going and no train for that head got past
+  the plan guard (one the guard refused may go again after an hour). Otherwise
+  it takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,
   its commit follows the latest release's and the window is open, re-runs its `publish` job, at most 4 times. So a release

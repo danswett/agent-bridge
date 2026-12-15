@@ -73,7 +73,7 @@ These are your actions at the PC, not commands for an agent to execute.
    & "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" workspace add 'C:\path\to\project' --label Project
    ```
 
-   Use **Settings > Host on this machine > Restart** when safe, then reload launch choices.
+   Then reload launch choices; no host restart is needed.
    Existing sessions are not restarted. Folder approval does not grant CLI folder/hook
    trust or bypass permissions. Answer those prompts yourself; remote folder-trust answering is
    off by default and needs a separate person/device opt-in.
@@ -268,7 +268,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    no project folders are approved by default (`launch.workspaces: []`).
    Approve a folder as above. In the Windows **New session** form or phone **Launch** page,
    choose **Machine**, **Agent**, **Workspace**, **Permissions** and **First message**
-   (required for a new Codex session, otherwise optional),
+   (required for a new Codex session, otherwise optional), optionally a **Fleet name** (the name
+   agents find a new session by; 1-64 letters, digits, spaces or `_.+()-`),
    then **Launch**. **Ask permission** is the default; **Allow all** is an explicit wider choice,
    not permission to answer trust questions. The phone submits on Launch; it has no extra
    generic launch-confirmation dialog. CLI sign-in and relay sign-in are separate. Copilot
@@ -658,8 +659,9 @@ settings, the app's activity log from a minute before the report (paths, names, 
 ids and secrets masked; a log entry that names a password or token is masked whole), the last UI state
 the app recorded before a freeze, recent crashes (when, the error type and code, and where in the
 app's own code; no messages or paths),
-and your note. A screenshot and the last turns of one session are added only if you choose
-them. "What's included" lists each part, and the preview shows exactly what is sent.
+and your note. A screenshot, the last turns of one session and **Include additional diagnostic
+data** (up to 2000 earlier lines of the activity log, masked the same way) are added only if you
+choose them. "What's included" lists each part, and the preview shows exactly what is sent.
 
 When the app did not close cleanly, the next launch opens a crash report and sends it once without a
 click. An update closing the app, or Windows shutting down, restarting or signing you out, is a clean close and

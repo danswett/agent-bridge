@@ -126,11 +126,20 @@ shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, who
 interleave and none finishes: on Dec 15, 17 merges in two minutes put about 85 jobs on six runners, and the oldest
 run's `product-complete` queued 74 minutes while newer runs' shards ran. With the repository variable
 `AB_CI_MAIN_SPILL_AHEAD` set to a whole number (1-20), `plan` on a main push counts the earlier main-push `ci.yml`
-runs still unfinished (one page of 100, read with `github.token`); at that many or more it outputs `main-spill=true`,
+runs that still hold the pool (one page of 100 runs, read with `github.token`, then each unfinished run's latest jobs,
+newest first, stopping at the threshold). A run holds the pool until its `plan` finishes and while any job labelled
+`ab-ci-main` is unfinished. A run that didn't spill also holds it while any product shard is unfinished, since its
+`product-complete` runs there (`if: always()`, so a cancelled run's too) and isn't listed until the shards finish;
+plan's `Main spilled this run hosted` step, which runs only on a spill, is how a later run tells. A run whose plan
+ran hosted never counts. A run whose pool work is done doesn't count: a cancelled run draining its hosted
+`if: always()` jobs, or a run in its hosted tail. After one burst, 21 cancelled runs still read unfinished
+while their `quality-gate` jobs drained, and spilled the next run's shards to a 10-14 minute hosted queue while
+`ab-ci-main` sat idle. A jobs read that fails, and any candidate past the 40th (twice the largest threshold, inside the step's one-minute timeout), counts as holding. At the threshold or
+more it outputs `main-spill=true`,
 and this run's Windows shards and `product-complete` go hosted, whether the static list, `runner-pool`'s admission or an unset `AB_CI_RUNNER_POOLS` would have
 placed them (`plan` itself,
 already running, stays). Unset or empty is
-the kill switch. A failed or malformed read writes nothing, which keeps the run on the pool. The Linux list and pull
+the kill switch. A failed or malformed runs-page read writes nothing, which keeps the run on the pool. The Linux list and pull
 requests are unchanged.
 
 GitHub lists at most 100 runners per page, so the check reads every page

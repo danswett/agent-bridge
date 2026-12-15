@@ -98,6 +98,27 @@ test.describe('on a phone', () => {
     await expect(field(page, 'prompt')).toHaveValue('');
   });
 
+  // The Fleet name box (#7614): a new session's name, trimmed; one the host would refuse is not sent; it clears once its session
+  // started, as that session holds it; resuming has none.
+  test('a fleet name goes with a new session, and a name the host would refuse or a resume sends none', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'fleetName').fill('SG (bad) name!');
+    await launchButton(page).tap();
+    await expect(status(page)).toContainText('a fleet name is 1 to 64');
+    expect(await log(page)).toEqual([]);
+
+    await field(page, 'fleetName').fill(' SG Headless 1 ');
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Session started in a new worktree.');
+    expect((await log(page))[0].fleetName).toBe('SG Headless 1');
+    await expect(field(page, 'fleetName')).toHaveValue('');
+
+    await go(page, 'launch');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await expect(field(page, 'fleetName')).toBeHidden();
+  });
+
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);
@@ -1084,6 +1105,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await script(page, unconfirmed);
     await field(page, 'agent').selectOption('codex');
     await field(page, 'prompt').fill('Add pagination.');
+    await field(page, 'fleetName').fill('SG Late');
     await launchButton(page).tap();
     await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
     await expect(field(page, 'prompt')).toHaveValue('Add pagination.');
@@ -1094,6 +1116,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await expect(status(page)).toHaveClass(/\bok\b/);
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     await expect(field(page, 'prompt')).toHaveValue('');
+    await expect(field(page, 'fleetName')).toHaveValue('');
     // Said once: the machine listed again redraws the status, but leaves its words alone.
     await page.evaluate(() => {
       window.__statusChanges = 0;

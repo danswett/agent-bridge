@@ -110,20 +110,24 @@ receiver policy. No relay handler, agent route or capability is registered.
 
 A setting is read **once, when `serve` starts**, unless it is listed below. Editing it, breaking `config.json` or deleting
 the file changes nothing for that setting until the host restarts. In particular the launcher keeps the `launch` settings it
-started with: after `launch.enabled` is turned off, a workspace is removed, or the file stops being readable, a running host
-still launches for a person's devices and for Home Assistant as before. A launch that asks for a fleet name reads only
+started with, except `launch.workspaces` (below): after `launch.enabled` is turned off or the file stops being readable, a
+running host still launches for a person's devices and for Home Assistant as before. A launch that asks for a fleet name reads only
 `fleetNames.launchRule` again: it is refused if the file is there but cannot be read or parsed, or `fleetNames` is bad or its
-rule `off`; not for `launch.enabled` off, a removed workspace or a deleted file. **Restart the host to apply such a change.**
+rule `off`; not for `launch.enabled` off or a deleted file. **Restart the host to apply such a change.**
 The same holds for `permissions.*`, `push`, `delivery.readOnly`, `sessions`, `fleet.share`, `load`, `homeAssistant.*`,
 `usage`, `security.roster`, `messageDelivery.mailbox`, `messageDelivery.ttlMinutes`, `replies.clearAndSend` and `relayMessages.enabled`.
 
 Read again while the host runs:
 
+- `launch.workspaces`, by the launcher, whenever `config.json` has changed: a folder approved (`workspace add`, the app's
+  **Add folder...**) or removed applies to the next launch and to launch choices, with no restart. Entries are read as at
+  start (one with a problem is skipped). A file that is deleted or cannot be read or parsed, or whose `launch` section
+  cannot be read, keeps the last list read (the start list at first).
 - `agentMessaging.*`, for each message.
 - `agents.*`, by the checks the `agents.enabled` row lists, by `agent.renew` and for a person's launch
   that names a `coordinatorRole`. Several of these read the whole file, `launch` included, and refuse
   on what it says now. A launch they allow is still started by the launcher with its start-time
-  `launch` settings.
+  `launch` settings (its workspaces read again, as above).
 - `fleetNames.launchRule`, for each named launch.
 - Hook setup, CLI installation, CLI sign-in and agent verification started on the running host
   check the file's `launch` settings again.
@@ -429,7 +433,7 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `launch.agents.<id>.extraArgs` | `[]` | Arguments added to every launch of that agent, as written |
 | `launch.transfer.serve` | `true` | Hand this machine's ended sessions to the account's other machines, each on a command a person's device signed for it ([host-transfer.md](host-transfer.md)). `false` leaves `sessions.transfer.serve` out |
 | `load.enabled` | `true` | Share machine totals and per-session load numbers through the relay to the owner's devices ([owner clearance, #1150](https://github.com/danswett/agent-bridge/issues/1150#issuecomment-6787433188); [default-on amendment, #1871](https://github.com/danswett/agent-bridge/issues/1871#issuecomment-6790914065)). Also permits `load.get` on the OS-authenticated local pipe, which answers only `state`, `ageMs`, `runQueueAvg` and `staleAfterMs` for launch admission ([#2982](https://github.com/danswett/agent-bridge/issues/2982)): no per-session or per-machine totals, and not widening the owner's relay clearance. Subscriptions and the `load` capability remain relay-only. No names, paths, command lines, PIDs, titles or prompts. `false` leaves `load` out of `hello` and disables all load requests on both channels. Config-only, no environment fallback; read at startup. `config show` and the startup log say whether load sharing is on or off. A person can opt out with `agent-bridge-host config set load.enabled false`; agents cannot change it. |
-| `mcp.shim` | `true` | The kill switch for the MCP shim (#7455; [local-pipe.md](protocol/local-pipe.md#copilot-mcp-registration)). `false` registers the host itself as every agent's MCP server again: the owned Copilot entry at the next host start, Claude and Codex at their next setup. The shim's pointer is still kept current for any entry not yet moved. The host logs each such registration with the fixed code `mcp-shim-direct`, as it does when the shim cannot be staged. A session on a direct registration loses its MCP server at the next update. |
+| `mcp.shim` | `false` | The switch for the MCP shim (#7455; [local-pipe.md](protocol/local-pipe.md#copilot-mcp-registration)). Off by default: the shim ships off until it is proven on a fleet machine (#7559), as pre-releases reach outside testers. `true` registers the shim as every agent's MCP server; unset or `false` registers the host itself: the owned Copilot entry at the next host start, Claude and Codex at their next setup. The shim's pointer is still kept current for any entry not yet moved. The host logs each such registration with the fixed code `mcp-shim-direct`, as it does when the shim cannot be staged. A session on a direct registration loses its MCP server at the next update. |
 | `launch.transfer.receive` | `true` | Bring sessions here from the account's other machines (`sessions.transfer`) |
 | `launch.transfer.maxBytes` | `26214400` (25 MiB) | The largest session bundle, compressed, this machine sends or takes: 1 MiB to 200 MiB. A transfer needs it on both machines |
 | `launch.transfer.maxSourceBytes` | 10 × `maxBytes` | The most read from disk to pack one, and unpacked to install one: from `maxBytes` to 20 GiB |

@@ -136,7 +136,7 @@ public sealed class FeedbackSender(IFeedbackUplink uplink, FeedbackRecipient? re
     {
         foreach (var property in root.EnumerateObject())
         {
-            if (property.Name is "journal" or "crashes" && property.Value.ValueKind == JsonValueKind.Array)
+            if (property.Name is "journal" or "crashes" or "additionalLog" && property.Value.ValueKind == JsonValueKind.Array)
             {
                 var joined = new StringBuilder();
                 foreach (var item in property.Value.EnumerateArray())
