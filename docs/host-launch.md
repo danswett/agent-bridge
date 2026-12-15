@@ -210,7 +210,14 @@ Work is never ended over: the host reads git in the session's folder, once per r
 on any local branch that has not been pushed, a local branch with no upstream, or git that cannot be read
 or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer).
 A folder git itself says is in no repository (exit 128, "not a git repository") has no git work to lose and is not refused for it
-(Chief ruling, Dec 15: reviewers run in a plain workspace folder); any other git failure still refuses. An open pull request is GitHub's to say and the host
+(Chief ruling, Dec 15: reviewers run in a plain workspace folder); any other git failure still refuses. The wire keeps the one code
+`policy`, which older clients know, but the host log names the check behind it, for example
+`fleet end 2837ae68: refused policy (uncommitted)`. The checks are `settings`, `caller-credential`, `caller-scope`
+(a caller whose credential is not a session's, or, with restrictions on, is nested, adopted or lacks the launch scope), `remote-caller`,
+`restrictions-caller`, `no-folder` and `stop-refused`, and for work `uncommitted`, `stash`, `unpushed`, `upstream-gone`, `no-upstream`,
+`head-unproven` and `git-unreadable`. Every end of one session this host checks (a single `fleet end` or each target of a batch)
+that does not end is logged with its code; a refusal of a whole batch, or of a remote request before it reaches those checks, is not.
+The host's idle end logs the same words (`end when idle: … kept (policy: stash)`). An open pull request is GitHub's to say and the host
 makes no GitHub call, so the caller checks it first: `agent-bridge-quality end-check --repository OWNER/REPO
 --folder PATH` reads the folder's branch and its upstream name, asks GitHub in one GraphQL read for open pull
 requests headed by either name from any fork, and exits 0 only when there are none (a detached HEAD owns no branch).

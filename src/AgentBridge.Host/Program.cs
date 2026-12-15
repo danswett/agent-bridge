@@ -1281,7 +1281,7 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper,
-                oneShot: session => FleetStopCommands.EndsWhenIdle(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)));
+                oneShot: session => FleetStopCommands.EndsWhenIdle(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)), log: Log);
             var endWhenIdle = new EndWhenIdleService(source, session =>
                 {
                     try { return source.Held is null && FleetStopCommands.EndWhenIdleRequest(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)) is { } record && AgentPipeLaunch.LaunchIdOfRecord(record) is { } request && service.LaunchedBy(request, session); }
