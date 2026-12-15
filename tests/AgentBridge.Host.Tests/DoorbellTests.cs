@@ -32,7 +32,9 @@ public sealed class DoorbellTests : IDisposable
         public bool CanType(string session, string text) => WidthFits != false;
         public bool? Fits(string session, string text) => WidthFits;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Before?.Invoke(); Typed.Add(text); return Keys; }
-        public bool? ReenterOwn(string session, string text, Func<bool> enter) { Reasked++; if (Reown && enter()) { Entered++; return true; } return false; }
+        public readonly List<(int Pid, long StartedAt)?> Recovered = [];
+        public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
+        { Reasked++; Recovered.Add(recovered); if (Reown && enter()) { Entered++; return true; } return false; }
         public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; if (Unknown) { return null; } if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
     }
 
@@ -405,6 +407,34 @@ public sealed class DoorbellTests : IDisposable
         Assert.True(ringer.Sighted(target, composer.Typed[^1], ++position));
         Assert.Equal(("ring-settled", "ring-retired"), (journal.Rings(S)[^1].State, journal.Rings(S)[0].State));
     }
+
+    // Chief S54 (Dec 15, Eng idle 5 h across three host updates): a restart loses the in-memory proof that a ring's words were entered,
+    // so its recovered ring is entered again past the bound from its record, naming the journal's incarnation for the composer to check.
+    // A refused try leaves it keyless and counts; a busy box gets none, and the bound holds per host process.
+    [Fact]
+    public void A_ring_recovered_after_a_restart_with_its_words_in_an_idle_box_is_entered_again_naming_its_incarnation()
+    {
+        using (var journal = Journal())
+        {
+            var (store, ringer) = Open(journal); store.Accept(Item(), "agent", "normal");
+            Assert.Equal("rung", ringer.Ring(target, ++position));
+        }
+        using var reopened = Journal(lines.ToArray()); var (_, recovered) = Open(reopened);
+        DoorbellLane Held() => new(false, true, false, true, time.GetUtcNow());
+        time.Advance(DoorbellRinger.ParkBound - TimeSpan.FromTicks(1));
+        Assert.Equal(("doorbell-parked", 0), (recovered.Check(target, Held()), composer.Reasked));
+        time.Advance(TimeSpan.FromTicks(1));
+        Assert.Equal(("doorbell-parked", 0), (recovered.Check(target, Held() with { Idle = false }), composer.Reasked));
+        Assert.Equal(("doorbell-parked", 1, 0), (recovered.Check(target, Held()), composer.Reasked, composer.Entered));
+        composer.Reown = true;
+        Assert.Equal(("doorbell-parked", 2, 1), (recovered.Check(target, Held()), composer.Reasked, composer.Entered));
+        Assert.Equal([(42, 1234L), (42, 1234L)], composer.Recovered);
+        time.Advance(TimeSpan.FromHours(1));
+        Assert.Equal(("doorbell-parked", 2), (recovered.Check(target, Held()), composer.Reasked));
+        Assert.Single(composer.Typed);
+        Assert.True(Assert.Single(reopened.Rings(S)).Pending);
+    }
+
     [Fact]
     public void After_a_hundred_rings_a_reused_tag_is_not_settled_by_an_older_entry_and_a_proven_end_retires_the_ring()
     {

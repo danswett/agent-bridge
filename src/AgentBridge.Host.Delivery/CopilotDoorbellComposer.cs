@@ -71,11 +71,16 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
     }
 
     // The same exact one-row read and Enter as recovery, for text whose Enter already went; a box without it exactly spends the evidence.
-    public bool? ReenterOwn(string session, string text, Func<bool> enter)
+    // `recovered`: a ring the journal recorded for an incarnation before a host restart lost `entered`. Only that same live incarnation
+    // stands in for it; the exact read still gates the key, so a person's words, a longer line or a partial prefix get none.
+    public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
     {
-        if (AgentBound(session) is not null || Bound(session) is not (_, { } p) || !entered.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
+        if (AgentBound(session) is not null || Bound(session) is not (_, { } p)) { return false; }
+        if (recovered is { } ring ? ring.Pid != p.Id || ring.StartedAt != p.StartedAt!.Value.UtcTicks
+            : !entered.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
         var sent = Submit(session, p, text, enter, recovery: true);
-        if (sent?.Status != InjectionStatus.Typed && (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost))) { entered.TryRemove(session, out _); }
+        if (sent?.Status == InjectionStatus.Typed) { entered[session] = (p, text); }
+        else if (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)) { entered.TryRemove(session, out _); }
         return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
     }
 

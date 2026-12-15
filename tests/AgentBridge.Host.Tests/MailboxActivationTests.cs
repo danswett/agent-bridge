@@ -169,6 +169,25 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(3, console.Sent.Count(s => s.Enter));
     }
 
+    // Chief S54 (Dec 15): after a host restart the composer has no write evidence; a recovered ring's journal incarnation stands in for it
+    // only when it is the live one, and the exact one-row read still gates the Enter.
+    [Fact]
+    public void A_recovered_ring_is_entered_again_only_for_its_own_live_incarnation_on_an_exact_read()
+    {
+        var composer = Composer();
+        var mine = (42, Started.UtcTicks);
+        console.Rows = Box(Ring);
+        Assert.False(composer.ReenterOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ReenterOwn(S, Ring, () => true, (43, Started.UtcTicks)));
+        console.Rows = Box(Ring + " and more"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
+        console.Rows = Box("a person's words"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
+        console.Rows = Box(Ring); Assert.False(composer.ReenterOwn(S, Ring, () => false, mine));
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+        Assert.True(composer.ReenterOwn(S, Ring, () => true, mine));
+        console.Rows = Box(Ring); Assert.True(composer.ReenterOwn(S, Ring, () => true)); // its own Enter is now this process's evidence
+        Assert.Equal(2, console.Sent.Count(s => s.Enter));
+    }
+
     [Fact]
     public void Recovery_keeps_its_ownership_through_a_box_still_drawing_its_text()
     {

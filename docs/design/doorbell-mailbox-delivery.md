@@ -186,7 +186,11 @@ Rules:
     one more Enter, at most twice per ring (a refused try counts). The composer presses it only for
     words it wrote whole into that incarnation's box and entered, on a fresh exact one-row read of
     them under the same fences as the recovery Enter; any other box spends that evidence, so a
-    person's words, a longer line or a partial prefix get no Enter.
+    person's words, a longer line or a partial prefix get no Enter. After a host restart that
+    evidence is gone (Chief S54, Dec 15, 2026: an idle lead sat 5 hours behind a recovered ring across
+    three updates). A recovered ring's bound then counts from its record, and the journal's ring
+    record stands in for the evidence only while that same incarnation (pid and start) is live; the
+    exact one-row read of the ring's own words still gates the Enter, at most twice per host process.
   - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
     changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
     as `doorbell-parked` with the #5527 reason (an unknown transcript or composer, or no known binding, only until the bounded
