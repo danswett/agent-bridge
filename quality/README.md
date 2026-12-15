@@ -633,6 +633,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Each result records every stage's check count and time (`stageChecks`, `stageMs`), and the comparison
      (`app-self-test-join --whole`) holds each stage's count in its shard to the whole run's, so a shard that misses state an
      earlier stage leaves behind fails the comparison even when every check it made passed; it prints both stage times.
+     **Promotion (slice 6b, Engineering, Dec 14):** with the repository variable `AB_CI_APP_X64_SHARDED` `true`, the three
+     x64 legs ARE the x64 self-test: a failed leg fails, and `app (win-x64)` runs no self-test of its own but joins this
+     attempt's three staged results on a Linux runner (`app-self-test-join --count 3`). Its name, `app-gate`'s
+     `needs.app.result`, `main_green` and the arm64 waiver names are unchanged; the shadow comparison doesn't run, as x64
+     has no whole run to compare. Unset is the rollback, to the whole x64 self-test (and the shadow while
+     `AB_CI_APP_SHARDS_SHADOW` is `true`). The installed copy's whole x64 self-test still runs in `app-installer (win-x64)`
+     on every main push. The two extra hosted Windows jobs are accepted while hosted Windows queues stay under 5 minutes;
+     above that, a shard moves back (CI-2 re-measures).
      No hosted parity, latency reduction, or under-15-minute publication is established by this wiring.
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that

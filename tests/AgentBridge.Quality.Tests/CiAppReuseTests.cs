@@ -37,11 +37,12 @@ public sealed class CiAppReuseTests
     {
         // The change that is still to come, made on a copy: app's runs-on takes the pool behind the guard, for the x64 leg only.
         var ci = Ci;
-        const string Hosted = "    runs-on: ${{ matrix.runner }}\n";
-        var at = ci.IndexOf(Hosted, ci.IndexOf($"\n  {job}:\n", StringComparison.Ordinal), StringComparison.Ordinal);
+        // This job's own runs-on line, whatever it reads today (app's x64 leg joins on Linux once promoted, slice 6b).
+        var at = ci.IndexOf("\n    runs-on: ", ci.IndexOf($"\n  {job}:\n", StringComparison.Ordinal), StringComparison.Ordinal) + 1;
+        var end = ci.IndexOf('\n', at) + 1;
         var routed = ci[..at]
             + $"    runs-on: ${{{{ (matrix.runner == 'windows-latest' && {RunnerRouting.Guard}) && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]') || matrix.runner }}}}\n"
-            + ci[(at + Hosted.Length)..];
+            + ci[end..];
         string? ReadAction(string path) => File.Exists(Path.Combine(Root, path, "action.yml")) ? File.ReadAllText(Path.Combine(Root, path, "action.yml")) : null;
 
         Assert.Empty(CachePolicy.Violations(routed, ReadAction));
