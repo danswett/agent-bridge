@@ -68,6 +68,7 @@ public sealed class CopilotMcpSetupTests : IDisposable
     [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
     public async Task An_installed_hosts_start_moves_its_owned_direct_registration_to_the_shim_copy()
     {
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":true}}""");
         Assert.True((await Install()).Completed);
         var (installed, install) = Installed();
 
@@ -81,6 +82,7 @@ public sealed class CopilotMcpSetupTests : IDisposable
     [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
     public async Task Mcp_shim_false_moves_the_owned_registration_back_to_the_host_and_keeps_the_pointer()
     {
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":true}}""");
         Assert.True((await Install()).Completed);
         var (installed, install) = Installed();
         installed.RefreshMcpPointer();
@@ -109,9 +111,29 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Null(installed.McpShimProblem);
     }
 
+    // Release gate (#7559): with mcp.shim unset, an installed host registers itself, never the shim, and says why with the fixed code.
+    [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
+    public async Task With_mcp_shim_unset_an_installed_host_registers_itself_not_the_shim()
+    {
+        Assert.True((await Install()).Completed);
+        var (installed, install) = Installed();
+        var logged = new List<string>();
+        installed.McpLog = logged.Add;
+
+        installed.RefreshMcpPointer();
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+
+        var entry = JsonNode.Parse(File.ReadAllText(Config))!["mcpServers"]!["slipgates"]!;
+        Assert.Equal(Path.Combine(install, "current", "agent-bridge-host.exe"), (string?)entry["command"]);
+        Assert.Equal(["mcp"], entry["args"]!.AsArray().Select(a => (string?)a));
+        Assert.StartsWith("[mcp-shim-direct] ", installed.McpShimProblem);
+        Assert.Contains(logged, l => l.StartsWith("[mcp-shim-direct] ", StringComparison.Ordinal));
+    }
+
     [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
     public void Installed_setup_adopts_an_unowned_direct_registration_as_it_did_before_the_shim()
     {
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":true}}""");
         var (installed, install) = Installed();
         var host = Path.Combine(root, "AgentBridgeApp", "current", "agent-bridge-host.exe");
         Directory.CreateDirectory(Path.GetDirectoryName(Config)!);

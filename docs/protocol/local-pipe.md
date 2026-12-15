@@ -1184,7 +1184,7 @@ recorded SHA-256 matching and the files held open until the start. When an updat
 unanswered calls get an error saying they may have taken effect, as does a call whose write to it failed, which is
 never sent again; the next call starts it again, replaying the client's `initialize` first. The token reaches the server only through inherited environment. A host whose
 parent is the shim and that has no agent above it is classed Other, never the host's command line.
-`config set mcp.shim false` ([host-config.md](../host-config.md)) is the kill switch: every registration goes back to
+The shim is off by default: `config set mcp.shim true` ([host-config.md](../host-config.md)) turns it on, and while it is off (unset or `false`) every registration goes back to
 the host itself (Copilot's at the next host start, Claude's and Codex's at their next setup), while the pointer is
 still kept. That, and every fallback above, is logged with the fixed code `mcp-shim-direct`. The limit: a session
 whose registration runs the host directly, as one made before the shim or by a fallback does, loses its MCP server at
