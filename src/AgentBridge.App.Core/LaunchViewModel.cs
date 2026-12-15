@@ -736,6 +736,14 @@ public sealed partial class LaunchViewModel : Observable
         Submit(via, launch);
     }
 
+    // A launch that started took what it was sent with, so the next does not send it again: its prompt and role while the prompt is
+    // unchanged (one typed since stays), and its fleet name, held by that session now, so a second launch under it would be refused.
+    void WentWith(string? sentPrompt, string? sentFleetName)
+    {
+        if ((string.IsNullOrWhiteSpace(prompt) ? null : prompt) == sentPrompt) { Prompt = ""; CoordinatorRole = ""; }
+        if (sentFleetName is { } held && fleetName.Trim() == held) { FleetName = ""; }
+    }
+
     // The host's rule (FleetNames.IsValidName).
     static bool ValidFleetName(string name) => name.Length is > 0 and <= 64
         && name.All(c => char.IsAsciiLetterOrDigit(c) || c is ' ' or '_' or '.' or '+' or '(' or ')' or '-');
@@ -801,16 +809,14 @@ public sealed partial class LaunchViewModel : Observable
         var outcome = OutcomeOf(d);
         // A launch that started an agent now asking about its folder: the question, and the prompt
         // that went with it. A later busy launch naming it does not replace it.
-        if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, d.Request); }
+        if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, went.FleetName, d.Request); }
         FollowLate(m, d);
         if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
         if (outcome is "started" or "unconfirmed") { Headless = false; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
-            if (d.Payload is LaunchRequest sent && (string.IsNullOrWhiteSpace(prompt) ? null : prompt) == sent.Prompt) { Prompt = ""; CoordinatorRole = ""; }
-            // A name is held by the session it went with: a second launch under it would be refused.
-            if (d.Payload is LaunchRequest named && named.FleetName is { } held && fleetName.Trim() == held) { FleetName = ""; }
+            if (d.Payload is LaunchRequest sent) { WentWith(sent.Prompt, sent.FleetName); }
             Open(m, d);
         }
         // What it offers has changed: a resumed session is no longer resumable, a worktree counts.

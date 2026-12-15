@@ -800,7 +800,7 @@ public sealed class LaunchTests : IAsyncLifetime
         var question = Asking(clock.GetUtcNow());
         outcome = _ => AskingResult(question);
         options = options with { Busy = Waiting, Trust = [question] };
-        ui.Post(() => { launch.Prompt = Long; launch.Launch(); });
+        ui.Post(() => { launch.Prompt = Long; launch.FleetName = "SG Late"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "unconfirmed", "not confirmed");
         ui.Post(launch.Closed);
 
@@ -808,6 +808,7 @@ public sealed class LaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("", launch.Prompt);
+        Assert.Equal("", launch.FleetName);
         // A card asked to open before it arrived opens as it arrives: once it is here, it would have.
         await Wait.UntilAsync(() => main.AllCards.Any(c => c.Id == "new-1"), "its card");
         Assert.Empty(opened);
