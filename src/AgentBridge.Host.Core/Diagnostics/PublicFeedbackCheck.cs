@@ -41,6 +41,12 @@ public static partial class PublicFeedbackCheck
         if (new[] { title, body, reportId }.Concat(labels).Concat(repro).Any(s => s.Any(c => c > 0x7E || c < 0x20 && c != '\n'))) { return "non-ascii"; }
         if (!ReportId().IsMatch(reportId)) { return "report-id"; }
         if (labels.Any(l => !Label().IsMatch(l))) { return "label"; }
+        // A listed number of four or more digits never rides in the digits of the public text, padded or split across fields.
+        var digits = string.Concat(new[] { title, body }.Concat(repro).Concat(labels).SelectMany(s => s.Where(char.IsAsciiDigit)));
+        if (denied.Select(d => d.Trim().TrimStart('0')).Any(d => d.Length >= 4 && d.All(char.IsAsciiDigit) && digits.Contains(d, StringComparison.Ordinal)))
+        {
+            return "name";
+        }
         foreach (var text in repro.Prepend(title).Concat(labels))
         {
             if (Words(text, denied, knownIds) is { } why) { return why; }
@@ -76,12 +82,17 @@ public static partial class PublicFeedbackCheck
 
     // A listed name as whole words, in any case ("dswett", "Dana Example"); a listed number anywhere outside a longer one, even split.
     static bool Denied(string text, IReadOnlyCollection<string> denied) => denied.Any(d => d.Trim().Length > 0 && Regex.IsMatch(text,
-        d.Trim().All(char.IsAsciiDigit) ? $@"(?<!\d){string.Join("[ .,-]*", d.Trim().ToCharArray())}(?!\d)" : $@"(?<![A-Za-z0-9]){Regex.Escape(d.Trim())}(?![A-Za-z0-9])",
+        d.Trim().All(char.IsAsciiDigit) ? $@"(?<!\d)(?:0[ .,-]*)*{string.Join("[ .,-]*", d.Trim().ToCharArray())}(?!\d)" : $@"(?<![A-Za-z0-9]){Regex.Escape(d.Trim())}(?![A-Za-z0-9])",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)));
 
     static bool Identifier(string dotted) => dotted.Split('.').All(segment => Part().Matches(segment) is { Count: > 0 } parts
         && string.Concat(parts.Select(p => p.Value)) == segment
         && parts.All(p => PublicFeedbackWords.Prose.Contains(p.Value.ToLowerInvariant()) || PublicFeedbackWords.Code.Contains(p.Value.ToLowerInvariant())));
+
+    // Parts run together in an identifier (System.MayException), so a listed name is checked against them as separate words.
+    static string? IdentifierRefusal(string dotted, IReadOnlyCollection<string> denied) =>
+        Denied(string.Join(' ', dotted.Split('.').SelectMany(s => Part().Matches(s).Select(p => p.Value))), denied) ? "name"
+        : Identifier(dotted) ? null : "unknown-word";
 
     static string? Body(string body, string reportId, IReadOnlyCollection<string> denied, IReadOnlyCollection<string> knownIds)
     {
@@ -94,7 +105,7 @@ public static partial class PublicFeedbackCheck
             if (Field().IsMatch(line))
             {
                 var value = line[(line.IndexOf(':') + 2)..];
-                if (line.StartsWith("Exception: ", StringComparison.Ordinal)) { if (!Identifier(value)) { return "unknown-word"; } }
+                if (line.StartsWith("Exception: ", StringComparison.Ordinal)) { if (IdentifierRefusal(value, denied) is { } why) { return why; } }
                 else if (line.StartsWith("Area: ", StringComparison.Ordinal) || line.StartsWith("Symptom: ", StringComparison.Ordinal)
                     || line.StartsWith("Reason: ", StringComparison.Ordinal))
                 {
@@ -105,7 +116,7 @@ public static partial class PublicFeedbackCheck
             if (line.StartsWith("at ", StringComparison.Ordinal))
             {
                 if (!Frame().IsMatch(line)) { return "foreign-frame"; }
-                if (!Identifier(line[3..])) { return "unknown-word"; }
+                if (IdentifierRefusal(line[3..], denied) is { } why) { return why; }
                 continue;
             }
             if (line.StartsWith("Report: ", StringComparison.Ordinal))

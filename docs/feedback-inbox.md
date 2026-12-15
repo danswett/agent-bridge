@@ -141,7 +141,8 @@ unreadable file included, blocks. A blocked report stays private and is labelled
   (our namespaces, no paths or arguments) and exactly one `Report: <reportId>`.
 - The title and each triager-written repro step are generic words. In order, each has its own code:
   `quoted-text` (any quote or a `>` quote), `url`, `path`, `email`, `foreign-guid` (any GUID not on
-  `--known-ids`), `name` (a `--deny` entry, or this machine's name or user, as whole words),
+  `--known-ids`), `name` (a `--deny` entry, or this machine's name or user, as whole words, also inside
+  our identifiers; a listed number of four or more digits anywhere in the digits of the text, even padded or split between adjacent digits),
   `machine-name`, `opaque-token` (16 or more characters with a digit), `character` for anything
   outside letters, digits, spaces and `.,:;()?!+-`, then `unknown-word` for any word not on the reviewed
   list (`PublicFeedbackWords`), so an alias nobody listed, a secret or encoded data cannot pass. Labels

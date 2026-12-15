@@ -96,7 +96,20 @@ public sealed class PublicFeedbackCheckTests
         Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(body: Body.Replace("Version: 0.1.13747", "Version: 0.1.7319")), denied, []));
         Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(body: Body.Replace("Version: 0.1.13747", "Version: 0.1-preview73.19")), denied, []));
         Assert.Equal("body-line", Check(Text(body: Body.Replace("OS: Windows 11 x64", "OS: Windows 11.7319 x64"))));
+        // Padded, or split across fields or lines (self-review of the rebased head).
+        Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(body: Body.Replace("Count: 3", "Count: 07319")), denied, []));
+        string[] longer = ["731942"];
+        Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(body: Body.Replace("Count: 3", "Count: 731\nCount: 942")), longer, []));
+        Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(repro: ["Wait 731 seconds.", "Wait 942 seconds."]), longer, []));
     }
+
+    // A listed name is denied inside our identifiers too, where its parts run together (self-review of the rebased head).
+    [Theory]
+    [InlineData("Exception: System.MayException", "May")]
+    [InlineData("at AgentBridge.App.MayConnect", "May")]
+    [InlineData("at AgentBridge.App.DanaExampleOpen", "Dana Example")]
+    public void A_listed_name_inside_an_identifier_is_blocked(string line, string name) =>
+        Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(body: Body.Replace("Count: 3", line)), [name], []));
 
     [Fact]
     public void Body_values_and_labels_pass_the_privacy_rules_too()
