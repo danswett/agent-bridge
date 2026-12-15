@@ -23,6 +23,7 @@ public class FeedbackBundleTests
         public bool IgnoreCancel;
         public bool FailTurns;
         public IReadOnlyList<string>? Journal;
+        public IReadOnlyList<string>? WideJournal;
         public string? LastState;
         public IReadOnlyList<string>? Crashes;
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
@@ -47,7 +48,7 @@ public class FeedbackBundleTests
             if (Journal is not null) { return Journal; }
             return ["connected", $"Authorization: Bearer {Secret}", @"opened C:\Users\alice\repos\x", "mail bob@example.com"];
         }
-        public async Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, CancellationToken ct) => new(await JournalTailAsync(FeedbackLimits.MaxJournalLines, ct), LastState);
+        public async Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, bool wide, CancellationToken ct) => new(wide && WideJournal is not null ? WideJournal : await JournalTailAsync(FeedbackLimits.MaxJournalLines, ct), LastState);
         public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>(Crashes ?? (Junk ? Enumerable.Repeat(new string((char)1, 8000), 5).ToList() : [$"2026-11-08T01:59:00.0000000-08:00 System.InvalidOperationException 0x80131509\n   at AgentBridge.App.Core.Feedback.Probe.Run(String x) in C:\\Users\\alice\\a.cs:line 4\nboom token={Secret}"]));
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct) => FailTurns ? throw new IOException("x") : Task.FromResult(Turns);
     }
@@ -893,6 +894,49 @@ public class FeedbackBundleTests
         Assert.Equal(FeedbackRefusalReason.RedactionFailed, Assert.IsType<FeedbackGatherResult.Refused>(result).Reason);
     }
 
+    const string Busy = "busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy";
+
+    [Fact]
+    public async Task Additional_diagnostic_data_adds_only_the_additional_log_and_its_caps_hold()
+    {
+        var wide = Enumerable.Range(0, 2600).Select(i => $"2026-11-08T09:{i / 60 % 60:00}:{i % 60:00}.0000000+00:00 step {i} at C:\\Users\\alice\\x " + Busy).ToList();
+        var off = Ready(await Gather(new Fake { WideJournal = wide }));
+        var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
+
+        Assert.Equal(["additionalLog"], on.Items.Select(i => i.Id).Except(off.Items.Select(i => i.Id)));
+        Assert.True(on.Items.Single(i => i.Id == "additionalLog").Optional);
+        using var offDoc = JsonDocument.Parse(off.Text);
+        using var onDoc = JsonDocument.Parse(on.Text);
+        Assert.False(offDoc.RootElement.TryGetProperty("additionalLog", out _));
+        Assert.Equal(offDoc.RootElement.EnumerateObject().Select(p => p.Name).Append("additionalLog"), onDoc.RootElement.EnumerateObject().Select(p => p.Name));
+        var lines = onDoc.RootElement.GetProperty("additionalLog").EnumerateArray().Select(l => l.GetString()!).ToList();
+        Assert.InRange(lines.Count, 1, FeedbackLimits.MaxAdditionalLogLines - 1);
+        Assert.EndsWith("step 2599 at <path> " + Busy, lines[^1]);
+        Assert.InRange(Encoding.UTF8.GetByteCount(onDoc.RootElement.GetProperty("additionalLog").GetRawText()), 0, FeedbackLimits.MaxAdditionalLogBytes);
+        Assert.DoesNotContain("alice", on.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.False(FeedbackRedactor.BundleHasSecret(on.Text));
+    }
+
+    [Fact]
+    public async Task Additional_diagnostic_data_with_a_line_cap_only_keeps_the_newest_2000_lines()
+    {
+        var wide = Enumerable.Range(0, 2600).Select(i => $"2026-11-08T09:00:00.0000000+00:00 s{i}").ToList();
+        var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
+        using var doc = JsonDocument.Parse(on.Text);
+        var lines = doc.RootElement.GetProperty("additionalLog").EnumerateArray().Select(l => l.GetString()!).ToList();
+        Assert.Equal(FeedbackLimits.MaxAdditionalLogLines, lines.Count);
+        Assert.EndsWith(" s600", lines[0]);
+    }
+
+    [Fact]
+    public async Task Additional_diagnostic_data_that_cannot_be_masked_refuses_the_report()
+    {
+        var calls = 0;
+        var source = new FeedbackBundleSource(new Fake { Journal = ["connected"], WideJournal = ["older", "connected"] }) { Masker = s => ++calls > 1 ? throw new InvalidOperationException("mask broke") : s };
+        var result = await source.GatherAsync(new FeedbackRequest { IncludeAdditional = true }, null, default);
+        Assert.Equal(FeedbackRefusalReason.RedactionFailed, Assert.IsType<FeedbackGatherResult.Refused>(result).Reason);
+    }
+
     [Fact]
     public async Task A_credential_entry_is_masked_in_place_and_the_next_entry_is_kept_and_redacted()
     {
@@ -957,7 +1001,7 @@ public class FeedbackBundleTests
         public Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<FeedbackAgent>>([]);
         public Task<IReadOnlyDictionary<string, string>> ConfigAsync(CancellationToken ct) => Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
         public Task<IReadOnlyList<string>> JournalTailAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>([]);
-        public Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, CancellationToken ct) { seen(at); return Task.FromResult<FeedbackLogWindow?>(new(["connected"], null)); }
+        public Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, bool wide, CancellationToken ct) { seen(at); return Task.FromResult<FeedbackLogWindow?>(new(["connected"], null)); }
         public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>([]);
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<FeedbackSessionTurn>?>(null);
     }

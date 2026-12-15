@@ -24,6 +24,7 @@ public sealed class FeedbackReviewViewModel : Observable
     byte[]? screenshot;
     bool includeTurns;
     readonly DateTimeOffset reportedAt = DateTimeOffset.Now;
+    bool includeAdditional;
     bool rowsExpanded;
     string previewText = "";
     IReadOnlyList<FeedbackReviewRow> rows = Array.Empty<FeedbackReviewRow>();
@@ -79,6 +80,16 @@ public sealed class FeedbackReviewViewModel : Observable
         }
     }
 
+    // "Include additional diagnostic data" (Eng ruling m266): off by default.
+    public bool IncludeAdditional
+    {
+        get => includeAdditional;
+        set { if (includeAdditional != value) { includeAdditional = value; Raise(nameof(IncludeAdditional)); Regather(); } }
+    }
+
+    public const string AdditionalLabel = "Include additional diagnostic data";
+    public static string AdditionalHelp => $"Adds up to {FeedbackLimits.MaxAdditionalLogLines} earlier lines ({FeedbackLimits.MaxAdditionalLogBytes / 1024} KB) of the activity log, masked the same way.";
+
     // First gather, when the dialog opens.
     public void Start() => Regather();
 
@@ -117,7 +128,7 @@ public sealed class FeedbackReviewViewModel : Observable
             cancel = running = new CancellationTokenSource();
             request = recovery is not null
                 ? new FeedbackRequest { Recovery = new(recovery, "", null, []) }
-                : new FeedbackRequest { Note = note, ScreenshotPng = screenshot, SessionTurnsFor = includeTurns ? SessionId : null, ReportedAt = reportedAt };
+                : new FeedbackRequest { Note = note, ScreenshotPng = screenshot, SessionTurnsFor = includeTurns ? SessionId : null, ReportedAt = reportedAt, IncludeAdditional = includeAdditional };
         }
         try { previous?.Cancel(); } catch (ObjectDisposedException) { }
         send.BeginGathering();

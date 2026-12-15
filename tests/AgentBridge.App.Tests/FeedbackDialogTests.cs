@@ -189,7 +189,7 @@ public sealed class FeedbackDialogTests
         Assert.All(controls, e => { Assert.NotNull(e.Attribute("AutomationProperties.AutomationId")); Assert.NotNull(e.Attribute("AutomationProperties.Name")); });
         Assert.Equal("True", xml.Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "FeedbackPreview").Attribute("IsReadOnly")?.Value);
         Assert.Contains("RowsExpanded", xml.Descendants().Single(e => e.Name.LocalName == "Expander").Attribute("IsExpanded")?.Value);
-        Assert.Equal("False", xml.Descendants().Single(e => e.Name.LocalName == "CheckBox").Attribute("IsChecked")?.Value);
+        Assert.All(xml.Descendants().Where(e => e.Name.LocalName == "CheckBox"), e => Assert.Equal("False", e.Attribute("IsChecked")?.Value));
     }
 
     sealed class Source : IFeedbackBundleSource
@@ -252,10 +252,10 @@ public sealed class FeedbackDialogTests
             class QueueDispatcher(object queue) : AgentBridge.App.Core.IUiDispatcher { public void Post(Action action) => action(); }
             static class Ui { public static Microsoft.UI.Xaml.Visibility Show(bool value) => value ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed; }
             public sealed partial class FeedbackDialog {
-                readonly Microsoft.UI.Xaml.Controls.TextBlock Unavailable = new(), Result = new(), RetryHint = new(), ScreenshotProblem = new(), RecoveryNotice = new();
+                readonly Microsoft.UI.Xaml.Controls.TextBlock Unavailable = new(), Result = new(), RetryHint = new(), ScreenshotProblem = new(), RecoveryNotice = new(), AdditionalHelp = new();
                 readonly Microsoft.UI.Xaml.Controls.TextBox Note = new(), Preview = new();
                 readonly Microsoft.UI.Xaml.Controls.Button ReviewControls = new(), Send = new(), Retry = new(), Screenshot = new(), RemoveScreenshot = new();
-                readonly Microsoft.UI.Xaml.Controls.ItemsControl Rows = new(); readonly Microsoft.UI.Xaml.Controls.CheckBox Turns = new();
+                readonly Microsoft.UI.Xaml.Controls.ItemsControl Rows = new(); readonly Microsoft.UI.Xaml.Controls.CheckBox Turns = new(), Additional = new();
                 void InitializeComponent() { }
                 public string Availability => Unavailable.Text; public string PreviewText => Preview.Text; public object? TurnsLabel => Turns.Content; public string ResultText => Result.Text; public string ScreenshotError => ScreenshotProblem.Text;
                 public bool SendVisible => Send.Visibility == Microsoft.UI.Xaml.Visibility.Visible; public bool SendEnabled => Send.IsEnabled; public bool RetryEnabled => Retry.IsEnabled;

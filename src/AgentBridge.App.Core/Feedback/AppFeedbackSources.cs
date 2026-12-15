@@ -117,15 +117,16 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
         return Task.FromResult<IReadOnlyList<string>>(lines.Count > maxLines ? [FeedbackBundleSource.JournalOmitted] : lines);
     }
 
-    // The default report's log (Eng ruling m266): the entries written from LogBefore ahead of `at` to LogAfter past it,
+    // The default report's log (Eng ruling m266): the entries written from LogBefore ahead of `at` (wide: from the start) to LogAfter past it,
     // the newest whole entries within MaxJournalLines lines, and the newest last-state line in the log. An entry is a timed
     // line and the untimed lines AppLog continued it on; a line still being written (no newline yet) is left out. The
     // gather does not wait: `at` is when the person asked to report. An entry that names a credential is masked in
     // place as one LineMasked line, its continuations with it; the entries around it are kept (Eng ruling m266).
     // Raw: the gatherer masks every line before it is shown or sent.
-    public Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, CancellationToken cancellationToken)
+    public Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, bool wide, CancellationToken cancellationToken)
     {
-        var from = at - FeedbackLimits.LogBefore;
+        var from = wide ? DateTimeOffset.MinValue : at - FeedbackLimits.LogBefore;
+        var cap = wide ? FeedbackLimits.MaxAdditionalLogLines : FeedbackLimits.MaxJournalLines;
         var to = at + FeedbackLimits.LogAfter;
         var entries = new List<(DateTimeOffset? At, List<string> Lines)>();
         foreach (var name in new[] { "app.log.1", "app.log" })
@@ -155,7 +156,7 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
             if (when is { } t && t >= from && t <= to) { kept.Add(omitted ? [FeedbackBundleSource.LineMasked] : lines); }
         }
         var count = 0;
-        var newest = kept.AsEnumerable().Reverse().TakeWhile(e => (count += e.Count) <= FeedbackLimits.MaxJournalLines).Reverse().SelectMany(e => e).ToList();
+        var newest = kept.AsEnumerable().Reverse().TakeWhile(e => (count += e.Count) <= cap).Reverse().SelectMany(e => e).ToList();
         return Task.FromResult<FeedbackLogWindow?>(new(newest, lastState));
     }
 

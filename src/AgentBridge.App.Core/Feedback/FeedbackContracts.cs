@@ -16,6 +16,9 @@ public static class FeedbackLimits
     // The app.log window around a report (Eng ruling m266): the lines from LogBefore ahead of it to LogAfter past it, at most MaxJournalLines.
     public static readonly TimeSpan LogBefore = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan LogAfter = TimeSpan.FromSeconds(10);
+    // "Include additional diagnostic data" (m266): the log before the report, to these bounds, masked the same way.
+    public const int MaxAdditionalLogLines = 2000;
+    public const int MaxAdditionalLogBytes = 256 * 1024;
     public const int MaxCrashRecords = 5;
     // The diagnostics journal's records (#737): the newest, within both bounds.
     public const int MaxDiagnosticsEntries = 200;
@@ -70,6 +73,8 @@ public sealed record FeedbackRequest
     public string? SessionTurnsFor { get; init; }
     // When the person asked to report (Eng ruling m266): the report's time and its log window's anchor. Null: when it gathers.
     public DateTimeOffset? ReportedAt { get; init; }
+    // "Include additional diagnostic data" (Eng ruling m266); off by default.
+    public bool IncludeAdditional { get; init; }
 }
 
 public enum FeedbackRefusalReason
@@ -161,8 +166,9 @@ public interface IFeedbackSources
     // Last turns of one session, newest last; null when the session is unknown.
     Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string sessionId, int max, CancellationToken cancellationToken);
     // The log around a report made at `at` (Eng ruling m266), newest last, and its newest last-state line. Raw; the gatherer masks it.
-    async Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, CancellationToken cancellationToken) =>
-        new(await JournalTailAsync(FeedbackLimits.MaxJournalLines, cancellationToken), null);
+    // Wide: everything before it too, to MaxAdditionalLogLines, for "Include additional diagnostic data".
+    async Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, bool wide, CancellationToken cancellationToken) =>
+        new(await JournalTailAsync(wide ? FeedbackLimits.MaxAdditionalLogLines : FeedbackLimits.MaxJournalLines, cancellationToken), null);
     // The diagnostics journal (#737), newest first: closed records only, no text. Null when there is none to read.
     Task<FeedbackDiagnostics?> DiagnosticsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<FeedbackDiagnostics?>(null);
 }

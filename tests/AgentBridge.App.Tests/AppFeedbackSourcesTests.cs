@@ -69,7 +69,7 @@ public sealed class AppFeedbackSourcesTests : IDisposable
         File.WriteAllText(Path.Combine(dir, "app.log"),
             Line(-5, "UI hang: the last UI state, 2 s before the freeze was seen: Settings") + Line(10, "last kept") + Line(11, "too late") + "  late continuation\n" + "2026-11-08T10:00:00 being writ");
 
-        var window = (await Sources().LogWindowAsync(At, default))!;
+        var window = (await Sources().LogWindowAsync(At, false, default))!;
 
         Assert.Equal([Line(-60, "first kept").TrimEnd(), "  continued", Line(-5, "UI hang: the last UI state, 2 s before the freeze was seen: Settings").TrimEnd(), Line(10, "last kept").TrimEnd()], window.Lines);
         Assert.Equal("UI hang: the last UI state, 2 s before the freeze was seen: Settings", window.LastState);
@@ -82,7 +82,7 @@ public sealed class AppFeedbackSourcesTests : IDisposable
             Line(-600, "UI hang: the last UI state: none was recorded (no ping was ever answered)") + Line(-300, "UI hang: the last UI state, 1 s before the freeze was seen: Chat")
             + string.Concat(Enumerable.Range(0, 300).Select(i => Line(-30, $"line {i}"))));
 
-        var window = (await Sources().LogWindowAsync(At, default))!;
+        var window = (await Sources().LogWindowAsync(At, false, default))!;
 
         Assert.Equal(FeedbackLimits.MaxJournalLines, window.Lines.Count);
         Assert.EndsWith("line 100", window.Lines[0]);
@@ -91,12 +91,26 @@ public sealed class AppFeedbackSourcesTests : IDisposable
     }
 
     [Fact]
+    public async Task The_wide_log_window_reaches_before_the_minute_and_keeps_at_most_the_newest_2000_lines()
+    {
+        File.WriteAllText(Path.Combine(dir, "app.log.1"), Line(-3600, "an hour ago"));
+        File.WriteAllText(Path.Combine(dir, "app.log"), Line(-600, "ten minutes ago") + Line(11, "too late"));
+
+        Assert.Equal([Line(-3600, "an hour ago").TrimEnd(), Line(-600, "ten minutes ago").TrimEnd()], (await Sources().LogWindowAsync(At, true, default))!.Lines);
+
+        File.WriteAllText(Path.Combine(dir, "app.log"), string.Concat(Enumerable.Range(0, 2500).Select(i => Line(-900, $"line {i}"))));
+        var wide = (await Sources().LogWindowAsync(At, true, default))!;
+        Assert.Equal(FeedbackLimits.MaxAdditionalLogLines, wide.Lines.Count);
+        Assert.EndsWith("line 500", wide.Lines[0]);
+    }
+
+    [Fact]
     public async Task A_credential_entry_and_its_continuations_are_masked_in_place_and_the_next_entry_is_kept()
     {
         File.WriteAllText(Path.Combine(dir, "app.log.1"), Line(-61, "password=") + Line(-50, "UI hang: the last UI state, 1 s before the freeze was seen: token=MapleBoat7!"));
         File.WriteAllText(Path.Combine(dir, "app.log"), Line(-40, "token:") + "  MapleBoat8!\n" + Line(-30, "relay connected"));
 
-        var window = (await Sources().LogWindowAsync(At, default))!;
+        var window = (await Sources().LogWindowAsync(At, false, default))!;
 
         Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, Line(-30, "relay connected").TrimEnd()], window.Lines);
         Assert.Equal(FeedbackBundleSource.LineMasked, window.LastState);

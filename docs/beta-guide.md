@@ -656,8 +656,9 @@ settings, the app's activity log from a minute before the report (paths, names, 
 ids and secrets masked; a log entry that names a password or token is masked whole), the last UI state
 the app recorded before a freeze, recent crashes (when, the error type and code, and where in the
 app's own code; no messages or paths),
-and your note. A screenshot and the last turns of one session are added only if you choose
-them. "What's included" lists each part, and the preview shows exactly what is sent.
+and your note. A screenshot, the last turns of one session and **Include additional diagnostic
+data** (up to 2000 earlier lines of the activity log, masked the same way) are added only if you
+choose them. "What's included" lists each part, and the preview shows exactly what is sent.
 
 When the app did not close cleanly, the next launch opens a crash report and sends it once without a
 click. A crash report holds only the app version, when and at which stage it stopped, how long it

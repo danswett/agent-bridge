@@ -21,6 +21,7 @@ Schema `slipgates-feedback.v1`, the PWA's, with `platform: "Windows"`. In order:
 | note | the tester's text, with secrets replaced by `[redacted]` | 1000 chars |
 | screenshot | optional PNG, base64 | 1 MiB |
 | sessionTurns | optional, off by default, one session the person names | 20 turns of 2000 chars |
+| additionalLog | optional, off by default: "Include additional diagnostic data" (Eng ruling m266). The activity log before the report (no 60 s floor; up to 10 s after), masked and left out entry by entry exactly as `journal`; if masking fails, nothing is sent | the newest 2000 lines of 400 chars, and at most 256 KB as written in the bundle |
 
 The whole bundle is capped at 2 MiB and gathering at 10 s. A source that cannot be read
 becomes `"unavailable"`; the error is never recorded, since it could carry content.
