@@ -1073,7 +1073,12 @@ async Task<int> ServeAsync(HostHandover handover)
         try { standaloneHooks.RefreshMcpPointer(); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         { Log($"The MCP shim's host pointer could not be refreshed: {e.Message}"); }
-        // An update may refresh prior consent, never opt a new profile in.
+        // With agent messaging on and Copilot set up, the host registers slipgates itself so nobody has to press
+        // anything (Chief, Dec 15); it never writes over a foreign entry or re-adds one the person removed. After it,
+        // the owned refresh below keeps an existing registration current.
+        try { if (agentSetup.AutoRegisterMcp() is { } line) { Log(line); } }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        { Log($"[{StandaloneHooks.AutoMcpCode}] not registered: {e.Message}"); }
         try { agentSetup.MessagingMcp(AgentBridge.Host.Lite.LiteKill.IsOn(identity.Folder), ownedOnly: true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         { Log($"Owned Copilot MCP registration could not be refreshed: {e.Message}"); }

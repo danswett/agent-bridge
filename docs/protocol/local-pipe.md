@@ -1150,8 +1150,17 @@ Registration uses the packaged host, never a repository or Node script: an insta
 `<root>\current` or `<root>\slots\<name>`, with `<root>\Update.exe`) registers the MCP shim below; anything else
 registers `agent-bridge-host.exe mcp` as before, as does an installed host whose shim cannot be staged (the
 host's log says why).
-On startup/update only a previously owned registration is refreshed, subject to read-only
-and messaging/kill guards; a deleted entry requires fresh setup consent, not automatic recreation.
+On startup/update an owned registration is refreshed, subject to read-only and messaging/kill guards. Before
+that, the host registers one itself (Chief, Dec 15): with messaging on (not killed or `off`) and
+Copilot set up for this profile (its ownership record names the profile, `setupCompleted` true), a profile with no
+owned registration gets the same entry as consented setup writes (the shim, or the host itself while the shim is
+off), and the host logs one line starting `[mcp-auto-register]`. It never writes over a foreign or edited
+`slipgates`/`agent-bridge` entry (it logs why and leaves the file alone) and never re-adds one the person removed:
+an owned entry gone from the file (found at start, whatever messaging and setup say, or when messaging is turned
+off) drops the host's ownership record and writes `<profile>\mcp-optout.json`, as
+does removing Copilot's setup. While that marker exists startup registers nothing; only a person's own
+registration (Settings messaging on with its confirm, or Copilot setup with the MCP tick) removes it. Turning
+messaging off while the entry is still there writes no marker.
 Existing stdio MCP children, and readable `agent-bridge-host` runs of `send`, `inbox read`, `fleet list` and `fleet end`,
 are clients, not serving-host update blockers; the app waits up to 10 s for non-MCP ones to end.
 
