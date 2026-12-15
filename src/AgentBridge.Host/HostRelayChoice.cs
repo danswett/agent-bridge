@@ -1,6 +1,6 @@
 namespace AgentBridge.Host;
 
-// Which relay a serving host connects to, and how it treats a refused token (#7608; VM6's 4001 bad-token after the 14021 update).
+// Which relay a serving host connects to, and how it treats a refused token (#7608; one VM's 4001 bad-token after the 14021 update).
 internal static class HostRelayChoice
 {
     // There is one relay (owner, Dec 15). A release host uses it whatever a relay.txt, --relay or AGENT_BRIDGE_RELAY says; a token

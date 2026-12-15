@@ -1049,7 +1049,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // The relay that issued the account in use: a sign-in during this run (the app's, or the
     // CLI's in another process) decides it, over --relay and AGENT_BRIDGE_RELAY, so a token
     // is never sent to a relay other than the one that gave it.
-    // At start too (#7608, VM6's 4001 after the 14021 update): the account read at start goes with the relay it was saved with,
+    // At start too (#7608, one VM's 4001 after the 14021 update): the account read at start goes with the relay it was saved with,
     // read together once, so --relay or AGENT_BRIDGE_RELAY never takes its token elsewhere (HostRelayChoice).
     Uri? signedInRelay = HostRelayChoice.AccountRelay(identity.Account is not null, () => SavedRelay(identity));
     Uri? ServeRelay() => signedInRelay ?? RelayUri(identity);
