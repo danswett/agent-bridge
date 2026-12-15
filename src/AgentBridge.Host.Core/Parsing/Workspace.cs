@@ -51,9 +51,10 @@ internal sealed record Workspace(string? Name, string? Cwd, string? Repository, 
         var comment = Enumerable.Range(1, Math.Max(0, header.Length - 1)).FirstOrDefault(k => header[k] == '#' && header[k - 1] is ' ' or '\t', -1);
         if (comment >= 0) { header = header[..comment].TrimEnd(); }
         if (header.Length is 0 or > 3 || header[0] is not ('|' or '>') || header[1..].Any(c => c is not ('+' or '-' or (>= '1' and <= '9')))) { return null; }
-        // Its lines are indented as its first non-blank one is; a line indented less (the next key, a comment) ends it.
+        // Its lines are indented as its header's digit says (a top-level key's), else as its first non-blank one is; a line indented
+        // less (the next key, a comment) ends it.
         var kept = new List<string>();
-        var indent = 0;
+        var indent = header.Skip(1).Where(char.IsAsciiDigit).Select(c => c - '0').FirstOrDefault();
         for (var i = at + 1; i < lines.Length; i++)
         {
             var line = lines[i].TrimEnd('\r');
