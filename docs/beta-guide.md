@@ -245,7 +245,7 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    your machines through the same route as `fleet launch --target`. An optional `headless: true`
    starts a headless Copilot session, as `fleet launch --headless` (only Copilot, a workspace that
    is not a new worktree, no effort or context, and only while that host's `agents.headless.copilot`
-   is on; another machine refuses it until it can honor the source's start-slot proof).
+   is on, the default; another machine refuses it until it can honor the source's start-slot proof).
    `end_agent_session` has only the narrow agent-started target route below.
    Registration does not restore legacy reply or widen the end route.
 
@@ -661,9 +661,12 @@ data** (up to 2000 earlier lines of the activity log, masked the same way) are a
 choose them. "What's included" lists each part, and the preview shows exactly what is sent.
 
 When the app did not close cleanly, the next launch opens a crash report and sends it once without a
-click. A crash report holds only the app version, when and at which stage it stopped, how long it
+click. An update closing the app, or Windows shutting down, restarting or signing you out, is a clean close and
+is not reported. A crash report holds only the app version, when and at which stage it stopped, how long it
 was stalled, how many unclean exits there were, and the exception's type and error code: no stack,
-log text, paths or session content.
+log text, paths or session content. To review each one first, turn off Settings > This app >
+**Send crash reports automatically**: the report then waits for **Send**, and closing it unsent
+discards it.
 
 ## Uninstall
 

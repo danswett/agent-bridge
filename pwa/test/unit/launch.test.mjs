@@ -121,6 +121,9 @@ test('launch options leave out launchers this app does not know and anything unr
   assert.deepEqual(o.resumable.map((r) => r.id), ['x']);
   assert.deepEqual(o.defaults, { agent: 'codex', workspace: 'B', permissions: 'ask' });
   assert.equal(readLaunchOptions(undefined).defaults.agent, null);
+  assert.equal(o.headless, false);
+  assert.equal(readLaunchOptions({ headless: true }).headless, true);
+  assert.equal(readLaunchOptions({ headless: 'true' }).headless, false);
 });
 
 test('launch options keep well-formed resumable omissions without requiring a known reason', () => {
@@ -152,6 +155,10 @@ test('a launch the machine would refuse is caught before it is sent, in the mach
   assert.equal(checkLaunch({ agent: 'copilot', workspace: 'B', prompt: 'hello' }), null);
   assert.equal(checkLaunch({ agent: 'copilot', resume: 'x', prompt: '' }), null);
   assert.match(checkLaunch({ agent: 'gemini' }), /unknown agent 'gemini'/);
+  assert.equal(checkLaunch({ agent: 'copilot', workspace: 'B', headless: true }), null);
+  for (const l of [{ agent: 'codex' }, { resume: 'x' }, { transfer: {} }, { oneShot: true }, { attachments: [{ id: REQUEST }] }]) {
+    assert.match(checkLaunch({ agent: 'copilot', workspace: 'B', headless: true, ...l }), /headless is only for an explicit new copilot session/);
+  }
   assert.match(checkLaunch({ workspace: 'B', resume: 'x' }), /not both/);
   assert.match(checkLaunch({ workspace: 'B', permissions: 'yolo' }), /unknown permissions/);
   assert.match(checkLaunch({ workspace: 'B', model: '--yolo' }), /not a model/);

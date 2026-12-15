@@ -1204,7 +1204,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
         // names its session (NameLaunched, on the first keeper.session ack). It reaches the keeper by its environment only (Eng's (5)), which
         // the keeper's Copilot and its agent-bridge MCP server inherit, so the session can send as a console one can (owner, pilot Dec 14).
-        if (credentials is not null && options.AgentsOn?.Invoke() != false)
+        // Only with agents on (a host with no switch wired mints nothing: fails closed).
+        if (credentials is not null && options.AgentsOn?.Invoke() == true)
         {
             try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(Provisional(key), Provisional(key), agentPrincipal is not null ? 1 : 0); }
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
@@ -1221,7 +1222,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: the headless launch record could not be given up: {e.Message}"); return; }
             if (!gone) { return; }
-            DropCredential(key);
+            DropCredential(key, "its headless launch was given up");
             if (failed) { RequestFailed?.Invoke(key); } else { RequestNotStarted?.Invoke(key); }
         }
         // The keeper's commit, or a Started answer with no commit (the keeper path found the session already named): one follower either way.
@@ -1285,10 +1286,44 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 continue;
             }
             if (session is not null) { NameCredential(key, session); _ = FollowHeadless(key, session, null, null, null); continue; }
+            // Its keeper still running (negotiating ACP when the host stopped): it reconnects and names the session, so the record is kept.
+            if (KeeperAlive(headless, key)) { _ = FollowUnnamedAsync(headless, key); continue; }
             log($"launch {Short(key)}: a headless launch left unfinished by a restart named no session; its launch record is given up");
-            try { if (provenance.AbandonUnbound(key)) { DropCredential(key); } }
+            // Unnamed only: a null Named can be an account store this host cannot read now (signed out), not proof the keeper named nothing, so
+            // a named credential is left to its keeper's life. (An unnamed one is already gone: the credential store drops them at load.)
+            try { if (provenance.AbandonUnbound(key)) { credentials?.AbandonUnnamed(Provisional(key)); } }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
         }
+    }
+
+    bool KeeperAlive(IHeadlessLauncher headless, Guid key)
+    {
+        try { return headless.KeeperAlive(key); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(key)}: its keeper could not be read ({e.GetType().Name})"); return false; }
+    }
+
+    // After a restart: a launch whose keeper still runs but had not named its session yet. Followed (each PollInterval, within FollowFor) until
+    // the keeper names it, then bound as any recovered launch; its keeper gone, or FollowFor past, it is given up as one that named nothing.
+    async Task FollowUnnamedAsync(IHeadlessLauncher headless, Guid key)
+    {
+        var until = options.Time.GetUtcNow() + options.FollowFor;
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(options.PollInterval, options.Time);
+                if (!provenance.Unfinished(key)) { return; }
+                string? session = null;
+                try { session = headless.Named(key); }
+                catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(key)}: its launch could not be read ({e.GetType().Name})"); }
+                if (session is not null) { _ = FollowHeadless(key, session, null, null, null); return; }
+                if (!KeeperAlive(headless, key) || options.Time.GetUtcNow() >= until) { break; }
+            }
+            log($"launch {Short(key)}: a headless launch left unfinished by a restart named no session; its launch record is given up");
+            provenance.AbandonUnbound(key);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        { log($"launch {Short(key)}: a headless launch left unfinished by a restart could not be followed ({e.GetType().Name}); its record is kept"); }
     }
 
     // H2: the provisional session an unnamed headless credential is issued under. Made from the launch's key but never a session id an
@@ -1328,6 +1363,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: the agent credential could not be named (attempt {attempt}): {e.GetType().Name}"); }
+            // Unawaited: anything else is a bug, logged here and not retried, never left unobserved.
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                log($"launch {Short(key)}: the agent credential could not be named: {e.GetType().Name}; not retried");
+                return;
+            }
             if (left <= TimeSpan.Zero)
             {
                 log($"launch {Short(key)}: headless session {Short(session)} was left with no agent credential: naming kept failing");
@@ -1340,10 +1381,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
-    // A headless launch given up: its unnamed credential (H2) is dead too.
-    void DropCredential(Guid key)
+    // A headless launch given up: its credential (H2) is dead too, revoked by its launch whether it is named yet or not, in one step under the
+    // store's lock. An unnamed-only drop would miss one named already (the keeper committed, then its session was never bound, or a naming
+    // racing this give-up) and leave it valid for days; a naming after this finds nothing to name.
+    void DropCredential(Guid key, string why)
     {
-        try { credentials?.AbandonUnnamed(Provisional(key)); }
+        try { credentials?.RevokeLaunch(Provisional(key), why); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: the unnamed agent credential could not be given up: {e.GetType().Name}"); }
     }
@@ -1368,7 +1411,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (provenance.AbandonUnbound(key))
                 {
-                    DropCredential(key);
+                    DropCredential(key, "its headless session was never seen registering");
                     log($"launch {Short(key)}: headless session {Short(session)} was not seen registering; its launch record is given up");
                     RequestFollowingEnded?.Invoke(key, null);
                 }

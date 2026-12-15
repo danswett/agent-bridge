@@ -552,8 +552,8 @@ export class SessionCard {
   // (on a phone) Back. layout() -> { inspector, wide }: whether the inspector is a pane of its own
   // now, and whether the window is wide enough for one (the strip's width).
   // stale: why its machine's sessions can't be acted on now ({ reason, since }), or null.
-  constructor(session, { hostId = null, history = null, fetchDetail, fetchDelegate = null, machineName, labelled = false, answering = () => null, onSelect = () => {}, onPin = () => {}, onBack = () => {}, layout = () => ({ inspector: false, wide: false }), viewing = () => true, stale = null }) {
-    Object.assign(this, { hostId, historyStore: history, fetchDetail, fetchDelegate, machineName, labelled, answering, onSelect, onPin, onBack, layout, viewing });
+  constructor(session, { hostId = null, history = null, fetchDetail, fetchDelegate = null, machineName, machineNameOf = () => null, labelled = false, answering = () => null, onSelect = () => {}, onPin = () => {}, onBack = () => {}, layout = () => ({ inspector: false, wide: false }), viewing = () => true, stale = null }) {
+    Object.assign(this, { hostId, historyStore: history, fetchDetail, fetchDelegate, machineName, machineNameOf, labelled, answering, onSelect, onPin, onBack, layout, viewing });
     this.#stale = stale;
     const n = ++seq;
     this.ids = { row: `s${n}-row`, glyph: `s${n}-glyph`, unread: `s${n}-unread`, title: `s${n}-title`, conversation: `s${n}-conversation`, tools: `s${n}-tools`, details: `s${n}-details`, tabC: `s${n}-tab-c`, tabD: `s${n}-tab-d`, tabT: `s${n}-tab-t`, delegates: `s${n}-delegates`, delegate: `s${n}-delegate`, prompt: `s${n}-prompt`, events: `s${n}-events` };
@@ -713,6 +713,7 @@ export class SessionCard {
     e.replyCopy = h('div', { class: 'reply-copy', 'aria-hidden': 'true' }, h('span'));
     e.replyBar = h('div', { class: 'reply-bar' }, e.replyCopy);
     this.turns = new HistoryView();
+    this.turns.machineName = (id) => this.machineNameOf(id);
     this.turns.anchor = (change) => {
       const sc = this.els.scroll;
       const before = sc.scrollHeight;
@@ -1244,7 +1245,7 @@ export class SessionCard {
     const seen = this.#prompts.observe(s);
     // A new prompt starts collapsed; an update to the same one keeps it as the person left it.
     if (seen.fresh) { this.#promptOpen = false; }
-    const origin = promptOrigin(s, { repeat: seen.repeat });
+    const origin = promptOrigin(s, { repeat: seen.repeat, machineName: this.machineNameOf });
     e.prompt.hidden = !origin;
     if (!origin) { return; }
     e.user.hidden = true;
@@ -1279,7 +1280,7 @@ export class SessionCard {
   #setPromptOpen(open) {
     const e = this.els;
     this.#promptOpen = open;
-    const origin = promptOrigin(this.#follow.shown ?? this.#s);
+    const origin = promptOrigin(this.#follow.shown ?? this.#s, { machineName: this.machineNameOf });
     e.promptFull.hidden = !open;
     e.prompt.toggleAttribute('data-open', open);
     e.promptToggle.setAttribute('aria-expanded', String(open));

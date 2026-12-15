@@ -723,8 +723,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      fetch and the Canonical count, belong to the forced proof alone: a fallback after a real
      timeout, on any run, is the one above (#817 first proposed failing
      that one on an Azure fetch too, and dropped it). A run by hand runs every
-     job (the whole ring), but is never a release (the one exception: `critical-release` on main, with a reason,
-     docs/app-windows.md "Spacing"); only the archives-only apt cache above may be saved. The daily `schedule`
+     job (the whole ring), but is never a release except on main as `critical-release` with a reason or as a
+     `release` dispatch (below; docs/app-windows.md "Spacing"); only the archives-only apt cache above may be saved. The daily `schedule`
      (12:17 UTC, #2567) is the same whole ring on main, both Arm64 legs included (the only run of `product (windows-11-arm)`, #6331 R2), to catch runner image and SDK
      drift; it never releases, signs or saves a cache, never counts toward `main_green` (push runs only), and a
      red one is a single comment on the standing ring-drift issue #6020 (`ring-drift` job, native `ring-drift`).
@@ -797,7 +797,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    spaced 15 minutes apart (owner decision; docs/app-windows.md, "Spacing"): a run inside that
    publishes nothing and says `deferred=true`; `publish-pending.yml` re-runs that publish job
    once the window opens (woken when each push run of CI on main finishes, and on a schedule), even with main idle, unless a later run publishes first. Quality, on
-   an owner or Chief call, may dispatch `critical-release` with a reason. One reaching
+   an owner or Chief call, may dispatch `critical-release` with a reason. A `release=dev` or `release=train` dispatch
+   of `ci.yml` on main is the release dispatch (validation-rings design §3.10): before any build, the plan job's
+   guard refuses it unless that commit's `ci.yml` push run and its `Full <sha>` run (not skipped or cancelled) are
+   green, the latest finished daily `schedule` run isn't red, and the commit isn't already the latest release; `dev`
+   is also refused once 4 `dev` or `critical` releases are running, succeeded or published (a red run whose `publish`
+   job succeeded) in the last 24 hours (`critical` counts but is never refused; `train` doesn't count). Under the
+   publish lock, `publish` checks again: main's head must be the commit or one whose R0 and R1 passed, and the commit
+   must not have become the latest release; otherwise nothing publishes. It keeps the spacing, so a deferred one publishes nothing
+   (`publish-pending` re-runs push runs only). Its run is titled `Release <mode> <sha>`. One reaching
    `publish` after a newer release publishes nothing. `publish` runs exactly when
    `publish-gate` succeeded (`!cancelled()`, pinned by the catalog check), since the implicit
    `success()` would carry a skipped check's skip down to it. `publish-prerelease` keeps every waiting
@@ -1538,7 +1546,8 @@ shards queued behind them (#5034). Pool labels are now required even without inv
 With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
-set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. Fork PRs use hosted runners for all shards.
+set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. With `AB_CI_MAIN_SPILL_AHEAD`,
+a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. Fork PRs use hosted runners for all shards.
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
@@ -1990,7 +1999,16 @@ collection whose `totalCount` isn't what it returned, or a receipt context whose
 isn't an allowed poster's (it may hide a failed receipt) refuses (`incomplete`).
 It refuses unless the pull request is open, ready, same-repository and into main with every
 ruleset check green on the exact head from its integration (`merge-rule` as the `status_poster`'s
-status, any other as a check run of the `integration_id`'s suite); with a closing reference
+status, any other as a check run of the `integration_id`'s suite); unless that `merge-rule` success is current:
+its target_url's `generation=` tag must be main's current generation, the `merge-rule-generation` checkpoint on main's
+head (the snapshot's `repository.main`, so FILE is the whole `data.repository` response) from the `status_poster`,
+pending or success (publication barrier slice 3, Engineering ruling A, Dec 14). A missing, foreign, failed or malformed
+checkpoint refuses too, so nothing arms between a main push and the sweep that judges it, and an armed pull request is
+disarmed until a success tagged with the new generation lands. On a main commit whose checkpoint status budget is spent
+(merge-rule warns `status budget`), the retained checkpoint no longer names the current generation, so merge-rule posts
+its verdicts untagged and never as success, and nothing arms there until main moves. merge-rule posts success only on
+a generation the checkpoint on main's commit names (Chief ruling, Dec 14: an armer that reads only success must be safe
+too); otherwise pending, until a sweep records and judges it; with a closing reference
 but no `auto_arm.last_slice_label` (`last-slice`); when either receipt present (`independent-review`,
 `independent-review-2`) isn't clean, or an unresolved review thread's first comment
 contains `P1`; for a new, copied or renamed-in `.ps1`, or a `.ps1` edit that adds lines; over 460

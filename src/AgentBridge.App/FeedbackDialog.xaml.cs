@@ -14,6 +14,7 @@ public sealed partial class FeedbackDialog : ContentDialog
     readonly FeedbackSendViewModel? send;
     readonly Func<Task<byte[]?>>? pickScreenshot;
     readonly bool recovery;
+    readonly bool autoSend;
     readonly string? component;
     readonly FeedbackAvailability availability;
     readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
@@ -21,9 +22,10 @@ public sealed partial class FeedbackDialog : ContentDialog
 
     internal FeedbackDialog(IFeedbackBundleSource? source = null, IFeedbackSender? sender = null,
         string? sessionId = null, string? sessionTitle = null, Func<Task<byte[]?>>? pickScreenshot = null, PreviousRun? recovery = null,
-        FeedbackAvailability availability = FeedbackAvailability.NoRelay)
+        FeedbackAvailability availability = FeedbackAvailability.NoRelay, bool autoSend = true, Action<FeedbackBundle>? declined = null)
     {
         this.pickScreenshot = pickScreenshot;
+        this.autoSend = autoSend;
         this.recovery = recovery is not null;
         component = HostCrashOffer.IsComponent(recovery) ? recovery!.Component : null;
         InitializeComponent();
@@ -40,7 +42,7 @@ public sealed partial class FeedbackDialog : ContentDialog
                 AutomationProperties.SetLiveSetting(Result, urgent ? AutomationLiveSetting.Assertive : AutomationLiveSetting.Polite);
                 FrameworkElementAutomationPeer.CreatePeerForElement(Result)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             });
-            review = new FeedbackReviewViewModel(source, send, sessionId, sessionTitle, new QueueDispatcher(DispatcherQueue), recovery);
+            review = new FeedbackReviewViewModel(source, send, sessionId, sessionTitle, new QueueDispatcher(DispatcherQueue), recovery, autoSend, declined);
             ReviewControls.DataContext = review;
             review.PropertyChanged += Changed;
             send.PropertyChanged += Changed;
@@ -65,12 +67,12 @@ public sealed partial class FeedbackDialog : ContentDialog
     void Draw()
     {
         Unavailable.Text = review is null && !recovery ? FeedbackSenderFactory.UnavailableText : "";
-        if (recovery) { RecoveryNotice.Text = RecoveryOffer.Notice(send is { Failed: false }, availability, component); }
+        if (recovery) { RecoveryNotice.Text = RecoveryOffer.Notice(send is { Failed: false }, availability, component, autoSend, send is { State: FeedbackSendState.Sending or FeedbackSendState.Sent }); }
         ReviewControls.Visibility = Ui.Show(review is not null);
         var editable = !recovery && send is { IsSending: false, State: not FeedbackSendState.Sent };
         Note.Visibility = Screenshot.Visibility = Turns.Visibility = Additional.Visibility = AdditionalHelp.Visibility = Ui.Show(!recovery);
         Note.IsEnabled = RemoveScreenshot.IsEnabled = editable;
-        Send.Visibility = Ui.Show(!recovery && send is not null && send.State is FeedbackSendState.Gathering or FeedbackSendState.Ready);
+        Send.Visibility = Ui.Show((!recovery || !autoSend) && send is not null && send.State is FeedbackSendState.Gathering or FeedbackSendState.Ready);
         Send.IsEnabled = send?.CanSend == true;
         Retry.Visibility = Ui.Show(send is { State: FeedbackSendState.Failed } && (send.CanRetry || send.RetryAt is not null));
         Retry.IsEnabled = send?.CanRetry == true;

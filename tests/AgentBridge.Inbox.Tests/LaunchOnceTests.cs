@@ -48,6 +48,12 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Equal((true, 1), (keeper.Started, starts));
         var nonce = spawner.Spawned[0].Nonce;
         Assert.Equal(("stale-nonce", "wrong-keeper"), (host.Register(request, Guid.NewGuid(), "keeper-1"), host.Register(request, nonce, "keeper-2")));
+        // #7424 (#7228 P3): the row joins the keeper and its session with a space, so a keeper identity with one is never registered.
+        Assert.Equal("invalid-keeper", store.Register(request, nonce, "keeper 1"));
+        // #7424 (#7313 P3): a store folder is the account's 32 hex digits, nothing else.
+        Assert.True(InboxStore.IsStoreFolder("0123456789abcdef0123456789abcdef"));
+        Assert.False(InboxStore.IsStoreFolder("0123456789abcdef0123456789abcde"));
+        Assert.False(InboxStore.IsStoreFolder("0123456789abcdef0123456789abcdeg"));
         now += HeadlessLaunch.RegistrationGrace;
         Assert.Equal(0, await host.SweepAsync());
         Assert.Equal(LaunchStatus.Registered, (await host.LaunchAsync(request)).Status);

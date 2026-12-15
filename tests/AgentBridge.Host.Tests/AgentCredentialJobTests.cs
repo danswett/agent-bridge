@@ -87,6 +87,23 @@ public sealed class AgentCredentialJobTests : IDisposable
         Assert.Throws<ArgumentException>(() => store.PrepareHeadless(Guid.NewGuid().ToString("D"), "x", 1));
     }
 
+    // #7424 (#7337 P3): a token never bound to a keeper (a replayed launch prepares one, then answers with the session its first keeper named)
+    // is never named: naming it would revoke the live, keeper-bound credential of that session for one bound to nothing.
+    [Fact]
+    public void An_unbound_headless_token_is_never_named_and_the_sessions_live_credential_stands()
+    {
+        var jobs = new FakeJobs();
+        var store = Store(jobs);
+        var (live, liveKey) = Launched(store, jobs, session: "sess-live", launch: "launch-live", rootPid: 150);
+        var liveTree = new ProcessAncestry([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(150, Started, "agent.exe")], true);
+        var provisional = "h" + Guid.NewGuid().ToString("N");
+        store.PrepareHeadless(provisional, provisional, 1);
+
+        Assert.False(store.NameLaunched(provisional, "sess-live"));
+        Assert.Equal("sess-live", store.Check(live, liveTree).Accepted?.Session);
+        Assert.DoesNotContain(liveKey, jobs.Released);
+    }
+
     // Eng's (2), (4), (6): named and bound to the keeper, the token answers only inside the keeper's tree, only with the launch's read scope,
     // and is revoked once the keeper has exited.
     [Fact]
