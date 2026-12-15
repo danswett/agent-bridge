@@ -27,7 +27,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, composed);
 
     static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
-        key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat" }) { Committed = committed, Ended = ended };
+        key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat", ["AGENT_BRIDGE_TOKEN"] = "agent-token" }) { Committed = committed, Ended = ended };
 
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Prompt, string Peer)> held = new();
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Session)> delivered = new();
@@ -62,6 +62,8 @@ public sealed class HeadlessLauncherTests : IDisposable
         var (start, arguments) = Assert.Single(spawned);
         Assert.Equal(("pat", key.ToString("D"), @"C:\work", "allowAll", "gpt-6.1-sol"),
             (start.Environment["COPILOT_GITHUB_TOKEN"], Value(arguments, "--request"), Value(arguments, "--cwd"), Value(arguments, "--permissions"), Value(arguments, "--model")));
+        // Secrets go to the keeper by its environment only, never its command line (Eng's H2 ruling (5)).
+        Assert.DoesNotContain(arguments, a => a.Contains("pat") || a.Contains("agent-token"));
         var nonce = Guid.Parse(Value(arguments, "--nonce"));
 
         // Only the process spawned for this request and nonce registers; then it is told the account, the store and the CLI.
@@ -217,6 +219,21 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(1, ended);
     }
 
+    // #7338 follow-up: a remote launch's slot proof is checked again at the keeper's spawn. Stale by then, no keeper is started, the launch is
+    // refused with the proof's own words (not told Ended: no keeper ran); nothing waits out the commit wait.
+    [Fact]
+    public async Task A_slot_proof_gone_stale_by_the_spawn_starts_no_keeper_and_refuses_the_launch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var ended = 0;
+        var headless = Open();
+        var result = await headless.LaunchAsync(Start(Guid.NewGuid(), ended: () => Interlocked.Increment(ref ended)) with { StillFresh = () => "refused: the source's slot went stale" },
+            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((LaunchOutcome.Refused, "refused: the source's slot went stale"), (result.Outcome, result.Reason));
+        Assert.Empty(spawned);
+        Assert.Equal(0, ended);
+    }
+
     // The followers of one headless launch never undo each other: its record is bound or given up once, never both, each only while unbound;
     // only records marked headless are recovered.
     [Fact]
@@ -242,6 +259,64 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.False(file.Unfinished(gone) || file.BoundTo(gone, session));
         Assert.Empty(file.UnfinishedHeadless());
         Assert.True(file.Unfinished(console));
+    }
+
+    // Keeper reconnect (Dec 14): at host start a launch the restart left starting (its keeper never registered) is given up once the grace
+    // passes, never replaced: its request answers host-restarted and a late original is refused. Recover composes without a new launch.
+    [Fact]
+    public async Task After_a_restart_a_launch_left_starting_is_given_up_once_the_grace_passes()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var key = Guid.NewGuid();
+        _ = Open().LaunchAsync(Start(key), CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => spawned.Count == 1, TimeSpan.FromSeconds(5)));
+        var nonce = Guid.Parse(Value(spawned[0].Arguments, "--nonce"));
+        store!.Dispose();
+        store = null;
+
+        var now = DateTimeOffset.UtcNow;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The first pass runs before the grace (as after a wall clock set back): it gives up nothing and the sweep waits again.
+        var passes = 0;
+        var restarted = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now)
+        { SweepDelay = () => Interlocked.Increment(ref passes) == 1 ? Task.CompletedTask : release.Task };
+        restarted.Recover();
+        // A survivor that never registered is refused during the grace too: it was not spawned by this incarnation.
+        Assert.Equal(KeeperRegistration.NotSpawned, await restarted.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref passes) == 2, TimeSpan.FromSeconds(5)));
+        Assert.False(Store()!.Launch(key)!.GivenUp);
+        now += AgentBridge.Inbox.Launch.HeadlessLaunch.RegistrationGrace;
+        release.SetResult();
+
+        Assert.True(SpinWait.SpinUntil(() => Store()!.Launch(key) is { GivenUp: true }, TimeSpan.FromSeconds(10)));
+        Assert.Equal((AgentBridge.Inbox.Launch.LaunchStatus.Refused, "host-restarted"), (restarted.Launch()!.Status(key).Status, restarted.Launch()!.Status(key).Refused));
+        Assert.Equal(AgentBridge.Inbox.Store.LaunchRow.GiveUpCode, await restarted.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Single(spawned);
+    }
+
+    // A store that cannot be opened at host start (here corrupt) never stops the host: Recover logs and returns.
+    [Fact]
+    public void A_store_that_cannot_be_opened_at_host_start_does_not_stop_the_host()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var file = AgentBridge.Inbox.Store.InboxStore.FileOf(root, "acct");
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, "not a database");
+        var lines = new List<string>();
+        var headless = new HeadlessLauncher(() => false, Store, () => account, root, () => @"C:\fake\copilot.exe", (_, _) => Keeper, log: lines.Add);
+        headless.Recover();
+        Assert.Contains(lines, l => l.Contains("could not be opened at host start"));
+    }
+
+    // With the switch on but no launch ever made, a host start makes no store (an account's empty store would outlive its sign-out).
+    [Fact]
+    public void A_host_start_with_no_store_makes_none_even_with_the_switch_on()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe", (_, _) => Keeper).Recover();
+        Assert.Null(store);
+        Assert.False(File.Exists(AgentBridge.Inbox.Store.InboxStore.FileOf(root, "acct")));
     }
 
     // After a host restart no launch has run yet, but a keeper that outlived it is told the same details when it registers again.

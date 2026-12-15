@@ -12,6 +12,8 @@ using S = AgentBridge.Inbox.Contract.ReceiptState;
 // Plays the ACP agent side in memory with the spec's JSON shapes (https://agentclientprotocol.com/protocol/v1/prompt-turn); never a live runtime.
 public sealed class CopilotAcpAdapterTests
 {
+    // Bounds a wait for a frame or event, never times it: an in-memory frame took over 5 s on a loaded hosted shard (#7522).
+    internal static readonly TimeSpan HangGuard = TimeSpan.FromMinutes(1);
     internal sealed class FakeAgent : IAcpLines
     {
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
@@ -23,7 +25,7 @@ public sealed class CopilotAcpAdapterTests
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were handled
             await fromClient.Writer.WriteAsync(line, ct);
         }
-        public async Task<JsonElement> Next() => JsonDocument.Parse(await fromClient.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5))).RootElement;
+        public async Task<JsonElement> Next() => JsonDocument.Parse(await fromClient.Reader.ReadAsync().AsTask().WaitAsync(HangGuard)).RootElement;
         public async Task<bool> Silent() { await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
         public void Say(string json) => toClient.Writer.TryWrite(json);
         public void Reply(JsonElement request, string result) => Say($$"""{"jsonrpc":"2.0","id":{{request.GetProperty("id").GetInt64()}},"result":""" + result + "}");
@@ -36,17 +38,47 @@ public sealed class CopilotAcpAdapterTests
     static Envelope Env(string text, Guid? op = null, int pad = 0) => Encoding.UTF8.GetBytes(text + new string('x', pad)) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
         new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
         Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null)) : null!;
-    async Task<Negotiation> Ready()
+    async Task<Negotiation> Ready(string capabilities = """{"loadSession":true}""")
     {
         var negotiate = adapter.NegotiateAsync(default);
         var init = await agent.Next();
         Assert.Equal(("initialize", 1), (init.GetProperty("method").GetString(), init.GetProperty("params").GetProperty("protocolVersion").GetInt32()));
-        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}""");
+        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":""" + capabilities + ""","authMethods":[]}""");
         var (session, p) = await agent.Next() is var s ? (s, s.GetProperty("params")) : default;
         Assert.Equal(("session/new", @"C:\work", 0), (session.GetProperty("method").GetString(), p.GetProperty("cwd").GetString(), p.GetProperty("mcpServers").GetArrayLength()));
         agent.Reply(session, """{"sessionId":"sess_1"}""");
         return await negotiate;
     }
+    // A keeper spawned again after an app update loads its session (session/load) rather than starting one. The history the load replays
+    // is never a turn's content; prompts then go to the loaded session. An agent without loadSession, or a load that fails, leaves no session.
+    [Theory]
+    [InlineData("loaded")]
+    [InlineData("unsupported")]
+    [InlineData("failed")]
+    public async Task A_resumed_session_is_loaded_and_a_load_that_cannot_happen_leaves_no_session(string how)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: "sess_1");
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":""" + (how == "unsupported" ? "{}" : """{"loadSession":true}""") + "}");
+        if (how != "unsupported")
+        {
+            var (load, p) = await agent.Next() is var l ? (l, l.GetProperty("params")) : default;
+            Assert.Equal(("session/load", "sess_1", @"C:\work", 0), (load.GetProperty("method").GetString(), p.GetProperty("sessionId").GetString(),
+                p.GetProperty("cwd").GetString(), p.GetProperty("mcpServers").GetArrayLength()));
+            agent.Update("agent_message_chunk");
+            var id = load.GetProperty("id").GetInt64();
+            agent.Say(how == "loaded" ? $$"""{"jsonrpc":"2.0","id":{{id}},"result":null}""" : $$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32002,"message":"not found"}""" + "}");
+        }
+        await negotiate;
+        Assert.Equal(how == "loaded" ? "sess_1" : null, adapter.SessionId);
+        Assert.Equal(how switch { "loaded" => null, "unsupported" => "acp:load-unsupported", _ => "acp:load-failed:" },
+            adapter.ResumeFailure?[..Math.Min(adapter.ResumeFailure.Length, how == "failed" ? 16 : 99)]);
+        if (how != "loaded") { Assert.True(await agent.Silent()); return; }
+        var sent = adapter.SendAsync(Env("hello"), default);
+        await Prompted("hello");
+        Assert.False(sent.IsCompleted && (await sent).Outcome != Outcome.Admitted);
+    }
+
     async Task<JsonElement> Prompted(string text)
     {
         var (prompt, p) = await agent.Next() is var m ? (m, m.GetProperty("params")) : default;
@@ -54,7 +86,52 @@ public sealed class CopilotAcpAdapterTests
             p.GetProperty("prompt")[0].GetProperty("type").GetString(), p.GetProperty("prompt")[0].GetProperty("text").GetString()));
         return prompt;
     }
-    Task<List<string>> Events(int count) => adapter.SubscribeAsync(0, default).Take(count).Select(e => e.Kind).ToListAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    Task<List<string>> Events(int count) => adapter.SubscribeAsync(0, default).Take(count).Select(e => e.Kind).ToListAsync().AsTask().WaitAsync(HangGuard);
+
+    // A reply's attachments (InboxPrompt): its words, then each staged file, an image inline only when the agent declared it takes images,
+    // anything else (or with images off) a resource_link to the staged copy. A body that is not a prompt is refused without effect.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_prompt_with_attachments_sends_its_words_then_each_file_inline_or_as_a_link(bool images)
+    {
+        var dir = Directory.CreateTempSubdirectory("acp-attach-").FullName;
+        try
+        {
+            var png = Path.Combine(dir, "a-shot.png");
+            var pdf = Path.Combine(dir, "b-doc.pdf");
+            File.WriteAllBytes(png, [0x89, 0x50, 0x4E, 0x47, 1, 2]);
+            File.WriteAllBytes(pdf, "%PDF-1"u8.ToArray());
+            await Ready(images ? """{"loadSession":true,"promptCapabilities":{"image":true}}""" : """{"loadSession":true}""");
+            Assert.Equal(images, adapter.TakesImages);
+            var bad = Encoding.UTF8.GetBytes("""{"text":"x","files":[{"path":"relative.png","name":"r","mimeType":"image/png","size":1}]}""");
+            Assert.Equal((Outcome.Unsupported, "unsupported:prompt-body"), await adapter.SendAsync(Prompt(bad), default) is var r ? (r.Outcome, r.Reason) : default);
+
+            var body = InboxPrompt.Encode("see these", [new(png, "shot.png", "image/png", 6), new(pdf, "doc.pdf", "application/pdf", 6)]);
+            _ = adapter.SendAsync(Prompt(body), default);
+            var blocks = (await agent.Next()).GetProperty("params").GetProperty("prompt");
+            Assert.Equal(3, blocks.GetArrayLength());
+            Assert.Equal(("text", "see these"), (blocks[0].GetProperty("type").GetString(), blocks[0].GetProperty("text").GetString()));
+            if (images)
+            {
+                Assert.Equal(("image", "image/png", Convert.ToBase64String(File.ReadAllBytes(png)), new Uri(png).AbsoluteUri), (blocks[1].GetProperty("type").GetString(),
+                    blocks[1].GetProperty("mimeType").GetString(), blocks[1].GetProperty("data").GetString(), blocks[1].GetProperty("uri").GetString()));
+            }
+            else
+            {
+                Assert.Equal(("resource_link", "shot.png", new Uri(png).AbsoluteUri, 6), (blocks[1].GetProperty("type").GetString(),
+                    blocks[1].GetProperty("name").GetString(), blocks[1].GetProperty("uri").GetString(), blocks[1].GetProperty("size").GetInt32()));
+            }
+            Assert.Equal(("resource_link", "doc.pdf", "application/pdf", new Uri(pdf).AbsoluteUri), (blocks[2].GetProperty("type").GetString(),
+                blocks[2].GetProperty("name").GetString(), blocks[2].GetProperty("mimeType").GetString(), blocks[2].GetProperty("uri").GetString()));
+            Assert.False(blocks[2].TryGetProperty("data", out _));
+        }
+        finally { Directory.Delete(dir, true); }
+
+        static Envelope Prompt(byte[] bytes) => Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1,
+            Verb.Append, MessageClass.Normal, Schedule.NextTurn, null, null, null, InboxPrompt.ContentType, bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)),
+            bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null));
+    }
 
     [Fact]
     public async Task Negotiation_initializes_creates_a_session_and_declares_steer_unsupported()
@@ -82,7 +159,7 @@ public sealed class CopilotAcpAdapterTests
         await Ready();
         agent.DuringPrompt = "agent_message_chunk";
         var env = Env("hello");
-        var admitted = await adapter.SendAsync(env, default).WaitAsync(TimeSpan.FromSeconds(5));
+        var admitted = await adapter.SendAsync(env, default).WaitAsync(HangGuard);
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), (admitted.Outcome, admitted.State));
         Assert.Equal(admitted, await adapter.SendAsync(env, default));
         Assert.Equal((Outcome.Refused, true, S.IdentityConflict), await adapter.SendAsync(Env("other", env.Fields.OperationId), default) is var c ? (c.Outcome, c.ProvenNoEffect, c.State) : default);
@@ -107,11 +184,11 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent() && !second.IsCompleted && !third.IsCompleted);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
         var next = await Prompted("second");
-        Assert.Equal(Outcome.Admitted, (await second.WaitAsync(TimeSpan.FromSeconds(5))).Outcome);
+        Assert.Equal(Outcome.Admitted, (await second.WaitAsync(HangGuard)).Outcome);
         Assert.True(await agent.Silent() && !third.IsCompleted);
         agent.Reply(next, """{"stopReason":"max_tokens"}""");
         await Prompted("third");
-        Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(TimeSpan.FromSeconds(5)) is var r ? (r.Outcome, r.State) : default);
+        Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(6));
     }
     [Fact]
@@ -126,7 +203,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "unknown"], await Events(3));
         Assert.True(await agent.Silent() && !held.IsCompleted);
         agent.Close();
-        Assert.Equal((Outcome.Refused, true, "acp:transport-closed"), await held.WaitAsync(TimeSpan.FromSeconds(5)) is var h ? (h.Outcome, h.ProvenNoEffect, h.Reason) : default);
+        Assert.Equal((Outcome.Refused, true, "acp:transport-closed"), await held.WaitAsync(HangGuard) is var h ? (h.Outcome, h.ProvenNoEffect, h.Reason) : default);
         Assert.Equal((Outcome.Unknown, S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
     }
     [Fact]
@@ -142,7 +219,7 @@ public sealed class CopilotAcpAdapterTests
         var note = await agent.Next();
         Assert.Equal(("session/cancel", "sess_1", false), (note.GetProperty("method").GetString(), note.GetProperty("params").GetProperty("sessionId").GetString(), note.TryGetProperty("id", out _)));
         agent.Reply(prompt, """{"stopReason":"cancelled"}""");
-        var c = await cancel.WaitAsync(TimeSpan.FromSeconds(5));
+        var c = await cancel.WaitAsync(HangGuard);
         Assert.Equal((Outcome.CancelUnknown, S.CancelUnknown, "cancel-unknown-only:no-ownership-proof"), (c.Outcome, c.State, c.Reason));
         Assert.Same(c, await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default));
         Assert.True(await agent.Silent());
@@ -176,7 +253,7 @@ public sealed class CopilotAcpAdapterTests
         _ = client.RunAsync();
         var call = client.RequestAsync("session/cancel", new AcpCancel("sess_1"), AcpJson.Default.AcpCancel, default);
         agent.Say($$"""{"jsonrpc":"2.0","id":{{(await agent.Next()).GetProperty("id").GetInt64()}}}""");
-        await Assert.ThrowsAsync<AcpException>(() => call.WaitAsync(TimeSpan.FromSeconds(5)));
+        await Assert.ThrowsAsync<AcpException>(() => call.WaitAsync(HangGuard));
     }
 
     // Live-shaped (CLI 1.0.125): the agent's own request id space, a tool call and three offered options.
@@ -192,7 +269,7 @@ public sealed class CopilotAcpAdapterTests
     }
     async Task<Guid> Asked()
     {
-        var question = await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question").AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var question = await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question").AsTask().WaitAsync(HangGuard);
         return question.QuestionId!.Value;
     }
 
@@ -226,7 +303,7 @@ public sealed class CopilotAcpAdapterTests
 
         // Resolution is the agent's own evidence: its tool call moving on after the response, never the write.
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","status":"in_progress"}}}""");
-        var resolved = await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question-resolved").AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var resolved = await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question-resolved").AsTask().WaitAsync(HangGuard);
         Assert.Equal((q, answer.Fields.OperationId, S.AnswerResolved), (resolved.QuestionId!.Value, resolved.OperationId!.Value, resolved.State!.Value));
     }
 
@@ -243,7 +320,7 @@ public sealed class CopilotAcpAdapterTests
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_other","status":"in_progress"}}}""");
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","status":"pending"}}}""");
         agent.Close();
-        var kinds = await adapter.SubscribeAsync(0, default).Select(e => e.Kind).TakeWhile(k => k != "unknown").ToListAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var kinds = await adapter.SubscribeAsync(0, default).Select(e => e.Kind).TakeWhile(k => k != "unknown").ToListAsync().AsTask().WaitAsync(HangGuard);
         Assert.Contains("question-answered", kinds);
         Assert.DoesNotContain("question-resolved", kinds);
     }
@@ -281,7 +358,7 @@ public sealed class CopilotAcpAdapterTests
         await capped.SendAsync(Env("work"), default);
         await other.Next();
         other.Say("""{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"t1","title":"one"},"options":[{"optionId":"allow_once"}]}}""");
-        var first = (await capped.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question").AsTask().WaitAsync(TimeSpan.FromSeconds(5))).QuestionId;
+        var first = (await capped.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question").AsTask().WaitAsync(HangGuard)).QuestionId;
         other.Say("""{"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"t2","title":"two"},"options":[{"optionId":"allow_once"}]}}""");
         var refused = await other.Next();
         Assert.Equal((2, "cancelled"), (refused.GetProperty("id").GetInt32(), refused.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
@@ -321,7 +398,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((8, "cancelled"), (late.GetProperty("id").GetInt32(), late.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
         Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
         agent.Reply(prompt, """{"stopReason":"cancelled"}""");
-        await cancel.WaitAsync(TimeSpan.FromSeconds(5));
+        await cancel.WaitAsync(HangGuard);
         Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(q, Answer(q, "allow_once"), default)).Outcome);
     }
 
@@ -343,11 +420,11 @@ public sealed class CopilotAcpAdapterTests
         await second.SendAsync(Env("work"), default);
         await other.Next();
         other.Say("""{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"t1","title":"one"},"options":[{"optionId":"allow_once"}]}}""");
-        var q2 = (await second.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question").AsTask().WaitAsync(TimeSpan.FromSeconds(5))).QuestionId;
+        var q2 = (await second.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question").AsTask().WaitAsync(HangGuard)).QuestionId;
         Assert.NotEqual(q, q2);
 
         agent.Close();
-        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question-closed").AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question-closed").AsTask().WaitAsync(HangGuard);
         Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
         Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(q, Answer(q, "allow_once"), default)).Outcome);
     }
@@ -385,7 +462,7 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(prompt, """{"stopReason":"end_turn"}""");
         var closed = await agent.Next();
         Assert.Equal((7, "cancelled"), (closed.GetProperty("id").GetInt32(), closed.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
-        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind.StartsWith("turn-end:", StringComparison.Ordinal)).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind.StartsWith("turn-end:", StringComparison.Ordinal)).AsTask().WaitAsync(HangGuard);
         Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
         Assert.Equal((Outcome.Stale, true), await adapter.AnswerAsync(q, Answer(q, "allow_once"), default) is var late ? (late.Outcome, late.ProvenNoEffect) : default);
         Assert.True(await agent.Silent());
@@ -436,7 +513,7 @@ public sealed class CopilotAcpAdapterTests
         await adapter.SendAsync(Env("second"), default);
         await Prompted("second");
         AskPermission("7");
-        var second = (await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "question").Skip(1).FirstAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5))).QuestionId!.Value;
+        var second = (await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "question").Skip(1).FirstAsync().AsTask().WaitAsync(HangGuard)).QuestionId!.Value;
         Assert.NotEqual(first, second);
         Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(first, Answer(first, "allow_once"), default)).Outcome);
         Assert.NotNull(adapter.Question(second));
@@ -453,7 +530,7 @@ public sealed class CopilotAcpAdapterTests
         var closed = await agent.Next();
         Assert.Equal((7, "cancelled"), (closed.GetProperty("id").GetInt32(), closed.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
         await Prompted("second");
-        Assert.Equal(Outcome.Admitted, (await next.WaitAsync(TimeSpan.FromSeconds(5))).Outcome);
+        Assert.Equal(Outcome.Admitted, (await next.WaitAsync(HangGuard)).Outcome);
     }
 
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.
@@ -468,7 +545,7 @@ public sealed class CopilotAcpAdapterTests
         await negotiate;
         var admitted = adapter.SendAsync(Env("hello"), longLived);
         agent.Reply(await agent.Next(), """{"stopReason":"end_turn"}""");
-        await admitted.WaitAsync(TimeSpan.FromSeconds(5));
+        await admitted.WaitAsync(HangGuard);
         agent.Close();
         return new WeakReference(adapter);
     }

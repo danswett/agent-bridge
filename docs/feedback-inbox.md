@@ -107,7 +107,7 @@ group issue, with a completion marker written last. Retries reuse completed chun
 private first-seen timestamp marker keeps chunk content stable across retries, even when
 the processor observes a different time. A completed bundle is not written twice even
 when its receipt has not yet been saved.
-Unclassified bundles use a separate issue keyed by a hash of the bundle name. Each issue's title and header say what the report is (`FeedbackIssueSummary`): its kind (`crash`, `hang`, `unclean-exit`, `clean-exit` or `feedback`), app version, report time, and for a previous-run report its start, exception type and HResult (with a name for common ones). The person's note follows in a fenced block. Every value is checked against a strict shape, so a value that fails it shows as `unknown` and no other sender text reaches the title. An issue filed before this, titled only with its group, is retitled once. The record stays in the comments. This design
+Unclassified bundles use a separate issue keyed by a hash of the bundle name. Each issue's title and header say what the report is (`FeedbackIssueSummary`): its kind (`crash`, `hang`, `unclean-exit`, `clean-exit` or `feedback`), app version, report time, and for a previous-run report its start, exception type and HResult (with a name for common ones). The person's note follows in a fenced block, verbatim except that `PublicFeedbackCheck.Mask` (the #7456 check's own patterns, Eng ruling m242) replaces each identifying word with a typed placeholder: `<path>`, `<user>`, `<machine>`, `<email>`, `<secret>` (bearer values, key or token pairs, long opaque tokens), `<url>` (with a query or user info), `<ip>` and `<id>`. The reporters' user and machine names the worker is given (`FEEDBACK_MASK_USERS` and `FEEDBACK_MASK_MACHINES`, comma lists in its environment, from the workflow's secrets) are masked wherever they appear. If masking fails, nothing is posted for that report and it stays in storage. Every value is checked against a strict shape, so a value that fails it shows as `unknown` and no other sender text reaches the title. An issue filed before this, titled only with its group, is retitled once. The record stays in the comments. This design
 requires exactly one writer at a time; the deployment must enforce that invariant. Duplicate
 group issues stop processing for manual reconciliation. The adapter does not implement a
 credential provider and is tested only against fakes; the receipt store and the scheduled worker's
@@ -125,6 +125,21 @@ there is no public issue store and no receipt store, so each run reads every sto
 files each one once. The workflow's concurrency group keeps one writer. It prints one fixed line and exits 0 (done),
 1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public) or 4 (unavailable for now:
 pending bundles retry at the next run). It never prints decrypted content, a key or an exception message.
+
+## Dispatch
+
+GitHub drops sub-hourly scheduled runs, so a small Azure Function, `feedback-dispatch` (`src/AgentBridge.FeedbackDispatch`,
+slipgates-feedback#10), starts the workflows itself as the `slipgates-dispatch` GitHub App (Actions write, installed on
+agent-bridge and slipgates-feedback only). A bundle arriving in the `feedback` container (Event Grid `BlobCreated`, filtered
+to that container) starts slipgates-feedback `inbox.yml`. A timer starts agent-bridge `publish-pending.yml` every 15
+minutes, and the inbox again hourly as a backstop. `GitHubWorkflowDispatch` holds the logic:
+- It signs the App's JWT through Key Vault. The key is a non-exportable Key Vault key the Function's identity may only sign with.
+- It takes an installation token for the one repository and Actions write, and refuses any wider grant.
+- It calls `workflow_dispatch` for that one fixed workflow on `main` with no inputs, then revokes the token.
+Nothing from the event reaches GitHub. A failed dispatch throws, so Event Grid retries it (capped, then dead-lettered). The
+inbox is idempotent and single-writer, so a repeat does nothing. Settings: `DISPATCH_APP_ID`, `DISPATCH_INSTALLATION_ID`,
+`DISPATCH_KEY_ID` (the Key Vault key URI) and `AZURE_CLIENT_ID`, none secret. The infrastructure (S2) and its deploy
+workflow (S3) follow.
 
 ## Public text check (#7456)
 

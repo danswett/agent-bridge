@@ -125,7 +125,15 @@ public sealed class AutoUpdater
     // link to a live host and sat on an old release for ~20 h, logging nothing (#800).
     public const string SwitchedOff = "Download updates automatically is off";
     public const string DevelopmentCopy = "this is a development copy";
-    public const string HostGone = "the host is not running, so whether its sessions are busy cannot be told";
+    // The app's link to its host is not up: the host may not run, or the link may still be being made (a dev machine, Dec 14:
+    // "not running" while its host served).
+    public const string HostGone = "the app is not connected to its host, so whether its sessions are busy cannot be told";
+    // How long a link still being made is left to finish before it is ended and made again (#800's stuck link still is).
+    public static readonly TimeSpan ConnectingGrace = TimeSpan.FromSeconds(30);
+    // When this updater first saw the link's current attempt being made, and the link's leaving count then: any state but
+    // Connecting since (connected, refused, not running) starts the next attempt's grace afresh.
+    (long Left, DateTimeOffset At)? connectingSeen;
+    long linkLeftConnecting;
     public const string SessionsUnread = "the host's sessions are not yet read in full, so whether they are busy cannot be told";
     // A refusal still in force is logged again this often, not only when it changes.
     public static readonly TimeSpan SayAgainAfter = TimeSpan.FromHours(1);
@@ -237,6 +245,9 @@ public sealed class AutoUpdater
     string? installTpmDeferred;
     bool installNeedsRevet;
     string? installStatusRecovered;
+    // The main link's connection whose status read failed (HostConnection.ConnectionNumber), until
+    // the main link answers one again.
+    long installStatusLostLink = -1;
     volatile bool checkNow;
     // From stopping the host for an install until it fails (success ends the app).
     volatile bool installing;
@@ -268,6 +279,9 @@ public sealed class AutoUpdater
     public static readonly TimeSpan DepartWait = TimeSpan.FromMinutes(3);
 
     bool NowPress => installNow is not null && installRequest is not null;
+
+    public Func<TimeSpan, Task>? ClientsEnded { get; init; }
+    internal static readonly TimeSpan ClientsWait = TimeSpan.FromSeconds(10);
 
     // othersInPackage(this host's pid): another profile's app or host running from this
     // installation, which an update would stop; null when there is none. updater: the app's
@@ -302,6 +316,7 @@ public sealed class AutoUpdater
         host.Changed += () =>
         {
             lock (asks) { if (!DeferInstallForTpm()) { installTpmDeferred = null; } }
+            if (host.State != LinkState.Connecting) { Interlocked.Increment(ref linkLeftConnecting); }
         };
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
@@ -1476,14 +1491,16 @@ public sealed class AutoUpdater
         }
     }
 
-    // A successful independent status read does not mean the main link has reconnected.
+    // A successful independent status read does not mean the main link has reconnected. Nor does a
+    // link still Connected: the one whose read failed may not have seen its own closure yet.
     bool DeferInstallForReconnect(string? expected = null)
     {
         lock (asks)
         {
             if (installRequest is not { } request || installStatusRecovered != request
                 || expected is not null && expected != request
-                || host.State is not (LinkState.Connecting or LinkState.NotRunning)) { return false; }
+                || host.State is not (LinkState.Connecting or LinkState.NotRunning)
+                    && !(host.State == LinkState.Connected && host.ConnectionNumber == installStatusLostLink)) { return false; }
             installNeedsRevet = true;
             return true;
         }
@@ -1491,12 +1508,18 @@ public sealed class AutoUpdater
 
     async Task<HostStatus> ReadInstallStatusAsync(string? request)
     {
-        try { return await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10)); }
+        var link = host.ConnectionNumber;
+        try
+        {
+            var status = await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10));
+            lock (asks) { installStatusLostLink = -1; }
+            return status;
+        }
         catch (Exception e) when (e is IOException and not LocalRefusedException or TimeoutException)
         {
             log($"update status: {e.GetType().Name}; reconciling on a fresh local pipe");
             var fresh = await manager.ReadStatusForUpdateAsync();
-            lock (asks) { if (request is not null && installRequest == request) { installStatusRecovered = request; } }
+            lock (asks) { if (request is not null && installRequest == request) { (installStatusRecovered, installStatusLostLink) = (request, link); } }
             return fresh;
         }
     }
@@ -1661,6 +1684,9 @@ public sealed class AutoUpdater
     async Task ReattachAsync()
     {
         var now = time.GetUtcNow();
+        var left = Interlocked.Read(ref linkLeftConnecting);
+        if (host.State != LinkState.Connecting || connectingSeen is { } before && before.Left != left) { connectingSeen = null; }
+        if (host.State == LinkState.Connecting) { connectingSeen ??= (left, now); }
         if (reattachAt is { } at && now < at) { return; }
         reattachAt = now + reattachWait;
         reattachWait = reattachWait * 2 < ReattachAtMost ? reattachWait * 2 : ReattachAtMost;
@@ -1676,7 +1702,23 @@ public sealed class AutoUpdater
             var link = $"{host.State}{(host.StateDetail is { } d ? $" ({d})" : "")}";
             if (await manager.IsRunningAsync(bound.Token))
             {
+                // The link may have moved on while the host was asked: connected now, nothing to make again; a new attempt
+                // since, its own grace from now.
+                if (host.State == LinkState.Connected) { return; }
+                var leftNow = Interlocked.Read(ref linkLeftConnecting);
+                var after = time.GetUtcNow();
+                if (host.State == LinkState.Connecting && (connectingSeen is not { } asked || asked.Left != leftNow)) { connectingSeen = (leftNow, after); }
+                // A link still being made (the app's own start, or after a drop) is left its grace: ended at once, it cut
+                // the app's start short and every reply under way with it (a dev machine, Dec 14). Asked again at once.
+                if (host.State == LinkState.Connecting && connectingSeen is { } seen && after - seen.At < ConnectingGrace)
+                {
+                    (reattachAt, reattachWait) = (null, ReattachFirst);
+                    SayReattach("waiting", "the app's link to the host is still being made; left to finish before it is made again", now);
+                    return;
+                }
                 host.Reconnect();
+                // The new attempt has its own grace.
+                connectingSeen = null;
                 SayReattach("reconnect", $"the host answers on its pipe, but the app's link to it is {link}; ended the link's attempt under way and started a new one", now);
                 return;
             }
@@ -2132,6 +2174,8 @@ public sealed class AutoUpdater
             installing = true;
             Changed();
             log($"auto-update: installing {to}, as {because}");
+            // CLI clients (a send, an inbox read) get a moment to finish before the package is ended under them.
+            if (ClientsEnded is { } clients) { await clients(ClientsWait); }
             var abandonProbes = manager.InstallationOwnsProbes();
             if (abandonProbes) { log("auto-update: detaching verified usage probe waits for the install"); }
             // The same budget, so the entry check reuses the clear scan just made; the last scan

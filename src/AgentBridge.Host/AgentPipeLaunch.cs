@@ -28,6 +28,8 @@ public sealed class AgentPipeLaunch
     readonly LocalApi.RefusalAudits refusals;
     readonly TimeProvider clock;
     readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet)> unconfirmed = [];
+    // The host log: a fleet launch refused 'policy' says which check it was here, as the reply carries only the fixed code.
+    public Action<string>? Log { get; set; }
 
     public AgentPipeLaunch(string folder, AgentCredentials credentials, SessionService sessions,
         AgentAuditLog audit, LaunchRequestStore? store, string? storeProblem, TimeProvider? time = null, FleetGrantLaunch? fleetGrants = null)
@@ -121,6 +123,7 @@ public sealed class AgentPipeLaunch
         {
             if (context?.Starting == true) { return fleetGrants!.Finish(context, new(LaunchOutcome.Unconfirmed)); }
             var reason = e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "policy";
+            if (e is not FleetLaunchDenied && reason == "policy") { Log?.Invoke($"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused policy ({e.Message})"); }
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
             catch (InvalidOperationException) { reason = "audit-unavailable"; }
             return context?.Admitted == true ? fleetGrants!.Finish(context, new(LaunchOutcome.Refused, reason))
@@ -177,10 +180,12 @@ public sealed class AgentPipeLaunch
         // Ungranted (restrictions off): FleetGrantLaunch.Subject already checked the credential and dispatch checks the workspace.
         if (!ungranted && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
-        if (ungranted ? request.Agent is null || !approved.Contains(request.Workspace, StringComparer.Ordinal)
+        if (ungranted && request.Agent is not null && !approved.Contains(request.Workspace, StringComparer.Ordinal))
+        { throw new FleetLaunchDenied("workspace"); }
+        if (ungranted ? request.Agent is null
             : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
         {
-            throw Refusal(ungranted ? "the launch must name an agent and an approved launch workspace (launch.workspaces)"
+            throw Refusal(ungranted ? "the launch must name an agent"
                 : "the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)");
         }
 
@@ -199,7 +204,7 @@ public sealed class AgentPipeLaunch
             {
                 EnqueueStatus.Conflict => "requestReused: this request id was used already for a different launch; nothing was launched",
                 EnqueueStatus.Used => "requestUsed: this request id was used already and its outcome is no longer kept; it is not launched again",
-                _ => "busy: too many launch requests are kept on this machine; try again in a moment",
+                _ => "the launch request id is not valid; nothing was launched",
             });
         }
         var verdict = ungranted ? gate.CheckPolicy() : gate.CheckLaunch(principal, request.Request, binding);
@@ -248,7 +253,10 @@ public sealed class AgentPipeLaunch
         {
             if (Take(id) is not null) { gate.LaunchFinished(principal, request.Request); }
             Save(() => store.Refuse(key, result.Outcome == LaunchOutcome.Busy ? "busy" : result.Code is { } code
-                && (code == "queue-full" || KeptCodes.Contains(code, StringComparer.Ordinal)) ? code : "refused"));
+                && (code == "queue-full" || KeptCodes.Contains(code, StringComparer.Ordinal)) ? code
+                // A fleet launch keeps its receipt's code, so a repeat is told the same one: an ungranted launch has no counter row to tell it from.
+                : fleet is not null && FleetGrantLaunch.Reason(result) is var told && told.Length <= 64 && told.All(c => char.IsAsciiLetter(c) || c == '-')
+                    ? told : "refused"));
             try { LocalApi.AuditRefusal(principal, caller.Chain, LaunchProtocol.Launch, data, audit, result.Reason ?? "the launch service refused", refusals); }
             catch (InvalidOperationException) { }
         }
@@ -323,11 +331,13 @@ public sealed class AgentPipeLaunch
 
     void Pending(Guid id, string principal, string request, string key, FleetLaunchContext? fleet) { lock (unconfirmed) { unconfirmed[id] = (principal, request, key, fleet); } }
 
+    // A grant's launch settles only on its durable terminal row. An ungranted (Phase 1) one also settles on the launcher's own word, which comes
+    // after its terminal row's append, so a session that started is launched even when that append failed (#7524: a started launch says started).
     (string Principal, string Request, string Key, FleetLaunchContext? Fleet)? Take(Guid id, bool unverifiedRegistration = false)
     {
         lock (unconfirmed)
         {
-            if (!unconfirmed.TryGetValue(id, out var p) || unverifiedRegistration && p.Fleet is not null) { return null; }
+            if (!unconfirmed.TryGetValue(id, out var p) || unverifiedRegistration && p.Fleet is { Ungranted: false }) { return null; }
             unconfirmed.Remove(id);
             return p;
         }
@@ -342,6 +352,8 @@ public sealed class AgentPipeLaunch
         LaunchRequestState.Refused when r.Code == "queue-full" => new(LaunchOutcome.Refused, "queue-full") { Code = "queue-full" },
         LaunchRequestState.Refused when r.Code is { } kept && KeptCodes.Contains(kept, StringComparer.Ordinal)
             => new(LaunchOutcome.Refused, kept) { Code = kept },
+        // A fleet launch's receipt code, told as the reason FleetGrantLaunch.Reason reads back.
+        LaunchRequestState.Refused when r.Code is { } told && told is not ("refused" or "busy") => new(LaunchOutcome.Refused, told),
         LaunchRequestState.Refused => new(r.Code == "busy" ? LaunchOutcome.Busy : LaunchOutcome.Refused, "this request was refused already; it is not launched again"),
         // Its start turn never came, so nothing started: not unconfirmed (#5551).
         LaunchRequestState.Failed when r.Code == "queue-timeout" => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" },

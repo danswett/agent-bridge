@@ -235,6 +235,7 @@ public partial class App : Application
         var launch = this.launch = new LaunchViewModel(main, ui);
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
+        if (options.SelfTest is null) { UiCallbacks.LayoutCycled = () => window?.LayoutCycled(); }
         var feedbackMain = main;
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
         // #742: marks the host crash offered once its dialog has opened (whether or not it can send), never while its
@@ -243,20 +244,21 @@ public partial class App : Application
         FeedbackDialog CreateFeedbackDialog(PreviousRun? recovery = null)
         {
             var dialog = NewFeedbackDialog(recovery);
-            if (recovery is { Component: HostCrashOffer.Component } && hostCrashOffered is { } offered) { dialog.Opened += (_, _) => offered(); }
+            if (HostCrashOffer.IsComponent(recovery) && hostCrashOffered is { } offered) { dialog.Opened += (_, _) => offered(); }
             return dialog;
         }
         FeedbackDialog NewFeedbackDialog(PreviousRun? recovery)
         {
             if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery, availability: feedbackFactory.Availability); }
-            // #742: a host crash's report is built from its run, not read from the app's own custody store.
-            if (recovery is { Component: HostCrashOffer.Component })
+            // #742: a host or hook crash's report is built from its run, not read from the app's own custody store.
+            if (HostCrashOffer.IsComponent(recovery))
             {
-                return new FeedbackDialog(new RunRecoverySource(recovery), sender, recovery: recovery);
+                return new FeedbackDialog(new RunRecoverySource(recovery!), sender, recovery: recovery, autoSend: prefs.AutoSendCrashReports);
             }
             if (recovery is not null)
             {
-                return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery)
+                return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery,
+                    autoSend: prefs.AutoSendCrashReports, declined: report => marker.Reports.Discard(report))
                     : new FeedbackDialog(recovery: recovery);
             }
             var selected = feedbackMain.Selected;
@@ -282,7 +284,7 @@ public partial class App : Application
                 window.OfferArchitectureNotice(wrong, () => ArchitectureCheck.Remember(noticeFile, version));
             }
             var previous = Program.Marker?.Previous;
-            if (previous is not { Unclean: true } && Program.Marker?.Reports.HasReports == true
+            if (previous is not { Unclean: true } && Program.Marker?.RetryKeptReports == true
                 && feedbackFactory.Availability is not (FeedbackAvailability.UploadOff or FeedbackAvailability.NoRecipientKey)) { previous = new(true); }
             window.OfferRecovery(previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability);
             // #742: the host's newest crash not offered before, read once the host answers, unless the app's own run
@@ -341,7 +343,7 @@ public partial class App : Application
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        timer.Tick += (_, _) =>
+        timer.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
             main.Tick();
             window.TryShowRecovery();
@@ -350,16 +352,17 @@ public partial class App : Application
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
             }
             tray?.SetTip(MainViewModel.TrayTip(main.Waiting));
-        };
+        });
         timer.Start();
 
         // A toast click: open its session, or answer it without opening anything.
-        ToastActivator.Attach((arguments, inputs) => queue.TryEnqueue(() => _ = responder.HandleAsync(arguments, inputs)));
-        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueue(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
+        ToastActivator.Attach((arguments, inputs) => queue.TryEnqueueGuarded(() => _ = responder.HandleAsync(arguments, inputs)));
+        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
         // Another same-account profile's update asks this app to quit (#7004): answered on the UI thread.
         if (manager.ProfileApps is not null)
         {
             updateQuit = new EventWaitHandle(false, EventResetMode.AutoReset, ProfileApps.QuitEventName(options.Profile));
+            // Unguarded on purpose, as the quit's close: a quit for an update that fails midway must end the process, never strand it.
             updateQuitWait = ThreadPool.RegisterWaitForSingleObject(updateQuit, (_, _) => queue.TryEnqueue(AnswerUpdateQuit), null, Timeout.Infinite, executeOnlyOnce: false);
         }
 
@@ -376,6 +379,7 @@ public partial class App : Application
             autoUpdater = new AutoUpdater(updater, connection, manager, Prefs, SavePrefs, AppLog.Write, pid => PackageProcesses.Others(options.Profile, pid, manager.Participants, appsJoin: manager.ProfileApps is not null), ui: ui, preflight: InstallBlockers.Find)
             {
                 WindowOpen = () => shownIn.IsOpen,
+                ClientsEnded = most => PackageProcesses.ClientsEndedAsync(most),
                 Journal = CrashLog.Journal.Value,
                 SaveTaken = next => { next.Save(prefsFile); prefs = next; },
                 // After an update that took, the new host is watched for ten minutes (#1308).
@@ -404,7 +408,7 @@ public partial class App : Application
             var updates = autoUpdater;
             settings.PreferencesChanged += () => _ = updates.TickAsync();
             updateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-            updateTimer.Tick += (_, _) => _ = autoUpdater.TickAsync();
+            updateTimer.Tick += UiCallbacks.TimerTicks((_, _) => _ = autoUpdater.TickAsync());
             updateTimer.Start();
             _ = autoUpdater.TickAsync();
         }
@@ -585,7 +589,7 @@ public partial class App : Application
         // What was sent: an acceptance its asker can no longer see is a refusal, and nothing quits.
         why = ProfileApps.Answer(folder, request, why);
         AppLog.Write(why is null ? "update: closing for another profile's update of this installation" : $"update: not closing for another profile's update: {why}");
-        if (why is null) { Quit(); }
+        if (why is null) { Program.EndingForUpdate(); Quit(); }
     }
 
     void Quit()
@@ -624,6 +628,7 @@ public partial class App : Application
         // left waiting to be delivered mid-close.
         var closing = window;
         closing.AppWindow.Hide();
+        // Unguarded on purpose: a Close that throws while quitting must still end the process, never leave it running unseen.
         if (!closing.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { closing.Close(); CompleteRun(); Exit(); }))
         {
             closing.Close();

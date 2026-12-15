@@ -14,11 +14,13 @@ public sealed class McpToolsTests
     sealed class FakeHost : IMcpCalls
     {
         public readonly List<(string Op, JsonNode? Data)> Calls = [];
+        public readonly List<TimeSpan?> Timeouts = [];
         public Func<string, JsonNode?, JsonNode?> Answer = (op, data) => new JsonObject();
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
         {
             var node = data is null ? null : JsonSerializer.SerializeToNode(data, ProtocolJson.Options);
             Calls.Add((op, node));
+            Timeouts.Add(timeout);
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op, node)));
         }
     }
@@ -223,7 +225,40 @@ public sealed class McpToolsTests
             new JsonObject { ["agent"] = "claude", ["workspace"] = "App" });
         Assert.Equal("unconfirmed", (string?)answer["outcome"]);
         Assert.False((bool?)answer["registered"]);
-        Assert.Single(host.Calls);
+        // Never launched again: one launch, then one watch by its request id (a watch never launches) that settled nothing.
+        Assert.Equal(["session.launch", "fleet.launch.watch"], host.Calls.Select(c => c.Op));
+        Assert.Equal((string?)host.Calls[0].Data!["request"], (string?)host.Calls[1].Data!["request"]);
+        Assert.NotNull(host.Calls[1].Data!["watchUntil"]);
+    }
+
+    // Chief (Dec 15): a launch held past the pipe default, or answered unconfirmed, is followed by its request id; a late registration
+    // reports started. The watch's own refusal (a reason code) leaves it unconfirmed; the launch's recorded refusal (none) is refused.
+    [Theory]
+    [InlineData("started")]
+    [InlineData("watch-refused")]
+    [InlineData("recorded-refusal")]
+    public async Task An_unconfirmed_launch_is_followed_by_its_request_id_and_a_late_start_is_reported_started(string watched)
+    {
+        var host = new FakeHost();
+        host.Answer = (op, d) =>
+        {
+            if (op == "session.launch") { throw new McpToolException("The host did not answer session.launch in time.", McpFailure.Unavailable); }
+            var request = Guid.Parse((string)d!["request"]!);
+            return JsonSerializer.SerializeToNode(watched switch
+            {
+                "started" => new FleetLaunchReceipt(request, Guid.Empty, 0, new(LaunchOutcome.Started) { Session = "35ad5a6b" }, "ask", true, null, null),
+                "watch-refused" => new FleetLaunchReceipt(request, Guid.Empty, 0, new(LaunchOutcome.Refused), null, false, null, null, "scope"),
+                _ => new FleetLaunchReceipt(request, Guid.Empty, 0, new(LaunchOutcome.Refused, "this request was refused already"), null, false, null, null),
+            }, ProtocolJson.Options);
+        };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(),
+            new JsonObject { ["request"] = "shimcheck", ["agent"] = "copilot", ["workspace"] = "App", ["headless"] = true });
+        Assert.Equal(["session.launch", "fleet.launch.watch"], host.Calls.Select(c => c.Op));
+        Assert.Equal(AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait, host.Timeouts[0]);
+        Assert.Equal(watched switch { "started" => "started", "watch-refused" => "unconfirmed", _ => "refused" }, (string?)answer["outcome"]);
+        Assert.Equal(watched == "started", (bool?)answer["registered"]);
+        Assert.Equal(watched == "started" ? "35ad5a6b" : null, (string?)answer["session"]);
+        if (watched == "watch-refused") { Assert.Contains("did not answer", (string?)answer["reason"]); }
     }
 
     [Fact]

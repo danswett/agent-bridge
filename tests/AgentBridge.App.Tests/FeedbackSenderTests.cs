@@ -177,6 +177,7 @@ public class FeedbackSenderTests
         {
             System.Text.Json.JsonSerializer.Serialize(new { journal = new[] { "safe", text, "continuation" } }),
             System.Text.Json.JsonSerializer.Serialize(new { crashes = new[] { "safe", text } }),
+            System.Text.Json.JsonSerializer.Serialize(new { additionalLog = new[] { "safe", text, "continuation" } }),
         })
         {
             var fake = new Fake();
@@ -195,6 +196,7 @@ public class FeedbackSenderTests
         {
             "{\"journal\":[\"pass\",\"word=hidden\"]}",
             "{\"crashes\":[\"pass\",\"word=hidden\"]}",
+            "{\"additionalLog\":[\"pass\",\"word=hidden\"]}",
             "{\"sessionTurns\":{\"turns\":[{\"text\":\"pass\"},{\"text\":\"word=hidden\"}]}}",
         })
         {
@@ -213,13 +215,13 @@ public class FeedbackSenderTests
         var sources = new Sources
         {
             Journal = ["connected", "password:", "  value-on-next-line"],
-            Crashes = ["failure\npasswordValue -> hidden", "safe crash"],
+            Crashes = ["2026-11-08T01:59:00.0000000-08:00 System.OperationCanceledException 0x8013153B\n   at AgentBridge.App.Probe.Wait(CancellationToken ct)\npasswordValue -> hidden", "safe crash"],
         };
         var gathered = await new FeedbackBundleSource(sources).GatherAsync(new FeedbackRequest(), null, default);
         var bundle = Assert.IsType<FeedbackGatherResult.Ready>(gathered).Bundle;
         using var doc = System.Text.Json.JsonDocument.Parse(bundle.Text);
-        Assert.Equal(FeedbackBundleSource.JournalOmitted, doc.RootElement.GetProperty("journal").GetString());
-        Assert.Equal(FeedbackBundleSource.CrashOmitted, doc.RootElement.GetProperty("crashes").GetString());
+        Assert.Equal(FeedbackBundleSource.LineMasked, Assert.Single(doc.RootElement.GetProperty("journal").EnumerateArray()).GetString());
+        Assert.Equal(2, doc.RootElement.GetProperty("crashes").GetArrayLength());
         Assert.DoesNotContain("safe crash", bundle.Text);
         Assert.DoesNotContain("value-on-next-line", bundle.Text);
         Assert.DoesNotContain("hidden", bundle.Text);

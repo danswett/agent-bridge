@@ -79,19 +79,28 @@ public sealed class AcpClient(IAcpLines lines)
         finally { writes.Release(); }
     }
 }
-// Request shapes: https://agentclientprotocol.com/protocol/v1/initialization, /session-setup, /prompt-turn (text ContentBlock, session/cancel).
+// Request shapes: https://agentclientprotocol.com/protocol/v1/initialization, /session-setup, /prompt-turn (ContentBlock, session/cancel).
 public sealed record AcpInitialize(int ProtocolVersion, AcpClientCapabilities ClientCapabilities, AcpImplementation ClientInfo);
 public sealed record AcpClientCapabilities(AcpFs Fs, bool Terminal);
 public sealed record AcpFs(bool ReadTextFile, bool WriteTextFile);
 public sealed record AcpImplementation(string Name, string Version);
 public sealed record AcpNewSession(string Cwd, IReadOnlyList<JsonElement> McpServers);
-public sealed record AcpText(string Type, string Text);
-public sealed record AcpPrompt(string SessionId, IReadOnlyList<AcpText> Prompt);
+public sealed record AcpLoadSession(string SessionId, string Cwd, IReadOnlyList<JsonElement> McpServers);
+// A prompt ContentBlock (https://agentclientprotocol.com/protocol/v1/content): text and resource_link are baseline; image only when the agent
+// declared promptCapabilities.image. Fields a type does not use are left out.
+public sealed record AcpContent(string Type,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Text = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Data = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? MimeType = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Uri = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Name = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? Size = null);
+public sealed record AcpPrompt(string SessionId, IReadOnlyList<AcpContent> Prompt);
 public sealed record AcpCancel(string SessionId);
 // https://agentclientprotocol.com/protocol/v1/tool-calls#requesting-permission: the client's answer to session/request_permission.
 public sealed record AcpPermissionOutcome(string Outcome, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OptionId);
 public sealed record AcpPermissionResult(AcpPermissionOutcome Outcome);
-[JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel)),
+[JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpLoadSession)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel)),
  JsonSerializable(typeof(AcpPermissionResult))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 public sealed partial class AcpJson : JsonSerializerContext;

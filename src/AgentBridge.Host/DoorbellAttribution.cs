@@ -33,10 +33,10 @@ internal sealed class AttributedDoorbellComposer(IDoorbellComposer inner, Sessio
         return sent;
     }
 
-    public bool? ReenterOwn(string session, string text, Func<bool> enter)
+    public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
     {
         var arm = new Arm(drivers.For(session), time, text);
-        var sent = inner.ReenterOwn(session, text, () => enter() && arm.Set());
+        var sent = inner.ReenterOwn(session, text, () => enter() && arm.Set(), recovered);
         if (sent == false) { arm.Undo(); }
         return sent;
     }

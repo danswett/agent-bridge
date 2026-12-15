@@ -162,7 +162,7 @@ public static class McpTools
     }
 
     public static async Task<JsonObject> LaunchAsync(IMcpCalls host, LaunchLedger ledger, JsonObject options, CancellationToken ct = default,
-        FleetRoleLaunch? role = null)
+        FleetRoleLaunch? role = null, TimeProvider? time = null)
     {
         var request = options["request"] is JsonValue rq && rq.TryGetValue<string>(out var key) && key.Length > 0 ? key : Guid.NewGuid().ToString();
         // Keep legacy MCP request keys stable across reconnects; the native route requires a UUID.
@@ -185,10 +185,8 @@ public static class McpTools
             DisplayRole: role?.Kind, Headless: headless ? true : null);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         if (machine is not null) { answer["machine"] = machine; }
-        try
+        FleetLaunchReceipt Read(JsonElement wire)
         {
-            // A remote launch is held as long as the CLI holds one (warm-up retries included); a local one keeps the ordinary timeout.
-            var wire = await host.CallAsync(LaunchProtocol.Launch, data, machine is null ? null : Lite.FleetRemoteLaunchSender.CallerWait, ct);
             if (wire.ValueKind != JsonValueKind.Object || !wire.TryGetProperty("grant", out _)
                 || !wire.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object
                 || !result.TryGetProperty("outcome", out var outcome) || outcome.ValueKind != JsonValueKind.String)
@@ -196,11 +194,25 @@ public static class McpTools
             var receipt = wire.Deserialize<FleetLaunchReceipt>(ProtocolJson.Options);
             if (receipt?.Result is null || receipt.Request != id || receipt.Grant != Guid.Empty)
             { throw new JsonException("Invalid native launch receipt."); }
-            answer["outcome"] = receipt.Result.Outcome.ToString().ToLowerInvariant();
+            return receipt;
+        }
+        void Apply(FleetLaunchReceipt receipt)
+        {
+            answer.Remove("reason");
+            answer["outcome"] = receipt.Result!.Outcome.ToString().ToLowerInvariant();
             answer["registered"] = receipt.Registered;
             answer["permissions"] = receipt.Permissions;
-            if ((receipt.Reason ?? receipt.Result.Reason) is { } reason) { answer["reason"] = reason; }
+            // #7524: on a started, registered launch the audit reason is a note that its proof is pending, not a refusal.
+            if (receipt.Registered && receipt.Reason == FleetGrantLaunch.AuditPending) { answer["audit"] = "pending"; }
+            else if ((receipt.Reason ?? receipt.Result.Reason) is { } reason) { answer["reason"] = reason; }
             if (receipt.Result.Session is { } session) { answer["session"] = session; }
+        }
+        try
+        {
+            // Held for the host's real answer, as fleet launch holds it (local or remote): the host answers within its own queue, ready and
+            // registration waits, while the 15-second pipe default read a slow start (a host just restarted, a headless keeper warming up)
+            // as unconfirmed (Chief, Dec 15).
+            Apply(Read(await host.CallAsync(LaunchProtocol.Launch, data, Lite.FleetRemoteLaunchSender.CallerWait, ct)));
         }
         catch (McpToolException e)
         {
@@ -211,6 +223,22 @@ public static class McpTools
         {
             answer["outcome"] = "unconfirmed";
             answer["reason"] = "Invalid native launch receipt; the session may have started. Do not retry with a new request.";
+        }
+        // Unconfirmed only for a true unknown: ask once by this request id, as fleet launch does, for up to FollowWait. A watch never launches;
+        // it answers when the host's record settles. Started (registered), failed, or the launch's own recorded refusal (no reason code) is
+        // that launch's outcome; anything else, the watch's own refusal included, leaves it unconfirmed.
+        if ((string?)answer["outcome"] == "unconfirmed")
+        {
+            try
+            {
+                var until = (time ?? TimeProvider.System).GetUtcNow() + FleetLaunchCommands.FollowWait;
+                var watched = Read(await host.CallAsync(FleetLaunchCommands.WatchOp, data with { WatchUntil = until },
+                    FleetLaunchCommands.FollowWait + Lite.FleetRemoteLaunchSender.RequestWait, ct));
+                if (watched.Result!.Outcome == LaunchOutcome.Started && watched.Registered || watched.Result.Outcome == LaunchOutcome.Failed
+                    || watched.Result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy && watched.Reason is null)
+                { Apply(watched); }
+            }
+            catch (Exception e) when (e is McpToolException or JsonException) { }
         }
         ledger.Remember(request, answer);
         return answer;

@@ -180,6 +180,13 @@ tag before and after its POST. Slice 2 writes the tag, re-posts a success whose 
 instead of skipping it as unchanged, and holds a head `pending` after 3 judgements while main moves, for every coalesced
 scoped writer. Slice 3 reads the tag: a stale-generation success counts as stale wherever read, a sweep never overwrites
 a newer hold, and the fleet loop and auto-arm arm only on a current-generation success and disarm otherwise.
+Auto-arm gets this from `arm-check`, which reads main head's `merge-rule-generation` checkpoint as the current
+generation. For an armer that reads only `success` (the Chief watcher, which won't change; Chief ruling, Dec 14),
+merge-rule itself never posts `success` on a generation the checkpoint on main's commit doesn't name (or a retained
+one): it posts `pending` ("Judged on a main generation not recorded yet") instead, and the next sweep records and judges
+it. A head-locked writer, which never checkpoints, so posts success only on a generation a sweep has already recorded.
+A sweep never overwrites a hold without first probing main: if main moved since the sweep judged, it posts nothing and
+judges again.
 Residual (c), a success read just before main moved standing for one POST and re-read, is accepted only under the
 global lock, where it equals the pre-head-lock baseline and is bounded by the sweep main's CI finishing queues.
 `MERGE_RULE_HEAD_LOCK` stays off; slice 4 (the merge step itself) is decided after the evaluator-cache measurements.

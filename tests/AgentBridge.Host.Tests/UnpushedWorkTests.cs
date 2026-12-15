@@ -161,11 +161,29 @@ public sealed class UnpushedWorkTests : IDisposable
         Assert.Equal(before, inherited.Keys.Select(name => Environment.GetEnvironmentVariable(name)).ToArray());
     }
 
+    // Reaper (Chief ruling, Dec 15): a folder that is not in any git work tree has no git work to lose, so it is not pending (reviewers run in
+    // a plain workspace folder). A folder git cannot read for any other reason (missing, an error, a timeout) is still pending, never clean.
     [Fact]
-    public void A_folder_git_cannot_read_is_pending_never_clean()
+    public void A_folder_outside_any_git_work_tree_has_nothing_pending_but_one_git_cannot_read_is_pending()
     {
-        Assert.True(UnpushedWork.Pending(root));
+        var plain = Path.Combine(root, "plain");
+        Directory.CreateDirectory(plain);
+        File.WriteAllText(Path.Combine(plain, "notes.txt"), "not in git");
+        Assert.False(UnpushedWork.Pending(plain, null, Timeout.InfiniteTimeSpan));
         Assert.True(UnpushedWork.Pending(Path.Combine(root, "missing")));
+    }
+
+    // Self-review: a worktree whose .git file points at a gitdir that is gone also fails with exit 128 "not a git repository", but its files
+    // are real work: any .git entry in the folder or above it keeps the check fail-closed.
+    [Fact]
+    public void A_worktree_whose_gitdir_is_gone_is_still_pending()
+    {
+        var orphan = Path.Combine(root, "orphan");
+        Directory.CreateDirectory(Path.Combine(orphan, "inner"));
+        File.WriteAllText(Path.Combine(orphan, ".git"), "gitdir: " + Path.Combine(root, "gone", ".git", "worktrees", "x"));
+        File.WriteAllText(Path.Combine(orphan, "work.txt"), "unsaved work");
+        Assert.True(UnpushedWork.Pending(orphan, null, Timeout.InfiniteTimeSpan));
+        Assert.True(UnpushedWork.Pending(Path.Combine(orphan, "inner"), null, Timeout.InfiniteTimeSpan));
     }
 
 }
