@@ -1124,10 +1124,13 @@ Existing stdio MCP children are not serving-host update blockers.
 The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
 is what Copilot, Claude and Codex run, from a copy outside the installation, since Update.exe ends every
 process inside it: `<profile>\runtime\mcp`, private to the user (a protected DACL granting only them), holds
-`<sha256>\agent-bridge-mcp.exe`, never overwritten, and `host.json`, the pointer: the serving host's path and
+`<sha256>\agent-bridge-mcp.exe`, replaced only when it no longer matches its name or is not private to the user
+(a copy that cannot be replaced is never registered; the host then registers itself), and `host.json`, the pointer: the serving host's path and
 the SHA-256 of `agent-bridge-host.exe` and `agent-bridge-host.dll`. Each host start rewrites the pointer when the
-folder exists, and deletes older copies no ownership record names and no CLI still runs. The startup refresh
-moves an owned Copilot entry to the shim; Claude and Codex entries move at their next setup. The shim relays
+folder exists, and deletes older copies no ownership record names and no CLI still runs; it deletes none when a
+record cannot be read. The startup refresh
+moves an owned Copilot entry to the shim; Claude and Codex entries move at their next setup, which also adopts an
+unowned entry that runs the host directly, as before. The shim relays
 stdio to `agent-bridge-host mcp`, started only from the host its pointer names inside `--install`, with every
 recorded SHA-256 matching and the files held open until the start. When an update ends that server, its
 unanswered calls get an error saying they may have taken effect; the next call starts it again, replaying the

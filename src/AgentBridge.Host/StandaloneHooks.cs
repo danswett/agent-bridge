@@ -436,7 +436,7 @@ public sealed partial class StandaloneHooks(
         if (enabled && !File.Exists(executable))
             throw new InvalidOperationException("The native MCP server is missing beside the hook; reinstall the app.");
         var command = enabled ? Mcp() : McpCommand.Direct(executable);
-        return CopilotMcpRegistration.Plan(homes.Copilot, profile, command.Command, enabled, refreshOnly, args: command.Args);
+        return CopilotMcpRegistration.Plan(homes.Copilot, profile, command.Command, enabled, refreshOnly, args: command.Args, direct: executable);
     }
 
     McpCommand? mcp;
@@ -444,10 +444,18 @@ public sealed partial class StandaloneHooks(
     // Why the last staging fell back to the host itself, for the host's log; null when it did not.
     internal string? McpShimProblem { get; private set; }
 
-    // The command agents' CLIs run as this profile's MCP server (McpShimStage), worked out once per host: its files do not change under it.
-    internal McpCommand Mcp() => mcp ??= McpShimStage.Prepare(profile, Path.GetDirectoryName(Path.GetFullPath(hookSource))!,
-        new[] { "copilot", "claude", "codex" }.Select(agent => Path.Combine(Home(agent), "agent-bridge-mcp.json")).Select(ReadOrEmpty),
-        problem => McpShimProblem = problem);
+    // The command agents' CLIs run as this profile's MCP server (McpShimStage). A staged shim is kept for the host's life (its files do not
+    // change under it); a fallback is not, so the next use tries again.
+    internal McpCommand Mcp()
+    {
+        if (mcp is not null) { return mcp; }
+        McpShimProblem = null;
+        var command = McpShimStage.Prepare(profile, Path.GetDirectoryName(Path.GetFullPath(hookSource))!,
+            new[] { "copilot", "claude", "codex" }.Select(agent => OwnershipText(Path.Combine(Home(agent), "agent-bridge-mcp.json"))),
+            problem => McpShimProblem = problem);
+        if (McpShimProblem is null) { mcp = command; }
+        return command;
+    }
 
     // At serve start: a profile whose registrations ever used the shim gets this host in the shim's pointer, whichever agent registered it.
     internal void RefreshMcpPointer()
@@ -455,10 +463,12 @@ public sealed partial class StandaloneHooks(
         if (Directory.Exists(Path.Combine(Runtime, "mcp"))) { _ = Mcp(); }
     }
 
-    static string ReadOrEmpty(string path)
+    // An MCP ownership record's text: empty when there is none, null when there may be one that cannot be read.
+    static string? OwnershipText(string path)
     {
         try { return File.ReadAllText(path); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ""; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return ""; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
     internal AgentMcpRegistrationNotice? MessagingMcp(bool enabled, bool ownedOnly = false)

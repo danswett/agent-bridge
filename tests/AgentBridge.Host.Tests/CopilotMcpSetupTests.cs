@@ -69,23 +69,46 @@ public sealed class CopilotMcpSetupTests : IDisposable
     public async Task An_installed_hosts_start_moves_its_owned_direct_registration_to_the_shim_copy()
     {
         Assert.True((await Install()).Completed);
+        var (installed, install) = Installed();
+
+        installed.RefreshMcpPointer();
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+
+        AssertShimEntry(install);
+        Assert.Null(installed.McpShimProblem);
+    }
+
+    [Fact]
+    public void Installed_setup_adopts_an_unowned_direct_registration_as_it_did_before_the_shim()
+    {
+        var (installed, install) = Installed();
+        var host = Path.Combine(root, "AgentBridgeApp", "current", "agent-bridge-host.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(Config)!);
+        File.WriteAllText(Config, """{"mcpServers":{"slipgates":{"type":"local","command":""" + JsonSerializer.Serialize(host) + ""","args":["mcp"],"tools":["*"]}}}""");
+
+        Assert.NotNull(installed.MessagingMcp(true));
+
+        AssertShimEntry(install);
+    }
+
+    (StandaloneHooks Hooks, string Install) Installed()
+    {
         var install = Path.Combine(root, "AgentBridgeApp");
         var current = Path.Combine(install, "current");
         Directory.CreateDirectory(current);
         File.WriteAllText(Path.Combine(install, "Update.exe"), "fixture");
         foreach (var name in new[] { "agent-bridge-host.exe", "agent-bridge-host.dll", "agent-bridge-mcp.exe", "agent-bridge-host-hook.exe" })
         { File.WriteAllText(Path.Combine(current, name), "fixture " + name); }
-        var installed = new StandaloneHooks(Profile, new(Path.GetDirectoryName(Config)!, Path.Combine(root, "claude"), Path.Combine(root, "codex")),
-            Path.Combine(current, "agent-bridge-host-hook.exe"), Path.Combine(root, "legacy"), () => readOnly, new Locator(), new Runner());
+        return (new StandaloneHooks(Profile, new(Path.GetDirectoryName(Config)!, Path.Combine(root, "claude"), Path.Combine(root, "codex")),
+            Path.Combine(current, "agent-bridge-host-hook.exe"), Path.Combine(root, "legacy"), () => readOnly, new Locator(), new Runner()), install);
+    }
 
-        installed.RefreshMcpPointer();
-        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
-
+    void AssertShimEntry(string install)
+    {
         var entry = JsonNode.Parse(File.ReadAllText(Config))!["mcpServers"]!["slipgates"]!;
         var mcp = Path.Combine(Profile, "runtime", "mcp");
         Assert.StartsWith(mcp + Path.DirectorySeparatorChar, (string?)entry["command"]);
         Assert.Equal(["--pointer", Path.Combine(mcp, "host.json"), "--install", install], entry["args"]!.AsArray().Select(a => (string?)a));
-        Assert.Null(installed.McpShimProblem);
     }
 
     [Fact]

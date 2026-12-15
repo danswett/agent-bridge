@@ -18,7 +18,7 @@ public sealed partial class StandaloneHooks
         if (agent != "codex")
         {
             var plan = CopilotMcpRegistration.Plan(Home(agent), profile, command.Command, true,
-                configPath: UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit), args: command.Args);
+                configPath: UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit), args: command.Args, direct: host);
             return _ =>
             {
                 plan.Apply(output);
@@ -52,10 +52,15 @@ public sealed partial class StandaloneHooks
         var current = entries.SingleOrDefault();
         var manual = transport.DeepClone();
         manual["env"] = null;
+        // The host itself, as registered before the MCP shim, adopted like the shim's own transport.
+        var direct = transport.DeepClone();
+        direct["command"] = host;
+        direct["args"] = new JsonArray("mcp");
+        var directManual = direct.DeepClone();
+        directManual["env"] = null;
         if (current != null && (current["transport"] is not JsonObject || (bool?)current["enabled"] != true
-            || !JsonNode.DeepEquals(current["transport"], transport)
-                && !JsonNode.DeepEquals(current["transport"], owner?["transport"])
-                && !JsonNode.DeepEquals(current["transport"], manual)))
+            || !JsonNode.DeepEquals(current["transport"], owner?["transport"])
+                && !new[] { transport, manual, direct, directManual }.Any(t => JsonNode.DeepEquals(current["transport"], t))))
             throw new InvalidOperationException("Codex MCP entry is foreign, disabled or edited; no changes made.");
         // Inventory may come from a project override, but mcp add/remove edits the user file.
         bool MatchesUserConfig()
