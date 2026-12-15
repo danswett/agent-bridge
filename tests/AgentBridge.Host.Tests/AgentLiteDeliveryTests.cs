@@ -1459,11 +1459,12 @@ public sealed partial class AgentLiteDeliveryTests
 
     // Owner P0, messages never time out: mail the mailbox files is acked queued and durable without a composer read. On Dec 14 that
     // read waited on the injector's One behind typing passes (gate allowed to queued up to 21 s); here the One never opens.
-    // A typed offer (mailbox off) still reads the composer for its fit, and waits for it.
+    // A store full only of read mail, which Offer's trim frees, files it unread too. A typed offer (mailbox off) still reads the composer for its fit, and waits for it.
     [Theory]
-    [InlineData(MessageDeliverySettings.All)]
-    [InlineData(MessageDeliverySettings.Off)]
-    public async Task Filed_mail_is_acked_durable_while_the_injector_is_held_and_a_typed_offer_still_reads_the_composer(string mode)
+    [InlineData(MessageDeliverySettings.All, false)]
+    [InlineData(MessageDeliverySettings.All, true)]
+    [InlineData(MessageDeliverySettings.Off, false)]
+    public async Task Filed_mail_is_acked_durable_while_the_injector_is_held_and_a_typed_offer_still_reads_the_composer(string mode, bool retained)
     {
         var hang = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var f = new Fixture { Hang = hang }; f.Launch(LaunchProtocol.Ask);
@@ -1472,16 +1473,19 @@ public sealed partial class AgentLiteDeliveryTests
         var doors = new Doors(); var readers = new ProvenReaderGate(doors);
         doors.Advertise(new(Target, f.ProcessId, f.ProcessAt.UtcTicks));
         var folder = Path.Combine(Path.GetTempPath(), "ab-lite-ack-" + Guid.NewGuid().ToString("N"));
-        var blobs = new Dictionary<Guid, DeliveryQueueItem>();
+        var blobs = new Dictionary<Guid, DeliveryQueueItem>(); MailboxStore? kept = null;
+        var prior = new DeliveryQueueItem(Guid.NewGuid(), Target, Target, new("peer"), new string('x', 4096), "acct", new(f.ProcessId, f.ProcessAt), f.Clock.GetUtcNow());
         try
         {
             using var r = new LaneRig(f, mailbox: j =>
             {
                 var store = new MailboxStore(folder, j, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i, blobs.ContainsKey, id => blobs.Remove(id),
-                    () => 2L << 30, _ => { }, f.Clock);
+                    () => 2L << 30, _ => { }, f.Clock, retained ? new MailboxCaps(MailboxStore.Charge(prior), 0, 0) : null);
+                kept = store;
                 return new MailboxDelivery(() => mode, _ => AgentKind.Copilot, _ => false, readers, store,
                     new DoorbellRinger(store, j, new NoKeys(), f.Clock, _ => { }, new DeliveryGate(f.Clock)), j, _ => 1, _ => null, _ => new HashSet<Guid>());
             });
+            if (retained) { Assert.Equal(MailboxAdmission.Queued, kept!.Accept(prior, "agent", "normal")); kept.Commit(Target, [new(prior.Request, "read")]); }
             var send = r.Send();
             var bound = Task.Delay(TimeSpan.FromSeconds(5));
             if (mode == MessageDeliverySettings.Off)
@@ -1496,6 +1500,7 @@ public sealed partial class AgentLiteDeliveryTests
             var acked = await send;
             Assert.Equal((LiteKind.Queued, true, 0), (acked.Outcome, acked.Durable, reads));
             Assert.True(r.Journal.MailboxOwns(Guid.Parse(Req)));
+            Assert.False(blobs.ContainsKey(prior.Request)); // a retained read blob is trimmed by Offer to make room
         }
         finally { hang.TrySetResult(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
