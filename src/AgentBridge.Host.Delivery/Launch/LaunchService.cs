@@ -110,6 +110,9 @@ public sealed class LaunchServiceOptions
     // here. Null: not known, and nothing is refused. Only Codex is asked (see CodexHooksMissing).
     public Func<string, bool>? HooksNotSetUp { get; init; }
     public LaunchConfig Config { get; init; } = LaunchConfig.Default;
+    // launch.workspaces as the profile says now, so an approval or a removal applies to the next launch without a restart.
+    // Null: Config's own list, as the host started with it.
+    public Func<IReadOnlyList<WorkspaceConfig>>? CurrentWorkspaces { get; init; }
     // The coordinator roles the person listed in agents.resume.roles, read when a launch names one. Null or empty: not checked (the role is
     // recorded and has no authority until a person lists it). Listed: a person's launch naming another role is a typo, refused with the list.
     public Func<IReadOnlyList<string>>? CoordinatorRoles { get; init; }
@@ -349,7 +352,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         queue = new(options.Time, options.Config.QueueMax, options.Config.QueueWait);
     }
 
-    LaunchConfig Config => options.Config;
+    LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
     public IReadOnlyList<LaunchStatus> LaunchStatuses() => statusLedger.Read();
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
@@ -1006,6 +1009,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         };
     }
 
+    // "workspace" when the plan's workspace is no longer approved here at the same folder with the same isolation.
+    string? Unsettled(Plan plan)
+    {
+        if (plan.Workspace is not { } label) { return null; }
+        var now = Config.Workspaces.FirstOrDefault(w => w.Label == label);
+        return now is not null && now.Isolate == (plan.Isolated is not null) && Folders.Physical(now.Path) is { } physical
+            && Folders.Same(physical, plan.Directory) ? null : "workspace";
+    }
+
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
         string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null);
@@ -1071,6 +1083,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             var (plan, problem) = Settle(request, resolved);
             if (plan is null) { return Refused(problem!); }
+            // Workspaces are read live (CurrentWorkspaces), so a checked launch is held to the one it was settled on: the dispatch checks
+            // compare config.json with the launcher's list now, and a workspace moved or made isolated meanwhile must not start as planned.
+            if (dispatch is { } checks) { dispatch = () => checks() ?? Unsettled(plan); }
+            else if (fleet) { dispatch = () => Unsettled(plan); }
             if (request.Headless == true) { return await HeadlessAsync(plan, request, key, peer, ct, prepare, fleet, dispatch, worker); }
 
             Claim? claim = null;
@@ -1194,6 +1210,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
+        if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         Action<string>? auditRegistered = null;
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
@@ -1970,6 +1987,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // And again last thing: preparing a worktree takes seconds, in which a hold can begin.
             // The reservation and any staged attachments are released below.
             if (HeldFor(plan) is { } heldNow) { return new LaunchResult(LaunchOutcome.Busy, HeldReason(heldNow)); }
+            // A checked launch's workspace once more after the waits above (account, worktree, slot proof): workspaces are read live.
+            if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
             var codexBefore = source.Snapshot().Where(s => s.Agent == AgentKind.Codex).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var tuning = string.Join(" / ", new[] { plan.Model, plan.Effort, plan.Context, plan.AllowAll ? "allow all" : "" }.Where(x => x.Length > 0));
             log($"launch {Short(key)}: {(plan.Resume is null ? "new" : "resuming")} {plan.Launcher.Label} session in '{plan.Where}' ({directory}){(plan.Profile.Length > 0 ? $" profile '{plan.Profile}'" : "")}{(tuning.Length > 0 ? $" [{tuning}]" : "")}");

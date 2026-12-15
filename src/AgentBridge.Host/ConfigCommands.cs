@@ -146,7 +146,7 @@ public static class ConfigCommands
         };
         if (refusal is not null) { error.WriteLine(refusal); return 1; }
         output.WriteLine($"Approved {added.Path} as '{added.Label}' for launching sessions from your devices{(isolate ? "; each new session starts in a git worktree of its own" : "")}.");
-        output.WriteLine("Restart agent-bridge-host serve to apply it.");
+        output.WriteLine("The running host applies it to the next launch.");
         return 0;
     }
 
@@ -173,7 +173,7 @@ public static class ConfigCommands
         }
         if (removed == 0) { error.WriteLine($"no approved workspace is labelled or found at '{which}'"); return 1; }
         if (!Save(path, root, error)) { return 1; }
-        output.WriteLine($"Removed {removed} workspace(s). Restart agent-bridge-host serve to apply it.");
+        output.WriteLine($"Removed {removed} workspace(s). The running host applies it to the next launch.");
         return 0;
     }
 
