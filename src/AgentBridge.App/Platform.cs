@@ -284,6 +284,7 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         using (System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("the update coordinator did not start; nothing was installed")) { }
         try { handedOverTo?.Invoke(); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log?.Invoke($"update: the hand-over could not be recorded: {e.Message}"); }
+        Program.EndingForUpdate();
         Program.CompleteRun();
         VelopackLocator.Current.Process.Exit(0);
     }

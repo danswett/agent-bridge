@@ -169,6 +169,43 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(3, console.Sent.Count(s => s.Enter));
     }
 
+    // Chief S54 (Dec 15): after a host restart the composer has no write evidence; a recovered ring's journal incarnation stands in for it
+    // only when it is the live one, and the exact one-row read still gates the Enter.
+    [Fact]
+    public void A_recovered_ring_is_entered_again_only_for_its_own_live_incarnation_on_an_exact_read()
+    {
+        var composer = Composer();
+        var mine = (42, Started.UtcTicks);
+        console.Rows = Box(Ring);
+        Assert.False(composer.ReenterOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ReenterOwn(S, Ring, () => true, (43, Started.UtcTicks)));
+        console.Rows = Box(Ring + " and more"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
+        console.Rows = Box("a person's words"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
+        console.Rows = Box(Ring); Assert.False(composer.ReenterOwn(S, Ring, () => false, mine));
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+        Assert.True(composer.ReenterOwn(S, Ring, () => true, mine));
+        console.Rows = Box(Ring); Assert.True(composer.ReenterOwn(S, Ring, () => true)); // its own Enter is now this process's evidence
+        Assert.Equal(2, console.Sent.Count(s => s.Enter));
+    }
+
+    // The restart also lost the real final-effect fence's paste anchor: a recovered Enter takes the paste's fresh proof (guard, running
+    // incarnation, launch not held, a readable transcript asking nothing and ending at a complete event) and anchors later keys on it.
+    [Theory, InlineData("ok"), InlineData("held"), InlineData("asking"), InlineData("partial"), InlineData("no-transcript")]
+    public void A_recovered_rings_Enter_takes_the_real_fences_fresh_proof(string why)
+    {
+        var transcript = Path.Combine(folder, "session-state", S, "events.jsonl"); Directory.CreateDirectory(Path.GetDirectoryName(transcript)!);
+        if (why != "no-transcript")
+        {
+            File.WriteAllText(transcript, (why == "asking" ? "{\"type\":\"tool.execution_start\",\"data\":{\"toolName\":\"ask_user\",\"toolCallId\":\"q\"}}\n" : "")
+                + "{\"type\":\"user.message\",\"data\":{\"content\":\"before\"}}\n" + (why == "partial" ? "{\"type\":\"user.message\",\"data\":{\"content\":\"mi" : ""));
+        }
+        var composer = new CopilotDoorbellComposer(source.GetForDelivery, source.ProcessOf, console, null,
+            LiteComposition.KeyFence(folder, new Guard(), new Running(), _ => why == "held" ? "launch-held" : null));
+        console.Rows = Box(Ring); Assert.Equal(why == "ok", composer.ReenterOwn(S, Ring, () => true, (42, Started.UtcTicks)));
+        if (why == "ok") { console.Rows = Box(Ring); Assert.True(composer.ReenterOwn(S, Ring, () => true)); } // anchored: a later key holds on it
+        Assert.Equal(why == "ok" ? 2 : 0, console.Sent.Count(s => s.Enter));
+    }
+
     [Fact]
     public void Recovery_keeps_its_ownership_through_a_box_still_drawing_its_text()
     {

@@ -446,6 +446,7 @@ public partial class MergeRuleTests
         File.AppendAllText(config, SizeYaml);
         try
         {
+            RecordMain(github, config);
             var output = new StringWriter();
             MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], output, github, OnMain);
             Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
@@ -456,6 +457,17 @@ public partial class MergeRuleTests
     }
 
     static readonly MainFact MainGreen = new("success", "main's CI 2222222 passed");
+
+    // Barrier slice 3: merge-rule posts success only on a main generation recorded by a checkpoint. A sweep of no pull
+    // requests over the same main records it; a scoped test that expects success starts from that record.
+    static List<(string Sha, string State, string Generation)> RecordMain(FakeGitHub github, string config, string? mainRuns = null)
+    {
+        var seed = new FakeGitHub(GraphQLPullRequest(Head), listed: [], mainRuns: mainRuns);
+        MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--config", config], new StringWriter(), seed, OnMain);
+        Assert.NotEmpty(seed.Checkpoints);
+        github.Checkpoints.AddRange(seed.Checkpoints);
+        return seed.Checkpoints;
+    }
 
     // Bodies as Copilot posted them on this repository's pull requests.
     const string GenuineReview = """
@@ -1283,10 +1295,12 @@ public partial class MergeRuleTests
         var config = WriteConfig();
         try
         {
+            RecordMain(github, config);
             var dry = new StringWriter();
             Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config], dry, github, OnMain));
             Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], new StringWriter(), github, OnMain));
             var changed = new FakeGitHub(GraphQLPullRequest(Head, mergeRule: ("pending", "Waiting for a Copilot review of abcdef0")));
+            RecordMain(changed, config);
             Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post", "--target-url", "https://run"], new StringWriter(), changed, OnMain));
 
             Assert.Contains("dry run, not posted", dry.ToString(), StringComparison.Ordinal);
@@ -4384,6 +4398,7 @@ public partial class MergeRuleTests
             var steps = (YamlSequenceNode)((YamlMappingNode)jobs["evaluate"])["steps"];
             Assert.Contains(steps.Cast<YamlMappingNode>(), step => step.Children.TryGetValue("run", out var run) &&
                 run.ToString().Contains("pull_request_target) [ -n \"$PR_NUMBER\" ] && scope=(--pr \"$PR_NUMBER\")", StringComparison.Ordinal));
+            RecordMain(github, config);
             MergeRuleCommand.Run(["--pr", "42", "--config", config, "--post"], new StringWriter(), github, OnMain);
             if (state is null) { Assert.Empty(github.Posted); }
             else { Assert.StartsWith($"{Older} {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal); }

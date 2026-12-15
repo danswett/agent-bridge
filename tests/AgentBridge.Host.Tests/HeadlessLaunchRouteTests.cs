@@ -159,6 +159,48 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.True(reread.Unfinished(console));
     }
 
+    // #7424 (#7333 P2): a restart while a keeper negotiates ACP (registered, its session not named yet) does not give its launch up: the keeper
+    // reconnects (#7353) and names it, and the record is followed until then and bound. A keeper that is gone is given up as before.
+    sealed class NamingLater(Playing inner) : IHeadlessLauncher
+    {
+        public volatile string? Name;
+        public volatile bool Alive = true;
+        public bool Composed => true;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => inner.LaunchAsync(start, ct);
+        public string? Named(Guid key) => Name;
+        public bool KeeperAlive(Guid key) => Alive;
+        public bool Owns(Guid key, SessionProcess process) => inner.Owns(key, process);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task At_host_start_an_unnamed_launch_whose_keeper_still_runs_is_followed_until_it_names(bool alive)
+    {
+        var key = Guid.NewGuid();
+        new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Preparing(key, "", "fleet", headless: true);
+        f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+        var later = new NamingLater(new Playing(f)) { Alive = alive };
+        var launcher = Launcher(Config(), headless: later, follow: TimeSpan.FromSeconds(30));
+
+        launcher.RecoverHeadless();
+        await Task.Delay(200);
+        later.Name = Session;
+
+        if (alive)
+        {
+            Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("recovered after a restart")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+            Assert.True(launcher.LaunchedSession(Session, source.ProcessOf(Session)));
+        }
+        else
+        {
+            Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("named no session")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+            await Task.Delay(300);
+            Assert.DoesNotContain(logged, l => l.Contains("recovered after a restart"));
+        }
+    }
+
     // H2 (Eng ruling, Dec 14): the session's agent credential is issued before the keeper starts (one per launch under the launch's
     // provisional session), bound to the keeper at spawn, named on the keeper's commit, or given up with the launch. Activation (owner,
     // pilot Dec 14): it reaches the keeper by its environment, which Copilot and its agent-bridge MCP server inherit, so the session can send.

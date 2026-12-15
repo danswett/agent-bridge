@@ -111,6 +111,28 @@ public sealed class KeeperRegisterOpTests : IDisposable
             ack.GetProperty("account").GetString(), ack.GetProperty("store").GetString(), ack.GetProperty("copilot").GetString()));
     }
 
+    // #7424 (#7313 P3): a keeper from before the version field (a request and a nonce only) is another version, refused as one.
+    [Fact]
+    public async Task A_keeper_without_a_version_is_refused_as_another_version()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var old = await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(),
+            JsonSerializer.SerializeToElement(new { request = request.ToString("D"), nonce = nonce.ToString("D") }));
+        Assert.Equal(("refused", "version"), (Of(old, "result"), Of(old, "reason")));
+        Assert.Null(store!.Launch(request)!.Keeper);
+    }
+
+    // #7424 (#7313 P3): a client the host cannot read is refused as one before the host says anything about its own availability.
+    [Fact]
+    public async Task An_unreadable_client_is_refused_before_the_host_answers_unavailable()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var reply = await new KeeperRegisterOp(() => true, () => registration, _ => null, () => null).HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal(("refused", KeeperRegistration.NotSpawned), (Of(reply, "result"), Of(reply, "reason")));
+    }
+
     // session-adoption.md section 4: the switch admits new launches only. An admitted keeper names its session while it is off, and renames it
     // after a host restart (the store reopened), while the session is still inbox-owned.
     [Fact]
@@ -254,7 +276,6 @@ public sealed class KeeperRegisterOpTests : IDisposable
         """{"request":"not-a-guid","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90"}""",
         """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11"}""",
         """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90","version":1,"keeper":"4242:1"}""",
-        """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90"}""",
         "[]",
     };
 

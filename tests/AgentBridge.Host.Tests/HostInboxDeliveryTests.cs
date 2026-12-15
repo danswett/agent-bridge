@@ -1,5 +1,8 @@
+using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Host;
+using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Protocol;
 using AgentBridge.Transport.Tests;
@@ -10,13 +13,19 @@ using Xunit;
 public sealed class HostInboxDeliveryTests : IDisposable
 {
     readonly string root = Path.Combine(AppContext.BaseDirectory, "host-inbox-delivery-tests", Guid.NewGuid().ToString("N"));
+    // Under temp, as every other staging test's: PrivateFolder narrows it to this user, which failed in a hosted runner's checkout (main, Dec 15).
+    readonly string staging = Path.Combine(Path.GetTempPath(), "abhid-" + Guid.NewGuid().ToString("N"));
     readonly List<string> woken = [];
     readonly List<string> logged = [];
     DateTimeOffset now = new(2026, 12, 14, 3, 0, 0, TimeSpan.Zero);
     string? account = "acct";
     string? readOnly;
 
-    public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    public void Dispose()
+    {
+        if (Directory.Exists(root)) { Directory.Delete(root, true); }
+        if (Directory.Exists(staging)) { Directory.Delete(staging, true); }
+    }
 
     HostInboxDelivery Open(HostInbox inbox, params string[] owned)
     {
@@ -145,5 +154,56 @@ public sealed class HostInboxDeliveryTests : IDisposable
 
         Assert.Equal([launch, Guid.Parse(reply.Request)], store.Outbox(0).Select(o => o.Op).Distinct());
         Assert.Null(await delivery.DeliverFirstPromptAsync(launch, session, default));
+    }
+
+    // A headless session's reply carries attachments as a console reply does (the same uploads, peer and limits): staged privately and named
+    // in the append, consumed once the store takes it, released when it does not, and a retry finds the same files, so the same operation.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_replys_attachments_are_staged_and_named_in_its_append_and_a_retry_is_the_same_operation()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
+        var delivery = Open(inbox, "s1");
+        var png = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3 };
+        var id = Upload(files, png, "phone", "Screen Shot.png");
+        var reply = Reply() with { Text = "what is this?", Attachments = [new() { Id = id }] };
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "this host does not take attachments; send the reply without them"),
+            await delivery.ReplyAsync(reply, "phone", default));
+        delivery.Attachments = files;
+        // Another device's upload is not this one's to send.
+        Assert.Equal(AnswerOutcome.Refused, (await delivery.ReplyAsync(reply, "laptop", default)).Outcome);
+        // A key already used by other words conflicts: nothing is taken, the staged copy goes, the attachment stays for another try.
+        var used = Reply() with { Text = "earlier" };
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(used, "phone", default)).Outcome);
+        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"), await delivery.ReplyAsync(reply with { Request = used.Request }, "phone", default));
+        Assert.Equal(1, files.Count);
+        Assert.Empty(Directory.GetFiles(staging));
+
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
+        Assert.Equal(0, files.Count);
+        var sent = inbox.OrCreate()!.Load(Guid.Parse(reply.Request))!;
+        Assert.Equal(InboxPrompt.ContentType, sent.Fields.ContentType);
+        var body = InboxPrompt.Decode(sent.Fields.Payload.Span)!;
+        Assert.Equal("what is this?", body.Text);
+        var file = Assert.Single(body.Files);
+        Assert.Equal(("Screen-Shot.png", "image/png", png.Length), (file.Name, file.MimeType, file.Size));
+        Assert.Equal(png, File.ReadAllBytes(file.Path));
+
+        // A retry (the reply's result was lost) reuses the staged files; the attachment itself went with the first.
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
+        Assert.Equal(2, inbox.OrCreate()!.Outbox(0).Select(o => o.Op).Distinct().Count());
+    }
+
+    static string Upload(AttachmentStore files, byte[] bytes, string peer, string name)
+    {
+        var start = new AttachmentStart
+        {
+            Attachment = Guid.NewGuid().ToString(), Name = name, Type = "image/png", Size = bytes.Length,
+            Sha256 = Attachments.Base64Url(SHA256.HashData(bytes)),
+        };
+        Assert.False(files.Start(peer, start).Complete);
+        Assert.True(files.Chunk(peer, new() { Attachment = start.Attachment, Offset = 0, Data = Convert.ToBase64String(bytes) }).Complete);
+        return start.Attachment;
     }
 }
