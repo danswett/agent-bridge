@@ -144,6 +144,34 @@ public class CiRunnerPoolTests
         Assert.Contains("runner-pool", ((YamlSequenceNode)((YamlMappingNode)Jobs()["product"])["needs"]).Children.Select(n => n.ToString()));
     }
 
+    // Eng ruling Dec 14: only a main push with AB_CI_MAIN_PUSH_SHARDS set skips the hosted check, and product still runs
+    // after it is skipped; a failed or cancelled check, or a failed plan, still stops product as before.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "7,5", false)]
+    [InlineData("push", "refs/heads/main", "", true)]
+    [InlineData("push", "refs/heads/other", "7", true)]
+    [InlineData("pull_request", "refs/pull/1/merge", "7", true)]
+    [InlineData("schedule", "refs/heads/main", "7", true)]
+    public void Only_a_main_push_with_static_shards_skips_the_hosted_pool_check(string eventName, string gitRef, string shards, bool runs)
+        => Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(Text(Pool(), "if"), new Dictionary<string, string?>
+        {
+            ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = shards,
+        }));
+
+    [Theory]
+    [InlineData("success", "success", "true", true)]
+    [InlineData("success", "skipped", "true", true)]
+    [InlineData("success", "failure", "true", false)]
+    [InlineData("success", "cancelled", "true", false)]
+    [InlineData("failure", "skipped", "true", false)]
+    [InlineData("success", "skipped", "false", false)]
+    public void Product_runs_after_a_skipped_pool_check_but_not_a_failed_one(string plan, string pool, string product, bool runs)
+        => Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(Text((YamlMappingNode)Jobs()["product"], "if"), new Dictionary<string, string?>
+        {
+            ["needs.plan.result"] = plan, ["needs.runner-pool.result"] = pool, ["needs.plan.outputs.product"] = product,
+            ["needs.plan.outputs.whole-ring"] = "false", ["cancelled"] = pool == "cancelled" ? "true" : "false",
+        }));
+
     // #5038 review: the token action keeps the App token in its job for the post-job revoke, so the key and token stay
     // in a job that runs no repository code, holds no GITHUB_TOKEN permission but actions: read (this run's own jobs,
     // already public) and hands on only the shard list.
