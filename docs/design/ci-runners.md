@@ -59,6 +59,8 @@ the hosted queue during a merge burst, on R0's path. Every pull request, fork an
 They hold no secret beyond the read-only `github.token` and run only main's code.
 Each sets npm's, NuGet's and .NET's folders under `RUNNER_TEMP` and cleans its workspace first, restores NuGet through
 the runner's mirror and stops its build servers last, as product's self-hosted legs do (`CachePolicy`).
+`light-dotnet` also sets up node 22 there: the runners' own node is Ubuntu's 18, which has no global Web Crypto, and the
+lab's PWA driver checks need it (main red on every push, Dec 15).
 
 Unlike product shards, they are not admitted from the idle inventory: that check is the hosted `runner pool` job, which
 waited in the same queue (27.5 minutes, Dec 14). So there is no automatic hosted fallback, and a dead or saturated

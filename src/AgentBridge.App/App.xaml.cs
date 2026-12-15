@@ -244,16 +244,16 @@ public partial class App : Application
         FeedbackDialog CreateFeedbackDialog(PreviousRun? recovery = null)
         {
             var dialog = NewFeedbackDialog(recovery);
-            if (recovery is { Component: HostCrashOffer.Component } && hostCrashOffered is { } offered) { dialog.Opened += (_, _) => offered(); }
+            if (HostCrashOffer.IsComponent(recovery) && hostCrashOffered is { } offered) { dialog.Opened += (_, _) => offered(); }
             return dialog;
         }
         FeedbackDialog NewFeedbackDialog(PreviousRun? recovery)
         {
             if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery, availability: feedbackFactory.Availability); }
-            // #742: a host crash's report is built from its run, not read from the app's own custody store.
-            if (recovery is { Component: HostCrashOffer.Component })
+            // #742: a host or hook crash's report is built from its run, not read from the app's own custody store.
+            if (HostCrashOffer.IsComponent(recovery))
             {
-                return new FeedbackDialog(new RunRecoverySource(recovery), sender, recovery: recovery);
+                return new FeedbackDialog(new RunRecoverySource(recovery!), sender, recovery: recovery);
             }
             if (recovery is not null)
             {
@@ -283,7 +283,7 @@ public partial class App : Application
                 window.OfferArchitectureNotice(wrong, () => ArchitectureCheck.Remember(noticeFile, version));
             }
             var previous = Program.Marker?.Previous;
-            if (previous is not { Unclean: true } && Program.Marker?.Reports.HasReports == true
+            if (previous is not { Unclean: true } && Program.Marker?.RetryKeptReports == true
                 && feedbackFactory.Availability is not (FeedbackAvailability.UploadOff or FeedbackAvailability.NoRecipientKey)) { previous = new(true); }
             window.OfferRecovery(previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability);
             // #742: the host's newest crash not offered before, read once the host answers, unless the app's own run
@@ -587,7 +587,7 @@ public partial class App : Application
         // What was sent: an acceptance its asker can no longer see is a refusal, and nothing quits.
         why = ProfileApps.Answer(folder, request, why);
         AppLog.Write(why is null ? "update: closing for another profile's update of this installation" : $"update: not closing for another profile's update: {why}");
-        if (why is null) { Quit(); }
+        if (why is null) { Program.EndingForUpdate(); Quit(); }
     }
 
     void Quit()

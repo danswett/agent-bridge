@@ -116,6 +116,61 @@ public sealed class KeeperLinkTests
         Assert.False(await link.Events.WaitToReadAsync());
     }
 
+    // #7424 (#7353 P2): right after a host restart its headless composition may not be up yet, and it answers "unavailable". That is not the
+    // host refusing this keeper: the keeper retries with backoff, and ends only on a real refusal.
+    [Theory]
+    [InlineData("register")]
+    [InlineData("rename")]
+    public async Task An_unavailable_host_on_reconnecting_is_retried_not_final(string which)
+    {
+        var first = new Conn();
+        var busy = new Conn();
+        var second = new Conn();
+        connections.Enqueue(() => first);
+        connections.Enqueue(() => busy);
+        connections.Enqueue(() => second);
+        var link = Link();
+        await link.ConnectAsync(default);
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+        var renames = 0;
+        Assert.Null(await link.NameAsync((channel, _) =>
+        {
+            if (ReferenceEquals(channel, first)) { return Task.FromResult<string?>(null); }
+            return Task.FromResult<string?>(which == "rename" && Interlocked.Increment(ref renames) == 1 ? "unavailable" : null);
+        }, default));
+        var registers = 0;
+        registering = _ => { if (which == "register" && Interlocked.Increment(ref registers) == 1) { registerRefuses = "unavailable"; } else { registerRefuses = null; } return Task.CompletedTask; };
+
+        first.Drop();
+        await WaitFor(() => ReferenceEquals(link.Current, second));
+        Assert.True(busy.Disposed);
+        Assert.False(running.IsCompleted);
+        second.Send("keeper.wake");
+        Assert.Equal("keeper.wake", await Next(link));
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // #7424 (#7353 P3): the host refusing the naming call itself (LocalRefusedException, an IOException) is a refusal, not a lost connection:
+    // waiting for the next connection would wait forever on one that is still there.
+    [Fact]
+    public async Task A_naming_the_host_refuses_at_the_pipe_is_a_refusal_not_a_lost_connection()
+    {
+        var first = new Conn();
+        connections.Enqueue(() => first);
+        var link = Link();
+        await link.ConnectAsync(default);
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+
+        var refused = await link.NameAsync((_, _) => throw new AgentBridge.Local.LocalRefusedException("not-allowed"), default).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("not-allowed", refused);
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
     // The host restarting while ACP negotiates: the first naming meets a connection that is gone, waits for the next one and names there.
     [Fact]
     public async Task Naming_over_a_connection_that_went_waits_for_the_next_one()

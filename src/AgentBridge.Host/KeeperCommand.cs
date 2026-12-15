@@ -87,10 +87,13 @@ public static class KeeperCommand
         }
         finally
         {
-            if (runtime is not null) { await runtime.DisposeAsync(); }
+            // Cleanup never masks the keeper's exit code: a failure here is logged, and the code (or the exception) above stands.
+            try { if (runtime is not null) { await runtime.DisposeAsync(); } }
+            catch (Exception e) { error.WriteLine($"keeper: closing the runtime failed: {e.GetType().Name}"); }
             // The link's last connection goes with it.
             linked.Cancel();
-            if (linking is not null) { await linking; } else { await link.Current.DisposeAsync(); }
+            try { if (linking is not null) { await linking; } else { await link.Current.DisposeAsync(); } }
+            catch (Exception e) { error.WriteLine($"keeper: closing the host link failed: {e.GetType().Name}"); }
         }
     }
 

@@ -116,6 +116,8 @@ public sealed class LaunchServiceOptions
     // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
     // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
     public Func<bool>? AgentLaunchOn { get; init; }
+    // Whether agents.enabled is on, read fresh. False: a headless launch mints no agent credential (Eng's #7509 (4)). Null: not checked.
+    public Func<bool>? AgentsOn { get; init; }
     // The headless path (L3); without it, or until it is Composed, a headless request is refused, never started as a console.
     public IHeadlessLauncher? Headless { get; init; }
     // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
@@ -430,7 +432,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     internal async Task<Resolved> OptionsResolvedAsync(CancellationToken cancellationToken = default)
     {
         using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
-        return await ResolveAsync(cancellationToken, cached: true, budget.Token);
+        return await ResolveAsync(cancellationToken, logged: true, budget.Token);
     }
 
     // Resumable sessions left out because their folders were not checked in time.
@@ -440,13 +442,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // executable and each resumable session's entry.
     internal sealed record Resolved(LaunchOptions Options, IReadOnlyDictionary<string, string> Executables, IReadOnlyList<ResumeEntry> Resumable, Omission? Omitted = null);
 
-    // cached: answer from the last sessions scan without waiting for one (launch.options); a resume
-    // waits for a scan, since it is validated against the list. Only launch.options is logged.
+    // logged: launch.options, the only call logged.
     // budget: expires the folder checks of launch.options; a launch has none.
     // listResumable: false for a launch that resumes nothing. The list is all it would be used for,
-    // and building it (Agency's scan, every store's transcripts, each folder's check) held new
-    // sessions for most of a minute on a busy machine.
-    async Task<Resolved> ResolveAsync(CancellationToken ct, bool cached = false, CancellationToken budget = default, bool listResumable = true)
+    // and building it (every store's transcripts, each folder's check) held new sessions for most
+    // of a minute on a busy machine.
+    async Task<Resolved> ResolveAsync(CancellationToken ct, bool logged = false, CancellationToken budget = default, bool listResumable = true)
     {
         var clock = TimeProvider.System;
         var phase = clock.GetTimestamp();
@@ -497,7 +498,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             .ToList();
 
         Lap();
-        var (entries, pending, omitted) = listResumable ? await ResumableAsync(executables, live, cached, ct, budget) : ([], false, null);
+        var (entries, omitted) = listResumable ? await ResumableAsync(executables, live, ct, budget) : ([], null);
         if (omitted is not null)
         {
             // Off the caller's path: a slow log writer must not hold the reply the budget exists to bound.
@@ -528,7 +529,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
             Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true ? true : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
-            ResumablePending = pending ? true : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };
         // Within its budget, losing the oldest resumable sessions first, then the longest lists.
@@ -540,10 +540,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             result = result with { Agents = [.. result.Agents.Select(a => a with { Models = [.. a.Models.Take(Math.Max(8, a.Models.Count - 8))] })] };
         }
-        if (cached)
+        if (logged)
         {
             // Counts and milliseconds only, one line per call, so a slow phase can be told from a slow reply.
-            log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({result.Resumable.Count} sessions, {(pending ? "scan still running" : "from the last scan")})");
+            log($"launch.options: lookup {lookupMs} ms ({executables.Count} launchers), profiles {profilesMs} ms, resumable {resumableMs} ms ({result.Resumable.Count} sessions)");
         }
         ct.ThrowIfCancellationRequested();
         return new Resolved(result, executables, [.. entries.Select(e => e.Entry)], omitted);
@@ -612,14 +612,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     sealed record Offered(ResumeEntry Entry, string Title, string? Workspace);
 
-    // agent-ha-bridge's Get-BridgeResumableSessions: every installed agent's sessions (Agency's
-    // when it has any, Copilot's own store otherwise), each once and under its own agent, with
-    // the live ones left out (two CLIs on one transcript would corrupt it) and only those in
-    // approved folders kept, before the list is cut to resumeCount. Newest first.
-    async Task<(List<Offered> Offered, bool Pending, Omission? Omitted)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, bool cached, CancellationToken ct, CancellationToken budget)
+    // agent-ha-bridge's Get-BridgeResumableSessions: every installed agent's sessions from its own
+    // store, each once and under its own agent, with the live ones left out (two CLIs on one
+    // transcript would corrupt it) and only those in approved folders kept, before the list is
+    // cut to resumeCount. Newest first.
+    async Task<(List<Offered> Offered, Omission? Omitted)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget)
     {
-        if (Config.ResumeCount <= 0) { return ([], false, null); }
-        var (candidates, pending, _) = await CandidatesAsync(executables, cached, ct);
+        if (Config.ResumeCount <= 0) { return ([], null); }
+        var candidates = await CandidatesAsync(executables, ct);
         var once = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var ordered = candidates.Where(e => once.Add(e.Id))
             .OrderByDescending(e => e.Updated ?? DateTimeOffset.MinValue)
@@ -654,7 +654,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             if (!excluded.Contains(e.Id)) { offered.Add(new Offered(e, title, workspace!.Label)); }
         }
-        return (offered, pending, omitted);
+        return (offered, omitted);
     }
 
     // Approval can ask git (a worktree's top and marker), so each folder is asked once per pass,
@@ -708,97 +708,43 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return ([.. done.Where(x => x.Workspace is not null).Take(KindsAmong)], expired && left > 0 ? new Omission(left, "deadline") : null);
     }
 
-    // The sessions scan runs on data events, not a clock: when the host starts and whenever a
-    // session registers or ends, the only times what can be resumed changes. Later calls do nothing.
-    public void StartScanning()
-    {
-        if (Interlocked.Exchange(ref scanStarted, 1) == 1) { return; }
-        lock (knownGate) { foreach (var s in source.Snapshot()) { known.Add(s.Id); } }
-        source.Changed += (_, c) =>
-        {
-            bool registeredOrEnded;
-            lock (knownGate) { registeredOrEnded = c.Kind == SessionChangeKind.Removed ? known.Remove(c.Id) : known.Add(c.Id); }
-            if (registeredOrEnded) { RefreshScan(); }
-        };
-        RefreshScan();
-    }
-
-    int scanStarted;
-    readonly object knownGate = new();
-    readonly HashSet<string> known = new(StringComparer.OrdinalIgnoreCase);
-
-    void RefreshScan()
-    {
-        try
-        {
-            if (Launchers.All.FirstOrDefault(l => l.Id == "agency") is { } launcher && locator.Find(launcher, Config.Agent(launcher.Id)) is { } exe) { agency.Refresh(exe); }
-        }
-        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: the sessions scan could not be started: {e.GetType().Name}"); }
-    }
-
     // A label already offered, told apart by the start of its session's id.
     public static string Repeated(string title, string id) => Limits.KeepStart($"{title} ({id[..Math.Min(8, id.Length)]})", LaunchProtocol.MaxLabel * 2)!;
 
-    // Every installed agent's stored sessions, each under the launcher that resumes it (Agency's own
-    // list when it has one, Copilot's store otherwise), before any is checked or cut.
-    async Task<(IEnumerable<ResumeEntry> Entries, bool Pending, IReadOnlySet<string>? Cut)> CandidatesAsync(IReadOnlyDictionary<string, string> executables, bool cached, CancellationToken ct)
+    // Every installed agent's stored sessions, each under the launcher that resumes it, before any is checked or cut.
+    // Copilot's come from its own store, under Agency when Agency is installed (#7526): Agency's own list rebuilt its whole
+    // catalog on every ask (#7471) and held no session the store lacks. Under Agency, not one with no conversation, which
+    // Agency does not list either.
+    async Task<IEnumerable<ResumeEntry>> CandidatesAsync(IReadOnlyDictionary<string, string> executables, CancellationToken ct)
     {
-        var kinds = new HashSet<string>(StringComparer.Ordinal);
-        if (executables.ContainsKey("claude")) { kinds.Add("claude"); }
-        if (executables.ContainsKey("codex")) { kinds.Add("codex"); }
-        IReadOnlyList<ResumeEntry> fromAgency = [];
-        var pending = false;
-        IReadOnlySet<string>? cut = null;
-        if (executables.TryGetValue("agency", out var a))
-        {
-            if (cached) { var last = agency.CachedSessions(a); fromAgency = last.Entries; pending = !last.Ready; }
-            else { fromAgency = await agency.SessionsAsync(a, ct); }
-            cut = (fromAgency as AgencyCatalog.CutSessions)?.Refused;
-        }
-        var copilotLauncher = executables.ContainsKey("copilot") ? "copilot" : executables.ContainsKey("agency") ? "agency" : null;
-        if ((fromAgency.Count == 0 || cut is not null) && copilotLauncher is not null) { kinds.Add("copilot"); }
-        var stored = await Task.Run(() => resumable.Read(kinds), ct);
-
-        // Agency's list cut at its newest (#7471) is topped up with Copilot's store, newest by transcript activity, as
-        // the sessions Agency would have listed past the cut: under Agency, and after its own, which win a repeat. Not
-        // one Agency's page said cannot be resumed, nor one with no conversation, which Agency does not list either.
-        var copilot = stored.Where(e => e.Agent == AgentKind.Copilot);
-        if (cut is not null) { copilot = copilot.Where(e => PastCut(cut, e.Id)); }
-        var candidates = stored.Where(e => e.Agent != AgentKind.Copilot).Concat(fromAgency.Select(WithCopilotActivity))
-            .Concat(copilot.Select(e => e with { Launcher = cut is not null ? "agency" : copilotLauncher! }));
+        var copilotLauncher = CopilotLauncher(executables);
+        var stored = await Task.Run(() => resumable.Read(Kinds(executables, copilotLauncher)), ct);
+        var candidates = stored.Where(e => e.Agent != AgentKind.Copilot).Concat(stored
+            .Where(e => e.Agent == AgentKind.Copilot && (copilotLauncher != "agency" || HasTranscript(e.Id)))
+            .Select(e => e with { Launcher = copilotLauncher! }));
         // An agent whose discovery is held may have a live session discovery could not see, and
         // offering it would put two CLIs on one transcript; none of its sessions is offered
         // until a complete pass (§6.3 invariants 6 and 10).
         if (source.Held is { } held) { candidates = candidates.Where(e => !held.Agents.Contains(e.Agent)); }
-        return (candidates, pending, cut);
+        return candidates;
     }
 
-    bool PastCut(IReadOnlySet<string> cut, string id) => !cut.Contains(id) && HasTranscript(id);
+    static string? CopilotLauncher(IReadOnlyDictionary<string, string> executables) =>
+        executables.ContainsKey("agency") ? "agency" : executables.ContainsKey("copilot") ? "copilot" : null;
+
+    static HashSet<string> Kinds(IReadOnlyDictionary<string, string> executables, string? copilotLauncher)
+    {
+        var kinds = new HashSet<string>(StringComparer.Ordinal);
+        if (executables.ContainsKey("claude")) { kinds.Add("claude"); }
+        if (executables.ContainsKey("codex")) { kinds.Add("codex"); }
+        if (copilotLauncher is not null) { kinds.Add("copilot"); }
+        return kinds;
+    }
 
     bool HasTranscript(string id)
     {
         try { return new FileInfo(Path.Combine(options.CopilotHome, "session-state", id, "events.jsonl")) is { Exists: true, Length: > 0 }; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
-    }
-
-    // Agency's updated_at can stay at launch time while a long-lived Copilot keeps appending.
-    // Read only the transcript's time, on each listing even when Agency's catalog is cached.
-    ResumeEntry WithCopilotActivity(ResumeEntry entry)
-    {
-        try
-        {
-            var events = Path.Combine(options.CopilotHome, "session-state", entry.Id, "events.jsonl");
-            if (File.Exists(events))
-            {
-                DateTimeOffset updated = File.GetLastWriteTimeUtc(events);
-                if (updated > (entry.Updated ?? DateTimeOffset.MinValue)) { return entry with { Updated = updated }; }
-            }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            log($"launch.options: a Copilot transcript activity time could not be read: {e.GetType().Name}");
-        }
-        return entry;
     }
 
     // One stored session by its id: among the candidates, else read by its id alone,
@@ -807,19 +753,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     async Task<ResumeEntry?> FindAsync(IReadOnlyDictionary<string, string> executables, string id, CancellationToken ct)
     {
         bool Same(ResumeEntry e) => string.Equals(e.Id, id, StringComparison.OrdinalIgnoreCase);
-        // Building the resume list just waited for a scan, so the list is taken as held: with no
-        // scan that ever worked, waiting again doubled a restore's delay. With resume lists off
-        // (resumeCount 0) nothing has scanned yet, and this does.
-        var (candidates, _, cut) = await CandidatesAsync(executables, Config.ResumeCount > 0, ct);
-        if (candidates.FirstOrDefault(Same) is { } listed) { return listed; }
-        var kinds = new HashSet<string>(StringComparer.Ordinal);
-        if (executables.ContainsKey("claude")) { kinds.Add("claude"); }
-        if (executables.ContainsKey("codex")) { kinds.Add("codex"); }
-        var copilotLauncher = executables.ContainsKey("copilot") ? "copilot" : executables.ContainsKey("agency") ? "agency" : null;
-        if (copilotLauncher is not null) { kinds.Add("copilot"); }
-        if (await Task.Run(() => resumable.Find(id, kinds), ct) is not { } found) { return null; }
-        // Past a cut Agency list, as in the top-up: Agency would have listed it, and resumes it with its profile.
-        if (found.Agent == AgentKind.Copilot) { found = found with { Launcher = cut is not null && PastCut(cut, found.Id) ? "agency" : copilotLauncher! }; }
+        if ((await CandidatesAsync(executables, ct)).FirstOrDefault(Same) is { } listed) { return listed; }
+        var copilotLauncher = CopilotLauncher(executables);
+        if (await Task.Run(() => resumable.Find(id, Kinds(executables, copilotLauncher)), ct) is not { } found) { return null; }
+        if (found.Agent == AgentKind.Copilot) { found = found with { Launcher = copilotLauncher! }; }
         return source.Held is { } held && held.Agents.Contains(found.Agent) ? null : found;
     }
 
@@ -1197,7 +1134,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // Copilot account in it as for a console launch (#1518). The pilot is a new Copilot session in a plain approved workspace. An audited launch
     // is held to what a console launch is (MESSAGING's m144): the audit's intent and the launch's record before the keeper starts; once the
     // session the keeper named registers (Copilot's hooks register an ACP session as a console one), the record bound to its process, the
-    // audit's terminal row and RequestRegistered. An agent's is the plain ungranted worker's only; its credential is named once its session is bound, and not yet delivered (H2, dark).
+    // audit's terminal row and RequestRegistered. An agent's is the plain ungranted worker's only; its credential is named once its session is bound (H2).
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {
@@ -1265,11 +1202,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true);
         // H2 (Eng ruling, Dec 14): the session's agent credential, issued before Copilot chooses the session's id, one per launch under the
         // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
-        // names its session (NameLaunched, on the first keeper.session ack). DARK (Eng's hold condition 3): the token is not delivered (not in
-        // the keeper's environment), so nothing reads it; delivering it is a later PR, when the pilot needs it.
-        if (credentials is not null)
+        // names its session (NameLaunched, on the first keeper.session ack). It reaches the keeper by its environment only (Eng's (5)), which
+        // the keeper's Copilot and its agent-bridge MCP server inherit, so the session can send as a console one can (owner, pilot Dec 14).
+        if (credentials is not null && options.AgentsOn?.Invoke() != false)
         {
-            try { _ = credentials.PrepareHeadless(Provisional(key), Provisional(key), agentPrincipal is not null ? 1 : 0); }
+            try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(Provisional(key), Provisional(key), agentPrincipal is not null ? 1 : 0); }
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: no agent credential was issued: {e.GetType().Name}"); }
         }
@@ -1367,15 +1304,40 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         { log($"launch {Short(key)}: the agent credential could not be bound to the keeper: {e.GetType().Name}"); }
     }
 
+    // The keeper's commit names the credential once. A save that fails leaves the token unnamed and still nameable (NameLaunched is atomic),
+    // so the naming is retried (#7509 gpt P2), backing off, until it names, finds nothing to name, or the token's commit window has passed.
+    // The first attempt is made at once, before this returns.
     void NameCredential(Guid key, string session)
     {
-        try
+        if (credentials is null) { return; }
+        _ = NameWithRetryAsync(key, session);
+    }
+
+    static readonly TimeSpan NamingWindow = TimeSpan.FromSeconds(110), NamingFirstRetry = TimeSpan.FromMilliseconds(100), NamingMaxRetry = TimeSpan.FromSeconds(5);
+
+    async Task NameWithRetryAsync(Guid key, string session)
+    {
+        var (delay, left) = (NamingFirstRetry, NamingWindow);
+        for (var attempt = 1; ; attempt++)
         {
-            if (credentials?.NameLaunched(Provisional(key), session) == false)
-            { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
+            try
+            {
+                if (credentials!.NameLaunched(Provisional(key), session) == false)
+                { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
+                return;
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            { log($"launch {Short(key)}: the agent credential could not be named (attempt {attempt}): {e.GetType().Name}"); }
+            if (left <= TimeSpan.Zero)
+            {
+                log($"launch {Short(key)}: headless session {Short(session)} was left with no agent credential: naming kept failing");
+                return;
+            }
+            try { await Task.Delay(delay, options.Time); }
+            catch (Exception e) when (e is ObjectDisposedException or OperationCanceledException) { return; }
+            left -= delay;
+            delay = delay * 2 > NamingMaxRetry ? NamingMaxRetry : delay * 2;
         }
-        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
-        { log($"launch {Short(key)}: the agent credential could not be named: {e.GetType().Name}"); }
     }
 
     // A headless launch given up: its unnamed credential (H2) is dead too.

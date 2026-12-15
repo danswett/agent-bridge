@@ -518,6 +518,30 @@ static partial class MergeRuleCommand
         var marker = markerHead is null ? null : ReadSweepMarker(session, markerHead, output, out markerReadable);
         var markerCoversMain = marker is { State: "success" } && marker.Main == generation[..16];
         string? openDigest = null;
+        // Barrier slice 3 (Chief ruling, Dec 14): merge-rule posts success only on a generation recorded as main's current one,
+        // the merge-rule-generation checkpoint on main's commit (pending or success, not a retained one), so an armer that
+        // reads only success (the Chief watcher) never arms on a generation main has left. Known from Checkpoint or
+        // CompletedGeneration when they ran; read once otherwise.
+        bool? recorded = null;
+        bool Recorded()
+        {
+            if (recorded is { } known) return known;
+            try
+            {
+                if (origin.BaseCommit is null) return (recorded = false).Value;
+                var history = ReadCheckpointHistory(session, origin.BaseCommit, "merge-rule-generation");
+                var current = history.Current;
+                recorded = history.Count < CheckpointStatusLimit - 1
+                    && current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
+                    && current.GetProperty("state").GetString() is "pending" or "success";
+            }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                output.WriteLine($"::warning::merge-rule: generation checkpoint unreadable ({e.Message}); no success can be posted.");
+                recorded = false;
+            }
+            return recorded.Value;
+        }
         bool CompletedGeneration()
         {
             try
@@ -525,9 +549,11 @@ static partial class MergeRuleCommand
                 if (origin.BaseCommit is null) return false;
                 var history = ReadCheckpointHistory(session, origin.BaseCommit, "merge-rule-generation");
                 var current = history.Current;
-                return history.Count < CheckpointStatusLimit - 1
+                var completed = history.Count < CheckpointStatusLimit - 1
                     && current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
                     && current.GetProperty("state").GetString() == "success";
+                if (completed) recorded = true;
+                return completed;
             }
             catch (Exception e) when (IsReadFailure(e))
             {
@@ -568,15 +594,23 @@ static partial class MergeRuleCommand
             {
                 if (origin.BaseCommit is null) throw new InvalidOperationException("main's commit is not fetched");
                 var history = ReadCheckpointHistory(session, origin.BaseCommit, "merge-rule-generation");
-                if (RetainPendingCheckpoint(history, state, "merge-rule-generation", output)) return true;
+                if (RetainPendingCheckpoint(history, state, "merge-rule-generation", output))
+                {
+                    // The retained checkpoint no longer names main's current generation, and arm-check reads it as current:
+                    // post verdicts untagged, which arm-check refuses, so nothing arms on this main commit by the tag.
+                    postUrl = WithGeneration(options.GetValueOrDefault("target-url"), null);
+                    recorded = false;
+                    return true;
+                }
                 var current = history.Current;
                 if (current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
                     && current.GetProperty("state").GetString() is "pending" or "success"
                     && (state == "pending" || current.GetProperty("state").GetString() == state)
-                    && !(state == "pending" && (marker is { State: "success" } || !markerReadable) && current.GetProperty("state").GetString() == "success")) return true;
+                    && !(state == "pending" && (marker is { State: "success" } || !markerReadable) && current.GetProperty("state").GetString() == "success"))
+                    return (recorded = true).Value;
                 github.PostStatus(slug, origin.BaseCommit, state, "merge-rule-generation", generation, options.GetValueOrDefault("target-url"));
                 RecordCheckpoint(session, origin.BaseCommit, "merge-rule-generation", state, generation);
-                return true;
+                return (recorded = true).Value;
             }
             catch (Exception e) when (IsReadFailure(e))
             {
@@ -680,7 +714,7 @@ static partial class MergeRuleCommand
                 Timing("not judged");
                 continue;
             }
-            var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, postUrl, recheck: coalesce);
+            var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, postUrl, recheck: coalesce, recorded: Recorded);
             dirty = publication.MainChanged;
             // Writers of one head may now run beside each other, so a newer verdict may have landed after this run's last
             // read of main: a scoped writer (head-locked or not) reads main again after a success, and if it changed,
@@ -706,7 +740,7 @@ static partial class MergeRuleCommand
                     try
                     {
                         session.GitHub.PostStatus(session.Slug, sha, "pending", MergeRule.StatusContext,
-                            "Main changed while this head was judged; waiting for a sweep to judge it again", postUrl);
+                            HoldDescription, postUrl);
                     }
                     catch (Exception e) when (e is InvalidOperationException or OperationCanceledException)
                     {
@@ -783,6 +817,8 @@ static partial class MergeRuleCommand
 
     /// <summary>How many times a head-locked writer judges its head while main keeps changing under it.</summary>
     internal const int HeadLockPasses = 3;
+    internal const string HoldDescription = "Main changed while this head was judged; waiting for a sweep to judge it again";
+    internal const string UnrecordedDescription = "Judged on a main generation not recorded yet; waiting for a sweep to record and judge it";
 
     sealed record HeadAssessment(string Sha, List<(PullRequestFacts Pr, MergeVerdict? Verdict)> Facts, long ReadyMs);
 
@@ -1735,7 +1771,7 @@ static partial class MergeRuleCommand
     // A success judged against another main generation (its target_url's tag) is not the same success: post it again.
     static bool Unchanged(MergeRuleConfig config, PullRequestFacts pr, MergeVerdict verdict, string? postUrl = null) =>
         Previous(config, pr) is { } current && current.State == verdict.State && current.Description == verdict.Description
-        && !(verdict.State == "success" && GenerationTag(postUrl) is { } tag && GenerationTag(current.TargetUrl) != tag);
+        && !(verdict.State == "success" && GenerationTag(current.TargetUrl) != GenerationTag(postUrl));
 
     // The head's latest merge-rule status, if the workflow's own poster posted it.
     static StatusFact? Previous(MergeRuleConfig config, PullRequestFacts pr) =>
@@ -2033,7 +2069,10 @@ static partial class MergeRuleCommand
     /// <summary>
     /// The head's check runs, as the verdict reads them. A workflow that ran more than once on the
     /// head (a draft's run, then ready for review's; a cancelled run, then its replacement) counts
-    /// by its latest run only, and a job retried within a run by its latest attempt. The merge
+    /// by its latest run only, and a job retried within a run by its latest attempt. A run that finished
+    /// cancelled never hides an older run of the same workflow that didn't (Dec 15: a newer duplicate,
+    /// cancelled, hid the older run's green re-run and held armed pull requests on failure); only when
+    /// every run was cancelled does the newest count. The merge
     /// rule's own workflows are left out (they're running while it judges), and CodeQL's workflow
     /// and code scanning's check are read apart, for their own messages.
     /// </summary>
@@ -2054,8 +2093,11 @@ static partial class MergeRuleCommand
                 if (workflow == config.Codeql.Workflow)
                 {
                     // The latest pull_request run: a ready-for-review rerun supersedes the draft's,
-                    // which skipped everything.
-                    if (wr.GetProperty("event").GetString() == "pull_request" && id > codeqlRunId)
+                    // which skipped everything. One that finished cancelled never hides an older one that didn't (Dec 15).
+                    var cancelled = suite.GetProperty("status").GetString() == "COMPLETED" && suite.GetProperty("conclusion").GetString() == "CANCELLED";
+                    var heldCancelled = codeqlRun is { Status: "COMPLETED", Conclusion: "CANCELLED" };
+                    if (wr.GetProperty("event").GetString() == "pull_request"
+                        && (codeqlRun is null || (cancelled == heldCancelled ? id > codeqlRunId : heldCancelled)))
                     {
                         codeqlRunId = id;
                         codeqlRun = new RunFact(suite.GetProperty("status").GetString() ?? "", suite.GetProperty("conclusion").GetString());
@@ -2064,7 +2106,9 @@ static partial class MergeRuleCommand
                 }
                 if (config.IgnoreWorkflows.Contains(workflow, StringComparer.Ordinal) || IgnoredRun(config, wr))
                     continue;
-                if (!latestRun.TryGetValue(workflow, out var current) || id > current.Id)
+                static bool Cancelled(JsonElement s) => s.GetProperty("status").GetString() == "COMPLETED" && s.GetProperty("conclusion").GetString() == "CANCELLED";
+                if (!latestRun.TryGetValue(workflow, out var current)
+                    || (Cancelled(suite) == Cancelled(current.Suite) ? id > current.Id : Cancelled(current.Suite)))
                     latestRun[workflow] = (id, suite);
                 continue;
             }

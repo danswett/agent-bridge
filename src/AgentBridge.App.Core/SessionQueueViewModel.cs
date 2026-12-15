@@ -23,11 +23,13 @@ public sealed class SessionQueueViewModel(
     Task? pending;
     long? snapshotConnection;
     SessionQueue? snapshot;
-    public IReadOnlyList<QueueMessageRow> Messages { get; private set; } = [];
+    IReadOnlyList<QueueMessageRow> messages = [];
+    public IReadOnlyList<QueueMessageRow> Messages => messages;
     public bool ShowBadge => !disposed && (current?.Invoke() ?? true) && snapshotConnection == Version && snapshot is { Available: true, Count: > 0 };
     public string Badge => ShowBadge ? snapshot!.Count.ToString(CultureInfo.CurrentCulture) : "";
     public string BadgeLabel => ShowBadge ? Words.Plural(snapshot!.Count, "queued message", "queued messages") : "";
-    public string Note { get; private set; } = "Queue not loaded.";
+    string note = "Queue not loaded.";
+    public string Note => note;
     long Version => connection?.Invoke() ?? 0;
     bool Current => !disposed && (current?.Invoke() ?? true);
     public bool RailVisible
@@ -70,8 +72,8 @@ public sealed class SessionQueueViewModel(
                     snapshot = Current && Version == version && failure is null ? result : null;
                     snapshotConnection = Version;
                     attempted = Current && Version == version;
-                    Messages = snapshot is { Available: true } s ? s.Messages.Select(QueueMessageRow.From).ToArray() : [];
-                    Note = !Current || Version != version ? "Queue unavailable: the connection changed."
+                    messages = snapshot is { Available: true } s ? s.Messages.Select(QueueMessageRow.From).ToArray() : [];
+                    note = !Current || Version != version ? "Queue unavailable: the connection changed."
                         : failure ?? (snapshot is null ? "Queue not supported by this host."
                         : !snapshot.Available ? "Queue unavailable on this host."
                         : snapshot.Truncated ? $"{snapshot.Count} queued messages. Some entries were omitted."
@@ -94,18 +96,23 @@ public sealed class SessionQueueViewModel(
     {
         // Reached from every list layout pass (SessionsPage.SyncQueueRows) while the session's host is away: a reset
         // already made raises nothing, as each raise gave the inspector's queue list a new source to lay out, and
-        // that pass asked again, a layout cycle (0x802B0014) whenever a host left or reconnected.
+        // that pass asked again, a layout cycle (0x802B0014) whenever a host left or reconnected. Each field is
+        // reset and compared in one place (Put, not short-circuited), so the reset and its test cannot drift apart.
         if ((!Current || snapshotConnection != Version)
-            && (snapshot is not null || snapshotConnection != Version || Messages.Count > 0 || attempted || Note != Unavailable))
+            && (Put(ref snapshot, null) | Put(ref snapshotConnection, Version) | Put(ref messages, [])
+                | Put(ref attempted, false) | Put(ref note, Unavailable)))
         {
-            snapshot = null;
-            snapshotConnection = Version;
-            Messages = [];
-            attempted = false;
-            Note = Unavailable;
             RaiseAll();
         }
         if (RailVisible && Current && !attempted) { _ = RefreshAsync(); }
+    }
+
+    // Sets a field, saying whether it changed; raised once by the caller for them all.
+    static bool Put<T>(ref T field, T value)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) { return false; }
+        field = value;
+        return true;
     }
 
     public void Dispose()
