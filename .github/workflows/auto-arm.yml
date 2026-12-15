@@ -44,8 +44,11 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read # check out main; every read and write after the build uses the App's token
+    # With the merge step on, every run shares one group, so its merges never race each other on main: the step's last read of
+    # main and the merge are the only ones running. A newer waiting run replaces an older one, and the sweep after each Merge
+    # rule run (and the cron) judges every pull request again.
     concurrency:
-      group: auto-arm-${{ github.event.pull_request.number || inputs.pr || 'sweep' }}
+      group: ${{ vars.MERGE_STEP == 'on' && 'merge-step' || format('auto-arm-{0}', github.event.pull_request.number || inputs.pr || 'sweep') }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,15 +85,18 @@ jobs:
           # shellcheck disable=SC2016 # $id and $head are GraphQL variables, not shell expansions
           enable='mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }' \
           merge='mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }' \
-          disable='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }'
+          disable='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }' \
+          fresh='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: "refs/heads/main") { target { oid ... on Commit { status { context(name: "merge-rule-generation") { state description } } } } } } }'
           # Acts on one verdict: merges or arms only on arm-check's yes, pinned to the head it names.
           act() {
-            local pr=$1 id=$2 armed=$3 state=$4 rc=$5 out=$6 oid=$7 main=${8:-} head err now
+            local pr=$1 id=$2 armed=$3 state=$4 rc=$5 out=$6 oid=$7 main=${8:-} generation=${9:-} head err now
             head=$(sed -n 's/^arm: yes head=\([0-9a-f]\{40\}\)$/\1/p' <<< "$out")
             # Barrier slice 4 (Engineering, Dec 14), on while MERGE_STEP is on: this step merges, GitHub's auto-merge never
             # does, since it would merge on a success main has since left. Merge only on arm-check's yes (a success tagged
-            # with main's current generation), all requirements met, and main still the commit the snapshot judged; else
-            # nothing, failing closed, until the next Merge rule run or sweep. Any armed pull request is disarmed.
+            # with main's current generation), all requirements met, and main still the commit and generation the snapshot
+            # judged, read again just before the merge; else nothing, failing closed, until the next Merge rule run or sweep.
+            # Any armed pull request is disarmed. Residual: main moving by a merge outside this step, or its CI evidence
+            # changing, between that read and GitHub's merge (no base-sha fence exists), a window of about a second.
             if [ "${MERGE_STEP:-}" = on ]; then
               if [ "$armed" = true ]; then
                 gh api graphql -f id="$id" -f query="$disable" > /dev/null || return 1
@@ -98,9 +104,15 @@ jobs:
               fi
               [ "$rc" -eq 0 ] && [ -n "$head" ] || return 0
               if [ "$state" != CLEAN ] && [ "$state" != UNSTABLE ]; then echo "#$pr waiting at $head: $state"; return 0; fi
-              [[ "$main" =~ ^[0-9a-f]{40}$ ]] || { echo "::warning::#$pr not merged at $head: the snapshot names no main commit"; return 1; }
-              now=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha) || { echo "::warning::#$pr not merged at $head: main unreadable"; return 1; }
-              if [ "$now" != "$main" ]; then echo "#$pr not merged at $head: main moved from $main to $now since the verdict was read"; return 0; fi
+              [[ "$main" =~ ^[0-9a-f]{40}$ ]] && [[ "$generation" =~ ^[0-9a-f]{64}$ ]] \
+                || { echo "::warning::#$pr not merged at $head: the snapshot names no main commit or generation"; return 1; }
+              # One read: main's head now, and its merge-rule-generation checkpoint (the generation arm-check matched).
+              now=$(gh api graphql -F owner="$owner" -F name="$name" -f query="$fresh" \
+                --jq '.data.repository.ref.target | [.oid, (.status.context.state // ""), (.status.context.description // "")] | join(" ")') \
+                || { echo "::warning::#$pr not merged at $head: main unreadable"; return 1; }
+              if [ "$now" != "$main PENDING $generation" ] && [ "$now" != "$main SUCCESS $generation" ]; then
+                echo "#$pr not merged at $head: main or its generation moved since the verdict was read ($main $generation, now $now)"; return 0
+              fi
               if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$merge" 2>&1); then echo "#$pr merged at $head on main $main"
               else echo "::warning::#$pr not merged at $head: $err"; fi
               return 0
@@ -137,7 +149,8 @@ jobs:
             printf '#%s %s\n' "$pr" "$out"
             act "$pr" "$id" "$(jq -r '.data.repository.pullRequest.autoMergeRequest != null' snap.json)" \
               "$(jq -r '.data.repository.pullRequest.mergeStateStatus' snap.json)" "$rc" "$out" "$(jq -r .data.repository.pullRequest.headRefOid snap.json)" \
-              "$(jq -r '.data.repository.main.target.oid // empty' snap.json)"
+              "$(jq -r '.data.repository.main.target.oid // empty' snap.json)" \
+              "$(jq -r '.data.repository.main.target.status.context.description // empty' snap.json)"
           }
           prs=""
           case "$EVENT" in

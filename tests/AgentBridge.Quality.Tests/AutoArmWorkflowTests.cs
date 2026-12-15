@@ -203,21 +203,27 @@ public class AutoArmWorkflowTests
     }
 
     const string Main = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+    const string Generation = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const string Judged = Main + " SUCCESS " + Generation;
 
     // Barrier slice 4 (Engineering, Dec 14): with MERGE_STEP on, GitHub's auto-merge never merges (it would on a success main
     // has since left): any armed pull request is disarmed, and this step merges, pinned to the head, only on arm-check's yes
     // (a success tagged with main's current generation), all requirements met, and main still the commit the snapshot judged.
     [Theory]
-    [InlineData("false", "CLEAN", true, Main, "", "ref merge", true, "#7 merged at " + Oid + " on main " + Main)]
-    [InlineData("false", "UNSTABLE", true, Main, "", "ref merge", true, "#7 merged at " + Oid)]
-    [InlineData("true", "CLEAN", true, Main, "", "disable ref merge", true, "#7 disarmed at " + Oid + ": the merge step merges")]
-    [InlineData("false", "CLEAN", true, "fedcbafedcbafedcbafedcbafedcbafedcbafedc", "", "ref", true, "main moved from " + Main)]
-    [InlineData("false", "BLOCKED", true, Main, "", "", true, "#7 waiting at " + Oid + ": BLOCKED")]
-    [InlineData("true", "BLOCKED", true, Main, "", "disable", true, "disarmed")]
-    [InlineData("false", "CLEAN", false, Main, "", "", true, "")]
-    [InlineData("true", "CLEAN", false, Main, "", "disable", true, "disarmed")]
+    [InlineData("false", "CLEAN", true, Judged, "", "ref merge", true, "#7 merged at " + Oid + " on main " + Main)]
+    [InlineData("false", "UNSTABLE", true, Judged, "", "ref merge", true, "#7 merged at " + Oid)]
+    [InlineData("false", "CLEAN", true, Main + " PENDING " + Generation, "", "ref merge", true, "#7 merged at " + Oid)]
+    [InlineData("true", "CLEAN", true, Judged, "", "disable ref merge", true, "#7 disarmed at " + Oid + ": the merge step merges")]
+    [InlineData("false", "CLEAN", true, "fedcbafedcbafedcbafedcbafedcbafedcbafedc SUCCESS " + Generation, "", "ref", true, "main or its generation moved")]
+    // The same commit, judged again on newer CI evidence: a new generation, so the old success no longer merges.
+    [InlineData("false", "CLEAN", true, Main + " SUCCESS fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "", "ref", true, "main or its generation moved")]
+    [InlineData("false", "CLEAN", true, Main + " FAILURE " + Generation, "", "ref", true, "main or its generation moved")]
+    [InlineData("false", "BLOCKED", true, Judged, "", "", true, "#7 waiting at " + Oid + ": BLOCKED")]
+    [InlineData("true", "BLOCKED", true, Judged, "", "disable", true, "disarmed")]
+    [InlineData("false", "CLEAN", false, Judged, "", "", true, "")]
+    [InlineData("true", "CLEAN", false, Judged, "", "disable", true, "disarmed")]
     [InlineData("false", "CLEAN", true, "unreadable", "", "ref", false, "main unreadable")]
-    [InlineData("false", "CLEAN", true, Main, "none", "", false, "the snapshot names no main commit")]
+    [InlineData("false", "CLEAN", true, Judged, "none", "", false, "the snapshot names no main commit or generation")]
     public void With_the_merge_step_on_it_merges_itself_only_on_mains_judged_commit_and_never_arms(
         string armed, string state, bool yes, string mainNow, string snapshotMain, string calls, bool succeeds, string logged)
     {
@@ -228,7 +234,7 @@ public class AutoArmWorkflowTests
             exec 3>&1
             gh() {
               local m e=""
-              case "$*" in *'mergePullRequest('*) m=merge ;; *enablePullRequestAutoMerge*) m=enable ;; *git/ref/heads/main*) m=ref ;; *) m=disable ;; esac
+              case "$*" in *'mergePullRequest('*) m=merge ;; *enablePullRequestAutoMerge*) m=enable ;; *refs/heads/main*) m=ref ;; *) m=disable ;; esac
               echo "CALL $m $(tr '\n' ' ' <<< "$*")" >&3
               if [ "$m" = ref ]; then [ "$MAIN_NOW" = unreadable ] && return 1; echo "$MAIN_NOW"; fi
               return 0
@@ -239,9 +245,10 @@ public class AutoArmWorkflowTests
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true };
         start.ArgumentList.Add("-c");
         start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
-            + $"act 7 PR_x {armed} {state} {(yes ? 0 : 1)} \"$VERDICT\" {Oid} \"$SNAPSHOT_MAIN\"").ReplaceLineEndings("\n"));
+            + $"owner=danswett name=agent-bridge; act 7 PR_x {armed} {state} {(yes ? 0 : 1)} \"$VERDICT\" {Oid} \"$SNAPSHOT_MAIN\" \"$SNAPSHOT_GENERATION\"").ReplaceLineEndings("\n"));
         foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["MERGE_STEP"] = "on",
             ["MAIN_NOW"] = mainNow, ["SNAPSHOT_MAIN"] = snapshotMain == "none" ? "" : snapshotMain.Length > 0 ? snapshotMain : Main,
+            ["SNAPSHOT_GENERATION"] = snapshotMain == "none" ? "" : Generation,
             ["VERDICT"] = yes ? $"arm: yes head={Oid}" : "arm: no reason=merge-rule success on x was judged against generation a, not main's current b" })
             start.Environment[key] = value;
         using var process = System.Diagnostics.Process.Start(start)!;
