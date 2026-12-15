@@ -74,7 +74,7 @@ the command saves it as UTF-8 in the `long-messages` folder of the data root, na
 `agent.send` carries a note naming that file instead (`This message is N characters, too long to send
 as text, so it is saved whole in <path>. Read that file in full.`; a path that delivery normalization would change, by whitespace runs or NFKC, goes as its `file:` URI). The receiving agent runs as the same
 user on the same machine, so it can read the file. A saved file goes when a later long send finds it
-over a week old, or at once when nothing was sent. Over 4096 to another machine is
+over a week old, and not sooner, since sends of the same text name the same file. Over 4096 to another machine is
 refused `textTooLong` with `nothingSent: true` and nothing saved; the MCP tool keeps the 4096 limit.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published
 canonical UUID. After authenticating, the command calls `fleet.find` once,

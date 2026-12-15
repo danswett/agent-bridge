@@ -1315,7 +1315,7 @@ public sealed class SendCommandsTests
     }
 
     [Fact]
-    public async Task A_send_the_host_vouches_never_left_removes_its_saved_file_and_old_files_are_swept()
+    public async Task Saving_a_long_send_sweeps_week_old_files_and_keeps_its_own_even_when_nothing_was_sent()
     {
         var root = Path.Combine(Path.GetTempPath(), "lm-" + Guid.NewGuid().ToString("N"));
         var saved = Path.Combine(root, LongMessages.Folder);
@@ -1331,7 +1331,8 @@ public sealed class SendCommandsTests
                 Task.FromResult(op == Ops.Hello ? JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) } })
                     : op == LiteAgentSend.Op ? JsonSerializer.SerializeToElement(new LiteSendReply("undeliverable", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options)
                     : JsonSerializer.SerializeToElement(new { }))));
-            Assert.Empty(Directory.GetFiles(saved));
+            Assert.False(File.Exists(old));
+            Assert.Single(Directory.GetFiles(saved));
         }
         finally { Directory.Delete(root, true); }
     }

@@ -6,7 +6,8 @@ namespace AgentBridge.Host;
 
 // u69: a send over agent.send's 4096 characters to a session on this machine. The text is saved whole in the user's own data folder,
 // which the receiving agent (this user, this machine) can read, and a short note naming the file is what is sent. Files older than
-// a week go whenever another is saved. Another machine cannot read the file, so a long send there is refused, never cut.
+// a week go whenever another is saved, and only then: one file can be named by several sends of the same text, so none is removed
+// sooner. Another machine cannot read the file, so a long send there is refused, never cut.
 public static class LongMessages
 {
     public const string Folder = "long-messages";
@@ -39,13 +40,6 @@ public static class LongMessages
     {
         var name = DeliveryEnvelope.NormalizeBody(path) == path ? path : new Uri(path).AbsoluteUri;
         return $"This message is {length} characters, too long to send as text, so it is saved whole in {name}. Read that file in full.";
-    }
-
-    public static void Forget(string? path)
-    {
-        if (path is null) { return; }
-        try { File.Delete(path); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
     static void Sweep(string folder, DateTimeOffset now)
