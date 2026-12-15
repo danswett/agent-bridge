@@ -2131,11 +2131,11 @@ public abstract partial class LaunchFlowFixture
 
         public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "fixture-pipe", false, out problem, ConsoleRuntime is null ? null : new SessionJobCaps(), ConsoleRuntime)?.Console.CommandLine;
 
-        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+        public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
         {
             Connecting?.Invoke(spec);
             creation?.Wait();
-            try { if (spec.StillFresh?.Invoke() is { } lapsed) { throw new StartLapsedException(lapsed); } var started = Start(spec); register(started); return Task.FromResult(started); }
+            try { if (await spec.LapsedAsync(CancellationToken.None) is { } lapsed) { throw new StartLapsedException(lapsed); } var started = Start(spec); register(started); return started; }
             finally { creation?.Release(); }
         }
 

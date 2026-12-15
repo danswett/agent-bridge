@@ -154,7 +154,8 @@ public sealed class LaunchScanTests : LaunchFlowFixture
     {
         var agency = new Scans();
         agency.Lists((First, app));
-        var catalog = new AgencyCatalog(agency, new FakeTimeProvider());
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(agency, time);
         var service = Service(catalog);
         await HoldAsync(catalog);
         // The scan a resume waits for starts the minute, whether it fails or works.
@@ -163,13 +164,84 @@ public sealed class LaunchScanTests : LaunchFlowFixture
 
         agency.Lists((Second, app));
         catalog.Refresh(AgencyExe);
-        await WaitAsync(() => Task.FromResult(catalog.CachedSessions(AgencyExe).Entries is [{ Id: Second }]));
+        // A background scan waits out the gap after the last one; a second at a time keeps the resumes below inside the minute.
+        await WaitAsync(() => { time.Advance(TimeSpan.FromSeconds(1)); return Task.FromResult(catalog.CachedSessions(AgencyExe).Entries is [{ Id: Second }]); });
 
         Assert.Equal([Second], (await service.OptionsAsync()).Resumable.Select(r => r.Id));
         Assert.StartsWith("No resumable session", (await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience)).Reason);
         Assert.Equal(LaunchOutcome.Started, (await service.LaunchAsync(Resume(Second), "phone").WaitAsync(Patience)).Outcome);
         // Neither resume scanned again inside the minute.
         Assert.Equal(3, agency.Count);
+    }
+
+    // #7471: Agency is asked only for its newest, by its own updated_at, which can stay at a long session's start.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_cut_Agency_list_is_topped_up_from_Copilots_store_under_Agency(bool cut)
+    {
+        const string Empty = "66666666-6666-4666-8666-666666666666", Refused = "77777777-7777-4777-8777-777777777777";
+        foreach (var (id, transcript) in new[] { (First, "{}\n"), (Empty, ""), (Refused, "{}\n") })
+        {
+            Resumable(id, app, "Stored " + id[..4]);
+            File.WriteAllText(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"), transcript);
+        }
+        var output = JsonSerializer.Serialize(new
+        {
+            sessions = new[]
+            {
+                new { session_id = Second, can_resume = true, summary = "Listed", folder = app },
+                new { session_id = Refused, can_resume = false, summary = "Refused", folder = app },
+            },
+            next_cursor = cut ? "more" : null,
+        });
+        var agency = new Scans { Answer = () => Task.FromResult(new CommandResult(true, false, 0, output)) };
+        var catalog = new AgencyCatalog(agency);
+        var service = Service(catalog);
+        await catalog.SessionsAsync(AgencyExe);
+
+        var offered = (await service.OptionsAsync()).Resumable;
+
+        Assert.Contains(offered, r => r.Id == Second && r.Launcher == "agency");
+        Assert.Equal(cut, offered.Any(r => r.Id == First && r.Launcher == "agency"));
+        Assert.Equal(cut ? 2 : 1, offered.Count);
+    }
+
+    // A page of only refused sessions is still cut, and a session past both lists is still Agency's to resume.
+    [Fact]
+    public async Task Past_a_cut_Agency_list_an_old_session_found_by_its_id_resumes_under_Agency()
+    {
+        const string Old = "88888888-8888-4888-8888-888888888888";
+        var now = DateTime.UtcNow;
+        void Stored(string id, string summary, DateTime at, bool transcript)
+        {
+            Resumable(id, app, summary);
+            var dir = Path.Combine(f.CopilotHome, "session-state", id);
+            if (transcript) { File.WriteAllText(Path.Combine(dir, "events.jsonl"), "{}\n"); File.SetLastWriteTimeUtc(Path.Combine(dir, "events.jsonl"), at); }
+            Directory.SetLastWriteTimeUtc(dir, at);
+        }
+        Stored(First, "Recent", now, true);
+        Stored(Old, "Long ago", now.AddYears(-1), true);
+        for (var i = 0; i < ResumableStore.ScanLimit; i++) { Stored($"{i:x8}-0000-4000-8000-000000000000", "Filler", now.AddDays(-1), false); }
+        var output = JsonSerializer.Serialize(new
+        {
+            sessions = new[] { new { session_id = Second, can_resume = false, summary = "Refused", folder = app } },
+            next_cursor = "more",
+        });
+        var agency = new Scans { Answer = () => Task.FromResult(new CommandResult(true, false, 0, output)) };
+        var catalog = new AgencyCatalog(agency);
+        var service = Service(catalog);
+        await catalog.SessionsAsync(AgencyExe);
+
+        var offered = (await service.OptionsAsync()).Resumable;
+        var listed = Assert.Single(offered, r => r.Id is First or Second or Old);
+        Assert.Equal((First, "agency"), (listed.Id, listed.Launcher));
+        starter.AfterStart = _ => Resumable(Old, app, "Long ago");
+
+        var result = await service.LaunchAsync(Resume(Old), "phone").WaitAsync(Patience);
+
+        Assert.Equal((LaunchOutcome.Started, Old), (result.Outcome, result.Session));
+        Assert.Equal(AgencyExe, Assert.Single(starter.Specs).Executable);
     }
 
     [Fact]

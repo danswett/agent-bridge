@@ -62,7 +62,7 @@ public sealed partial class ReceiptMarkView : UserControl
         if (ticket is not { } queued) { return; }
         // The peer is made if it is not there yet: a line a screen reader never visited has none,
         // and FromElement would find none, as LaunchView found.
-        line.DispatcherQueue.TryEnqueue(() =>
+        line.DispatcherQueue.TryEnqueueGuarded(() =>
         {
             if (state.Announcer.Raise(queued, line.IsLoaded)) { FrameworkElementAutomationPeer.CreatePeerForElement(line)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged); }
         });
@@ -129,7 +129,7 @@ public sealed partial class ReceiptMarkView : UserControl
 
         // Raised off the UI thread; painted after XAML's own handling of the change, at low priority.
         void OnColours() =>
-            line.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { if (line.IsLoaded) { Ink(); } });
+            line.DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { if (line.IsLoaded) { Ink(); } });
     }
 }
 

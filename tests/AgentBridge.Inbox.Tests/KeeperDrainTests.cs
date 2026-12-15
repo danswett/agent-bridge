@@ -234,7 +234,7 @@ public sealed class KeeperDrainTests : IDisposable
 
         await drain.DrainAsync();
         Assert.Equal(S.ProviderAdmitted, replies.Outcome(id)!.Value.Receipt.State);
-        Assert.Equal(new AgentBridge.Protocol.ReplyResult(AgentBridge.Protocol.AnswerOutcome.Queued, "provider-admitted"), await reply.ReplyAsync(request, null, default));
+        Assert.Equal(new AgentBridge.Protocol.ReplyResult(AgentBridge.Protocol.AnswerOutcome.Queued, "inbox:provider-admitted"), await reply.ReplyAsync(request, null, default));
 
         live.Progress[id] = S.RuntimeIngested;
         await drain.DrainAsync();
