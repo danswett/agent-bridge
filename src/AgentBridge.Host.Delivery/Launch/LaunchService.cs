@@ -1153,7 +1153,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : request.Attachments is { Count: > 0 } ? "it has attachments"
         : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
         : plan.AgentScope is not null ? "the agent launch scope runs typed"
-        : request.Effort is not null || request.Context is not null ? "an effort or context (the headless runtime applies only the model)"
+        // Resolved, so the host's own defaults for the agent count too, not only what the request named.
+        : plan.Effort.Length > 0 || plan.Context.Length > 0 ? "an effort or context (the headless runtime applies only the model)"
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
         : null;
 

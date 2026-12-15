@@ -86,12 +86,18 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("default", true, null)]
     [InlineData("switch off", false, "agents.headless.copilot is off")]
     [InlineData("worktree", false, "a new worktree runs typed")]
+    [InlineData("configured effort", false, "an effort or context")] // the host's own default for the agent counts, not only the request's
     [InlineData("typed", false, null)]
     [InlineData("person", false, null)]
     public async Task An_agents_launch_is_headless_by_default_where_this_host_takes_it_and_typed_otherwise(string which, bool headless, string? why)
     {
         var taken = new Taken();
-        var config = which == "worktree" ? Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }) : Config();
+        var config = which switch
+        {
+            "worktree" => Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }),
+            "configured effort" => Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Effort = "high", Efforts = ["low", "high"] } } }),
+            _ => Config(),
+        };
         var request = Request() with { Headless = which == "typed" ? false : null };
         var launcher = Launcher(config, headless: taken, headlessOn: () => which != "switch off", wait: TimeSpan.FromMilliseconds(200));
 
