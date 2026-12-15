@@ -135,8 +135,7 @@ public sealed partial class AgentCredentials
             added = true;
         }
         if (!added && !revokedUnsaved) { return (false, null); }
-        if (blocked.Count > MaxRevoked) { return (true, $"too many live revoked sessions to save ({blocked.Count})"); }
-        return (true, SaveRevoked() ? null : $"{RevokedFileName} could not be saved");
+        return (true, SaveRevoked() ? null : $"{RevokedFileName} could not be saved ({blocked.Count} live blocks, at most {MaxRevoked})");
     }
 
     // The person's revoke lifts when they adopt the session again.
