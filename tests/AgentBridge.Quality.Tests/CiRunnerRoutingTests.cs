@@ -175,13 +175,14 @@ public sealed class CiRunnerRoutingTests
     [InlineData("refs/heads/main", "true", "false", 7, "windows-latest", true, "ab-ci-pr")]
     [InlineData("refs/heads/main", "true", "true", 1, "windows-11-arm", true, "windows-11-arm")]
     [InlineData("refs/heads/main", "true", "true", 2, "ubuntu-latest", true, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "true", 2, "ubuntu-latest", true, "ubuntu-latest", "true", "[2,3,4]")]
     // Without AB_CI_RUNNER_POOLS a dispatch still needs admission: shards 8-9 don't take ab-ci-pr unadmitted as a pull request's do.
     [InlineData("refs/heads/main", "true", "true", 8, "windows-latest", false, "windows-latest", "")]
     [InlineData("refs/heads/main", "true", "true", 9, "windows-latest", false, "windows-latest", "false")]
     [InlineData("refs/heads/main", "true", "true", 8, "windows-latest", true, "ab-ci-pr", "")]
     public void A_release_dispatch_with_use_ab_ci_takes_admitted_idle_pr_runners(
-        string gitRef, string? useAbCi, string enabled, int shard, string os, bool admitted, string expected, string pools = "true")
-        => Assert.Equal(expected, ProductRoute("workflow_dispatch", shard, enabled, "true", false, os, pools, admitted, "[]",
+        string gitRef, string? useAbCi, string enabled, int shard, string os, bool admitted, string expected, string pools = "true", string linux = "[]")
+        => Assert.Equal(expected, ProductRoute("workflow_dispatch", shard, enabled, "true", false, os, pools, admitted, linux,
             extra: new() { ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi }));
 
     // ... and only that dispatch reads the runner inventory for its admission, as a pull request does; unticked or another ref reads none.
