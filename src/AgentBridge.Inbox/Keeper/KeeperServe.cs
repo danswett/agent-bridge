@@ -20,7 +20,9 @@ public static class KeeperServe
     // The host's events to its keeper, on the keeper's own pipe connection.
     public const string Wake = "keeper.wake", End = "keeper.end";
     // Exit codes besides the runtime's own and KeeperMain.Refused.
-    public const int NoSession = 4, Drained = 5, StartFailed = 8;
+    public const int NoSession = 4, Drained = 5, StartFailed = 8, ResumeFailed = 9;
+    // The keeper's log line (to its stderr, which the host logs) when the session it was spawned to resume could not be loaded.
+    public const string ResumeFailedCode = "[keeper-resume-failed]";
 
     // failed: a drain pass that threw (a wake's, the timer's or the start's, the start's being fatal); the keeper keeps serving otherwise.
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,

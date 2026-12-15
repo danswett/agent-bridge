@@ -106,6 +106,51 @@ public sealed class FleetLaunchCommandsTests
         if (auto) { Assert.Equal((target, "Recommendation only."), (result.Json.GetProperty("target").GetString(), result.Json.GetProperty("placementReason").GetString())); }
     }
 
+    // Chief (Dec 15): without --wait an ungranted launch the host answered unconfirmed is followed by its request id for FollowWait; a late
+    // registration reports started, and one still unknown stays unconfirmed (never pending, never launched again).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Without_wait_an_unconfirmed_ungranted_launch_is_followed_and_a_late_start_is_started(bool late)
+    {
+        string[] flags = [.. Flags, "--permissions", "ask"];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var operations = new List<string>();
+        DateTimeOffset? until = null;
+        var result = await Run(flags, (op, data) =>
+        {
+            operations.Add(op);
+            if (op == FleetLaunchCommands.WatchOp) { until = Assert.IsType<FleetLaunchInput>(data).WatchUntil; }
+            var started = op == FleetLaunchCommands.WatchOp && late;
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0,
+                new(started ? LaunchOutcome.Started : LaunchOutcome.Unconfirmed) { Session = started ? Session.ToString("D") : null },
+                started ? "ask" : null, started, null, null, null);
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch, FleetLaunchCommands.WatchOp }, operations);
+        Assert.InRange(until!.Value - DateTimeOffset.UtcNow, FleetLaunchCommands.FollowWait - TimeSpan.FromSeconds(30), FleetLaunchCommands.FollowWait);
+        Assert.Equal(late ? (0, "started", true) : (7, "unconfirmed", false),
+            (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("registered").GetBoolean()));
+    }
+
+    // The follow's pipe call outlasts its own deadline (now + FollowWait) by the reply budget, so a reply at the deadline is read.
+    [Fact]
+    public async Task Without_wait_the_follow_watch_pipe_call_is_held_past_its_deadline()
+    {
+        var time = new FakeTimeProvider();
+        await using var channel = new SlowLaunchChannel(time);
+        string[] flags = [.. Flags, "--permissions", "ask"];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var running = FleetLaunchCommands.RunAsync(flags, "unused", output, error, "fixture", null, new StringReader(""),
+            connect: _ => Task.FromResult<IClientChannel>(channel));
+        channel.Response.SetResult(JsonSerializer.SerializeToElement(new { ok = true, result = new FleetLaunchReceipt(Request, Guid.Empty, 0,
+            new(LaunchOutcome.Unconfirmed), null, false, null, null, null) }, ProtocolJson.Options));
+        Assert.Equal(7, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(FleetLaunchCommands.FollowWait + AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait, channel.Timeouts[FleetLaunchCommands.WatchOp]);
+    }
+
     [Theory]
     [InlineData(true, 7)]
     [InlineData(false, 7)]
@@ -306,6 +351,7 @@ public sealed class FleetLaunchCommandsTests
     {
         public readonly TaskCompletionSource<JsonElement> Response = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Watches { get; private set; }
+        public readonly Dictionary<string, TimeSpan?> Timeouts = [];
         public string PeerId => "fixture";
         public string PeerName => "Fixture";
         public string PeerKind => "host";
@@ -315,6 +361,7 @@ public sealed class FleetLaunchCommandsTests
         public System.Threading.Channels.ChannelReader<ChannelEvent> Events => throw new NotSupportedException();
         public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
         {
+            Timeouts[op] = timeout;
             if (op == LaunchProtocol.Launch) { return Response.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), time, ct); }
             if (op == LaunchWatch.Op) { Watches++; }
             object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo(id, "Fixture", "windows", "0.1.0"), [])

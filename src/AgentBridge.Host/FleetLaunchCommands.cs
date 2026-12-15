@@ -12,6 +12,9 @@ namespace AgentBridge.Host;
 public static class FleetLaunchCommands
 {
     internal const string WatchOp = "fleet.launch.watch";
+    // An ungranted launch the host answered unconfirmed (or whose answer was lost) is followed by its request id for this long: a watch never
+    // launches, and a late registration (a host just restarted, a headless keeper warming up) settles the record as started (Chief, Dec 15).
+    internal static readonly TimeSpan FollowWait = TimeSpan.FromSeconds(90);
     sealed record Remaining(int Hour, int Day, int Live);
     sealed record View(Guid? Request = null, Guid? Grant = null, long? Generation = null, string? Target = null,
         string Outcome = "refused", string? Session = null, string? SessionId = null, string? Permissions = null,
@@ -67,7 +70,9 @@ public static class FleetLaunchCommands
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
                     : await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp or LaunchWatch.Op ? Timeout.InfiniteTimeSpan
                         : op == LaunchProtocol.Launch ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait
-                        : op is WatchOp or LaunchWatch.Op ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : null);
+                        // An ungranted watch runs until now + FollowWait, so its pipe call is held that long plus the reply budget.
+                        : op == WatchOp ? FollowWait + AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait
+                        : op == LaunchWatch.Op ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : null);
                 async Task Greet()
                 {
                     stage = Ops.Hello;
@@ -103,13 +108,14 @@ public static class FleetLaunchCommands
                         await Greet();
                     }
                 }
-                if ((wait is not null || lost) && !unplaced && exit == 7)
+                if ((wait is not null || lost || launch.Grant == Guid.Empty) && !unplaced && exit == 7)
                 {
                     view = view with { Outcome = wait is null ? "unconfirmed" : "pending" };
                     stage = LaunchWatch.Op;
                     var ungranted = launch.Grant == Guid.Empty;
-                    // Without --wait the resolve reads the record as it is now, with its own reply budget from now.
-                    var until = wait is null ? time.GetUtcNow() : deadline;
+                    // Without --wait an ungranted launch is followed for FollowWait; a granted one's record is read as it is now. Each has
+                    // its own reply budget from then.
+                    var until = wait is not null ? deadline : ungranted ? time.GetUtcNow() + FollowWait : time.GetUtcNow();
                     var selected = launch with { Target = launch.Target is null ? null : view.Target, WatchUntil = until };
                     var watching = ungranted ? exchange(WatchOp, selected)
                         : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline = until });

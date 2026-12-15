@@ -204,7 +204,7 @@ public sealed class AgentPipeLaunch
             {
                 EnqueueStatus.Conflict => "requestReused: this request id was used already for a different launch; nothing was launched",
                 EnqueueStatus.Used => "requestUsed: this request id was used already and its outcome is no longer kept; it is not launched again",
-                _ => "busy: too many launch requests are kept on this machine; try again in a moment",
+                _ => "the launch request id is not valid; nothing was launched",
             });
         }
         var verdict = ungranted ? gate.CheckPolicy() : gate.CheckLaunch(principal, request.Request, binding);

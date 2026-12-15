@@ -10,7 +10,9 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // §5/§8 Copilot over ACP (`copilot --acp`). ACP v1 runs one session/prompt per session at a time: a turn ends only when the agent answers
 // the prompt with a stopReason, and only then may the client prompt again (https://agentclientprotocol.com/protocol/v1/prompt-turn).
 // So a send during a turn is held in this adapter's FIFO, never refused or typed, and becomes the next session/prompt.
-public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity, Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
+// resume: a session to load (ACP session/load) rather than one to start; see ResumeFailure.
+public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity, string? resume = null,
+    Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     // Prompt errors in a row that fault the session, and how long a written prompt may show no turn content before it is stalled.
@@ -83,8 +85,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public bool CanLoadSession { get; private set; }
     // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
     public bool TakesImages { get; private set; }
-    // The agent's session id from session/new; null until negotiated. The keeper reports it to the host (keeper.session) before any prompt.
+    // The agent's session id from session/new (or the loaded one); null until negotiated, and after a failed load. The keeper reports it to
+    // the host (keeper.session) before any prompt.
     public string? SessionId { get { lock (gate) { return sessionId; } } }
+    // Why the session to resume was not loaded: "acp:load-unsupported" (the agent declared no loadSession) or the load's error. Negotiation
+    // still completes, with no session, so the keeper sends nothing and ends.
+    public string? ResumeFailure { get { lock (gate) { return resumeFailure; } } }
+    string? resumeFailure;
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
         lock (gate) { negotiation ??= NegotiateOnceAsync(); }
@@ -103,6 +110,19 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         CanLoadSession = init.TryGetProperty("agentCapabilities", out var caps) && caps.TryGetProperty("loadSession", out var load) && load.ValueKind == JsonValueKind.True;
         TakesImages = caps.ValueKind == JsonValueKind.Object && caps.TryGetProperty("promptCapabilities", out var prompts) && prompts.ValueKind == JsonValueKind.Object
             && prompts.TryGetProperty("image", out var image) && image.ValueKind == JsonValueKind.True;
+        if (resume is not null)
+        {
+            // The load replays the session's history as session/update before it answers; sessionId is set only after, so none of it is
+            // read as a turn's content.
+            string? failure = !CanLoadSession ? "acp:load-unsupported" : null;
+            if (failure is null)
+            {
+                try { await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
+                catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
+            }
+            lock (gate) { if (failure is null) { sessionId = resume; } else { resumeFailure = failure; } Emit("negotiated", null, null); }
+            return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
+        }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         lock (gate) { sessionId = session.GetProperty("sessionId").GetString(); Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
