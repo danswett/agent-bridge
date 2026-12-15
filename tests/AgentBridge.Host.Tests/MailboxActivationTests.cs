@@ -188,6 +188,20 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(2, console.Sent.Count(s => s.Enter));
     }
 
+    // The restart also lost the real final-effect fence's paste anchor: a recovered Enter takes the paste's fresh proof (guard, running
+    // incarnation, launch not held, a readable settled transcript asking nothing) and anchors later keys on it.
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_recovered_rings_Enter_takes_the_real_fences_fresh_proof(bool held)
+    {
+        var transcript = Path.Combine(folder, "session-state", S, "events.jsonl"); Directory.CreateDirectory(Path.GetDirectoryName(transcript)!);
+        File.WriteAllText(transcript, "{\"type\":\"user.message\",\"data\":{\"content\":\"before\"}}\n");
+        var composer = new CopilotDoorbellComposer(source.GetForDelivery, source.ProcessOf, console, null,
+            LiteComposition.KeyFence(folder, new Guard(), new Running(), _ => held ? "launch-held" : null));
+        console.Rows = Box(Ring); Assert.Equal(!held, composer.ReenterOwn(S, Ring, () => true, (42, Started.UtcTicks)));
+        console.Rows = Box(Ring); Assert.Equal(!held, composer.ReenterOwn(S, Ring, () => true));
+        Assert.Equal(held ? 0 : 2, console.Sent.Count(s => s.Enter));
+    }
+
     [Fact]
     public void Recovery_keeps_its_ownership_through_a_box_still_drawing_its_text()
     {
