@@ -11,10 +11,17 @@ namespace AgentBridge.Host;
 // and nonce, or an ack replay from the process the row already holds. The person's agents.headless.copilot admits NEW launches only
 // (session-adoption.md section 4): a keeper spawned before it was turned off, or one replaying its ack after a host restart, still
 // registers. Until the registration is composed with the headless launch path (L3) the op refuses, naming the setting while it is off.
-public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<IProtocolChannel, KeeperProcess?>? client = null)
+// What the host tells its registered keeper (none of it secret: the launch's account is applied to the keeper's environment at spawn).
+public sealed record KeeperHostDetails(string Account, string Store, string Copilot);
+
+public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<IProtocolChannel, KeeperProcess?>? client = null,
+    Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel>? registered = null)
 {
     public const string Op = "keeper.register";
     public const string HeadlessOff = "headless-off";
+    // The keeper protocol (Eng's L5 condition 3): a keeper of another version is refused, never half-served; the store schema it shares with
+    // the host must stay compatible with every version this accepts.
+    public const int Version = 1;
 
     readonly Func<IProtocolChannel, KeeperProcess?> client = client ?? PipeClient;
 
@@ -25,17 +32,23 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
             return enabled() ? Refused("unavailable", "headless launch is not available on this host yet")
                 : Refused(HeadlessOff, "agents.headless.copilot is off on this host");
         }
-        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Count() != 2
+        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Count() != 3
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
-            || !data.TryGetProperty("nonce", out var n) || n.ValueKind != JsonValueKind.String || !Guid.TryParseExact(n.GetString(), "D", out var nonce))
+            || !data.TryGetProperty("nonce", out var n) || n.ValueKind != JsonValueKind.String || !Guid.TryParseExact(n.GetString(), "D", out var nonce)
+            || !data.TryGetProperty("version", out var v) || v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out var version))
         {
-            return Refused("bad-argument", "keeper.register takes exactly a request and a nonce");
+            return Refused("bad-argument", "keeper.register takes exactly a request, a nonce and a version");
         }
+        if (version != Version) { return Refused("version", $"this host serves keeper version {Version}"); }
+        if (details?.Invoke() is not { } host) { return Refused("unavailable", "headless launch is not available on this host yet"); }
         var refused = await admit.RegisterAsync(request, nonce, this.client(channel), ct);
-        return refused is null ? new { result = "registered" } : Refused(refused, "the registration was refused");
+        if (refused is not null) { return Refused(refused, "the registration was refused"); }
+        // L4: the host reaches this keeper on this connection (KeeperChannels).
+        registered?.Invoke(request, channel);
+        return new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot };
     }
 
-    static KeeperProcess? PipeClient(IProtocolChannel channel) => PipeClient((channel as LocalChannel)?.Peer);
+    internal static KeeperProcess? PipeClient(IProtocolChannel channel) => PipeClient((channel as LocalChannel)?.Peer);
 
     // The client process itself: the first in the pipe peer's ancestry and the very pid the pipe reported, never an ancestor; null when
     // the host could not read its pid or start time.

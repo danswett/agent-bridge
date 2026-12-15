@@ -22,7 +22,7 @@ internal sealed class LaunchProvenance
     readonly HashSet<Guid> superseding = [];
     bool unavailable;
     // Role: the launch's own role name (a coordinator's role, #4318), kept so a later caller is judged by what was recorded, never by a name.
-    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false);
+    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false, bool Headless = false);
 
     // How long a fleet reservation that never got a process counts against the caps: the longest follow window (a folder-trust question waits up to 30 minutes)
     // plus 10 minutes. After it the row stays (so an unregistered process that is still running is never adoptable) but no longer counts, which is also how a restart
@@ -61,7 +61,7 @@ internal sealed class LaunchProvenance
 
     // supersedes: a fleet worker resumed in place (#4318): its earlier records go when this one is bound, and only if every one of
     // them is a fleet launch (a session a person ever launched is never taken over).
-    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false)
+    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false, bool headless = false)
     {
         lock (gate)
         {
@@ -74,7 +74,7 @@ internal sealed class LaunchProvenance
                 { throw new InvalidOperationException("refused: only a fleet launch's own session is resumed in place"); }
                 superseding.Add(request);
             }
-            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet");
+            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless);
             Save();
         }
     }
@@ -115,6 +115,53 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // A launch record not yet bound to a process (prepared, its session not yet registered): a replay after a host restart finishes it.
+    public bool Unfinished(Guid request)
+    {
+        lock (gate) { Check(); return origins.TryGetValue(request, out var origin) && origin.Process is null; }
+    }
+
+    // Every headless launch record not yet bound to a process (LaunchService.RecoverHeadless, at host start).
+    public IReadOnlyList<Guid> UnfinishedHeadless()
+    {
+        lock (gate) { Check(); return [.. origins.Where(e => e.Value.Process is null && e.Value.Headless).Select(e => e.Key)]; }
+    }
+
+    // Whether this launch's record is already bound to this session (a follower that finds it so finished; one given up finds nothing).
+    public bool BoundTo(Guid request, string session)
+    {
+        lock (gate) { Check(); return origins.TryGetValue(request, out var origin) && origin.Process is not null && string.Equals(origin.Session, session, StringComparison.OrdinalIgnoreCase); }
+    }
+
+    // Binds a launch record only while it is still unbound, in one locked step (a headless launch's one follower; a record given up
+    // meanwhile stays gone). False when there was none to bind.
+    public bool BindUnfinished(Guid request, string session, SessionProcess process)
+    {
+        lock (gate)
+        {
+            Check();
+            if (!origins.TryGetValue(request, out var earlier) || earlier.Process is not null) { return false; }
+            origins[request] = earlier with { Session = session, Process = process };
+            Save();
+            return true;
+        }
+    }
+
+    // Gives a launch record up only while it is still unbound, in one locked step: a follower that timed out never drops a record another
+    // one bound meanwhile.
+    public bool AbandonUnbound(Guid request)
+    {
+        lock (gate)
+        {
+            Check();
+            if (!origins.TryGetValue(request, out var origin) || origin.Process is not null) { return false; }
+            origins.Remove(request);
+            superseding.Remove(request);
+            Save();
+            return true;
+        }
+    }
+
     public void Abandon(Guid request)
     {
         lock (gate) { Check(); origins.Remove(request); superseding.Remove(request); Save(); }
@@ -126,7 +173,7 @@ internal sealed class LaunchProvenance
         {
             Check();
             var earlier = origins.GetValueOrDefault(request);
-            var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, Scope: earlier?.Scope, RecoveryPending: earlier?.RecoveryPending ?? false, AgentOrigin: earlier?.AgentOrigin ?? false);
+            var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, Scope: earlier?.Scope, RecoveryPending: earlier?.RecoveryPending ?? false, AgentOrigin: earlier?.AgentOrigin ?? false, Headless: earlier?.Headless ?? false);
             if (origins.GetValueOrDefault(request) == origin) { return; }
             origins[request] = origin;
             if (superseding.Remove(request))

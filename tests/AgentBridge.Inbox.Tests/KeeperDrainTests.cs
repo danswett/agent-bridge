@@ -1,0 +1,464 @@
+using System.Security.Cryptography;
+using System.Text;
+using AgentBridge.Inbox.Contract;
+using AgentBridge.Inbox.Host;
+using AgentBridge.Inbox.Keeper;
+using AgentBridge.Inbox.Store;
+using Xunit;
+using S = AgentBridge.Inbox.Contract.ReceiptState;
+
+// L5 pilot (Eng ruling Dec 13): InboxHost runs in the keeper and drains only its own session, one drainer per session.
+public sealed class KeeperDrainTests : IDisposable
+{
+    static readonly Guid E1 = Guid.NewGuid();
+    readonly string root = Path.Combine(AppContext.BaseDirectory, "keeper-drain-tests", Guid.NewGuid().ToString("N"));
+    readonly Guid stream = Guid.NewGuid();
+    readonly Runtime runtime = new();
+    long seq;
+    readonly DateTimeOffset now = new(2026, 12, 13, 20, 0, 0, TimeSpan.Zero);
+
+    public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+
+    InboxStore Store() => OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
+    KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
+        KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
+
+    Envelope E(string session = "ls")
+    {
+        var bytes = Encoding.UTF8.GetBytes("hi " + ++seq);
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, Verb.Append, MessageClass.Normal,
+            Schedule.NextEligibleBoundary, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(OriginKind.Agent, "pc", "s1"));
+    }
+
+    // Host-side admission: an append to the account store, nothing else.
+    static Guid Admit(InboxStore store, Envelope e) { Assert.Equal(S.Queued, store.Admit(e).Receipt!.State); return e.Fields.OperationId; }
+
+    [Fact]
+    public async Task A_keeper_drains_only_its_own_session_and_never_marks_another_keepers_live_claim()
+    {
+        using var host = Store();
+        var mine = Admit(host, E());
+        var other = Admit(host, E("other"));
+        var claimed = Admit(host, E("other"));
+        var revision = host.Outcome(claimed)!.Value.Revision;
+        Assert.Null(host.Transition(claimed, revision, host.Outcome(claimed)!.Value.Receipt.Uncertain(InboxHost.Dispatching))); // another keeper's live claim
+
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        Assert.Equal((1, 0, 0), (runtime.Sends(mine), runtime.Sends(other), runtime.Sends(claimed)));
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(mine)!.Value.Receipt.State);
+        Assert.Equal((S.Queued, false), (host.Outcome(other)!.Value.Receipt.State, host.Outcome(other)!.Value.Receipt.Reconciling));
+        Assert.Equal(InboxHost.Dispatching, host.Outcome(claimed)!.Value.Receipt.Reason);
+    }
+
+    [Fact]
+    public async Task One_drainer_per_session_until_it_ends()
+    {
+        var first = Drain(Store())!;
+        var store = Store();
+        Assert.Null(Drain(store)); // a second keeper for the same session cannot deliver
+        using (var other = Drain(Store(), "other")) { Assert.NotNull(other); } // another session can
+        first.Dispose();
+        using var next = Drain(store);
+        Assert.NotNull(next);
+        await next!.StartAsync();
+        Assert.Equal(HostPhase.Running, next.Phase);
+    }
+
+    [Fact]
+    public async Task Mail_drains_in_admission_order_and_a_wake_during_a_pass_is_not_lost()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var a = Admit(host, E());
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var b = Admit(host, E());
+        await drain.DrainAsync(); // the wake while a passes: returns at once, the running pass runs again
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([a, b], runtime.Order);
+        Assert.All(new[] { a, b }, id => Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State));
+    }
+
+    [Fact]
+    public async Task Mail_waiting_for_a_retry_is_not_overtaken_and_held_mail_strands_nothing()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (a, b) = (Admit(host, E()), Admit(host, E()));
+        runtime.RefuseOnce.Add(a);
+        await drain.DrainAsync();
+        Assert.Equal([a], runtime.Order); // a stays queued for its retry, and b waits behind it
+        await drain.DrainAsync();
+        Assert.Equal([a, a, b], runtime.Order);
+
+        var c = Admit(host, E());
+        var revision = host.Outcome(c)!.Value.Revision;
+        Assert.Null(host.Transition(c, revision, host.Outcome(c)!.Value.Receipt with { Reason = InboxHost.Held + "no-effect-retries-exhausted: busy" }));
+        var d = Admit(host, E());
+        await drain.DrainAsync();
+        Assert.Equal([a, a, b, d], runtime.Order); // held c is skipped, never sent, and d is delivered
+    }
+
+    // Mail queued before the keeper starts gets the same barrier: startup's first dispatch is the keeper's ordered pass.
+    [Fact]
+    public async Task Mail_queued_before_start_is_not_overtaken_by_a_retry_or_a_failed_negotiation()
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, E()), Admit(host, E()));
+        runtime.RefuseOnce.Add(a);
+        using (var drain = Drain(Store())!)
+        {
+            await drain.StartAsync();
+            Assert.Equal([a], runtime.Order); // a stays queued for its retry, and b waits behind it
+            await drain.DrainAsync();
+            Assert.Equal([a, a, b], runtime.Order);
+        }
+
+        var (c, d) = (Admit(host, E()), Admit(host, E()));
+        runtime.FailNegotiations = 2; // the host's start and the keeper's first pass
+        using var next = Drain(Store())!;
+        await next.StartAsync();
+        Assert.Equal([a, a, b], runtime.Order); // c could not be offered, so d is not either
+        await next.DrainAsync();
+        Assert.Equal([a, a, b, c, d], runtime.Order);
+    }
+
+    [Fact]
+    public async Task A_failed_pass_does_not_stop_the_timer()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var a = Admit(host, E());
+        var failures = 0;
+        drain.Fault = () => { if (failures++ == 0) { throw new IOException("backpressure: wal-wait"); } };
+        using var cts = new CancellationTokenSource();
+        var errors = new List<Exception>();
+        var run = drain.RunAsync(TimeSpan.FromMilliseconds(10), cts.Token, errors.Add);
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.Single(errors);
+        Assert.Equal(1, runtime.Sends(a));
+    }
+
+    // Eng condition 2: a keeper that dies between its submit and the record redelivers nothing; its successor reconciles instead.
+    [Fact]
+    public async Task A_keeper_crash_after_submitting_never_resends_through_its_successor()
+    {
+        using var host = Store();
+        var id = Admit(host, E());
+        runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var crashed = Drain(Store())!;
+        var start = crashed.StartAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        crashed.Dispose(); // the keeper dies with the call in flight: submitting is committed, its record never is
+        runtime.Hold = null;
+
+        using var next = Drain(Store())!;
+        await next.StartAsync();
+        await next.DrainAsync();
+        Assert.Equal(1, runtime.Sends(id));
+        Assert.True(host.Outcome(id)!.Value.Receipt.Reconciling);
+        _ = start.ContinueWith(_ => { }, TaskScheduler.Default);
+    }
+
+    // A keeper whose start could not negotiate reconciles its retained claims on a later pass, without being recreated and without a resend:
+    // the journal-admitted claim settles forward, and the claim the journal proves was never sent is delivered once.
+    [Fact]
+    public async Task Retained_claims_are_reconciled_once_a_failed_startup_negotiation_recovers()
+    {
+        using var host = Store();
+        var (admitted, absent) = (Admit(host, E()), Admit(host, E()));
+        foreach (var id in new[] { admitted, absent })
+        {
+            var o = host.Outcome(id)!.Value;
+            Assert.Null(host.Transition(id, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+        }
+        Assert.Null(host.BeginSubmit(admitted, 1, InboxHost.Dispatching));
+        Assert.Null(host.EndSubmit(admitted, 1, new(Outcome.Admitted, "native-1"))); // the previous keeper's call was admitted; its receipt never settled
+
+        runtime.FailNegotiations = 2; // the host's start and the keeper's first pass
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        Assert.All(new[] { admitted, absent }, id => Assert.True(host.Outcome(id)!.Value.Receipt.Reconciling));
+        Assert.Empty(runtime.Order);
+
+        await drain.DrainAsync();
+        Assert.Equal((S.ProviderAdmitted, false), (host.Outcome(admitted)!.Value.Receipt.State, host.Outcome(admitted)!.Value.Receipt.Reconciling));
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(absent)!.Value.Receipt.State);
+        await drain.DrainAsync();
+        Assert.Equal([absent], runtime.Order);
+    }
+
+    // A runtime query that fails during reconciliation is asked again on a later pass: the never-arrived attempt is then proven and sent once.
+    [Fact]
+    public async Task A_retained_claim_whose_runtime_query_failed_is_reconciled_on_a_later_pass()
+    {
+        using var host = Store();
+        var id = Admit(host, E());
+        var o = host.Outcome(id)!.Value;
+        Assert.Null(host.Transition(id, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+        Assert.Null(host.BeginSubmit(id, 1, InboxHost.Dispatching)); // the previous keeper died mid-call: only the runtime can say it never arrived
+
+        (runtime.Query, runtime.FailQueries) = (true, 2); // the host's start and the keeper's first pass
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        Assert.True(host.Outcome(id)!.Value.Receipt.Reconciling);
+        Assert.Empty(runtime.Order);
+
+        await drain.DrainAsync();
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State);
+        Assert.Equal([id], runtime.Order);
+    }
+
+    // #7218 gpt F1: a running keeper persists what its live runtime proves for an operation it admitted (ingestion, then the turn's end) into
+    // the durable receipt, so a reply settles and its body is released. Copilot's runtime answers only for its own lifetime: no durable query
+    // is declared, nothing is resent, and admission alone is never delivered.
+    [Fact]
+    public async Task A_running_keeper_persists_its_runtimes_ingestion_and_completion_and_releases_the_body()
+    {
+        using var drain = Drain(Store(), runtime: live)!;
+        await drain.StartAsync(); // an empty store: start reconciles nothing
+        using var replies = Store();
+        var reply = new InboxReplies("acct", () => replies, _ => { }, () => now);
+        var request = new AgentBridge.Protocol.ReplyRequest { Id = "ls", Request = Guid.NewGuid().ToString(), Text = "hello" };
+        Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Queued, (await reply.ReplyAsync(request, null, default)).Outcome);
+        var id = Guid.Parse(request.Request);
+
+        await drain.DrainAsync();
+        Assert.Equal(S.ProviderAdmitted, replies.Outcome(id)!.Value.Receipt.State);
+        Assert.Equal(new AgentBridge.Protocol.ReplyResult(AgentBridge.Protocol.AnswerOutcome.Queued, "provider-admitted"), await reply.ReplyAsync(request, null, default));
+
+        live.Progress[id] = S.RuntimeIngested;
+        await drain.DrainAsync();
+        Assert.Equal(S.RuntimeIngested, replies.Outcome(id)!.Value.Receipt.State);
+        Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Delivered, (await reply.ReplyAsync(request, null, default)).Outcome);
+        Assert.NotNull(replies.Load(id));
+
+        live.Progress[id] = S.Processed;
+        await drain.DrainAsync();
+        Assert.Equal(S.Processed, replies.Outcome(id)!.Value.Receipt.State);
+        Assert.Null(replies.Load(id)); // terminal: the body is released
+        Assert.Equal(1, live.Sends);
+    }
+
+    // Evidence counts only from the runtime that admitted the operation, for that turn: a replacement runtime (another keeper incarnation) or a
+    // different turn proves nothing, and the receipt stays admitted.
+    [Theory]
+    [InlineData("other-turn")]
+    [InlineData("another-runtime")]
+    public async Task Runtime_evidence_counts_only_for_the_turn_this_runtime_admitted(string which)
+    {
+        using var host = Store();
+        var id = Admit(host, E());
+        var drain = Drain(Store(), runtime: live)!;
+        await drain.StartAsync();
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State);
+        if (which == "other-turn")
+        {
+            (live.Turn, live.Progress[id]) = ("turn-other", S.Processed);
+            await drain.DrainAsync();
+            drain.Dispose();
+        }
+        else
+        {
+            drain.Dispose();
+            var other = new LiveRuntime();
+            other.Progress[id] = S.Processed;
+            using var again = Drain(Store(), runtime: other)!;
+            await again.StartAsync();
+            await again.DrainAsync();
+        }
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State);
+    }
+
+    // Self-review: the runtime's terminal evidence is asked again until the receipt holds it; a pass whose persist failed (store backpressure)
+    // must find it once more, never fall back to admission for good.
+    [Fact]
+    public async Task Terminal_runtime_evidence_is_answered_again_until_the_receipt_holds_it()
+    {
+        var store = Store();
+        var id = Admit(store, E());
+        var keeper = new KeeperJournal(store, live);
+        using var host = new InboxHost(store, "acct", keeper, () => now, "ls");
+        await host.StartAsync();
+        Assert.Equal(S.ProviderAdmitted, (await host.DispatchAsync(id)).Receipt!.State);
+
+        live.Progress[id] = S.Processed;
+        Assert.Equal(S.Processed, (await keeper.QueryOutcomeAsync(id, default)).State); // as if persisting it then failed
+        Assert.Equal(S.Processed, (await keeper.QueryOutcomeAsync(id, default)).State);
+    }
+
+    // Self-review: ACP holds the next prompt's admission until the running turn ends, so a pass waits on it. A wake meanwhile still persists
+    // the running turn's progress; the held send is not resent and stays the pass's own.
+    [Fact]
+    public async Task Progress_is_persisted_while_a_pass_waits_on_the_next_prompts_admission()
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, E()), Admit(host, E()));
+        live.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var drain = Drain(Store(), runtime: live)!;
+        var started = drain.StartAsync();
+        await WaitUntil(() => live.Sends == 2);
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(a)!.Value.Receipt.State);
+
+        live.Progress[a] = S.Processed;
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(S.Processed, host.Outcome(a)!.Value.Receipt.State);
+        Assert.False(started.IsCompleted);
+
+        live.Hold.SetResult(new(Outcome.Admitted, live.Turn, State: S.ProviderAdmitted));
+        await started.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((S.ProviderAdmitted, 2), (host.Outcome(b)!.Value.Receipt.State, live.Sends));
+    }
+
+    // Self-review: a reconciliation and a dispatch never act on one operation at once. While a pass reconciles a claim, a dispatch of it
+    // sends nothing; the reconciliation's proof then clears it, and the next dispatch sends it once.
+    [Fact]
+    public async Task A_dispatch_during_a_reconciliation_of_the_same_operation_sends_nothing()
+    {
+        var store = Store();
+        var id = Admit(store, E());
+        Assert.Null(store.Transition(id, store.Outcome(id)!.Value.Revision, store.Outcome(id)!.Value.Receipt.Uncertain(InboxHost.Dispatching)));
+        (runtime.Query, runtime.FailQueries) = (true, 1); // the start's query fails, so the claim waits for a pass
+        using var host = new InboxHost(store, "acct", runtime, () => now, "ls");
+        await host.StartAsync();
+        var sentDuring = -1;
+        host.Fault = point => { if (point == "reconcile-owned") { host.DispatchAsync(id).GetAwaiter().GetResult(); sentDuring = runtime.Sends(id); } };
+        await host.ReconcileAsync();
+        host.Fault = null;
+        Assert.Equal(0, sentDuring);
+        Assert.Equal((S.Queued, false), (store.Outcome(id)!.Value.Receipt.State, store.Outcome(id)!.Value.Receipt.Reconciling));
+        await host.DispatchAsync(id);
+        Assert.Equal(1, runtime.Sends(id));
+    }
+
+    // Self-review: the keeper's handle opens the drain's host without a dispatch pass, so a pass waiting on an admission never holds back the
+    // wakes and the timer that persist progress; KeeperServe's own first pass dispatches.
+    [Fact]
+    public async Task The_keepers_start_opens_the_host_and_dispatches_nothing()
+    {
+        using var host = Store();
+        Admit(host, E());
+        using var drain = Drain(Store(), runtime: live)!;
+        await KeeperDrainHandle.Of(drain, TimeSpan.FromHours(1)).Start(default);
+        Assert.Equal((HostPhase.Running, 0), (drain.Phase, live.Sends));
+    }
+
+    // Self-review: the timer alone (no wakes: a lost host connection) keeps persisting progress while its own pass waits on an admission.
+    [Fact]
+    public async Task The_timer_persists_progress_while_its_own_pass_waits_on_an_admission()
+    {
+        using var host = Store();
+        var a = Admit(host, E());
+        Admit(host, E());
+        live.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var drain = Drain(Store(), runtime: live)!;
+        await drain.OpenAsync();
+        using var stop = new CancellationTokenSource();
+        var timer = drain.RunAsync(TimeSpan.FromMilliseconds(20), stop.Token);
+        await WaitUntil(() => live.Sends == 2);
+
+        live.Progress[a] = S.Processed;
+        await WaitUntil(() => host.Outcome(a)!.Value.Receipt.State == S.Processed);
+        stop.Cancel();
+        live.Hold.SetResult(new(Outcome.Admitted, live.Turn, State: S.ProviderAdmitted));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => timer.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    // Self-review: the runtime admitted it but the journal could not record that (store backpressure): the receipt is uncertain, and this
+    // runtime's own evidence for the operation still settles it, with nothing resent.
+    [Fact]
+    public async Task An_admission_the_journal_could_not_record_is_still_settled_by_this_runtimes_evidence()
+    {
+        var store = Store();
+        var id = Admit(store, E());
+        var keeper = new KeeperJournal(store, live) { Fault = point => { if (point == "after-call") { throw new IOException("store backpressure"); } } };
+        using var host = new InboxHost(store, "acct", keeper, () => now, "ls");
+        await host.StartAsync();
+        Assert.True((await host.DispatchAsync(id)).Receipt!.Reconciling);
+        keeper.Fault = null;
+
+        live.Progress[id] = S.Processed;
+        await host.ReconcileAsync();
+        Assert.Equal(S.Processed, store.Outcome(id)!.Value.Receipt.State);
+        Assert.Equal(1, live.Sends);
+    }
+
+    static async Task WaitUntil(Func<bool> done)
+    {
+        for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(20); }
+        Assert.True(done());
+    }
+
+    readonly LiveRuntime live = new();
+
+    // Like Copilot over ACP: admission on the prompt write, then the adapter-lifetime, ID-correlated progress of that turn; no durable query.
+    sealed class LiveRuntime : IInboxAdapter
+    {
+        public readonly Dictionary<Guid, S> Progress = [];
+        readonly HashSet<Guid> took = [];
+        public string Turn = "turn-1";
+        public int Sends;
+        // The second send waits for it, as ACP holds a prompt until the running turn ends.
+        public TaskCompletionSource<AdapterResult>? Hold;
+        public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>().ToDictionary(c => c,
+            c => c == Cap.DurableIngestionQuery ? new Capability(Support.Unsupported, "adapter-lifetime-only") : Capability.Supported), 256 * 1024), E1, new(null, new HashSet<Guid>())));
+        public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
+        {
+            Sends++; took.Add(e.Fields.OperationId);
+            return Sends > 1 && Hold is { } hold ? hold.Task : Task.FromResult(new AdapterResult(Outcome.Admitted, Turn, State: S.ProviderAdmitted));
+        }
+        public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => Task.FromResult(!took.Contains(id) && !Progress.ContainsKey(id)
+            ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new AdapterResult(Outcome.Evidence, Turn, State: Progress.GetValueOrDefault(id, S.ProviderAdmitted)));
+        public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
+        public Task QuiesceAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => Task.CompletedTask;
+    }
+
+    sealed class Runtime : IInboxAdapter
+    {
+        readonly Dictionary<Guid, int> sends = [];
+        public readonly List<Guid> Order = [];
+        public TaskCompletionSource<AdapterResult>? Hold;
+        public readonly HashSet<Guid> RefuseOnce = [];
+        public TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int FailNegotiations;
+        public bool Query;
+        public int FailQueries;
+        public int Sends(Guid id) { lock (sends) { return sends.GetValueOrDefault(id); } }
+        public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Interlocked.Decrement(ref FailNegotiations) >= 0
+            ? Task.FromException<Negotiation>(new IOException("runtime not ready"))
+            : Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
+            .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
+        public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
+        {
+            lock (sends) { sends[e.Fields.OperationId] = sends.GetValueOrDefault(e.Fields.OperationId) + 1; Order.Add(e.Fields.OperationId); }
+            Started.TrySetResult();
+            if (RefuseOnce.Remove(e.Fields.OperationId)) { return Task.FromResult(new AdapterResult(Outcome.Refused, Reason: "busy", ProvenNoEffect: true)); }
+            var held = Hold;
+            if (held is not null) { Hold = null; return held.Task; }
+            return Task.FromResult(new AdapterResult(Outcome.Admitted, "native"));
+        }
+        // With Query on, the runtime proves an operation it never took (after FailQueries failures), and nothing it took is in this fake.
+        public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => !Query ? Task.FromResult(new AdapterResult(Outcome.Unknown))
+            : Interlocked.Decrement(ref FailQueries) >= 0 ? Task.FromException<AdapterResult>(new IOException("runtime query failed"))
+            : Task.FromResult(Sends(id) == 0 ? new AdapterResult(Outcome.Evidence, ProvenNoEffect: true) : new AdapterResult(Outcome.Unknown));
+        public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
+        public Task QuiesceAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => Task.CompletedTask;
+    }
+}
