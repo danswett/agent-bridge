@@ -107,7 +107,7 @@ group issue, with a completion marker written last. Retries reuse completed chun
 private first-seen timestamp marker keeps chunk content stable across retries, even when
 the processor observes a different time. A completed bundle is not written twice even
 when its receipt has not yet been saved.
-Unclassified bundles use a separate issue keyed by a hash of the bundle name. This design
+Unclassified bundles use a separate issue keyed by a hash of the bundle name. Each issue's title and header say what the report is (`FeedbackIssueSummary`): its kind (`crash`, `hang`, `unclean-exit`, `clean-exit` or `feedback`), app version, report time, and for a previous-run report its start, exception type and HResult (with a name for common ones). The person's note follows in a fenced block. Every value is checked against a strict shape, so a value that fails it shows as `unknown` and no other sender text reaches the title. An issue filed before this, titled only with its group, is retitled once. The record stays in the comments. This design
 requires exactly one writer at a time; the deployment must enforce that invariant. Duplicate
 group issues stop processing for manual reconciliation. The adapter does not implement a
 credential provider and is tested only against fakes; the receipt store and the scheduled worker's
