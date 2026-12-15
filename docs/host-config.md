@@ -110,20 +110,24 @@ receiver policy. No relay handler, agent route or capability is registered.
 
 A setting is read **once, when `serve` starts**, unless it is listed below. Editing it, breaking `config.json` or deleting
 the file changes nothing for that setting until the host restarts. In particular the launcher keeps the `launch` settings it
-started with: after `launch.enabled` is turned off, a workspace is removed, or the file stops being readable, a running host
-still launches for a person's devices and for Home Assistant as before. A launch that asks for a fleet name reads only
+started with, except `launch.workspaces` (below): after `launch.enabled` is turned off or the file stops being readable, a
+running host still launches for a person's devices and for Home Assistant as before. A launch that asks for a fleet name reads only
 `fleetNames.launchRule` again: it is refused if the file is there but cannot be read or parsed, or `fleetNames` is bad or its
-rule `off`; not for `launch.enabled` off, a removed workspace or a deleted file. **Restart the host to apply such a change.**
+rule `off`; not for `launch.enabled` off or a deleted file. **Restart the host to apply such a change.**
 The same holds for `permissions.*`, `push`, `delivery.readOnly`, `sessions`, `fleet.share`, `load`, `homeAssistant.*`,
 `usage`, `security.roster`, `messageDelivery.mailbox`, `messageDelivery.ttlMinutes`, `replies.clearAndSend` and `relayMessages.enabled`.
 
 Read again while the host runs:
 
+- `launch.workspaces`, by the launcher, whenever `config.json` has changed: a folder approved (`workspace add`, the app's
+  **Add folder...**) or removed applies to the next launch and to launch choices, with no restart. Entries are read as at
+  start (one with a problem is skipped). A file that is deleted or cannot be read or parsed, or whose `launch` section
+  cannot be read, keeps the last list read (the start list at first).
 - `agentMessaging.*`, for each message.
 - `agents.*`, by the checks the `agents.enabled` row lists, by `agent.renew` and for a person's launch
   that names a `coordinatorRole`. Several of these read the whole file, `launch` included, and refuse
   on what it says now. A launch they allow is still started by the launcher with its start-time
-  `launch` settings.
+  `launch` settings (its workspaces read again, as above).
 - `fleetNames.launchRule`, for each named launch.
 - Hook setup, CLI installation, CLI sign-in and agent verification started on the running host
   check the file's `launch` settings again.

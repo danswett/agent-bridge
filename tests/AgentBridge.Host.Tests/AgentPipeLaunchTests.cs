@@ -658,6 +658,31 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(reason is null ? 1 : 0, launcher.Launches);
     }
 
+    // Phase 1 friction (Chief m111): with no grant, a workspace this machine has not approved is refused "workspace", the code the
+    // sender shows, never the bare "policy"; a refusal that is still "policy" says its check in the host log.
+    [Fact]
+    public async Task A_launch_with_no_grant_naming_an_unapproved_workspace_is_refused_workspace_and_a_policy_refusal_is_logged()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        List<string> logged = [];
+        pipe.Launch.Log = logged.Add;
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder unapproved", "repos", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((false, "workspace", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
+        Assert.Empty(logged);
+
+        var broken = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source, store: (null, "fixture broken"));
+        broken.Launch.Log = logged.Add;
+        RegistrationEvidence(broken, source);
+        var refused = await GrantedLaunch(broken, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty,
+            "SG Builder broken", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal("policy", refused.Reason);
+        Assert.Contains(logged, l => l.Contains("refused policy") && l.Contains("fixture broken"));
+    }
+
     // #6392: restrictions off keeps the own-account fence: no signed-in account, or a switch between prepare and dispatch, refuses.
     [Theory]
     [InlineData(null, null)]

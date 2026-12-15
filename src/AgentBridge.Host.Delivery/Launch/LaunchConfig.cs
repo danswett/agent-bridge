@@ -56,11 +56,15 @@ public sealed record LaunchConfig
 
     // Reads the "launch" object. Problems are said, never thrown: an entry that is wrong is
     // left out, and a section that cannot be read turns launching off rather than guessing.
+    // Such a section's problem, and only it, ends in SectionOff (SectionUnread).
+    public const string SectionOff = "; launching is off";
+    public static bool SectionUnread(IReadOnlyList<string> problems) => problems.Any(p => p.EndsWith(SectionOff, StringComparison.Ordinal));
+
     public static (LaunchConfig Config, IReadOnlyList<string> Problems) Read(JsonElement? launch)
     {
         var problems = new List<string>();
         if (launch is not { } l || l.ValueKind == JsonValueKind.Null) { return (Default, problems); }
-        if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false }, ["launch is not an object; launching is off"]); }
+        if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false }, ["launch is not an object" + SectionOff]); }
         try
         {
             var config = Default;
@@ -139,7 +143,7 @@ public sealed record LaunchConfig
         }
         catch (FormatException e)
         {
-            problems.Add($"{e.Message}; launching is off");
+            problems.Add(e.Message + SectionOff);
             return (Default with { Enabled = false }, problems);
         }
     }

@@ -73,7 +73,7 @@ These are your actions at the PC, not commands for an agent to execute.
    & "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" workspace add 'C:\path\to\project' --label Project
    ```
 
-   Use **Settings > Host on this machine > Restart** when safe, then reload launch choices.
+   Then reload launch choices; no host restart is needed.
    Existing sessions are not restarted. Folder approval does not grant CLI folder/hook
    trust or bypass permissions. Answer those prompts yourself; remote folder-trust answering is
    off by default and needs a separate person/device opt-in.
