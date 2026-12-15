@@ -60,23 +60,36 @@ internal static partial class MergeRuleCommand
                 // head's): read the pull requests again after a success, and post the newer verdict if it no longer holds.
                 if (recheck && combined.State == "success")
                 {
-                    // Every open pull request now on this head, not only those judged: one opened since (a draft) counts too.
-                    var (onHead, cut) = FetchOnHead(session, sha, null);
-                    var after = Judged(onHead.Select(pr => Reread(session, pr)).ToList(), sha, cut ?? listCut);
-                    // A re-read cut short that found nothing proves nothing: the success can't stand on it.
-                    if (after.Count == 0 && cut is not null)
+                    try
                     {
-                        var unproved = MergeRule.ListCut(sha, cut);
-                        session.GitHub.PostStatus(session.Slug, sha, unproved.State, MergeRule.StatusContext, unproved.Description, targetUrl);
-                        combined = unproved;
-                        drained = false;
-                        action = "posted, then revoked: the re-read was cut short";
+                        // Every open pull request now on this head, not only those judged: one opened since (a draft) counts too.
+                        var (onHead, cut) = FetchOnHead(session, sha, null);
+                        var after = Judged(onHead.Select(pr => Reread(session, pr)).ToList(), sha, cut ?? listCut);
+                        // A re-read cut short that found nothing proves nothing: the success can't stand on it.
+                        if (after.Count == 0 && cut is not null)
+                        {
+                            var unproved = MergeRule.ListCut(sha, cut);
+                            session.GitHub.PostStatus(session.Slug, sha, unproved.State, MergeRule.StatusContext, unproved.Description, targetUrl);
+                            combined = unproved;
+                            drained = false;
+                            action = "posted, then revoked: the re-read was cut short";
+                        }
+                        else if (after.Count > 0 && MergeRule.Combine(after) is { State: not "success" } newer)
+                        {
+                            session.GitHub.PostStatus(session.Slug, sha, newer.State, MergeRule.StatusContext, newer.Description, targetUrl);
+                            (judged, combined) = (after, newer);
+                            action = "posted, then posted again after a re-read";
+                        }
                     }
-                    else if (after.Count > 0 && MergeRule.Combine(after) is { State: not "success" } newer)
+                    catch (Exception e) when (IsReadFailure(e))
                     {
-                        session.GitHub.PostStatus(session.Slug, sha, newer.State, MergeRule.StatusContext, newer.Description, targetUrl);
-                        (judged, combined) = (after, newer);
-                        action = "posted, then posted again after a re-read";
+                        // The re-read failed outright: a success it couldn't confirm mustn't stand, so hold the head instead.
+                        var held = combined with { State = "pending", Description = "Couldn't re-read this head after posting; waiting for the next judgement" };
+                        try { session.GitHub.PostStatus(session.Slug, sha, held.State, MergeRule.StatusContext, held.Description, targetUrl); }
+                        catch (InvalidOperationException) { }
+                        combined = held;
+                        drained = false;
+                        action = "posted, then held: the re-read failed (" + e.Message + ")";
                     }
                 }
             }
