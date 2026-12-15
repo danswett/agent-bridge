@@ -104,6 +104,12 @@ summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no
 run's own `plan` runner is not counted busy: plan runs beside the check and frees its runner before any shard starts
 (Dec 14: a main plan on a VM cut that VM's admission by one). If that read fails, the runner counts as before.
 
+**Release hold.** While a release of main (a `ci.yml` dispatch of `main`, started in the last 3 hours) is queued or running,
+a pull request's Windows shards all wait for `ab-ci-pr` instead of taking hosted runners the release needs (Pro's cap is 40
+hosted jobs). The check holds only with at least 3 `ab-ci-pr` runners online, reads the release with the run token, and holds
+nothing when that read fails. The summary's fallback reason is then `none (a release is in flight: every Windows shard waits
+for ab-ci-pr)`. Pushes are unchanged; holding a main push's hosted shards for `ab-ci-main` waits until releases have their own pool.
+
 **Pull-request product parallelism (`AB_CI_PR_MAX_PARALLEL`).** A pull request runs at most 7 product shards at once, self-hosted
 and hosted together; a push runs all 13. The repository variable `AB_CI_PR_MAX_PARALLEL` (a whole number, 1-13) replaces the 7
 for pull requests; unset, 7 holds, and every selected shard still runs. It sheds hosted load in a burst: on Dec 15, 41
