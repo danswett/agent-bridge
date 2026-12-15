@@ -547,7 +547,7 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("second");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
         Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-start", "turn-end:end_turn", "turn-start"], await Events(6));
-        Assert.Equal((Outcome.Evidence, S.Processed, "acp-turn-2"), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var r ? (r.Outcome, r.State, r.NativeId) : default);
+        Assert.Equal((Outcome.Evidence, S.Processed, "acp-turn-1"), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var r ? (r.Outcome, r.State, r.NativeId) : default);
         Assert.Null(adapter.Fault);
     }
     [Fact]
@@ -566,13 +566,16 @@ public sealed class CopilotAcpAdapterTests
             (await clock.Pending(TimeSpan.FromSeconds(2 << (i - 1)))).SetResult();
         }
         Assert.Equal("prompt-failed", adapter.Fault);
-        agent.Reply(await Prompted("x"), """{"stopReason":"end_turn"}""");
+        var last = await Prompted("x");
+        agent.Update("agent_message_chunk");
         Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-start", "prompt-error", "turn-start", "fault:prompt-failed", "prompt-error",
-            "turn-start", "turn-end:end_turn", "recovered"], await Events(11));
+            "turn-start", "ingested", "recovered"], await Events(11));
         Assert.Null(adapter.Fault);
+        agent.Reply(last, """{"stopReason":"end_turn"}""");
+        Assert.Equal("turn-end:end_turn", (await Events(12))[^1]);
         var lines = await log.Reader.ReadAllAsync().Take(5).ToListAsync().AsTask().WaitAsync(HangGuard);
-        Assert.Equal<string>(["keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)", "keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-2)",
-            "keeper: acp-prompt-failed: prompts keep failing (acp-turn-3)", "keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-3)", "keeper: acp-recovered (-)"], lines);
+        Assert.Equal<string>(["keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)", "keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)",
+            "keeper: acp-prompt-failed: prompts keep failing (acp-turn-1)", "keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)", "keeper: acp-recovered (-)"], lines);
         stop.Cancel();
         await logging.WaitAsync(HangGuard);
     }
@@ -596,7 +599,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
         Assert.Equal<string>(["negotiated", "turn-start", .. content ? ["ingested"] : Array.Empty<string>(), "turn-end:error", "turn-start"], await Events(content ? 5 : 4));
         Assert.Equal((Outcome.Evidence, content ? S.RuntimeIngested : S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
-        Assert.Equal(Outcome.AlreadyCompleted, (await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-1", 0, CancelScope.Session, default)).Outcome);
+        Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:prompt-error"), await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-1", 0, CancelScope.Session, default) is var c ? (c.Outcome, c.Reason) : default);
     }
     [Fact]
     public async Task A_prompt_with_no_content_past_the_stall_limit_faults_the_session_without_cancelling_and_its_content_recovers_it()
@@ -628,6 +631,56 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.Unknown, "reconciling"), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.Reason) : default);
         backoff.SetResult();
         Assert.True(await agent.Silent());
+    }
+    // A cancel names the turn its caller was given, which a prompt going again keeps: while it waits it is withdrawn, never sent again.
+    [Fact]
+    public async Task Cancel_while_a_prompt_waits_to_go_again_withdraws_it_and_held_work_goes_on()
+    {
+        Clocked();
+        await Ready();
+        var env = Env("first");
+        var turn = (await adapter.SendAsync(env, default)).NativeId!;
+        Fail(await Prompted("first"));
+        var backoff = await clock.Pending(TimeSpan.FromSeconds(2));
+        var held = adapter.SendAsync(Env("second"), default);
+        var c = await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default);
+        Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:prompt-error"), (c.Outcome, c.Reason));
+        Assert.True(await agent.Silent());
+        backoff.SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, turn), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.NativeId) : default);
+    }
+    // An error answering a prompt being cancelled (it may come instead of "cancelled") ends it: the cancel is not undone by sending it again.
+    [Fact]
+    public async Task A_cancelled_prompt_answered_with_an_error_is_not_sent_again()
+    {
+        Clocked();
+        await Ready();
+        var turn = (await adapter.SendAsync(Env("first"), default)).NativeId!;
+        var prompt = await Prompted("first");
+        var cancel = adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default);
+        Assert.Equal("session/cancel", (await agent.Next()).GetProperty("method").GetString());
+        Fail(prompt);
+        Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:prompt-error"), await cancel.WaitAsync(HangGuard) is var c ? (c.Outcome, c.Reason) : default);
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:error"], await Events(3));
+        Assert.True(await agent.Silent());
+    }
+    // Only an error the agent sent is its answer; a response this client could not decode stays unknown and blocks the session, as before.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_agent_error_ends_the_turn_but_an_undecodable_response_stays_unknown(bool sent)
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        var prompt = await Prompted("first");
+        agent.Update("agent_message_chunk");
+        var held = adapter.SendAsync(Env("second"), default);
+        if (sent) { Fail(prompt); } else { agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}"""); }
+        Assert.Equal(sent ? "turn-end:error" : "unknown", (await Events(4))[^1]);
+        if (sent) { await Prompted("second"); } else { Assert.True(await agent.Silent() && !held.IsCompleted); }
     }
 
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.
