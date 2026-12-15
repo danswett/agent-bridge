@@ -121,6 +121,49 @@ public partial class MergeRuleTests
         Assert.Equal("fedcba9876543210", MergeRuleCommand.GenerationTag(tagged));
     }
 
+    // Barrier slice 3: a sweep never overwrites a newer hold. Main moving between the sweep's judgement and its POST makes the
+    // hold the newer word: nothing is posted, and the head is judged again on the new main. A hold older than the sweep's
+    // judgement (main unchanged) is replaced by its success.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_sweep_never_overwrites_a_newer_hold(bool mainMoves)
+    {
+        var held = GraphQLPullRequest(Head, mergeRule: ("pending", MergeRuleCommand.HoldDescription));
+        FakeGitHub? github = null;
+        // The sweep's assessment reads the pull request once; publication's re-read, just before the POST, is the 2nd read.
+        var byNumber = new OnRead(new Dictionary<int, string> { [42] = held }, 2, () =>
+        {
+            if (mainMoves) github!.CurrentRuns = MainRuns((2, "completed", "success", 1));
+        });
+        github = new FakeGitHub(held, listed: [held], byNumber: byNumber);
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--target-url", "https://run/1", "--config", config], output, github, OnMain);
+            // Either way only one success lands, judged on the main it stands on: had the sweep posted over the hold with main
+            // moved, a stale success would stand until the end-of-drain probe judged it again and posted a second.
+            Assert.Equal(mainMoves, output.ToString().Contains("Main evidence changed", StringComparison.Ordinal));
+            Assert.StartsWith($"{Head} success merge-rule ", Assert.Single(github.Posted, p => p.StartsWith($"{Head} ", StringComparison.Ordinal)), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
+    sealed class OnRead(IReadOnlyDictionary<int, string> inner, int at, Action then) : IReadOnlyDictionary<int, string>
+    {
+        int reads;
+        void Read() { if (Interlocked.Increment(ref reads) == at) then(); }
+        public string this[int key] { get { Read(); return inner[key]; } }
+        public bool TryGetValue(int key, [System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out string value) { Read(); return inner.TryGetValue(key, out value); }
+        public IEnumerable<int> Keys => inner.Keys;
+        public IEnumerable<string> Values => inner.Values;
+        public int Count => inner.Count;
+        public bool ContainsKey(int key) => inner.ContainsKey(key);
+        public IEnumerator<KeyValuePair<int, string>> GetEnumerator() => inner.GetEnumerator();
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
     // Writers of one head can now run beside each other: a sweep's success read before a hold landed is replaced by
     // the hold as soon as the sweep has posted it, not left until the next event.
     [Fact]

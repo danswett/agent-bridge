@@ -65,6 +65,12 @@ internal static partial class MergeRuleCommand
             else kept = true;
         }
         var unchanged = kept || Unchanged(config, judged[0].Pr, combined, targetUrl);
+        // Barrier slice 3: a success never overwrites a hold without proving main hasn't moved since this run judged it.
+        // A hold means main moved under some writer's judgement; if main has moved past this run's too, the hold is the newer
+        // word, so judge again rather than post. If not, the hold is older and this success, judged on current main, replaces it.
+        if (post && !unchanged && combined.State == "success"
+            && judged.Any(j => Previous(config, j.Pr) is { State: "pending", Description: HoldDescription }) && evidenceChanged())
+            return new(judged, combined, false, true, 0, "main changed: a newer hold stands");
         var action = !post ? "dry run, not posted" : kept ? "kept the earlier verdict: main's CI is unreadable for now"
             : unchanged ? "unchanged, not posted again" : "posted";
         if (post && !unchanged)

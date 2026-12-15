@@ -702,7 +702,7 @@ static partial class MergeRuleCommand
                     try
                     {
                         session.GitHub.PostStatus(session.Slug, sha, "pending", MergeRule.StatusContext,
-                            "Main changed while this head was judged; waiting for a sweep to judge it again", postUrl);
+                            HoldDescription, postUrl);
                     }
                     catch (Exception e) when (e is InvalidOperationException or OperationCanceledException)
                     {
@@ -779,6 +779,7 @@ static partial class MergeRuleCommand
 
     /// <summary>How many times a head-locked writer judges its head while main keeps changing under it.</summary>
     internal const int HeadLockPasses = 3;
+    internal const string HoldDescription = "Main changed while this head was judged; waiting for a sweep to judge it again";
 
     sealed record HeadAssessment(string Sha, List<(PullRequestFacts Pr, MergeVerdict? Verdict)> Facts, long ReadyMs);
 

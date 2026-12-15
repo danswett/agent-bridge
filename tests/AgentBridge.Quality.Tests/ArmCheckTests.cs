@@ -11,12 +11,28 @@ public sealed class ArmCheckTests : IDisposable
 
     public void Dispose() => Directory.Delete(directory, recursive: true);
 
-    (int Exit, string Output) Run(Action<JsonNode> change)
+    // The main generation merge-rule last judged against (its merge-rule-generation checkpoint), and the success tagged with it.
+    const string Generation = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    (int Exit, string Output) Run(Action<JsonNode> change, Action<JsonNode>? checkpoint = null)
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
+        Status(pr, "merge-rule")["targetUrl"] = "https://run/1?generation=" + Generation[..16];
         change(pr);
+        var main = new JsonObject
+        {
+            ["target"] = new JsonObject
+            {
+                ["oid"] = new string('9', 40),
+                ["status"] = new JsonObject { ["context"] = new JsonObject
+                {
+                    ["state"] = "SUCCESS", ["description"] = Generation, ["creator"] = new JsonObject { ["login"] = "agent-bridge-merge-rule" },
+                } },
+            },
+        };
+        checkpoint?.Invoke(main);
         var path = Path.Combine(directory, "pr.json");
-        File.WriteAllText(path, pr.ToJsonString());
+        File.WriteAllText(path, new JsonObject { ["data"] = new JsonObject { ["repository"] = new JsonObject { ["pullRequest"] = pr, ["main"] = main } } }.ToJsonString());
         using var output = new StringWriter();
         return (Program.Run(["arm-check", "--pr-json", path, "--repo", Root], output), output.ToString());
     }
@@ -78,6 +94,38 @@ public sealed class ArmCheckTests : IDisposable
                     break;
             }
         }));
+
+    // Barrier slice 3: a merge-rule success arms only when tagged with main's current generation; anything else refuses,
+    // and auto-arm disarms on a refusal.
+    [Theory]
+    [InlineData("pending-checkpoint", 0)]
+    [InlineData("stale-tag", 1)]
+    [InlineData("untagged", 1)]
+    [InlineData("no-checkpoint", 1)]
+    [InlineData("foreign-checkpoint", 1)]
+    [InlineData("failed-checkpoint", 1)]
+    [InlineData("malformed-checkpoint", 1)]
+    public void Merge_rule_arms_only_on_a_success_tagged_with_mains_current_generation(string change, int exit)
+    {
+        var result = Run(pr =>
+        {
+            if (change == "stale-tag") Status(pr, "merge-rule")["targetUrl"] = "https://run/1?generation=fedcba9876543210";
+            if (change == "untagged") Status(pr, "merge-rule")["targetUrl"] = "https://run/1";
+        }, main =>
+        {
+            var checkpoint = main["target"]!["status"]!["context"]!;
+            switch (change)
+            {
+                case "pending-checkpoint": checkpoint["state"] = "PENDING"; break;
+                case "no-checkpoint": main["target"]!["status"] = null; break;
+                case "foreign-checkpoint": checkpoint["creator"]!["login"] = "danswett"; break;
+                case "failed-checkpoint": checkpoint["state"] = "FAILURE"; break;
+                case "malformed-checkpoint": checkpoint["description"] = "not a generation"; break;
+            }
+        });
+        if (exit == 1) No("merge-rule", result);
+        else Clear(result);
+    }
 
     [Fact]
     public void Guard1_a_closing_reference_arms_only_with_the_last_slice_label()
