@@ -129,10 +129,20 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(launch.ShowHeadless); // the first workspace is a new worktree
         Assert.Null(launch.Settings().Headless);
 
+        Assert.True(launch.ShowEffort); // a console launch into the new worktree keeps its effort
+
         var changed = new List<string?>();
         launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
-        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Prompt = "go"; launch.Launch(); });
+        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Effort = Pick(launch.Efforts, "high"); });
         Assert.Contains(nameof(launch.ShowHeadless), changed);
+        // Ticked, the effort is hidden and not sent (the headless runtime applies only the model); unticked, it is back as picked.
+        Assert.False(launch.ShowEffort);
+        Assert.Null(launch.Settings().Effort);
+        ui.Post(() => launch.Headless = false);
+        Assert.True(launch.ShowEffort);
+        Assert.Equal("high", launch.Settings().Effort);
+        Assert.Contains(nameof(launch.ShowEffort), changed);
+        ui.Post(() => { launch.Headless = true; launch.Prompt = "go"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         var sent = Assert.Single(Sent());
         Assert.True(sent.GetProperty("headless").GetBoolean());

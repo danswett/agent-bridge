@@ -236,9 +236,16 @@ test.describe('on a phone', () => {
     const tick = field(page, 'headless');
     // The default workspace is a new worktree: no tick, and the launch goes as a console session.
     await expect(tick).toBeHidden();
+    await expect(field(page, 'effort')).toBeVisible();
     await field(page, 'workspace').selectOption('notes');
     await expect(tick).toBeVisible();
     await expect(tick).toBeChecked();
+    // Ticked, effort hides and is not sent (the headless runtime applies only the model); unticked, it is back.
+    await expect(field(page, 'effort')).toBeHidden();
+    await tick.uncheck();
+    await expect(field(page, 'effort')).toBeVisible();
+    await tick.check();
+    await expect(field(page, 'effort')).toBeHidden();
     await field(page, 'agent').selectOption('codex');
     await expect(tick).toBeHidden();
     await field(page, 'agent').selectOption('copilot');
