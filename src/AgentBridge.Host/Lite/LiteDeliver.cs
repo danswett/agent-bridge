@@ -22,7 +22,7 @@ public sealed class LiteDeliver(
     Action<string> log,
     TimeProvider? clock = null,
     Func<string, Func<bool>>? targetFence = null,
-    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery, ILiteAttention
+    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery, ILiteAttention, ILiteReceiptRecord
 {
     public const int MaxChars = 4096;
     public const int MaxPerMinute = TargetTypingRate.MaxPerMinute;
@@ -75,6 +75,19 @@ public sealed class LiteDeliver(
         }
         log($"lite deliver: from {sender} to {Clean(target)} request {Clean(body.Request)}: {(outcome.Typed ? "typed" : outcome.Code ?? outcome.Outcome?.ToString().ToLowerInvariant())}");
         return outcome;
+    }
+
+    // A receipt probe: the lane's durable history (journal or mailbox row) for this sender's request to this target. Never initializes a
+    // lane, never offers; a request the lane does not hold for this sender is null (unknown), and a refusal or drop is not said here.
+    LiteDelivery? ILiteReceiptRecord.Recorded(VerifiedEnvelope envelope)
+    {
+        var body = envelope.Body;
+        if ((Lane ?? Composition?.Built) is not { } lane || !Guid.TryParseExact(body.Request, "D", out var request)) { return null; }
+        var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}");
+        var target = body.Target.Session ?? "";
+        var bound = lane.BoundTarget(request, sender);
+        var status = lane.Query(request, bound is not null && (bound == target || HaContract.NodeId(bound) == target) ? bound : target, sender);
+        return status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped ? null : FromLane(status);
     }
 
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>

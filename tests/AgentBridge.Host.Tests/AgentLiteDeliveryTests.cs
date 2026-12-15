@@ -1620,7 +1620,8 @@ public sealed partial class AgentLiteDeliveryTests
         var refused = await receiver.ReceiveAsync(channel, Request(Req), default);
         Assert.Equal(("refused", refusal), (refused.Status, refused.Code));
         var receipt = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
-        Assert.Equal(("receipt", "unconfirmed", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
+        // With a lane its durable record answers what the request became (delivered, Eng Dec 14), never refused; without one, the replay memory.
+        Assert.Equal(("receipt", refusal == "rate" ? "delivered" : "unconfirmed", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
         Assert.Single(f.Typed);
     }
 

@@ -38,21 +38,51 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         ancestry = new ProcessAncestry([new PeerProcess(100, started, "fixture-agent.exe")], true);
     }
 
+    // A lost ack is looked up before it is reported (Eng, Dec 14): the receiver answers what that request became, and the send is
+    // delivered or accepted, never resent. Switched off, nothing is asked and it stays uncertain.
     [Theory]
-    [InlineData("timeout", "timeout")]
-    [InlineData("channel-loss", "channel lost")]
-    [InlineData("mode-off", "mode switched off")]
-    public async Task Delivery_followed_by_a_lost_ack_stays_uncertain_through_the_pipe_and_cli(string failure, string code)
+    [InlineData("timeout", "acknowledged", 0, "delivered")]
+    [InlineData("channel-loss", "acknowledged", 0, "delivered")]
+    [InlineData("mode-off", "unconfirmed", 2, "unconfirmed")]
+    public async Task A_lost_ack_is_looked_up_once_and_never_resent(string failure, string outcome, int exit, string audited)
     {
         ReceiveThen(failure);
         var result = await RunAsync();
 
+        Assert.Equal(exit, result.Exit);
+        Assert.Equal(outcome, result.Reply.Outcome);
+        Assert.Equal(receiverRequest, result.Reply.Request);
+        if (failure == "mode-off") { Assert.Equal("mode switched off", result.Reply.Code); }
+        AssertSingleDelivery(probes: failure == "mode-off" ? 0 : 1);
+        AssertAudit(audited);
+    }
+
+    // The receiver restarted after it held the message durably (its replay memory is gone): its durable record answers, so the send
+    // is accepted (exit 6), with exactly one copy, never resent and never unknown.
+    [Fact]
+    public async Task A_lookup_after_the_receiver_restarted_answers_from_its_durable_record()
+    {
+        ReceiveThen("channel-loss", restartAfter: true);
+        var result = await RunAsync();
+
+        Assert.Equal(6, result.Exit);
+        Assert.Equal("queued", result.Reply.Outcome);
+        AssertSingleDelivery(probes: 1);
+        AssertAudit("queued");
+    }
+
+    // A receiver that does not know the request answers unknown to every bounded lookup: the send stays uncertain and is never resent.
+    [Fact]
+    public async Task An_unknown_answer_stays_uncertain_after_the_bounded_lookups()
+    {
+        ReceiveThen("channel-loss", restartAfter: true);
+        delivery.Durable = false;
+        var result = await RunAsync();
+
         Assert.Equal(2, result.Exit);
         Assert.Equal("unconfirmed", result.Reply.Outcome);
-        Assert.Equal(code, result.Reply.Code);
-        Assert.Equal(receiverRequest, result.Reply.Request);
-        AssertSingleDelivery();
-        AssertAudit("unconfirmed");
+        Assert.Equal("channel lost", result.Reply.Code);
+        AssertSingleDelivery(probes: 3);
     }
 
     [Fact]
@@ -88,14 +118,20 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         AssertAudit(outcome);
     }
 
-    void ReceiveThen(string failure)
+    void ReceiveThen(string failure, bool restartAfter = false)
     {
         if (failure == "timeout") { ackTimeout = TimeSpan.FromMilliseconds(200); }
         var receiver = new LiteReceiver(new Mode(), delivery);
         link.Reply = async (request, ct) =>
         {
-            var ack = await receiver.ReceiveAsync(new LiteChannel(link.Self, "host", StaticKey, Target, Account, true),
-                JsonSerializer.SerializeToElement(request), ct);
+            var channel = new LiteChannel(link.Self, "host", StaticKey, Target, Account, true);
+            // A probe carries no text; after a restart a fresh receiver (no replay memory) answers it.
+            if (JsonSerializer.SerializeToElement(request).GetProperty("text").GetString() == "")
+            {
+                link.Probes++;
+                return await (restartAfter ? new LiteReceiver(new Mode(), delivery) : receiver).ReceiveAsync(channel, JsonSerializer.SerializeToElement(request), ct);
+            }
+            var ack = await receiver.ReceiveAsync(channel, JsonSerializer.SerializeToElement(request), ct);
             Assert.Equal("delivered", ack.Status);
             receiverRequest = ack.Request;
             if (failure == "channel-loss") { throw new IOException("private transport detail"); }
@@ -113,7 +149,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         var point = key.ExportParameters(false).Q;
         var sender = new AgentLiteSender(mode, link, credentials.IsLive,
             () => (new EcdsaEnvelopeSigner(key), [0x04, .. point.X!, .. point.Y!]), StaticKey,
-            ackTimeout: ackTimeout, watchEvery: TimeSpan.FromMilliseconds(1));
+            ackTimeout: ackTimeout, watchEvery: TimeSpan.FromMilliseconds(1)) { LookupGap = TimeSpan.FromMilliseconds(10) };
         using var output = new StringWriter();
         using var error = new StringWriter();
         var exit = await SendCommands.RunAsync(
@@ -141,13 +177,14 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         return (exit, JsonSerializer.Deserialize<LiteSendReply>(line, ProtocolJson.Options)!, error.ToString());
     }
 
-    void AssertSingleDelivery()
+    void AssertSingleDelivery(int probes = 0)
     {
         var received = Assert.Single(delivery.Received);
         Assert.Equal(Text, received.Text);
         Assert.Equal(Session, received.Envelope.Body.Target.Session);
         Assert.Equal(receiverRequest, received.Envelope.Body.Request);
-        Assert.Equal(1, link.Sends);
+        Assert.Equal(1 + probes, link.Sends);
+        Assert.Equal(probes, link.Probes);
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LiteAgentSend.Op }, calls);
     }
 
@@ -173,7 +210,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
     sealed class Link : ILiteLink
     {
         public bool Present = true;
-        public int Sends;
+        public int Sends, Probes;
         public Func<object, CancellationToken, Task<LiteAck>> Reply = (_, _) => throw new InvalidOperationException();
         public string Self => Wire.DeviceId(StaticKey);
         public string Account => UnconfirmedSendBoundaryTests.Account;
@@ -187,9 +224,13 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         }
     }
 
-    sealed class Delivery : ILiteDeliver
+    // The receiver's durable record (the lane's journal or mailbox row in production): what a request it holds became.
+    sealed class Delivery : ILiteDeliver, ILiteReceiptRecord
     {
         public readonly List<(VerifiedEnvelope Envelope, string Text)> Received = [];
+        public bool Durable = true;
+        public LiteDelivery? Recorded(VerifiedEnvelope envelope) => Durable && Received.Any(r => r.Envelope.Body.Request == envelope.Body.Request)
+            ? new LiteDelivery(false, null) { Outcome = LiteKind.Queued, Durable = true } : null;
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
         {
             Received.Add((envelope, text));

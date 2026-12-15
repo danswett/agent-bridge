@@ -64,6 +64,11 @@ public sealed class AgentLiteSender(
     }
 
     internal RelayMessageSender? Relay { get; init; }
+    // A lost ack is looked up before it is reported (Eng, Dec 14): a few signed receipt probes, each bounded. Delivered or held durably by
+    // the receiver answers delivered or queued; anything else leaves the send uncertain. Never a resend, never a new request id.
+    public int LookupTries { get; init; } = 3;
+    public TimeSpan LookupGap { get; init; } = TimeSpan.FromSeconds(1);
+    public TimeSpan LookupWait { get; init; } = TimeSpan.FromSeconds(3);
     // e-s: the target supervisor's availability answer (inbox-contract §7.2); null (production today) asks nothing.
     public ILiteAvailability? Availability { get; init; }
     // The contract's code for a send held while its target host updates; not acceptance (InboxHost.Updating).
@@ -222,11 +227,48 @@ public sealed class AgentLiteSender(
         catch (LitePeerNotTrustedException e) { return Out(LiteKind.Refused, e.Code); }
         // The sender's own custody could not hold it (#6399): refused before anything left this host.
         catch (LiteCustodyException e) { return Out(LiteKind.Refused, e.Code); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unconfirmed(TimedOut); }
-        catch (TimeoutException) { return Unconfirmed(TimedOut); }
-        catch (Exception e) when (e is not OperationCanceledException) { return Unconfirmed(ChannelLost); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return await Lost(TimedOut).ConfigureAwait(false); }
+        catch (TimeoutException) { return await Lost(TimedOut).ConfigureAwait(false); }
+        catch (Exception e) when (e is not OperationCanceledException) { return await Lost(ChannelLost).ConfigureAwait(false); }
         // The watcher must be finished before the sources are disposed, or its next tick would fault unobserved.
         finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
+
+        async Task<LiteOutcome> Lost(string code)
+        {
+            watching.Cancel();
+            if (switchedOff || !Open()) { return Unconfirmed(code); }
+            return await LookupAsync(from, peerId, input.Session, request, account, key, Open, ct).ConfigureAwait(false) ?? Unconfirmed(code);
+        }
+    }
+
+    // What the receiver holds for this request: delivered, or queued (held durably), from its durable record. Null: nothing learned.
+    async Task<LiteOutcome?> LookupAsync(LiteSender from, string peerId, string session, string request, string account,
+        (IEnvelopeSigner Sign, byte[] Point) key, Func<bool> Open, CancellationToken ct)
+    {
+        for (var attempt = 0; attempt < LookupTries; attempt++)
+        {
+            if (attempt > 0) { await Task.Delay(LookupGap * attempt, time, ct).ConfigureAwait(false); }
+            if (!Open()) { return null; }
+            LiteAck ack;
+            try
+            {
+                var probe = LiteProfile.SealReceipt(from, new LiteTarget(peerId, session, Zero12), request, time.GetUtcNow().ToUnixTimeSeconds(), key.Sign);
+                using var limit = new CancellationTokenSource(LookupWait, time);
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
+                ack = await link.SendAsync(peerId, account, new Dictionary<string, object?>
+                { ["envelope"] = Codec.Base64Url(probe), ["text"] = "", ["killEpoch"] = mode.KillEpoch, ["signPoint"] = Codec.Base64Url(key.Point) }, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { continue; }
+            catch (Exception e) when (e is not OperationCanceledException) { continue; }
+            if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
+            if (!Open()) { return null; }
+            if (ack.Request != request) { continue; }
+            if (ack.Status == "receipt" && ack.Code == "delivered") { return new(LiteKind.Delivered, null, request); }
+            if (ack.Status == "receipt" && ack.Code == "queued") { return new(LiteKind.Queued, null, request); }
+            // Unknown, or still in flight: ask again. A refused probe (off, rate, an old host) learns nothing more by asking.
+            if (ack.Status is not ("unknown" or "receipt")) { return null; }
+        }
+        return null;
     }
 
     internal static string MachineRefusal(string? machine, string code, string reason)

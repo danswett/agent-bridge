@@ -113,8 +113,13 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (probe)
         {
             if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Stopped(Refuse(Rate, body.Request)); }
+            // The durable record (Eng, Dec 14) outlives the 150 s replay memory and a restart; a confirmed delivery in memory still wins.
+            var remembered = Replays.Peek(key, owner);
+            if (remembered is not { State: "delivered" }
+                && (deliver as ILiteReceiptRecord)?.Recorded(verified) is { Outcome: LiteKind.Delivered or LiteKind.Queued or LiteKind.Pending or LiteKind.Unconfirmed } held)
+            { return new LiteAck("receipt", held.Outcome.ToString()!.ToLowerInvariant(), body.Request, mode.KillEpoch) { DataSha256 = remembered?.DataSha256 }; }
             // A refusal that could not have typed answers its own status (#3891); older receivers said `receipt` + `refused:<code>` even when it may have.
-            return Replays.Peek(key, owner) is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)
+            return remembered is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)
                 : new LiteAck(o.State == "refused" ? "receipt-refused" : "receipt", o.State == "refused" ? o.Code : o.State, body.Request, mode.KillEpoch) { DataSha256 = o.DataSha256 };
         }
         DeliveryPriorityRequest priority;

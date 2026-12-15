@@ -61,7 +61,7 @@ public partial class AgentLiteSenderTests
             }, _ => { closes++; closed.SetResult(); return Task.CompletedTask; }, ct);
         };
         var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null,
-            reason == "timeout" ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1));
+            reason == "timeout" ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1)) { LookupGap = TimeSpan.FromMilliseconds(10) };
         var sending = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), caller.Token);
         try
         {
@@ -88,7 +88,8 @@ public partial class AgentLiteSenderTests
             await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         }
         Assert.Equal((0, 1), (sends, closes));
-        Assert.Equal(1, r.Link.Opened);
+        // A timeout is looked up (each probe opens the link again, and none sends here); a caller's cancel or the mode going off is not.
+        Assert.Equal(reason == "timeout" ? 1 + sender.LookupTries : 1, r.Link.Opened);
     }
 
     [Theory]

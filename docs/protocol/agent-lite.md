@@ -358,7 +358,17 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    acknowledgement: the Fleet messenger returns exit 6 for either, as described in the
    [queueable relay adapter](#queueable-relay-adapter-phase-1-wired-on-for-fresh-installs).
 
-**Limits that stay.** The journal is memory only (a restart forgets it, so a lookup after one is `unknown`); beyond the envelope's 120 s
+**Durable answer and the sender's own lookup (Eng ruling, Dec 14).** The receiver now answers a probe from its durable record
+first: the lane's journal or the mailbox row for that request, sender principal and target (`ILiteReceiptRecord`, `LiteDeliver`), so an
+answer outlives the 150 s replay memory and a restart for as long as that record is kept. A `delivered` in the replay memory still
+wins; a request the record does not hold for that sender, or one it refused or dropped, falls back to the replay memory, then
+`unknown`. The sender no longer waits for a fleet tool: when a direct lite send's acknowledgement times out or its channel is lost
+(and messaging is still on), `AgentLiteSender` sends up to three probes (1 s, then 2 s apart, each bounded to 3 s) before it reports.
+`receipt delivered` reports delivered; `receipt queued` (held durably) reports queued, never unconfirmed; anything else after the
+last probe, an `unknown`, or a refused probe leaves the send `unconfirmed` with its original code. The original is never sent again
+and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) is a separate slice.
+
+**Limits that stay.** The replay journal is memory only (a restart forgets it; the durable record above answers when it holds the request, otherwise a lookup after one is `unknown`); beyond the envelope's 120 s
 a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
 the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
 An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
