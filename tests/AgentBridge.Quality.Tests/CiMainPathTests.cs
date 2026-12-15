@@ -115,7 +115,9 @@ public sealed class CiMainPathTests
         var appSteps = ((YamlSequenceNode)app["steps"]).Children.Cast<YamlMappingNode>().ToList();
         var shardResults = Assert.Single(appSteps, s => s.Children.TryGetValue("with", out var with) && ((YamlMappingNode)with).Children.ContainsKey("pattern"));
         Assert.Equal("env.SHARDED == 'true'", shardResults["if"].ToString());
-        Assert.Equal("app-shard-${{ github.run_attempt }}-${{ matrix.runtime }}-*", shardResults["with"]["pattern"].ToString());
+        // Every attempt's results: a re-run of app alone still finds its succeeded shards'; the join takes each shard's latest.
+        Assert.Equal("app-shard-*-${{ matrix.runtime }}-*", shardResults["with"]["pattern"].ToString());
+        Assert.False(((YamlMappingNode)shardResults["with"]).Children.ContainsKey("merge-multiple"));
         var joined = Assert.Single(appSteps, s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("app-self-test-join --count 3", StringComparison.Ordinal));
         Assert.Equal("env.SHARDED == 'true'", joined["if"].ToString());
         Assert.False(joined.Children.ContainsKey("continue-on-error"));
