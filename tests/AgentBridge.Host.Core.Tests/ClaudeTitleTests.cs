@@ -76,6 +76,21 @@ public sealed class ClaudeTitleTests
         Assert.Equal(("Fix the flaky test", "Fix the flaky test"), (marked.Title, marked.NamedTitle));
         Assert.Equal("Fix the flaky test", source.Snapshot().Single(s => s.Id == Copilot).NamedTitle);
         Assert.Equal("SG Builder Opus LANE-CI", (await Rewrite("name: SG Builder Opus LANE-CI\nuser_named: true # renamed", 3)).NamedTitle);
+        // An ACP session's name is its whole first prompt, written as a block scalar: titled by that, never by its `|-` header.
+        var block = await Rewrite("name: |-\n  You are SG Headless Worker 1,\n  doing real work.\n\n  Steps:\nuser_named: false", 4);
+        Assert.Equal(("You are SG Headless Worker 1, doing real work. Steps:", (string?)null), (block.Title, block.NamedTitle));
+    }
+
+    [Fact]
+    public void A_block_scalar_is_read_whole_literal_or_folded()
+    {
+        string[] lines = ["name: >-", "  one", "  two", "", "  three", "cwd: C:\\x"];
+        Assert.Equal("one two\nthree", AgentBridge.Host.Core.Parsing.Workspace.Block(lines, 0, ">-"));
+        Assert.Equal("one\ntwo\n\nthree", AgentBridge.Host.Core.Parsing.Workspace.Block(lines, 0, "| # a comment"));
+        Assert.Equal("one two\nthree", AgentBridge.Host.Core.Parsing.Workspace.Block(lines, 0, ">-\t# a comment"));
+        Assert.Null(AgentBridge.Host.Core.Parsing.Workspace.Block(lines, 0, "|- not a header"));
+        var parsed = AgentBridge.Host.Core.Parsing.Workspace.Parse(string.Join('\n', lines));
+        Assert.Equal(("one two\nthree", "C:\\x"), (parsed.Name, parsed.Cwd));
     }
 
     [Fact]
