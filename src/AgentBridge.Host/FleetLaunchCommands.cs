@@ -18,7 +18,9 @@ public static class FleetLaunchCommands
         bool Registered = false, string? Reason = "bad-argument", bool Uncertain = false,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Remaining? Remaining = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PlacementReason = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? State = null)
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? State = null,
+        // #7524: "pending" on a started launch whose audit proof the target could not read; the launch is not refused or uncertain.
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Audit = null)
     {
         public int Version => 1;
         public string Action => "launch";
@@ -27,7 +29,7 @@ public static class FleetLaunchCommands
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
         "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
-        "caller-ended", "workspace", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed",
+        "caller-ended", "workspace", "roster-unavailable", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed",
         LaunchService.BusyCode, LaunchService.StartFailedCode, LaunchService.CredentialCode];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
@@ -237,7 +239,7 @@ public static class FleetLaunchCommands
             SessionId = session, Session = session is null ? null : Guid.Parse(session).ToString("N")[..16],
             Reason = status.State == "launched" ? "unconfirmed" : status.State == "waiting-on-person" ? "person-required" : status.Code ?? (refused ? "policy" : null)
         }, pending ? 7 : status.State == "waiting-on-person" ? 8 : refused
-            ? status.Code is "audit-unavailable" or "unavailable" ? 6 : status.Code == "bad-argument" ? 2 : 5 : 9);
+            ? status.Code is "audit-unavailable" or "unavailable" or "roster-unavailable" ? 6 : status.Code == "bad-argument" ? 2 : 5 : 9);
     }
 
     internal static AgentLaunchStatus ReadWatchStatus(JsonElement data, Guid expectedRequest, string? expectedSession = null)
@@ -296,8 +298,9 @@ public static class FleetLaunchCommands
         return (new(input.Request, input.Grant, receipt.Generation > 0 ? receipt.Generation : null,
             input.Target == "auto" ? receipt.Target ?? "auto" : input.Target ?? "local",
             outcome, session is null ? null : Guid.Parse(session).ToString("N")[..16], session, receipt.Permissions,
-            confirmed, confirmed ? null : receipt.Reason ?? (uncertain ? "unconfirmed" : "policy"), uncertain, remaining, receipt.PlacementReason),
-            confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
+            confirmed, confirmed ? null : receipt.Reason ?? (uncertain ? "unconfirmed" : "policy"), uncertain, remaining, receipt.PlacementReason,
+            Audit: confirmed && receipt.Reason == FleetGrantLaunch.AuditPending ? "pending" : null),
+            confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" or "roster-unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
     }
 
     internal static FleetLaunchReceipt? ReadReceipt(JsonElement data)

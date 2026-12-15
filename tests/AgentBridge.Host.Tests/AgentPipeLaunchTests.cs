@@ -55,7 +55,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var audit = new AgentAuditLog(folder) { DeviceKey = grantKey };
         var service = new SessionService(source ?? new FleetPublisherTests.Source(), new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: launcher);
         var agentLaunch = new AgentPipeLaunch(folder, credentials, service, audit, requests, problem, time: auditTime, fleetGrants: grantKey is null ? null
-            : new FleetGrantLaunch(folder, grantKey, currentAccount ?? (() => account), new('a', 32), credentials, launcher, inspect: inspect));
+            : new FleetGrantLaunch(folder, grantKey, currentAccount ?? (() => account), new('a', 32), credentials, launcher, inspect: inspect)
+            { Log = line => { lock (grantLog) { grantLog.Add(line); } } });
         return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
             credentials: credentials, audit: audit, auditTime: auditTime, agentLaunch: legacy || grantOnly ? null : agentLaunch,
             grantLaunch: grantOnly ? agentLaunch : null, remoteLaunch: remoteLaunch), channel, credentials, agentLaunch);
@@ -71,6 +72,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     static async Task<string> Refusal(Pipe pipe, string op, JsonElement body) =>
         (await Assert.ThrowsAsync<InvalidOperationException>(() => pipe.Handle(pipe.Channel, op, body))).Message;
 
+    readonly List<string> grantLog = [];
     string[] AuditRows() => Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl")
         .SelectMany(File.ReadAllLines).Where(l => l.Contains("\"refused\"")).ToArray();
 
@@ -674,19 +676,48 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal((false, "policy", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
     }
 
-    // #6382: an ungranted receipt reports a registered launch only with the audited process evidence a grant's receipt needs.
-    [Fact]
-    public async Task A_launch_with_no_grant_and_no_process_evidence_is_not_reported_registered()
+    // #7524 (owner: a started launch always says started): with no grant, a session that started is reported started and registered
+    // with its audit pending when its proof cannot be read afterward (no terminal row, or the audit damaged after the start). The host logs
+    // the failed check; the session is neither ended nor launched again.
+    [Theory]
+    [InlineData("terminal")]
+    [InlineData("incomplete")]
+    public async Task A_launch_with_no_grant_that_started_says_started_when_its_proof_fails(string failed)
     {
         using var key = P256KeyPair.Generate();
         var source = new FleetPublisherTests.Source();
         var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
         RegistrationEvidence(pipe, source);
-        launcher.SkipTerminal = true;
+        if (failed == "terminal") { launcher.SkipTerminal = true; }
+        else
+        {
+            launcher.AfterTerminal = (_, _, _) => File.AppendAllText(
+                Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl").Single(), "{ damaged\n");
+        }
         var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
-            "SG Builder 6382", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
-        Assert.Equal((false, "audit-unavailable"), (receipt.Registered, receipt.Reason));
+            "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((LaunchOutcome.Started, true, FleetGrantLaunch.AuditPending, "ask"),
+            (receipt.Result.Outcome, receipt.Registered, receipt.Reason, receipt.Permissions));
+        Assert.NotNull(receipt.Result.Session);
         Assert.Equal(1, launcher.Launches);
+        Assert.Contains(grantLog, l => l.Contains($"check={failed}") && l.Contains("audit pending") && l.Contains(receipt.Result.Session!));
+    }
+
+    // #7524: before anything starts, an ungranted launch whose audit intent cannot be written is still refused, and starts nothing.
+    [Fact]
+    public async Task A_launch_with_no_grant_and_unwritable_audit_intent_is_refused_before_start()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        Directory.CreateDirectory(Path.Combine(folder, AgentAuditLog.FolderName));
+        File.WriteAllText(Path.Combine(folder, AgentAuditLog.FolderName, $"launches-{DateTime.UtcNow:yyyy-MM-dd}.jsonl"), "{ damaged");
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((false, "audit-unavailable"), (receipt.Registered, receipt.Reason));
+        Assert.NotEqual(LaunchOutcome.Started, receipt.Result.Outcome);
+        Assert.Equal(0, launcher.Launches);
     }
 
     // Phase 1 has no live quota, including while a worker's process is still live or cannot be observed.
@@ -1197,7 +1228,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         using var key = P256KeyPair.Generate();
         var (pipe, grant, _) = Granted(key);
         File.WriteAllText(Path.Combine(folder, AgentAuditLog.FolderName, $"launches-{DateTime.UtcNow:yyyy-MM-dd}.jsonl"), "{ damaged");
-        Assert.Equal("audit-unavailable", (await GrantedLaunch(pipe, GrantBody(grant))).Reason);
+        var receipt = await GrantedLaunch(pipe, GrantBody(grant));
+        Assert.Equal((false, "audit-unavailable"), (receipt.Registered, receipt.Reason));
         Assert.Equal(0, launcher.Launches);
     }
 
@@ -1754,8 +1786,9 @@ public sealed class AgentPipeLaunchTests : IDisposable
         for (var i = 0; i < 7; i++)
         {
             var input = RemoteInput(r.Grant) with { Grant = Guid.Empty, Request = Guid.NewGuid() };
-            Assert.Equal(LaunchOutcome.Unconfirmed, (await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject))).Result.Outcome);
-            Assert.Equal(LaunchOutcome.Unconfirmed, (await r.Receiver.ReceiveAsync(r.Channel,
+            // #7524: with no terminal proof in this rig, each grantless launch that started still says started (its audit pending).
+            Assert.Equal(LaunchOutcome.Started, (await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject))).Result.Outcome);
+            Assert.Equal(LaunchOutcome.Started, (await r.Receiver.ReceiveAsync(r.Channel,
                 r.Data(input with { WatchUntil = DateTimeOffset.UtcNow }, stated: r.Subject))).Result.Outcome);
         }
         Assert.Equal(7, launcher.Launches);

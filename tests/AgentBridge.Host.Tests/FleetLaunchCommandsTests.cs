@@ -908,6 +908,21 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(("unconfirmed", shown), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
     }
 
+    // #7524: a started, registered receipt whose target could not read its audit proof is a success with its audit pending.
+    [Fact]
+    public async Task A_started_receipt_with_its_audit_pending_exits_zero_and_says_so()
+    {
+        var receipt = Receipt(true) with { Reason = FleetGrantLaunch.AuditPending };
+        var result = await Run(Flags, (op, _) => Task.FromResult(JsonSerializer.SerializeToElement(
+            op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(("started", "pending"), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("audit").GetString()));
+        Assert.False(result.Json.TryGetProperty("reason", out _));
+        var plain = await Run(Flags, (op, _) => Task.FromResult(JsonSerializer.SerializeToElement(
+            op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options)));
+        Assert.False(plain.Json.TryGetProperty("audit", out _));
+    }
+
     [Theory]
     [InlineData("busy")]
     [InlineData("start-failed")]
