@@ -89,6 +89,7 @@ public sealed class ClaudeTitleTests
         Assert.Equal("one\ntwo\n\nthree", AgentBridge.Host.Core.Parsing.Workspace.Block(lines, 0, "| # a comment"));
         Assert.Equal("one two\nthree", AgentBridge.Host.Core.Parsing.Workspace.Block(lines, 0, ">-\t# a comment"));
         Assert.Null(AgentBridge.Host.Core.Parsing.Workspace.Block(lines, 0, "|- not a header"));
+        Assert.Equal("Hello", AgentBridge.Host.Core.Parsing.Workspace.Block(["name: |-", "  Hello", " # a comment", "cwd: C:\\x"], 0, "|-"));
         var parsed = AgentBridge.Host.Core.Parsing.Workspace.Parse(string.Join('\n', lines));
         Assert.Equal(("one two\nthree", "C:\\x"), (parsed.Name, parsed.Cwd));
     }

@@ -336,8 +336,13 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             var colon = line.IndexOf(": ", StringComparison.Ordinal);
             if (colon <= 0) { continue; }
             var value = line[(colon + 2)..].Trim();
-            if (AgentBridge.Host.Core.Parsing.Workspace.Block(lines, i, value) is { } block) { value = block; }
-            else if (value.Length >= 2 && value[0] == '\'' && value[^1] == '\'') { value = value[1..^1].Replace("''", "'"); }
+            if (AgentBridge.Host.Core.Parsing.Workspace.Block(lines, i, value) is { } block)
+            {
+                // A block is a string as written, even "null".
+                if (block.Length > 0) { values[line[..colon]] = block; }
+                continue;
+            }
+            if (value.Length >= 2 && value[0] == '\'' && value[^1] == '\'') { value = value[1..^1].Replace("''", "'"); }
             else if (value.Length >= 2 && value[0] == '"' && value[^1] == '"')
             {
                 try { value = JsonSerializer.Deserialize<string>(value) ?? ""; }
