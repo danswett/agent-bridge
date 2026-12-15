@@ -134,6 +134,7 @@ a request that is invalid or blocked before it runs. The journal never records t
 prompt, the reason or an exception.
 
 The Windows app's crash records go to the app's own journal file, which is not part of this snapshot.
+Send feedback carries that file's records instead, in the bundle's `diagnostics` item ([feedback-bundle.md](../feedback-bundle.md)).
 
 ## Bounds
 
