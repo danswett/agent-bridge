@@ -95,8 +95,9 @@ jobs:
             # does, since it would merge on a success main has since left. Merge only on arm-check's yes (a success tagged
             # with main's current generation), all requirements met, and main still the commit and generation the snapshot
             # judged, read again just before the merge; else nothing, failing closed, until the next Merge rule run or sweep.
-            # Any armed pull request is disarmed. Residual: main moving by a merge outside this step, or its CI evidence
-            # changing, between that read and GitHub's merge (no base-sha fence exists), a window of about a second.
+            # Any armed pull request is disarmed. Residual: main moving by a merge outside this step between that read and
+            # GitHub's merge (no base-sha fence exists), about a second; and main's CI evidence changing (a run finishing red)
+            # before a sweep records the new generation, as long as that sweep takes to start, as with auto-merge today.
             if [ "${MERGE_STEP:-}" = on ]; then
               if [ "$armed" = true ]; then
                 gh api graphql -f id="$id" -f query="$disable" > /dev/null || return 1
@@ -158,10 +159,11 @@ jobs:
             workflow_dispatch) prs=$INPUT_PR ;;
           esac
           if [ -z "$prs" ]; then
-            # Same-repository pull requests that could arm (merge-rule green, ready) or must be checked to disarm (armed).
-            # shellcheck disable=SC2016 # $owner and $name are GraphQL variables, not shell expansions
-            prs=$(gh api graphql -F owner="$owner" -F name="$name" -f query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
-              pullRequests(states: OPEN, baseRefName: "main", first: 50, orderBy: {field: CREATED_AT, direction: ASC}) { nodes {
+            # Same-repository pull requests that could arm (merge-rule green, ready) or must be checked to disarm (armed): every
+            # page, so a sweep reaches each open pull request (95 were open on Dec 15), and one whose own run was replaced too.
+            # shellcheck disable=SC2016 # $owner, $name and $endCursor are GraphQL variables, not shell expansions
+            prs=$(gh api graphql --paginate -F owner="$owner" -F name="$name" -f query='query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) {
+              pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
                 number isDraft isCrossRepository autoMergeRequest { enabledAt }
                 commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state } } } } } } } } }' \
               --jq '.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not)
