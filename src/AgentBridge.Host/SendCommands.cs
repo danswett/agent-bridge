@@ -84,7 +84,8 @@ public static class SendCommands
                     ? new StreamReader(standardInput?.Invoke() ?? Console.OpenStandardInput(), new UTF8Encoding(false, true), true, leaveOpen: true) : null;
                 text = await LongMessages.ReadAsync(file ?? input ?? stdin!);
             }
-            // Over 4096 characters goes as a saved file to a session on this machine (LongMessages); only past that is it refused here.
+            // Over 4096 characters goes as a saved file to a session on this machine (LongMessages), else whole as an attached
+            // message.md (ExecuteAsync); only past the saved file's cap is it refused here.
             if (text is { Length: > LongMessages.MaxChars })
             {
                 error.WriteLine($"send: refused; textTooLong: text is over {LongMessages.MaxChars} characters");
@@ -134,11 +135,64 @@ public static class SendCommands
     // A by-id send names exactly one of a session ID or a catalog role, whose seat holder fleet.find resolves (#6866, R2).
     static bool ById(string? sessionId, string? role) => role is null ? FleetSessionMatch.IsId(sessionId) : sessionId is null && LaunchProtocol.IsRole(role);
 
+    // Owner rule, no length limit: a message over the host's text cap goes whole as an attached message.md, with a short note naming it
+    // as its text (as a person's long reply goes as reply.md, #7536). A CLI send to a session on this machine saves it instead (LongMessages).
+    public static class LongMessage
+    {
+        public const string Name = "message.md";
+        public static readonly string NoRoom = $"send: refused; textTooLong: text is over {LiteAgentSend.MaxText} characters and the message already carries {AttachmentLimits.PerReply} attachments, so it cannot go whole as {Name}";
+        public static string Note(long bytes) =>
+            $"This message is {bytes / 1024.0:F1} KiB, too long to send as text, so it is attached whole as {Name}. Read it in full.";
+    }
+
     // Both doors use this typed operation; a supplied MCP exchange is already authenticated by McpHost.
     internal static async Task<(LiteSendReply Reply, int Exit)> ExecuteAsync(Input input, string root, string profile,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextWriter error,
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, CancellationToken ct = default,
         bool retryBusy = true, string? longMessages = null)
+    {
+        if (input.Text is not { Length: > LiteAgentSend.MaxText } whole)
+        { return await SendTextAsync(input, root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay, ct, retryBusy, null, null); }
+        var byId = input.SessionId is not null || input.Role is not null;
+        if (string.IsNullOrWhiteSpace(whole) || whole.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')))
+        { error.WriteLine("send: refused; invalidArgument"); return (new("refused", "invalidArgument", ""), byId ? 1 : 2); }
+        // A CLI send to a session on this machine saves it instead (LongMessages), taking no attachment slot; that is known only once the target resolves.
+        if (longMessages is null && input.Attachments is { Count: >= AttachmentLimits.PerReply })
+        {
+            error.WriteLine(LongMessage.NoRoom);
+            return (new("refused", "textTooLong", "", NothingSent: true), 1);
+        }
+        // The host reads the file while it sends (put in its store, or sealed and fetched by the target host), so it can go once the send returns.
+        // A retry of the same request writes the same bytes, so the host names the same attachment again.
+        var folder = Path.Combine(Path.GetTempPath(), "agent-bridge-send", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var path = Path.Combine(folder, LongMessage.Name);
+            var bytes = new UTF8Encoding(false).GetBytes(whole);
+            try
+            {
+                Directory.CreateDirectory(folder);
+                await File.WriteAllBytesAsync(path, bytes, ct);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                error.WriteLine($"send: not sent; {LongMessage.Name} could not be written ({e.GetType().Name})");
+                return (new("refused", "notSent", AgentLiteSender.ValidRequest(input.RequestId) ? input.RequestId! : "", NothingSent: true), 1);
+            }
+            return await SendTextAsync(input, root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay, ct, retryBusy,
+                longMessages, (path, bytes.Length));
+        }
+        finally
+        {
+            try { Directory.Delete(folder, true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    static async Task<(LiteSendReply Reply, int Exit)> SendTextAsync(Input input, string root, string profile,
+        string? token, Func<string, object?, Task<JsonElement>>? exchange, TextWriter error,
+        Func<TimeSpan, Task>? lookupRetryDelay, Func<TimeSpan, Task>? busyRetryDelay, CancellationToken ct, bool retryBusy,
+        string? longMessages, (string Path, long Bytes)? spill)
     {
         var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role, attachments) = input;
         var byId = sessionId is not null || role is not null;
@@ -151,7 +205,7 @@ public static class SendCommands
                 (byId ? !ById(sessionId, role) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
                 expects && !byId || replyTo == Guid.Empty || requestId is not null && !AgentLiteSender.ValidRequest(requestId) ||
-                string.IsNullOrWhiteSpace(text) || text.Length > (longMessages is null ? LiteAgentSend.MaxText : LongMessages.MaxChars) ||
+                string.IsNullOrWhiteSpace(text) || text.Length > (spill is null ? LiteAgentSend.MaxText : LongMessages.MaxChars) ||
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')) ||
                 attachments is not null && (attachments.Count is 0 or > AttachmentLimits.PerReply || attachments.Any(a => string.IsNullOrEmpty(a) || !Path.IsPathFullyQualified(a))))
             { throw new ArgumentException(); }
@@ -170,8 +224,8 @@ public static class SendCommands
                 exchange ??= async (op, data) => op == Ops.Hello
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
                     : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout
-                        : op == LiteAgentSend.Op && attachments is not null ? AttachTimeout : null);
-                // This host's own device id, from hello: a long send goes only to a session on this machine.
+                        : op == LiteAgentSend.Op && (attachments is not null || spill is not null) ? AttachTimeout : null);
+                // This host's own device id, from hello: a long CLI send to a session on this machine goes as a saved file.
                 string? self = null;
                 if (token is not null)
                 {
@@ -350,14 +404,22 @@ public static class SendCommands
                 }
                 if (text.Length > LiteAgentSend.MaxText)
                 {
-                    if (longMessages is null || self is null || machine != self)
+                    if (longMessages is not null && self is not null && machine == self)
                     {
-                        error.WriteLine($"send: refused; textTooLong: text over {LiteAgentSend.MaxText} characters goes only to a session on this machine; nothing was sent");
+                        var length = text.Length;
+                        var saved = LongMessages.Stage(longMessages, machine + "/" + session, text, DateTimeOffset.UtcNow);
+                        text = LongMessages.Note(saved, length);
+                    }
+                    else if (spill is { } md && (attachments?.Count ?? 0) < AttachmentLimits.PerReply)
+                    {
+                        text = LongMessage.Note(md.Bytes);
+                        attachments = [.. attachments ?? [], md.Path];
+                    }
+                    else
+                    {
+                        error.WriteLine(LongMessage.NoRoom);
                         return new("refused", "textTooLong", AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: true);
                     }
-                    var length = text.Length;
-                    var saved = LongMessages.Stage(longMessages, machine + "/" + session, text, DateTimeOffset.UtcNow);
-                    text = LongMessages.Note(saved, length);
                 }
                 // #5412: a busy refusal is retried, and only it, at most three times, like the retired reply-session.ps1;
                 // retries carry the first send time. Any other outcome or code is final.

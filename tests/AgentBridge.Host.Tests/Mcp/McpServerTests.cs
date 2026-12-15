@@ -356,19 +356,24 @@ public sealed class McpServerTests
         Assert.Empty(conn.Ops);
     }
 
-    // #5875/#5876: an oversize message is refused when it is sent, with the host verb's own code, never queued to wait.
+    // Owner rule, no length limit: a send over the host verb's text cap goes to agent.send whole, as an attached message.md with a note.
     [Fact]
-    public async Task A_send_over_the_host_verbs_text_cap_is_refused_as_textTooLong_at_send_time_and_one_at_the_cap_goes_to_agent_send()
+    public async Task A_send_over_the_host_verbs_text_cap_goes_to_agent_send_as_an_attached_message_md_with_a_note()
     {
         var conn = new Conn("agent:m/s", "sessions.read");
         string Send(int id, int length) => Call(id, "send_to_agent_session", $$"""{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"{{new string('x', length)}}"}""");
-        var over = await RunAsync(With(conn), Send(1, 4097));
-        Assert.True((bool?)over[0]["result"]!["isError"]);
-        Assert.StartsWith("refused: textTooLong:", (string?)over[0]["result"]!["content"]![0]!["text"]);
-        Assert.Empty(conn.Ops);
+        var over = await RunAsync(With(conn), Send(1, 20_000));
+        Assert.Null(over[0]["result"]!["isError"]);
+        Assert.Equal(["agent.send"], conn.Ops);
+        var body = conn.Data.Single()!;
+        Assert.Equal(SendCommands.LongMessage.Note(20_000), (string?)body["text"]);
+        var file = (string)body["attachments"]!.AsArray().Single()!;
+        Assert.Equal(SendCommands.LongMessage.Name, Path.GetFileName(file));
+        Assert.False(File.Exists(file));
         var at = await RunAsync(With(conn), Send(2, 4096));
         Assert.Null(at[0]["result"]!["isError"]);
-        Assert.Equal(["agent.send"], conn.Ops);
+        Assert.Equal(new string('x', 4096), (string?)conn.Data.Last()!["text"]);
+        Assert.Null(conn.Data.Last()!["attachments"]);
     }
 
     // The CLI caps an urgent reason at 256 characters, not bytes; 256 CJK characters are 768 UTF-8 bytes and must reach the host.
