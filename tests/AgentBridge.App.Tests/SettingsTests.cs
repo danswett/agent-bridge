@@ -2195,17 +2195,16 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.False(settings.CanSignIn);
     }
 
-    // Only a saved production name gives way to the build's relay; any other saved relay (staging, self-hosted, a
-    // lookalike host) stays, shown as such, so a release build never signs in to production silently.
+    // There is one relay (owner, Dec 15): whatever relay was saved (an old production name, staging, self-hosted, a lookalike, or
+    // text that is no address), a release build signs in to its own.
     [Theory]
-    [InlineData("https://relay.bad-duck.com", "https://relay.slipgates.com", "")]
-    [InlineData("https://RELAY.Bad-Duck.com/", "https://relay.slipgates.com", "")]
-    [InlineData("https://relay.slipgates.com", "https://relay.slipgates.com", "")]
-    [InlineData("https://staging.relay.example", "https://staging.relay.example", "This install uses staging.relay.example")]
-    [InlineData("https://relay.slipgates.com.evil.example", "https://relay.slipgates.com.evil.example", "This install uses relay.slipgates.com.evil.example")]
-    [InlineData("https://staging.relay.example:8443", "https://staging.relay.example:8443", "This install uses staging.relay.example:8443")]
-    [InlineData("not an address", "not an address", "This install uses not an address")]
-    public async Task A_release_build_replaces_a_saved_production_relay_and_keeps_any_other(string saved, string signedInTo, string note)
+    [InlineData("https://relay.bad-duck.com")]
+    [InlineData("https://relay.slipgates.com")]
+    [InlineData("https://staging.relay.example")]
+    [InlineData("https://relay.slipgates.com.evil.example")]
+    [InlineData("https://staging.relay.example:8443")]
+    [InlineData("not an address")]
+    public async Task A_release_build_signs_in_to_its_own_relay_whatever_was_saved(string saved)
     {
         host.On(HostOps.SignIn, _ => new SignInStatus(SignInState.Pending));
         prefs = prefs with { Relay = saved };
@@ -2216,14 +2215,12 @@ public sealed partial class SettingsTests : IAsyncLifetime
         await release.SignInAsync();
 
         Assert.False(release.RelayEditable);
-        Assert.Equal(note, release.RelayNote);
-        Assert.Equal(signedInTo, Assert.Single(host.Sent(HostOps.SignIn)).GetProperty("relay").GetString());
-        Assert.Equal(saved, prefs.Relay);
+        Assert.Equal("https://relay.slipgates.com", Assert.Single(host.Sent(HostOps.SignIn)).GetProperty("relay").GetString());
     }
 
-    // A host that signed in to a staging relay keeps it in relay.txt, and an app with no saved relay of its own must not move it to production.
+    // Nor does a host's relay.txt from a staging sign-in move a release build's next sign-in off its own relay.
     [Fact]
-    public void A_release_build_keeps_the_relay_the_host_last_signed_in_to_and_names_its_port()
+    public void A_release_build_signs_in_to_its_own_relay_whatever_the_host_last_used()
     {
         var folder = Path.Combine(host.Folder, "test");
         Directory.CreateDirectory(folder);
@@ -2231,9 +2228,8 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         var release = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.slipgates.com", relayEditable: false);
 
-        Assert.Equal("https://staging.relay.example:8443/", release.RelayUrl);
-        Assert.Equal("This install uses staging.relay.example:8443", release.RelayNote);
-        Assert.Equal("Sign in with GitHub to staging.relay.example:8443", release.SignInLabel);
+        Assert.Equal("https://relay.slipgates.com", release.RelayUrl);
+        Assert.Equal("Sign in with GitHub to relay.slipgates.com", release.SignInLabel);
     }
     // Keep the host's refusal, but make its token remedy usable without the executable on PATH.
     [Fact]
