@@ -406,6 +406,11 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   snapshot keeps printing `awaitingAnswer` for it. Hosts publish it whenever the relay advertises
   `rosterWaitV1`; that flip waited until every reader host normalized the wait axis (v0.1.13138),
   since an older reader would treat a form wait as plain `waiting`.
+  **Wait kinds (roster cut 14, #5728).** Readers also take `kind: "approval"`: a tool-permission
+  prompt waiting on the person, `since` its `askedAt`, on a `waiting` row. Relays that take it
+  advertise `rosterWaitKindsV1`, and only there does a host publish it; hosts keep it dark until an
+  SRE-confirmed reader floor, as an older reader refuses a kind it lacks and fails its discovery
+  read. The `awaitingAnswer` filter and alias stay exactly a form wait.
   `errored` remains a valid published state, but a host publishes it only to a relay advertising `registryLaneErrors`; otherwise it is published as `waiting`. A parked delivery lane never produces `errored` (#6566): the session publishes its actual state, and a relay advertising `registryLaneErrors` additionally receives the independent `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}` metadata. A relay without that capability receives the actual state and no error. Lane error metadata is delivery evidence only: it never implies the session failed or grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that

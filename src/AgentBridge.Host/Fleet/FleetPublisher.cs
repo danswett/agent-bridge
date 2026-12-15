@@ -34,7 +34,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsActivityTimes = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsActivityTimes = false, bool relaySupportsWaitKinds = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -112,7 +112,10 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         fieldObservedAt = relaySupportsFieldObservedAt && !relaySupportsFieldObservedAtV2 ? fields.ObservedAt : null,
                         state,
                         since,
-                        wait = relaySupportsWait && form is not null ? new { kind = RosterWait.Form, since } : null,
+                        wait = relaySupportsWait && form is not null ? new { kind = RosterWait.Form, since }
+                            // A tool-permission prompt on a waiting row (cut 14, #5728): its own kind, only where the relay and every reader take it.
+                            : relaySupportsWait && relaySupportsWaitKinds && state == "waiting" && s.Question is { Kind: QuestionKind.Approval } approval
+                            ? new { kind = RosterWait.Approval, since = approval.AskedAt } : null,
                         laneHold = relaySupportsLaneHold && s.QueueDeferral is { Reason: "composerNotEmpty", DraftBlocked: true } draft
                             ? new { kind = RosterLaneHold.Draft, since = draft.Since } : null,
                         lastTool = relaySupportsLastTool ? RosterLastTool.From(LatestTool(s)) : null,
