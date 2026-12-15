@@ -109,6 +109,26 @@ public sealed class RunMarkerTests : IDisposable
         Assert.Equal(unclean, Start("1.2.3").Previous.Unclean);
     }
 
+    // Owner (Dec 14): no crash dialog on the start after the app closed for an update, even with an earlier run's report kept to retry.
+    [Theory, InlineData("newer"), InlineData("marked"), InlineData("closing"), InlineData("completed"), InlineData("completed-newer")]
+    public void The_start_after_an_update_ended_the_app_offers_no_recovery_dialog(string path)
+    {
+        Start("1.2.3").Dispose();
+        var ended = Start("1.2.3");
+        Assert.True(ended.Reports.HasReports);
+        if (path == "marked") { RunMarker.MarkLiveRunsForUpdate(folder); }
+        if (path is "closing" or "completed" or "completed-newer") { ended.EndingForUpdate(); }
+        if (path.StartsWith("completed")) { ended.Complete(); }
+        ended.Dispose();
+
+        var next = Start(path.EndsWith("newer") ? "1.2.4" : "1.2.3");
+        Assert.Equal((false, path.StartsWith("completed") ? null : "1.2.3", true, true, false),
+            (next.Previous.Unclean, next.EndedForUpdate, next.Reports.HasReports, next.StartedAfterUpdate, next.RetryKeptReports));
+        Assert.Null(new RecoveryOffer(next.Previous).Take(isForeground: true, dialogReady: true));
+        next.Complete();
+        Assert.True(Start("1.2.4").RetryKeptReports);
+    }
+
     [Fact]
     public void A_run_that_completes_after_an_update_began_leaves_nothing_for_the_next_start()
     {

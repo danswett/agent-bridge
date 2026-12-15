@@ -34,6 +34,17 @@ public sealed class RunCompletionTests : IDisposable
     public void Update_handoff_completes_the_marker_before_exit_even_if_recording_the_handoff_fails(bool callbackThrows) =>
         Assert.True(Run("Update", callbackThrows));
 
+    // Owner (Dec 14): the start after this app's own update offers no recovery dialog, even for a report kept from an earlier run.
+    [Theory]
+    [InlineData("Quit", false)]
+    [InlineData("Update", true)]
+    public void Only_an_update_handoff_tells_the_next_start_an_update_ended_the_app(string operation, bool afterUpdate)
+    {
+        Assert.True(Run(operation, false));
+        using var next = RunMarker.Start(folder, "1");
+        Assert.Equal(afterUpdate, next.StartedAfterUpdate);
+    }
+
     [Theory]
     [InlineData("Quit")]
     [InlineData("Update")]
@@ -122,7 +133,7 @@ public sealed class RunCompletionTests : IDisposable
             static class LifecycleGuard { public static string Refusal() => State.Agent ? AgentBridge.App.Core.LifecycleGuard.Refusal("run-completion") : null; }
             static class Program {
                 public static RunMarker Marker = null!;
-                {{Methods("Program.cs", "CompleteRun")}}
+                {{Methods("Program.cs", "CompleteRun", "EndingForUpdate")}}
             }
             static class AppLog { public static void Write(string text) { } }
             class Fake : IDisposable, IAsyncDisposable {

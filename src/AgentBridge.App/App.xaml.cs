@@ -264,7 +264,7 @@ public partial class App : Application
                 window.OfferArchitectureNotice(wrong, () => ArchitectureCheck.Remember(noticeFile, version));
             }
             var previous = Program.Marker?.Previous;
-            if (previous is not { Unclean: true } && Program.Marker?.Reports.HasReports == true
+            if (previous is not { Unclean: true } && Program.Marker?.RetryKeptReports == true
                 && feedbackFactory.Availability is not (FeedbackAvailability.UploadOff or FeedbackAvailability.NoRecipientKey)) { previous = new(true); }
             window.OfferRecovery(previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability);
         }

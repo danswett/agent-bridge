@@ -31,6 +31,14 @@ public sealed class RunMarker : IDisposable
     // The version of a previous run an update ended (see the constructor); null otherwise.
     public string? EndedForUpdate { get; }
     public RecoveryReportStore Reports { get; }
+    // Reports kept from an earlier launch are retried behind the recovery dialog (#6766), but not on the start after an
+    // update ended the app: that dialog says the app did not close cleanly. A later ordinary start retries them.
+    public bool RetryKeptReports => !StartedAfterUpdate && Reports.HasReports;
+    // This start follows an update that ended the app: abandoned (EndedForUpdate), or completed while ending for it (the app's
+    // own update hand-over, closing for another profile's update), which leaves AfterUpdate for this one start.
+    public bool StartedAfterUpdate => EndedForUpdate is not null || afterUpdate;
+    readonly bool afterUpdate;
+    const string AfterUpdate = "ended-for-update";
     public IReadOnlyList<string> RecoveryWarnings { get; } = [];
 
     RunMarker(string dir, string version, TimeProvider clock)
@@ -66,6 +74,13 @@ public sealed class RunMarker : IDisposable
             var retained = recovered is null || EndedForUpdate is not null
                 || Reports.Capture(Previous, recovered) != RecoveryCustodyOutcome.Unavailable;
             Save();
+            var note = Path.Combine(dir, AfterUpdate);
+            if (File.Exists(note))
+            {
+                // Taken only once removed, so a note that cannot be removed never holds kept reports back from later starts.
+                try { File.Delete(note); afterUpdate = true; }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { warnings.Add($"Update note not removed: {error.GetType().Name}"); }
+            }
             if (recovered is not null && retained)
             {
                 foreach (var lease in recoveredLeases)
@@ -220,7 +235,11 @@ public sealed class RunMarker : IDisposable
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             if (completed) { return; }
-            if (current.Crash is null) { File.Delete(path); File.Delete(path + Updating); }
+            if (current.Crash is null)
+            {
+                if (File.Exists(path + Updating)) { File.WriteAllBytes(Path.Combine(Path.GetDirectoryName(path)!, AfterUpdate), []); }
+                File.Delete(path); File.Delete(path + Updating);
+            }
             else
             {
                 current = current with { ShutdownCompleted = true };

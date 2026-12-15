@@ -73,6 +73,7 @@ public static class Program
                 Marker = RunMarker.Start(Path.Combine(Paths.AppData, "runs", options.Demo ? "demo" : options.Profile), version);
                 foreach (var warning in Marker.RecoveryWarnings) { AppLog.Write(warning); }
                 if (Marker.EndedForUpdate is { } updated) { AppLog.Write($"last run ({updated}) ended for an update; not offered as a crash"); }
+                else if (Marker.StartedAfterUpdate) { AppLog.Write("last run closed for an update; kept recovery reports wait for a later start"); }
                 Marker.Reports.Report = outcome => AppLog.Write($"recovery report: {outcome}");
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not started: {e.GetType().Name}"); }
@@ -224,8 +225,8 @@ static class Lifecycle
     // is left to Velopack, which ends it with the package (docs/app-windows.md says what that leaves).
     public static void BeforeUpdate()
     {
-        if (Refused("update")) { return; }
-        // First, while every profile's app is still running: Update.exe ends them all after this hook, so their runs are not crashes.
+        // First, while every profile's app is still running: Update.exe ends them all after this hook (even when the host
+        // is left alone below), so their runs are not crashes.
         try { AppLog.Write($"update: {RunMarker.MarkLiveRunsForUpdate(Path.Combine(Paths.AppData, "runs"))} running app(s) marked as ending for it"); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"update: running apps not marked as ending for it: {e.GetType().Name}"); }
         StopForHook("update");
