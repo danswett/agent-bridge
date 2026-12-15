@@ -151,6 +151,9 @@ public sealed class FleetLaunchGrantTests : IDisposable
         Assert.Equal("policy", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "some gate said no") { Code = "made-up-code" }));
         Assert.Equal("policy", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "some gate said no") { Code = "busy" }));
         Assert.Equal("audit-unavailable", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "the launch audit could not be written durably")));
+        Assert.Equal("start-failed", FleetGrantLaunch.Reason(new(LaunchOutcome.Failed, "Access is denied.") { Code = "accessDenied" }));
+        Assert.Equal("start-failed", FleetGrantLaunch.Reason(new(LaunchOutcome.Failed, "The session closed before it started.")));
+        Assert.Equal("queue-timeout", FleetGrantLaunch.Reason(new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" }));
     }
 
     [Fact]

@@ -468,6 +468,7 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
 
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Contains("fresh isolated worktree", result.Reason);
+        Assert.Equal("workspace", result.Code);
         Assert.Empty(starter.Specs);
         Assert.False(Directory.Exists(Path.Combine(f.Root, "wt")));
         Assert.Equal("refused", Audit().GetProperty("outcome").GetString());

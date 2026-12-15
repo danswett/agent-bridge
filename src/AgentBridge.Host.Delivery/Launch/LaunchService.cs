@@ -1499,16 +1499,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     LaunchResult RefuseAgentWorktree(Guid key, string principal, string reason)
     {
         log($"launch {Short(key)}: agent worktree refused: {reason}");
-        return RefuseAudited(key, principal, reason, "the agent worktree refusal");
+        return RefuseAudited(key, principal, reason, "the agent worktree refusal", WorkspaceCode);
     }
 
     // Recorded through the agent refusal audit before the start turn is let go; a refusal that cannot be recorded says so.
-    LaunchResult RefuseAudited(Guid key, string principal, string reason, string what)
+    // A recorded refusal carries the given fixed code; an unrecorded one never does, so it stays audit-unavailable.
+    LaunchResult RefuseAudited(Guid key, string principal, string reason, string what, string? code = null)
     {
         bool recorded = false;
         try { recorded = options.AgentWorktreeRefusalAudit?.Invoke(key, principal, reason) == true; }
         catch (Exception e) { log($"launch {Short(key)}: refusal audit failed: {e.GetType().Name}"); }
-        return Refused(recorded ? reason : $"{reason} auditUnwritable: {what} could not be recorded.");
+        return !recorded ? Refused($"{reason} auditUnwritable: {what} could not be recorded.") : code is null ? Refused(reason) : Refused(reason, code);
     }
 
     async Task<string?> DiscardWorktreeAsync(WorktreeResult made, Guid key)

@@ -359,6 +359,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [Theory]
     [InlineData(LaunchOutcome.Failed, "queue-timeout", "failed")]
     [InlineData(LaunchOutcome.Refused, "queue-full", "refused")]
+    [InlineData(LaunchOutcome.Refused, "credential", "refused")]
+    [InlineData(LaunchOutcome.Refused, "workspace", "refused")]
     public async Task A_launch_that_never_reached_its_turn_is_recorded_with_its_queue_code(LaunchOutcome outcome, string code, string state)
     {
         launcher.Answer = new(outcome, code) { Code = code };
