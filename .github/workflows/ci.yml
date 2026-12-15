@@ -525,7 +525,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           for id in $IDS; do
-            [[ "$id" =~ ^[0-9]+$ ]] && (( id < GITHUB_RUN_ID )) || { echo "::warning::skipping '$id'"; continue; }
+            if ! [[ "$id" =~ ^[1-9][0-9]*$ ]] || (( id >= GITHUB_RUN_ID )); then echo "::warning::skipping '$id'"; continue; fi
             run=$(gh api "repos/$REPO/actions/runs/$id" --jq 'select(.status != "completed" and .event == "push" and .head_branch == "main" and .run_attempt == 1 and .path == ".github/workflows/ci.yml") | .id') || { echo "::warning::couldn't read run $id"; continue; }
             [ "$run" = "$id" ] || { echo "run $id: no longer a first-attempt main push still going" >> "$GITHUB_STEP_SUMMARY"; continue; }
             started=$(gh api "repos/$REPO/actions/runs/$id/jobs?filter=latest&per_page=100" --jq '[.jobs[] | select((.name | startswith("product (")) and .status != "queued" and .status != "waiting" and .status != "pending" and .status != "requested")] | length') || { echo "::warning::couldn't read run $id's jobs"; continue; }
