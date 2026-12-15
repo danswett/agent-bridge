@@ -383,7 +383,8 @@ jobs:
     # list leaves this job, and the token and inventory steps fail open to hosted.
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      actions: read
     outputs:
       shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
       ubuntu-product: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}
@@ -420,6 +421,9 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
           PER_VM_CAP: ${{ vars.AB_CI_PER_VM_CAP }}
+          RUN_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           $shards = @()
           $ubuntu = @()
@@ -428,6 +432,17 @@ jobs:
           try {
             $pages = @(gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json)
             if ($LASTEXITCODE -ne 0 -or -not $pages.Count -or @($pages | Where-Object { $null -eq $_.runners -or $_.total_count -ne $pages[0].total_count }).Count -or @($pages | ForEach-Object { $_.runners }).Count -ne $pages[0].total_count) { throw 'unreadable runner inventory' }
+            # This run's plan holds an ab-ci-main runner beside this check and frees it before any shard starts. A plan still in
+            # progress after the inventory was read held that runner then too, so the cap does not count it busy. Run data is
+            # public (actions: read); any failure counts it as before.
+            $ownPlan = ''
+            if ($env:EVENT -eq 'push') {
+              try {
+                $env:GH_TOKEN = $env:RUN_TOKEN
+                $names = @(gh api "repos/$env:REPO/actions/runs/$env:RUN_ID/attempts/$env:RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "plan" and .status == "in_progress") | .runner_name')
+                if ($LASTEXITCODE -eq 0) { $ownPlan = "$(@($names | Where-Object { "$_" -cmatch '^ab-ci-vm\d+-[A-Za-z0-9-]+$' }) | Select-Object -First 1)" }
+              } catch { $ownPlan = '' }
+            }
             foreach ($pool in 'ab-ci-main', 'ab-ci-pr') {
               $other = if ($pool -eq 'ab-ci-main') { 'ab-ci-pr' } else { 'ab-ci-main' }
               $counts[$pool] = @($pages.runners | Where-Object {
@@ -459,7 +474,7 @@ jobs:
             })
             $admitted = @($idle | Where-Object { "$($_.name)" -notmatch '^ab-ci-vm\d+-' }).Count
             foreach ($vm in @($idle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
-              $busy = @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-$vm-" }).Count
+              $busy = @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-$vm-" -and "$($_.name)" -ne $ownPlan }).Count
               $free = @($idle | Where-Object { "$($_.name)" -match "^ab-ci-$vm-" }).Count
               $admitted += [Math]::Min($free, [Math]::Max(0, $cap - $busy))
             }

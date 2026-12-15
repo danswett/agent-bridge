@@ -33,7 +33,8 @@ must grant administration read). This change does not alter runners, secrets or 
 
 The `runner-pool` job mints a repository-scoped, administration-read installation token from that
 secret and reads the runner inventory. It is its own hosted job with no checkout, no repository code
-and no `GITHUB_TOKEN` permissions: the token action keeps the token in its job until the post-job
+and no `GITHUB_TOKEN` permission but `actions: read`, used only on a push to read which runner this run's
+own `plan` job holds (run data the public repository already shows): the token action keeps the token in its job until the post-job
 revoke, so it must never share a job with PR code. Only shard lists leave the job.
 Only with repository variable `AB_CI_LINUX_PRODUCT=true` does the same isolated inventory admit Ubuntu product shards to idle
 `[self-hosted, linux, x64, ab-ci-linux]` runners (#6147), independently of the Windows
@@ -74,7 +75,9 @@ Windows runner's name (`ab-ci-vmN-*`), at most the cap minus that VM's busy Wind
 cannot shut a push out of a VM. Above about 3 jobs on
 one VM, a shard took about twice as long as hosted (Dec 14, 683 shards: `Chief\builder-status\CI-SPEED-20261213.txt`).
 GitHub picks which idle runner takes a job, so the cap per VM is approximate; the total admitted is exact. The
-summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no VM is not capped.
+summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no VM is not capped. On a push, this
+run's own `plan` runner is not counted busy: plan runs beside the check and frees its runner before any shard starts
+(Dec 14: a main plan on a VM cut that VM's admission by one). If that read fails, the runner counts as before.
 
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only

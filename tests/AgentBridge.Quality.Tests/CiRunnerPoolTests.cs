@@ -48,6 +48,27 @@ public class CiRunnerPoolTests
         Assert.Equal($"Runner pool: ab-ci-main=11; ab-ci-pr=0; hosted fallback reason: {reason}", result.Summary);
     }
 
+    // This run's plan frees its ab-ci-main runner before any shard starts. Read with the run token after the inventory, a
+    // plan still in progress held its runner then too, so the cap does not count it; a hosted plan, a name that is not an
+    // ab-ci-vmN runner's, or a failed read counts as before.
+    [Theory]
+    [InlineData("ab-ci-vm01-7", 0, "[1,2,3,4,5,6]")]
+    [InlineData("GitHub Actions 12|ab-ci-vm01-7", 0, "[1,2,3,4,5,6]")]
+    [InlineData("ab-ci-vm02-1", 0, "[1,2,3,4,5]")]
+    [InlineData("ab-ci-vm01-7 x", 0, "[1,2,3,4,5]")]
+    [InlineData("GitHub Actions 12", 0, "[1,2,3,4,5]")]
+    [InlineData("ab-ci-vm01-7", 1, "[1,2,3,4,5]")]
+    public void A_push_does_not_count_its_own_plan_runner_against_the_per_vm_cap(string plan, int fail, string expected)
+    {
+        var runners = Enumerable.Range(1, 6).Select(i => Runner("ab-ci-main", name: $"ab-ci-vm01-{i}"))
+            .Concat([Runner("ab-ci-main", busy: true, name: "ab-ci-vm01-7"), Runner("ab-ci-pr", busy: true, name: "ab-ci-vm01-8")])
+            .Concat(Enumerable.Range(1, 4).Select(i => Runner("ab-ci-main", name: $"ab-ci-vm02-{i}")))
+            .Concat([Runner("ab-ci-main", name: "spare")]).ToArray();
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
+        var result = RunPool("push", pages, scenario: new Dictionary<string, string> { ["POOL_JOBS"] = plan, ["JOBS_FAIL"] = $"{fail}" });
+        Assert.Equal(expected, result.Shards);
+    }
+
     [Theory]
     [InlineData(0, "[]")]
     [InlineData(1, "[2]")]
@@ -124,11 +145,13 @@ public class CiRunnerPoolTests
     }
 
     // #5038 review: the token action keeps the App token in its job for the post-job revoke, so the key and token stay
-    // in a job that runs no repository code, holds no GITHUB_TOKEN permissions and hands on only the shard list.
+    // in a job that runs no repository code, holds no GITHUB_TOKEN permission but actions: read (this run's own jobs,
+    // already public) and hands on only the shard list.
     [Fact]
     public void The_pool_token_never_shares_a_job_with_repository_code()
     {
-        Assert.Empty((YamlMappingNode)Pool()["permissions"]);
+        var permissions = (YamlMappingNode)Pool()["permissions"];
+        Assert.Equal(["actions=read"], permissions.Children.Select(p => $"{p.Key}={p.Value}"));
         Assert.Equal(["shards", "ubuntu-product"], ((YamlMappingNode)Pool()["outputs"]).Children.Keys.Select(k => k.ToString()));
         Assert.All(Steps(), s => Assert.Matches(@"^(actions/create-github-app-token@[0-9a-f]{40})?$", Text(s, "uses")));
         Assert.All(Steps(), s => Assert.DoesNotMatch(@"\./|tools[/\\]|\.ps1|dotnet", Text(s, "run")));
@@ -255,8 +278,11 @@ public class CiRunnerPoolTests
         try
         {
             var start = new ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
-            start.Environment.Remove("GH_TOKEN");
+            start.Environment["GH_TOKEN"] = "pool-token";
+            start.Environment["RUN_TOKEN"] = "run-token";
             start.Environment.Remove("GITHUB_TOKEN");
+            start.Environment["POOL_JOBS"] = "";
+            start.Environment["JOBS_FAIL"] = "0";
             start.Environment["EVENT"] = eventName;
             start.Environment["POOL_PAGES"] = pages;
             start.Environment["POOL_SCRIPT"] = Text(Step("runner-pool"), "run");
@@ -269,10 +295,18 @@ public class CiRunnerPoolTests
             if (scenario is not null)
                 foreach (var pair in scenario) start.Environment[pair.Key] = pair.Value;
             foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
-                // Like gh, all pages come back as one JSON array only with --paginate --slurp.
+                // Like gh, all pages come back as one JSON array only with --paginate --slurp. The inventory answers only the
+                // pool token and this run's jobs only the run token.
                 """
                 $ErrorActionPreference = 'Stop'
-                function gh { $global:LASTEXITCODE = [int]$env:POOL_FAIL; if ('--paginate' -in $args -and '--slurp' -in $args) { $env:POOL_PAGES } }
+                function gh {
+                  if ('--paginate' -in $args -and '--slurp' -in $args) {
+                    $global:LASTEXITCODE = if ($env:GH_TOKEN -eq 'pool-token') { [int]$env:POOL_FAIL } else { 1 }; $env:POOL_PAGES
+                  } else {
+                    $global:LASTEXITCODE = if ($env:GH_TOKEN -eq 'run-token') { [int]$env:JOBS_FAIL } else { 1 }
+                    if ($env:POOL_JOBS) { $env:POOL_JOBS -split '\|' }
+                  }
+                }
                 & ([scriptblock]::Create($env:POOL_SCRIPT))
                 $values = ConvertFrom-StringData (Get-Content $env:GITHUB_OUTPUT -Raw)
                 $env:MAIN_COUNT = $values.main; $env:PR_COUNT = $values.pr; $env:REASON = $values.reason
