@@ -401,6 +401,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           AB_CI_MAIN_SPILL_AHEAD: ${{ vars.AB_CI_MAIN_SPILL_AHEAD }}
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll main-spill
+      # Records the decision where a later run's main-spill reads it (the jobs API lists steps): a run that didn't spill
+      # holds the pool until product-complete, which runs there, even while its shards run hosted.
+      - name: Main spilled this run hosted
+        if: steps.main-spill.outputs.main-spill == 'true'
+        timeout-minutes: 1
+        run: echo "main-spill=true"
       - name: Shadow PR-result reuse (never skips tests)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
