@@ -58,6 +58,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     bool windowOpen;
     // The release of the host files installed beside the app (current\), when a test says (#2869).
     string? hostFiles;
+    // The app's diagnostics journal (#737), when a test reads what the updater recorded.
+    AgentBridge.Host.Core.Diagnostics.DiagnosticsJournal? journal;
+    AgentBridge.Host.Core.Diagnostics.IDiagnosticsJournal? stalledJournal;
     sealed class Updater : IUpdater
     {
         public int Checks;
@@ -513,6 +516,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         {
             WindowOpen = () => windowOpen,
             InstalledHostVersion = () => hostFiles,
+            Journal = stalledJournal ?? journal,
         };
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Status is not null && connection.Sessions.All.Count == sessions.Length && connection.Sessions.Complete, "the connection");
     }

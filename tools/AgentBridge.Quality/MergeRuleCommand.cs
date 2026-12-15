@@ -192,6 +192,7 @@ static partial class MergeRuleCommand
     internal const string Usage = """
           merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]
                      [--post] [--coalesce] [--force-sweep] [--head-lock] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]
+                     [--plan FILE]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
               first: while the newest product evidence isn't green, or a newer finished run without it
@@ -209,6 +210,8 @@ static partial class MergeRuleCommand
               lock, not the global one: it judges that head alone, never drains, sweeps or checkpoints,
               and after posting a success reads main again, judging the head again if main changed
               meanwhile; after 3 such judgements it holds the head (pending) for a sweep instead.
+              --plan FILE (with --all, never --post) writes each open head's verdict for the main generation it
+              read, and the publication manifest when that generation's checkpoint is identifiable; posts nothing.
         """;
 
     // Two reads (#524's review, GITHUB_TOKEN's GraphQL budget): the open list without checks or
@@ -234,7 +237,7 @@ static partial class MergeRuleCommand
           reviews(last: 100) { nodes { author { __typename login } state body commit { oid } } }
           commits(last: 1) { nodes { commit {
             oid
-            status { contexts { context state description createdAt creator { login } } }
+            status { contexts { context state description createdAt targetUrl creator { login } } }
         """ + (checks ? ChecksFields : "") + """
 
           } } }
@@ -405,11 +408,12 @@ static partial class MergeRuleCommand
             var result = 0;
             var widened = false;
             bool dirty;
-            var headLock = args.Contains("--head-lock");
+            // A scoped coalesced writer, head-locked or not, holds its head after HeadLockPasses judgements while main moves.
+            var scoped = args.Contains("--head-lock") || args.Contains("--coalesce") && !args.Contains("--all");
             var passes = 0;
             do
             {
-                var lastPass = headLock && passes >= HeadLockPasses - 1;
+                var lastPass = scoped && passes >= HeadLockPasses - 1;
                 result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, drainFailures, ref widened, out dirty, lastPass);
                 passes++;
             } while (dirty);
@@ -450,6 +454,8 @@ static partial class MergeRuleCommand
             throw new ArgumentException("merge-rule needs exactly one of --pr N, --sha SHA or --all.");
         if (options.ContainsKey("if-changed") && !options.ContainsKey("all"))
             throw new ArgumentException("--if-changed requires --all.");
+        if (options.ContainsKey("plan") && (!options.ContainsKey("all") || options.ContainsKey("post")))
+            throw new ArgumentException("--plan judges every open head and writes nothing: it needs --all and no --post.");
         var headLock = options.ContainsKey("head-lock");
         if (headLock && (!options.ContainsKey("coalesce") || options.ContainsKey("all") || options.ContainsKey("force-sweep")))
             throw new ArgumentException("--head-lock requires --coalesce with --pr or --sha, and no --force-sweep.");
@@ -498,6 +504,9 @@ static partial class MergeRuleCommand
         string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
             JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
         var generation = Generation(session);
+        if (options.TryGetValue("plan", out var planFile))
+            return WritePlan(session, origin, configPath, generation, planFile, output, clock, drainFailures, variable ?? Environment.GetEnvironmentVariable);
+        var postUrl = WithGeneration(options.GetValueOrDefault("target-url"), generation);
         var markerHead = !origin.Dirty && !origin.OtherRules
             && origin.BaseCommit is not null && SameSha(origin.Head, origin.BaseCommit) && IsCommitSha(origin.Head)
             && (options.ContainsKey("all") || widened || !coalesce && session.Main.State != "success") ? origin.Head : null;
@@ -667,7 +676,7 @@ static partial class MergeRuleCommand
                 Timing("not judged");
                 continue;
             }
-            var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, options.GetValueOrDefault("target-url"), recheck: coalesce);
+            var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, postUrl, recheck: coalesce);
             dirty = publication.MainChanged;
             // Writers of one head may now run beside each other, so a newer verdict may have landed after this run's last
             // read of main: a scoped writer (head-locked or not) reads main again after a success, and if it changed,
@@ -677,8 +686,9 @@ static partial class MergeRuleCommand
                 output.WriteLine($"Main changed while {MergeRule.Short(sha)} was posted; judging it again.");
                 dirty = true;
             }
-            // A head-locked writer judges at most 3 times, main moving before or after a post alike; then it holds the head.
-            if (headLock && post && dirty)
+            // A scoped writer (head-locked or not) judges at most 3 times, main moving before or after a post alike; then it
+            // holds the head, never leaving a success judged against a generation that has moved on (barrier slice 2).
+            if ((headLock || coalesce && !sweep) && post && dirty)
             {
                 dirty = false;
                 if (!lastPass)
@@ -692,7 +702,7 @@ static partial class MergeRuleCommand
                     try
                     {
                         session.GitHub.PostStatus(session.Slug, sha, "pending", MergeRule.StatusContext,
-                            "Main changed while this head was judged; waiting for a sweep to judge it again", options.GetValueOrDefault("target-url"));
+                            "Main changed while this head was judged; waiting for a sweep to judge it again", postUrl);
                     }
                     catch (Exception e) when (e is InvalidOperationException or OperationCanceledException)
                     {
@@ -1714,8 +1724,10 @@ static partial class MergeRuleCommand
 
     // Only the workflow's own post counts as already said: the ruleset requires merge-rule from one
     // poster, so the same words posted by a person (a local --post) don't satisfy it.
-    static bool Unchanged(MergeRuleConfig config, PullRequestFacts pr, MergeVerdict verdict) =>
-        Previous(config, pr) is { } current && current.State == verdict.State && current.Description == verdict.Description;
+    // A success judged against another main generation (its target_url's tag) is not the same success: post it again.
+    static bool Unchanged(MergeRuleConfig config, PullRequestFacts pr, MergeVerdict verdict, string? postUrl = null) =>
+        Previous(config, pr) is { } current && current.State == verdict.State && current.Description == verdict.Description
+        && !(verdict.State == "success" && GenerationTag(postUrl) is { } tag && GenerationTag(current.TargetUrl) != tag);
 
     // The head's latest merge-rule status, if the workflow's own poster posted it.
     static StatusFact? Previous(MergeRuleConfig config, PullRequestFacts pr) =>
@@ -1899,7 +1911,8 @@ static partial class MergeRuleCommand
                 s.GetProperty("state").GetString() ?? "",
                 s.GetProperty("description").GetString(),
                 Login(s.GetProperty("creator")),
-                DateTimeOffset.Parse(s.GetProperty("created_at").GetString()!, CultureInfo.InvariantCulture)))
+                DateTimeOffset.Parse(s.GetProperty("created_at").GetString()!, CultureInfo.InvariantCulture),
+                s.TryGetProperty("target_url", out var url) && url.ValueKind == JsonValueKind.String ? url.GetString() : null))
             .ToList();
         return facts with { Statuses = facts.Statuses.Where(s => !contexts.Contains(s.Context)).Concat(history).ToList() };
     }
@@ -1963,7 +1976,8 @@ static partial class MergeRuleCommand
                         (s.GetProperty("state").GetString() ?? "").ToLowerInvariant(),
                         s.GetProperty("description").GetString(),
                         Login(s.GetProperty("creator")),
-                        DateTimeOffset.Parse(s.GetProperty("createdAt").GetString()!, CultureInfo.InvariantCulture)))
+                        DateTimeOffset.Parse(s.GetProperty("createdAt").GetString()!, CultureInfo.InvariantCulture),
+                        s.TryGetProperty("targetUrl", out var url) && url.ValueKind == JsonValueKind.String ? url.GetString() : null))
                     .ToList();
             checksRead = commit.TryGetProperty("checkSuites", out var suites);
             if (checksRead)
@@ -2139,7 +2153,7 @@ static partial class MergeRuleCommand
     }
 
     static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep", "if-changed", "head-lock" };
-    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary" };
+    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary", "plan" };
 
     static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)
     {

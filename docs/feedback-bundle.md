@@ -15,6 +15,7 @@ Schema `slipgates-feedback.v1`, the PWA's, with `platform: "Windows"`. In order:
 | config | allow-listed settings only (`FeedbackBundleSource.ConfigAllowList`), values redacted; the rest are counted, never named | 100 chars a value |
 | journal | the last lines of the activity log, redacted | 200 lines of 400 chars |
 | crashes | recent crash records, redacted | 5 of 8000 chars |
+| diagnostics | the app's [diagnostics journal](protocol/v1-diagnostics.md) (#737), newest first: each record exactly as `JournalCodec` writes it (kind, outcome, code, duration, version, our own exception types and frames; no text). A record with a name or string the sender's checks would refuse, or one naming this machine or user, is left out and counted in `omitted`, with any the journal kept beyond what was read. Written compact, so the whole item is within its bound | 200 records, 64 KiB |
 | note | the tester's text, with secrets replaced by `[redacted]` | 1000 chars |
 | screenshot | optional PNG, base64 | 1 MiB |
 | sessionTurns | optional, off by default, one session the person names | 20 turns of 2000 chars |
@@ -58,6 +59,6 @@ Settings and the tray open the same review/send dialog. It says "encrypted on th
 
 ## Sources and availability (Windows)
 
-`AppFeedbackSources` reads what the bundle holds: the last 200 lines of `app.log` (with `app.log.1` before it), the last five records of `crash.log` (newest first, stack lines kept), the app's settings scalars, the host's agent report, and a session's `session.history`. Reads are read-only and share the files with the running app; a missing, locked or malformed file leaves that part empty. An unknown session reads as not found; a host that cannot answer reads as unavailable.
+`AppFeedbackSources` reads what the bundle holds: the last 200 lines of `app.log` (with `app.log.1` before it), the last five records of `crash.log` (newest first, stack lines kept), the app's settings scalars, the app's diagnostics journal (`diagnostics-journal.jsonl`, through `IDiagnosticsJournalReader`), the host's agent report, and a session's `session.history`. Reads are read-only and share the files with the running app; a missing, locked or malformed file leaves that part empty. An unknown session reads as not found; a host that cannot answer reads as unavailable.
 
 `FeedbackSenderFactory.Availability` says whether sending is possible: `Available`, `UploadOff`, `NoRecipientKey`, `NoRelay` or `RelayNotAccepting`. The feedback key id and public key are compiled in (`FeedbackSenderFactory.ProductionKeyId` and `ProductionPublicKey`), and `ProductionCustodyVerified` is `true` by the owner's Dec 14 ruling for the beta ([custody](feedback-custody.md)), so a default install sends with them. The app settings `feedbackKeyId` and `feedbackPublicKey` override them for staging, only when both are set; `feedbackUpload` turns feedback off. When unavailable the dialog hides the review controls and Send button and shows "Sending feedback isn't available right now", with Close only; the recovery dialog instead names the reason (`RecoveryOffer.Notice`). There is no plaintext or email fallback.

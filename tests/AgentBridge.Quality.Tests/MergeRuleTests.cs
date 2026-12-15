@@ -1294,7 +1294,7 @@ public partial class MergeRuleTests
             Assert.Contains($"repos/danswett/agent-bridge/compare/main...{Head}", github.RestPaths);
             Assert.Contains("sensitive: docs/old.md", dry.ToString(), StringComparison.Ordinal);
             Assert.Empty(github.Posted);
-            Assert.Equal([$"{Head} success merge-rule Copilot reviewed abcdef0; every check passed; independent review on file https://run"], changed.Posted);
+            Assert.Matches($"^{Head} success merge-rule Copilot reviewed abcdef0; every check passed; independent review on file https://run\\?generation=[0-9a-f]{{16}}$", Assert.Single(changed.Posted));
         }
         finally
         {
@@ -4313,7 +4313,8 @@ public partial class MergeRuleTests
             var name = step.Children.TryGetValue("name", out var value) ? value.ToString() : "";
             var expected = !failed && (name switch
             {
-                "Let a burst of events settle" or "Build main's evaluator" => off,
+                "Let a burst of events settle" or "Build main's evaluator" or "Main's whole tree, to build its evaluator"
+                    or "The .NET SDK, to build main's evaluator" => off,
                 "Restore main's built evaluator" => !off,
                 _ => true,
             });
@@ -4440,6 +4441,16 @@ public partial class MergeRuleTests
                     while (tokens[position] == ",") { position++; args.Add(Or()); }
                     Assert.Equal(")", tokens[position++]);
                     return string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args.ToArray());
+                }
+                if (token == "contains")
+                {
+                    // GitHub's contains on two strings: a substring, ignoring case.
+                    Assert.Equal("(", tokens[position++]);
+                    var search = Or();
+                    Assert.Equal(",", tokens[position++]);
+                    var item = Or();
+                    Assert.Equal(")", tokens[position++]);
+                    return search is string s && item is string i && s.Contains(i, StringComparison.OrdinalIgnoreCase);
                 }
                 if (token == "startsWith")
                 {
@@ -6143,6 +6154,8 @@ public partial class MergeRuleTests
         public string CheckpointPoster { get; set; } = "github-actions[bot]";
         public string? OldCheckpointPoster { get; init; }
         public bool MixedCaseCheckpoints { get; init; }
+        /// <summary>The open pull requests GitHub says there are; unset: as many as are listed.</summary>
+        public int? OpenTotal { get; init; }
 
         /// <summary>What every read of main's CI fails with, while set (failMain's is HTTP 502).</summary>
         public string? MainError { get; set; } = failMain ? "gh: HTTP 502" : null;
@@ -6231,7 +6244,8 @@ public partial class MergeRuleTests
                 return pr.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest").GetRawText();
             });
             var pageInfo = listFailsAfterFirstPage ? """{"hasNextPage": true, "endCursor": "c1"}""" : """{"hasNextPage": false, "endCursor": null}""";
-            return JsonDocument.Parse("""{"data": {"repository": {"pullRequests": {"pageInfo": """ + pageInfo + """, "nodes": [""" + string.Join(",", nodes) + "]}}}}");
+            var total = OpenTotal ?? nodes.Count();
+            return JsonDocument.Parse("""{"data": {"repository": {"pullRequests": {"totalCount": """ + total + """, "pageInfo": """ + pageInfo + """, "nodes": [""" + string.Join(",", nodes) + "]}}}}");
         }
 
         public JsonDocument Rest(string path)
@@ -6343,7 +6357,7 @@ public partial class MergeRuleTests
                 var page = path.Contains("&page=", StringComparison.Ordinal)
                     ? int.Parse(path[(path.LastIndexOf('=') + 1)..], System.Globalization.CultureInfo.InvariantCulture) : 0;
                 var history = Checkpoints.Select((c, i) =>
-                    new { context = MixedCaseCheckpoints && i < 2 ? "MERGE-RULE-GENERATION" : "merge-rule-generation",
+                    new { id = 1000L + i, context = MixedCaseCheckpoints && i < 2 ? "MERGE-RULE-GENERATION" : "merge-rule-generation",
                         state = c.State, description = c.Generation,
                         creator = new { login = c.Generation == "old" ? OldCheckpointPoster ?? CheckpointPoster : CheckpointPoster } }).Reverse();
                 if (page > 0) history = history.Skip((page - 1) * 100).Take(100);

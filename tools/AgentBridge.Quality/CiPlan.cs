@@ -93,13 +93,15 @@ static partial class CiPlan
     // App and installer use their own plan outputs, on main too (#1910); manual whole-ring
     // plans still select both. Other jobs keep the selector-independent whole-ring bypass.
     // A job whose every leg the catalog makes post-merge skips pull requests (#3209).
-    static string GatedJobIf(string id, bool postMerge, bool usesPack)
+    static string GatedJobIf(string id, bool postMerge, bool usesPack, bool usesPool = false)
     {
         var selected = id is "app-pack" or "app" or "app-installer"
             ? $"needs.plan.outputs.{id} == 'true'"
             : $"needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.{id} == 'true'";
         // Consumers fail on unavailable input rather than inheriting the producer's implicit skip.
-        var guards = (id == "app-installer" || id == "app" && usesPack ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "");
+        var guards = (id == "app-installer" || id == "app" && usesPack ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "")
+            // A main push with AB_CI_MAIN_PUSH_SHARDS skips runner-pool on purpose (docs/design/ci-runners.md); a failed one still stops product.
+            + (usesPool ? "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped') && " : "");
         return guards.Length == 0 ? selected : $"{guards}({selected})";
     }
 
@@ -198,7 +200,7 @@ static partial class CiPlan
             if (!ReadsPlan().IsMatch(condition))
                 continue;
             gated.Add(id);
-            var expected = GatedJobIf(id, pullRequestOff.Contains(id), Needs(job).Contains("app-pack"));
+            var expected = GatedJobIf(id, pullRequestOff.Contains(id), Needs(job).Contains("app-pack"), Needs(job).Contains("runner-pool"));
             if (condition != expected)
                 Add($"ci.yml job {id} is gated on the plan, but its if: isn't exactly: {expected}");
         }

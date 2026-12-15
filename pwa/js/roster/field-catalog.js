@@ -9,6 +9,7 @@ export const sessionMembers = Object.freeze([
   "state",
   "since",
   "wait",
+  "laneHold",
   "model",
   "contextUse",
   "activationId",

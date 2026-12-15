@@ -42,7 +42,22 @@ public sealed class FeedbackReviewTests
         var sender = new FakeSender();
         var send = new FeedbackSendViewModel(sender);
         var source = new Source();
-        return (new FeedbackReviewViewModel(source, send, "s1", "Build fix", source), send, source, sender);
+        return (new FeedbackReviewViewModel(source, send, "s1", "Build fix", source) { NoteSettle = TimeSpan.Zero }, send, source, sender);
+    }
+
+    [Fact]
+    public async Task Typing_a_note_gathers_once_it_settles_not_per_keystroke()
+    {
+        var source = new Source();
+        var vm = new FeedbackReviewViewModel(source, new FeedbackSendViewModel(new FakeSender()), "s1", "Build fix", source) { NoteSettle = TimeSpan.FromMilliseconds(200) };
+        vm.Start();
+        foreach (var typed in new[] { "T", "Te", "Tes", "Test", "Testing feedbac" }) { vm.Note = typed; }
+        Assert.Single(source.Calls);
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (source.Calls.Count < 2 && DateTime.UtcNow < deadline) { await Task.Delay(20); }
+        await Task.Delay(400);
+        Assert.Equal(2, source.Calls.Count);
+        Assert.Equal("Testing feedbac", source.Calls[1].Request.Note);
     }
 
     [Fact]

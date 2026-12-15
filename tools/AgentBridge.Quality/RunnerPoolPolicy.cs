@@ -14,6 +14,7 @@ static class RunnerPoolPolicy
     // The App token survives until post-job revocation. Pin the entire job, not command-name fragments:
     // another action, script, environment or dependency could otherwise execute repository code beside it.
     const string Contract = """
+        if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '')"
         runs-on: ubuntu-latest
         timeout-minutes: 5
         permissions:
@@ -87,7 +88,9 @@ static class RunnerPoolPolicy
                 }).Count
                 $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
                 $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
-                $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4, 5, 6, 7, 8, 9) } else { @(8, 9) }
+                # Lightest Windows shards first, push and pull request alike: a self-hosted runner runs a shard slower than a hosted one, so
+                # shards 1-2 stay hosted longest. A pull request takes idle ab-ci-pr runners too (Dec 14: its hosted shards 4-9 waited 4-15 min).
+                $eligible = @(7, 5, 6, 8, 9, 3, 4, 1, 2)
                 $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
                 # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
                 # most the cap minus the VM's busy Windows runners (any pool) of its idle ones (ab-ci-vmN-*), and route the rest hosted.

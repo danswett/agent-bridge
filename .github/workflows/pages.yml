@@ -193,7 +193,7 @@ jobs:
           git rev-parse --verify --quiet "$TARGET_SHA^{commit}" > /dev/null
           git merge-base --is-ancestor "$TARGET_SHA" origin/main || { echo "::error::$TARGET_SHA is not on main"; exit 1; }
           git checkout --detach "$TARGET_SHA"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       # The PWA's build bundles its scripts with esbuild (pwa/tools/build-site.mjs), as locked.

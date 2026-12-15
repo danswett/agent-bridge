@@ -133,6 +133,21 @@ stored on the host's request record; nothing ends a session yet (S13 in
 `lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
 also exits 2.
 
+`--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
+Copilot session: it runs under a keeper over ACP and its input is inbox-owned
+([session-adoption.md section 4](session-adoption.md)). It needs the all-zero grant,
+`--agent copilot` and no `--isolated`; otherwise, or as `"headless": false` or given
+twice, it refuses `bad-argument` (exit 2) before contacting the host. The host still
+refuses it unless `agents.headless.copilot` is on and its headless path is composed,
+the workspace is a plain approved one, and no worker `role` (launch.workerMcp) or
+agent scope is asked for. A remote (`--target`) headless launch is refused, nothing
+started, until the headless path runs its source's signed slot proof. `--role` picks
+model, effort, context and brief from the
+role catalog, but the keeper's ACP runtime applies only the model: an effort or
+context, given or from the role's entry, refuses (exit 2 from the CLI, `bad-argument`
+from the host), never silently dropped. Without the flag nothing
+changes: the field is omitted and the request binds as before.
+
 ```json
 {
   "version": 1,
