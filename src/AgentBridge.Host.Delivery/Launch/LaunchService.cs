@@ -1222,7 +1222,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: the headless launch record could not be given up: {e.Message}"); return; }
             if (!gone) { return; }
-            DropCredential(key, named: Volatile.Read(ref following) != 0);
+            DropCredential(key, "its headless launch was given up");
             if (failed) { RequestFailed?.Invoke(key); } else { RequestNotStarted?.Invoke(key); }
         }
         // The keeper's commit, or a Started answer with no commit (the keeper path found the session already named): one follower either way.
@@ -1287,7 +1287,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             if (session is not null) { NameCredential(key, session); _ = FollowHeadless(key, session, null, null, null); continue; }
             log($"launch {Short(key)}: a headless launch left unfinished by a restart named no session; its launch record is given up");
-            try { if (provenance.AbandonUnbound(key)) { DropCredential(key); } }
+            try { if (provenance.AbandonUnbound(key)) { DropCredential(key, "its headless launch named no session before a host restart"); } }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
         }
     }
@@ -1347,15 +1347,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
-    // A headless launch given up: its credential (H2) is dead too. Unnamed, it is dropped; named already (the keeper committed, then its
-    // session was never bound), it is revoked by its launch, as the unnamed-only drop would find nothing and leave it valid for days.
-    void DropCredential(Guid key, bool named = false)
+    // A headless launch given up: its credential (H2) is dead too, revoked by its launch whether it is named yet or not, in one step under the
+    // store's lock. An unnamed-only drop would miss one named already (the keeper committed, then its session was never bound, or a naming
+    // racing this give-up) and leave it valid for days; a naming after this finds nothing to name.
+    void DropCredential(Guid key, string why)
     {
-        try
-        {
-            if (named) { credentials?.RevokeLaunch(Provisional(key), "its headless session was never seen registering"); }
-            else { credentials?.AbandonUnnamed(Provisional(key)); }
-        }
+        try { credentials?.RevokeLaunch(Provisional(key), why); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: the unnamed agent credential could not be given up: {e.GetType().Name}"); }
     }
@@ -1380,7 +1377,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (provenance.AbandonUnbound(key))
                 {
-                    DropCredential(key, named: true);
+                    DropCredential(key, "its headless session was never seen registering");
                     log($"launch {Short(key)}: headless session {Short(session)} was not seen registering; its launch record is given up");
                     RequestFollowingEnded?.Invoke(key, null);
                 }

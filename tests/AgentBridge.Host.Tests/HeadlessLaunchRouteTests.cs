@@ -196,7 +196,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: () => true).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
         var start = Assert.Single(playing.Seen);
         Assert.Equal("issued-token", start.Environment[Launchers.TokenVariable]);
-        Assert.Equal(how == "started" ? [$"prepare {key} {key} 1", $"bind {key} 7000", $"name {key} {Session}"] : [$"prepare {key} {key} 1", $"unnamed {key}"], issued.Calls);
+        Assert.Equal(how == "started" ? [$"prepare {key} {key} 1", $"bind {key} 7000", $"name {key} {Session}"] : [$"prepare {key} {key} 1", $"revoke {key}"], issued.Calls);
         // Eng's #7509 (1): the token never reaches the request, its prompt (the ACP prompt, so the transcript), the launch's answer (its
         // receipt) or the host's log.
         Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(start.Request));
