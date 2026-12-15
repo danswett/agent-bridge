@@ -318,8 +318,13 @@ a name of at most 255 UTF-8 bytes with no control characters.
 
 - **Where they go.** To a headless (inbox-owned) session on this machine (slice S1) or on another machine of the account that is
   present now (slice S2). A send with files from a script credential, from a host with no attachment store, or to another machine while
-  this host has no relay blob store is refused `unsupported:attachments` before anything is read or sent; a typed (console) session
-  refuses them at the receiver with the same code, before anything is typed. Typed sessions are a later slice.
+  this host has no relay blob store is refused `unsupported:attachments` before anything is read or sent. A typed (console) Copilot or
+  Claude session takes them directly (slice S3), as a person's attached reply goes (host-replies.md): idle only, never queued, and never
+  through the delivery lane, which journals text only. The host claims them under the sender's
+  principal, stages them and types each as `@path` ahead of the framed words, with no fenced handoff (it would drop the mentions), so a
+  strict-composer target still needs a strictly empty box. A Codex session, and a request the lane already holds or its journal names (even with the lane off), refuse files
+  `unsupported:attachments`, before anything is typed. A file the replier cannot claim or stage is refused `attachmentFailed: <why>`
+  with nothing typed.
 - **How, on this machine.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment
   store in 11 KiB chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes
   while it is read fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.

@@ -7,8 +7,8 @@ using Xunit;
 
 namespace AgentBridge.Host.Tests;
 
-// Agent attachments, slice S1: files an agent sent go to an inbox-owned session by reference, claimed under the sender's principal; a typed
-// session takes none yet.
+// Agent attachments: files an agent sent go to an inbox-owned session by reference (S1), or straight to an idle typed session, never through
+// the lane (S3); either way claimed under the sender's principal.
 public sealed partial class AgentLiteDeliveryTests
 {
     static readonly IReadOnlyList<LiteFile> TwoFiles =
@@ -56,16 +56,76 @@ public sealed partial class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task A_typed_session_refuses_files_before_anything_is_typed()
+    public async Task Files_go_to_an_idle_typed_session_directly_under_the_senders_principal_never_through_the_lane()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
-        var routed = new List<(ReplyRequest Mail, string? Peer)>();
-        var deliver = InboxDeliver(f, routed, owners: new InboxOwned("someone-else"));
+        using var lane = Composition(f);
+        var envelope = Bound("hello", TwoFiles);
+
+        var result = await f.Build(composition: lane).DeliverAsync(envelope, "hello", TwoFiles, default);
+
+        Assert.True(result.Typed);
+        var typed = Assert.Single(f.Typed);
+        Assert.Equal(TwoFiles.Select(x => x.Id), typed.Attachments!.Select(a => a.Id));
+        // No fenced handoff (it would drop the @path mentions), and idle only: nothing queued behind a working agent.
+        Assert.Null(typed.HandoffText);
+        Assert.True(typed.RequireIdle);
+        Assert.Equal(LiteAttachments.Peer(envelope.Body.Principal.Machine, envelope.Body.Principal.Session), f.LastPeer);
+        Assert.Empty(f.Plans);
+    }
+
+    [Fact]
+    public async Task A_codex_session_refuses_files_before_anything_is_typed()
+    {
+        var f = new Fixture { Agent = AgentKind.Codex }; f.Launch(LaunchProtocol.Ask);
+
+        var result = await f.Build().DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
+
+        Assert.Equal((false, LiteAttachments.Unsupported), (result.Typed, result.Code));
+        Assert.Empty(f.Typed);
+    }
+
+    [Fact]
+    public async Task A_request_the_lane_already_holds_is_never_retried_with_files()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: lane);
+        await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+        var before = f.Typed.Count;
 
         var result = await deliver.DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
 
         Assert.Equal((false, LiteAttachments.Unsupported), (result.Typed, result.Code));
-        Assert.Empty(routed);
-        Assert.Empty(f.Typed);
+        Assert.Equal(before, f.Typed.Count);
+    }
+
+    [Fact]
+    public async Task A_request_the_journal_names_is_never_retried_with_files_with_the_lane_off()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            // After a restart with the lane off nothing is built, but the journal still names the request it accepted.
+            File.WriteAllText(Path.Combine(folder, "delivery.jsonl"), $"{{\"request\":\"{Req}\"}}\n");
+            using var lane = Composition(f, flag: false, folder: folder);
+
+            var result = await f.Build(composition: lane).DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
+
+            Assert.Equal((false, LiteAttachments.Unsupported), (result.Typed, result.Code));
+            Assert.Empty(f.Typed);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public async Task A_file_the_replier_could_not_claim_is_refused_as_failed_with_its_reason()
+    {
+        var f = new Fixture { Outcome = AnswerOutcome.Refused, KeysGo = false, Reason = "attachment notes.txt has not finished arriving" }; f.Launch(LaunchProtocol.Ask);
+
+        var result = await f.Build().DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
+
+        Assert.Equal((false, $"{LiteAttachments.Failed}: attachment notes.txt has not finished arriving"), (result.Typed, result.Code));
     }
 }
