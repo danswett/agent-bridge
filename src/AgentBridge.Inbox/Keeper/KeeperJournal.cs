@@ -65,9 +65,11 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
             AdapterResult result;
             try { result = await call(); }
             catch (Exception error) when (error is not OutOfMemoryException) { return new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
+            // This runtime's admission is known here before it is recorded, so evidence still settles it if the record fails.
+            if (result.Outcome == Outcome.Admitted) { Track(id, result.NativeId); }
             Fault?.Invoke("after-call");
             // The runtime's answer is returned as is; if it cannot be recorded the row stays submitting, so a retry never resends.
-            if (store.EndSubmit(id, attempt, result) is null && result.Outcome == Outcome.Admitted) { Track(id, result.NativeId); }
+            store.EndSubmit(id, attempt, result);
             return result;
         }
         finally { Leave(id); }
@@ -90,6 +92,8 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
         {
             return await Live(operationId, r!.NativeId, ct) ?? new(Outcome.Evidence, r.NativeId, State: ReceiptState.ProviderAdmitted);
         }
+        // Still submitting, but this runtime admitted it (the record failed): its own evidence for that turn settles it; nothing is resent.
+        if (await Live(operationId, null, ct) is { } seen) { return seen; }
         // A runtime that could not be asked has not answered: the failure goes to the caller, which asks again, rather than a lasting unknown.
         if (failed is not null) { throw new IOException("keeper: the runtime's outcome query failed", failed); }
         return new(Outcome.Unknown, Reason: Submitting);
@@ -109,13 +113,14 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
         finally { Leave(operationId); }
     }
 
-    // What this keeper's runtime has seen since it admitted the operation, for that same turn; null when it proves nothing more (another turn,
-    // still reconciling, a failed query, or an operation this runtime never admitted).
-    async Task<AdapterResult?> Live(Guid operationId, string? turn, CancellationToken ct)
+    // What this keeper's runtime has seen since it admitted the operation, for the turn that admission named (and the journal recorded, when
+    // given); null when it proves nothing more (another turn, still reconciling, a failed query, or an operation this runtime never admitted).
+    async Task<AdapterResult?> Live(Guid operationId, string? recorded, CancellationToken ct)
     {
-        lock (gate) { if (!admitted.TryGetValue(operationId, out var named) || named != turn) { return null; } }
+        string? turn;
+        lock (gate) { if (!admitted.TryGetValue(operationId, out turn) || recorded is not null && turn != recorded) { return null; } }
         if (await RuntimeQuery(operationId, ct, _ => { }) is not { } q) { return null; }
-        if (q is not { Outcome: Outcome.Evidence, State: { } state } || q.NativeId != turn)
+        if (q is not { Outcome: Outcome.Evidence, State: not null } || q.NativeId != turn)
         {
             if (q.Reason == "unknown-operation") { lock (gate) { admitted.Remove(operationId); } }
             return null;

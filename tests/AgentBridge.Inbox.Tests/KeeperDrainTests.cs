@@ -373,6 +373,25 @@ public sealed class KeeperDrainTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => timer.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
+    // Self-review: the runtime admitted it but the journal could not record that (store backpressure): the receipt is uncertain, and this
+    // runtime's own evidence for the operation still settles it, with nothing resent.
+    [Fact]
+    public async Task An_admission_the_journal_could_not_record_is_still_settled_by_this_runtimes_evidence()
+    {
+        var store = Store();
+        var id = Admit(store, E());
+        var keeper = new KeeperJournal(store, live) { Fault = point => { if (point == "after-call") { throw new IOException("store backpressure"); } } };
+        using var host = new InboxHost(store, "acct", keeper, () => now, "ls");
+        await host.StartAsync();
+        Assert.True((await host.DispatchAsync(id)).Receipt!.Reconciling);
+        keeper.Fault = null;
+
+        live.Progress[id] = S.Processed;
+        await host.ReconcileAsync();
+        Assert.Equal(S.Processed, store.Outcome(id)!.Value.Receipt.State);
+        Assert.Equal(1, live.Sends);
+    }
+
     static async Task WaitUntil(Func<bool> done)
     {
         for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(20); }
