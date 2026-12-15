@@ -1081,13 +1081,21 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Copilot Code Review is not in this workflow list; optional reviews need no new workflow
      trigger. Removing any listed input would defer its failure/review update until another event.
      Main-only and operations-only exclusions retain their separately pinned event table.
-     The evaluate job keeps global `group: merge-rule`, `cancel-in-progress: false`, `queue: max`.
-     A PR/SHA-scoped invocation can promote itself into an all-head recovery drain and shares
-     main's generation checkpoints with sweeps. Per-PR/SHA job locks would therefore overlap
-     writers of the same head/checkpoint. Final re-reads/probes are not an atomic compare-and-post:
-     an older read could post success after another writer revoked it. Workflow-only partitioning
-     cannot prove ordering safety. No arming is added; exact-head publication, main-only evaluator,
-     existing admission slots, kill switch and serialized writer queue remain unchanged.
+     Sweeps (cron, dispatch, main's CI finishing, and every run with `FLEET_MERGERULE=off`) keep the global
+     `group: merge-rule`, `cancel-in-progress: false`, `queue: max`, and alone drain main's generations and
+     checkpoints; so do label events (holds) and every run while `MERGE_RULE_HEAD_LOCK` is `off`. Any other
+     PR/SHA-scoped run holds only `merge-rule-head-<head sha>` (same settings) and runs `--sha <that head>
+     --head-lock`: it judges exactly the head it locked (never a pull request's newer one), never promotes itself
+     into a drain or touches a checkpoint, and after posting a success reads main again, judging and posting again
+     if main changed; after 3 judgements with main still moving it posts `pending` and leaves the head to a sweep
+     (Engineering, Dec 14: never merge on a stale generation). Every coalesced writer, sweeps included, reads its pull
+     requests again after posting a success and posts the newer verdict if it no longer holds. One global writer
+     queued every head behind every other (35 to 75 minutes for about 30 seconds of work, Dec 14).
+     Accepted residual, against the publication-barrier bar below: a re-read is not an atomic compare-and-post, so a
+     success read just before main or a pull request changed can stand for one POST and one re-read (seconds) after
+     a newer verdict; a writer lost in that window leaves it until the next event or sweep. Under the global lock the
+     same success stood until the queued sweep ran. No arming is added; exact-head publication, main-only
+     evaluator, admission slots and kill switch are unchanged.
      The first [publication-barrier](../docs/design/merge-rule-publication-barrier.md) code stage
      extracts final revalidation and immutable-SHA publication into `MergeRulePublication.cs`.
      A cancelled POST is unacknowledged, ends the drain with failure, and cannot complete its

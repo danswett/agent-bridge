@@ -1,6 +1,6 @@
 {"Order":7,"Args":[],"Code":null,"Text":"merge-rule needs exactly one of --pr N, --sha SHA or --all.","Usage":[
   "  merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]",
-  "             [--post] [--coalesce] [--force-sweep] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]",
+  "             [--post] [--coalesce] [--force-sweep] [--head-lock] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]",
   "      Judges open pull requests into main against quality/merge-rule.yml: those on the",
   "      numbered one's head, those whose head is SHA, or all of them. Main's CI comes",
   "      first: while the newest product evidence isn't green, or a newer finished run without it",
@@ -13,5 +13,9 @@
   "      fetched origin/main checkout, never a pull request's worktree, which would judge",
   "      itself. --allow-non-main judges anyway, with a warning.",
   "      --if-changed requires --all: skips a completed sweep while main and open PRs match",
-  "      its authorized marker, under an hour old. --force-sweep always judges."
+  "      its authorized marker, under an hour old. --force-sweep always judges.",
+  "      --head-lock (with --coalesce and --pr or --sha) is for a writer that holds only its own head's",
+  "      lock, not the global one: it judges that head alone, never drains, sweeps or checkpoints,",
+  "      and after posting a success reads main again, judging the head again if main changed",
+  "      meanwhile; after 3 such judgements it holds the head (pending) for a sweep instead."
 ]}
