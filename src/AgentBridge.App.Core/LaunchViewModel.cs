@@ -75,7 +75,8 @@ public sealed partial class LaunchViewModel : Observable
     string fleetName = "";
     bool mayStartAgents = true;
     bool mayStartAgentsEdited;
-    bool headless;
+    // Ticked by default (owner decision, Dec 15: headless by default).
+    bool headless = true;
     // What stops the form being launched now (no prompt for Codex, too long...): about the form,
     // not the last launch, so it is said apart from that launch's outcome and its Try again.
     string problem = "";
@@ -220,7 +221,12 @@ public sealed partial class LaunchViewModel : Observable
     Choice? resume, agent, workspace, profile, model, effort, context, permissions;
     public Choice? Resume { get => resume; set => Pick(ref resume, value, redraw: true); }
     public Choice? Agent { get => agent; set => Pick(ref agent, value, redraw: true); }
-    public Choice? Workspace { get => workspace; set => Pick(ref workspace, value); }
+    public Choice? Workspace
+    {
+        get => workspace;
+        // The Headless tick hides for a new worktree, and May start agents follows it.
+        set { Pick(ref workspace, value); Raise(nameof(ShowHeadless)); Raise(nameof(ShowMayStartAgents)); }
+    }
     public Choice? Profile { get => profile; set => Pick(ref profile, value); }
     public Choice? Model { get => model; set => Pick(ref model, value); }
     public Choice? Effort { get => effort; set => Pick(ref effort, value); }
@@ -257,10 +263,13 @@ public sealed partial class LaunchViewModel : Observable
     // person's choice for a console launch.
     public bool ShowMayStartAgents => options?.AgentLaunch == true && Resumed is null && Brought is null && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex }
         && !(ShowHeadless && headless);
-    // The Headless tick (ACP pilot, session-adoption.md section 4): the session runs under a keeper, its input its inbox, never a console.
-    // Shown only while the host offers it, for a new Copilot session; off again after a launch, as the May start agents tick is.
+    // The Headless tick (session-adoption.md section 4): the session runs under a keeper, its input its inbox, never a console. Shown only
+    // while the host offers it, for a new Copilot session in a plain workspace (a new worktree is a console launch, so the tick hides there and
+    // sends nothing). Ticked by default (owner decision, Dec 15) and ticked again after a launch starts; a failed send leaves it unticked, so
+    // the next launch goes as a console session unless the person ticks it again.
     public bool Headless { get => headless; set { if (Set(ref headless, value)) { Raise(nameof(ShowMayStartAgents)); } } }
-    public bool ShowHeadless => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot";
+    public bool ShowHeadless => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
+        && options.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
     public string CountText
     {
         get
@@ -812,7 +821,7 @@ public sealed partial class LaunchViewModel : Observable
         if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, went.FleetName, d.Request); }
         FollowLate(m, d);
         if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
-        if (outcome is "started" or "unconfirmed") { Headless = false; }
+        if (outcome is "started" or "unconfirmed") { Headless = true; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
