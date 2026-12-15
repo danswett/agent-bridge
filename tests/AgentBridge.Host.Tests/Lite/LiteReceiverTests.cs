@@ -1129,12 +1129,15 @@ public class LiteReceiverTests
         {
             var signed = Encoding.UTF8.GetBytes(new string('x', 5000));
             var blobs = new HeldBlobs(signed);
-            using var r = new Rig(blobs: blobs, longMessages: folder);
+            var claims = 0;
+            using var r = new Rig(blobs: blobs, longMessages: folder, claimReply: (_, _, _) => { claims++; return null; });
             for (var i = 1; i <= LiteReceiver.MaxBlobFetches; i++)
             { Assert.Equal("queued", (await r.Send(r.LongRequest(signed, id: Id(i.ToString())))).Status); }
-            var over = await r.Send(r.LongRequest(signed, id: Id("9")));
+            // Over the cap, a reply's marker is not spent.
+            var over = await r.Send(ReplyTo(r.LongRequest(signed, id: Id("9")), Guid.NewGuid()));
             Refused(over, LiteReceiver.BlobUnavailable);
             Assert.Equal(Id("9"), over.Request);
+            Assert.Equal(0, claims);
             blobs.Release.SetResult();
             var until = DateTime.UtcNow.AddSeconds(10);
             while (r.Receiver.BlobFetchesInFlight > 0 && DateTime.UtcNow < until) { await Task.Delay(20); }

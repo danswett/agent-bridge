@@ -167,6 +167,15 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // Before reading durable history, a refusal (rate, or a reply marker used before a restart) cannot certify that an earlier attempt never typed.
         if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { Replays.Record(key, generation, "unconfirmed", Rate); return Stopped(Refuse(Rate, body.Request)); }
         if (!replay) { AuthenticatedActivity?.Invoke(channel, verified); }
+        // At most MaxBlobFetches long sends are fetched at once; another is refused before a reply marker is claimed or anything queued,
+        // and the sender deletes its blob. The slot passes to the fetch, or is given back below.
+        var slot = blob is not null;
+        if (slot && Interlocked.Increment(ref blobFetches) > MaxBlobFetches)
+        {
+            Interlocked.Decrement(ref blobFetches);
+            Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken);
+            return Stopped(Done(key, generation, Refuse(BlobUnavailable, body.Request)));
+        }
         LiteDelivery result; try
         {
             if (replyTo is { } marker && (ClaimReply is { } claim ? claim(verified, marker, replay) : "replyUnavailable") is { } refused)
@@ -174,15 +183,9 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             // Queued before the fetch, which may take minutes: the sender's acknowledgement wait is seconds. From here this host owns the blob.
             if (blob is { } fetch)
             {
-                // At most MaxBlobFetches long sends are fetched at once; another is refused before its queued answer, and the sender deletes its blob.
-                if (Interlocked.Increment(ref blobFetches) > MaxBlobFetches)
-                {
-                    Interlocked.Decrement(ref blobFetches);
-                    Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken);
-                    return Stopped(Done(key, generation, Refuse(BlobUnavailable, body.Request)));
-                }
                 var queued = Done(key, generation, new LiteAck("queued", BlobFetching, body.Request, mode.KillEpoch, ReplyTo: replyTo));
                 var (work, request) = (verified, body.Request);
+                slot = false;
                 LastBlobWork = Task.Run(async () =>
                 {
                     try { await FetchAndDeliverAsync(work, fetch, key, generation); }
@@ -196,6 +199,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
         catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Stopped(Refuse(DeliveryFailed, body.Request)); }
+        finally { if (slot) { Interlocked.Decrement(ref blobFetches); } }
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
         if (!replay && !result.Typed && !result.MayHaveTyped && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }

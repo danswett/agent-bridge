@@ -1714,7 +1714,8 @@ fetches the blob (20-minute bound), checks its SHA-256 and strict UTF-8, saves i
 `<data root>\long-messages\<hash>.md`, deletes the blob, and delivers only a note naming the file. That later
 outcome is recorded for the receipt lookup, not acknowledged. Receiver codes of its own: `blobMalformed` (a `blob`
 out of shape), `blobUnavailable` (it has no blob store or long-messages folder, or is already fetching
-`MaxBlobFetches` (2) long sends) and `blobFailed` (the fetch, hash
+`MaxBlobFetches` (2) long sends; before a reply marker is claimed, so the sender reports it with `nothingSent: true`
+and deletes the blob) and `blobFailed` (the fetch, hash
 or decode failed; nothing was delivered). A receiver never answers a long send plain `malformed`, because an older
 receiver refuses a request without `text` that way, before it reads a request id; the sender reports that as
 `refused: upgradeRequired` with `nothingSent: true`.

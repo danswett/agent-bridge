@@ -188,7 +188,13 @@ public sealed class AgentLiteSender(
             return changed ? Out(LiteKind.Refused, LongTextChanged) : !Open() ? Out(LiteKind.Off, "off") : Out(LiteKind.Refused, NoCredential);
         }
         LiteAck? answer = null;
-        try { return await FlyAsync(From(account, caller, script), input, request, input.Machine, account, key, Open, direct.SendAsync, ct, blob: blob, answered: a => answer = a).ConfigureAwait(false); }
+        try
+        {
+            var outcome = await FlyAsync(From(account, caller, script), input, request, input.Machine, account, key, Open, direct.SendAsync, ct, blob: blob, answered: a => answer = a).ConfigureAwait(false);
+            // The receiver refuses blobMalformed and blobUnavailable before it claims a reply marker or queues anything: nothing was typed.
+            return outcome is { Kind: LiteKind.Refused, Code: BlobUnavailable or LiteReceiver.BlobMalformed } && answer is { Status: "refused" } refusal && refusal.Request == request
+                ? outcome with { NothingSent = true } : outcome;
+        }
         // The receiver owns the blob once it answers queued, pending or delivered for this request; on every other outcome it is deleted here.
         finally { if (answer is not { Status: "queued" or "pending" or "delivered" } owned || owned.Request != request) { await DeleteAsync(blobs, blob).ConfigureAwait(false); } }
     }

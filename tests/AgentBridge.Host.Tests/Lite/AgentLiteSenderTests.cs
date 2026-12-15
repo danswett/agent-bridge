@@ -587,7 +587,7 @@ public partial class AgentLiteSenderTests
             : (_, _) => Task.FromResult(new LiteAck(status, code, ackRequest, 0));
         var result = await LongSender(r, link).SendAsync(Caller, LongInput(), default);
         Assert.Equal((kind, outcome), (result.Kind, result.Code));
-        if (status == "refused" && code == LiteReceiver.Malformed) { Assert.True(result.NothingSent); }
+        if (status == "refused") { Assert.True(result.NothingSent); }
         Assert.Equal(deleted ? ["ticket-1"] : [], link.Deleted);
         var sent = Assert.IsType<Dictionary<string, object?>>(r.Link.Request);
         Assert.False(sent.ContainsKey("text"));
