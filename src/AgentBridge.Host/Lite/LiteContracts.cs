@@ -18,7 +18,7 @@ public sealed record LiteSendInput(string Machine, string Session, string Text, 
 {
     // send --role (#6866, R2b): the seat this send was resolved through, so the relay route can have the put admitted by that seat.
     public RoleSeatPut? Seat { get; init; }
-    // Agent attachments (S1, LiteAttachments): full paths of files to send with the text, to a session on this machine only.
+    // Agent attachments (S1, LiteAttachments): full paths of files to send with the text, to a headless session here or on another machine present now.
     public IReadOnlyList<string> Files { get; init; } = [];
 }
 // Holder: the seat holder's full session id, which the relay admits against; the put still routes to its node.

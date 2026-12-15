@@ -310,32 +310,41 @@ same authenticated sender to the same session and to print `STALE: sent HH:mm PT
 never for authorization, expiry, dedupe or anything else. It is believed only within two minutes after and a day before the envelope's
 own `issuedAt`; otherwise it is ignored and the header says `send time not given`. Absent, `issuedAt` is used and nothing changes.
 
-### Attachments (additive, slice S1; no version change)
+### Attachments (additive; no version change)
 
 An agent can send files with a message, as the person's own uploads go with a reply: CLI `send --attach <path>` (repeatable),
 MCP `attachments`, pipe `agent.send` `attachments` (full paths). The same limits apply: at most 10 files, each 1 byte to 100 MiB,
 a name of at most 255 UTF-8 bytes with no control characters.
 
-- **Where they go.** For now only to a headless (inbox-owned) session on this same machine. A send with files to another machine, from a
-  script credential, or from a host with no attachment store is refused `unsupported:attachments` before anything is read or sent;
-  a typed (console) session refuses them at the receiver with the same code, before anything is typed. Cross-machine files (relay blobs)
-  and typed sessions are later slices.
-- **How.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment store in 11 KiB
-  chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes while it is read
-  fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
-- **Another machine, the target side (S2).** A host takes host operation `agent.lite.attach`
-  `{session, files: [{id, name, size, sha256, blob: {id, key}}]}` only from a host of the same account it trusts as for
-  `agent.lite.send`, and only with its lite mode on and a blob store. It starts fetching each blob from the relay's blob store into its
+- **Where they go.** To a headless (inbox-owned) session on this machine (slice S1) or on another machine of the account that is
+  present now (slice S2). A send with files from a script credential, from a host with no attachment store, or to another machine while
+  this host has no relay blob store is refused `unsupported:attachments` before anything is read or sent; a typed (console) session
+  refuses them at the receiver with the same code, before anything is typed. Typed sessions are a later slice.
+- **How, on this machine.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment
+  store in 11 KiB chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes
+  while it is read fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
+- **How, to another machine.** The target must be present now: a message with files is never held for a host that is away, nor sent on
+  the relay-message route, and its sender custody is not held for resend (a resend would carry the text alone); an absent target is
+  refused `noSuchMachine`. The sending host hashes each file and seals it into the relay's [blob store](blobs.md) for the target host
+  (each at most the store's limit, 100 MiB). It then asks the target host, on their end-to-end channel, with host operation
+  `agent.lite.attach` `{session, files: [{id, name, size, sha256, blob: {id, key}}]}`. The target takes it only from a host of the same
+  account it trusts as for `agent.lite.send`, and only with its lite mode on and a blob store; it starts fetching each blob into its own
   attachment store under `agent:<sending device id>/<session>` (the device id from the channel, never the body) and answers
-  `{files: [{id, received, complete} | {id, error}]}` or `{refused: <code>}`; asking again reports how far each has got. Only that
-  agent's signed message can claim them; unclaimed, they expire with the store's hold. Sending side: next slice.
+  `{files: [{id, received, complete} | {id, error}]}` or `{refused: <code>}`. The sender asks again every second until every file is
+  complete, for at most 20 minutes, then signs and sends the message exactly as on this machine. A fetch that fails (the blob is not
+  what was sealed, or the store refused it) is refused `attachmentFailed: <name>: <why>`, and the sender forgets its blobs; a target
+  that does not know the operation (an older host) is refused `unsupported:attachments`. Nothing is signed or sent in either case. The
+  CLI and MCP wait up to 22 minutes for a send with files. Fetched copies nobody claims expire with the target store's hold.
 - **What is signed.** With no files the envelope binds the text's UTF-8 bytes, as before. With files it binds byte `0xFF` (never the
   start of UTF-8 text), then `agent-bridge files v1\n<count>\n`, then per file `<sha256> <size> <name UTF-8 byte length> <name>\n`, then
   the text. Ids are not bound. A changed file list is data the envelope did not sign, and is refused.
 - **Retries.** Each id is derived (HMAC-SHA256 under a key the host process keeps in memory) from the sender, the request, the file's
   position, sha256, size and name, so a retry of the same request puts the same files under the same ids and is the same mail to the
-  inbox, not an identity conflict. The sender's credential is checked again after the files are read; if it was revoked meanwhile
-  nothing is signed and the copies are discarded.
+  inbox, not an identity conflict. To another machine each attempt seals its files afresh, so a retry after the target took the first
+  attempt's files is refused `attachmentFailed` (started differently) until the target's hold on them expires (15 minutes); re-offering
+  the first attempt's blobs follows. The sender's
+  credential and the mode are checked again after the files are read and again after another machine has fetched them; if either
+  changed meanwhile nothing is signed and the copies are discarded.
 - **Custody.** The inbox claims, stages and names the files in the mail exactly as it does an owner reply's uploads (the keeper sends
   each as an image or `resource_link`). The sender discards its copies when the outcome is not delivered, queued or unconfirmed;
   unclaimed copies expire with the store's hold (15 minutes).

@@ -10,8 +10,9 @@ and short-lived URLs; it never sees the bytes, and storage sees only ciphertext.
 
 Used for **reply attachments over 256 KiB** (`sessions.attach.blob` in
 [v1-sessions.md](v1-sessions.md#attachments)), from a device to a host, and for **session
-transfer** ([v1-transfer.md](v1-transfer.md)), from one host to another: the same format and
-relay messages, with nothing specific to either.
+transfer** ([v1-transfer.md](v1-transfer.md)) and **agent attachments**
+([agent-lite.md](agent-lite.md#attachments-additive-no-version-change)), from one host to another: the same format and
+relay messages, with nothing specific to any of them.
 
 ## Paths
 
