@@ -476,10 +476,21 @@ Each connection tries, in order:
    (the relay logs a fixed `token renewed` line naming the account and device by keyed digests), and the
    host saves it whole beside the old one and moves it over, keeping the old one if that fails. An
    expired token is never renewed: a person signs in again. Older hosts ignore the member;
-   `Relay:TokenRenewal:Enabled` turns it off. Tokens are not bound to a device (a machine's app connects
-   with its host's token and its own key), so a token taken from a machine and used as a new host is
-   renewed after that new machine's first connection, which shows it in the account's machine list;
-   binding the token to the host and its app together is Eng's to rule on.
+   `Relay:TokenRenewal:Enabled` turns it off.
+
+   **Residual, accepted for now (Eng m201).** Tokens are not yet bound to a device (a machine's app
+   connects with its host's token and its own key), so a token taken from a machine and used as a new
+   host is not renewed on that machine's first connection, but is from its second on, for as long as it
+   keeps proving its own key: renewal keeps a stolen token alive as it keeps a real one. What limits it:
+   that machine shows in the account's machine list from its first connection; one new to the account
+   whose first token was a renewed one (renewed tokens say so) or had under 10 days left is marked there,
+   on its row, in words (`firstToken` in `presence`, [roster.md](protocol/roster.md)); the mark stays
+   until the machine is forgotten. **An account with Approved enforcement on stops it**: a new device is
+   pending until an approved one adds it, and a pending device is never renewed. The exception is a relay
+   that has not yet seen the account's enforcement and cannot read its device log (a store outage as it
+   starts), which admits as for an open account until it can. The kill switch above
+   ends all renewal. The host/app token pair, with each token bound to the device that proved it (A3), is
+   what closes it.
 
    A host whose connection stays open into the window asks for renewal on it: `token-renew` (with an
    `id`) is answered by `token-challenge` (`id`, a fresh `eph` and 32-byte `nonce`, never the

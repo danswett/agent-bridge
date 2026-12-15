@@ -70,6 +70,18 @@ Slipgates' protocol (Bridge Protocol v1) connects them, and is specified in
 | `tools/AgentBridge.Rehearsal` | `agent-bridge-rehearsal`: the automated checks of the migrate-and-rollback rehearsal on a disposable VM. It reads the host's pipe state, the agents' transcripts after a mark, a disposable Home Assistant, and hashes of agent-ha-bridge's install. The runbook is [docs/parity-checklist.md](docs/parity-checklist.md) |
 | `tests/` | `dotnet test AgentBridge.slnx`, on Windows and Linux in CI |
 
+## Relay sign-in tokens
+
+A machine's relay token lasts 30 days, and a host that keeps proving its device key is given a fresh
+one before it ends ([docs/design.md](docs/design.md), "Token renewal"). Until tokens are bound to the
+device that proved them, a token copied from a machine to a new one is renewed there too from that
+machine's second connection. Every new machine shows in the account's machine list, and one whose
+first connection came with a renewed or nearly ended token is marked there in words. **Turning on
+Approved enforcement stops it**: a new device waits for approval and is never renewed while it waits.
+The one gap is a relay that has never read the account's device list and cannot read it now (a store
+outage as it starts): until it can, it admits devices as for an account without enforcement.
+`Relay:TokenRenewal:Enabled=false` turns renewal off.
+
 ## Ground rules while this is being built
 
 * Releases of this product are published **only here**, never in agent-ha-bridge,

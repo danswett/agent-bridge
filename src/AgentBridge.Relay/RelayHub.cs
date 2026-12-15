@@ -109,6 +109,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // When the token it holds ends, the public key it proved at admission, whether its account knew it before, and the renewal
         // challenge it was last sent (TokenRenewal; one connection's frames are read in turn, so these are never raced).
         public DateTimeOffset TokenExpires { get; set; }
+        public bool TokenRenewed { get; init; }
         public byte[] PublicKey { get; init; } = [];
         public bool KnownBefore { get; set; }
         public (long Id, P256KeyPair Eph, byte[] Nonce)? RenewChallenge { get; set; }
@@ -287,8 +288,10 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         if (replaced != null) { await replaced.CloseAsync(CloseCodes.Replaced, "replaced"); }
         // Whether the account knew this device before this connection (TokenRenewal).
         var knownBefore = conn.KnownBefore = roster.Known(conn.Account.Id, _ => false)?.Any(m => m.Id == conn.DeviceId) == true;
-        // A host is recorded as itself: the id it proved and the name it gave, nothing a message says.
-        await roster.ConnectedAsync(conn.Account.Id, conn.DeviceId, conn.Name, conn.Kind, conn.Start);
+        // A host is recorded as itself: the id it proved and the name it gave, nothing a message says. One new to the account is marked
+        // when its first token was a renewed or nearly ended one (the roster keeps the mark only for a machine it did not know).
+        await roster.ConnectedAsync(conn.Account.Id, conn.DeviceId, conn.Name, conn.Kind, conn.Start,
+            knownBefore ? null : tokenRenewal.FirstTokenMark(conn.TokenRenewed, conn.TokenExpires));
 
         metrics.Connected(conn.Kind, conn.Site);
         socketLog.Information("connect {Conn} {Kind}; {Count} online in account", conn.Tag, conn.Kind, devices.Count);
@@ -356,7 +359,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         if (early) { await SendJsonAsync(ws, new { t = "challenge", eph = Wire.Hex(eph.Public), nonce = Wire.Hex(nonce), early = true }, ct); }
         var hello = await ReceiveControlAsync(ws, ct);
         if (hello.GetProperty("t").GetString() != "hello") { await RefuseAsync(ws, CloseCodes.Protocol, "expected-hello"); return null; }
-        var account = tokens.Validate(hello.GetProperty("token").GetString(), out var tokenExpires);
+        var account = tokens.Validate(hello.GetProperty("token").GetString(), out var tokenExpires, out var tokenRenewed);
         if (account is null) { await RefuseAsync(ws, CloseCodes.AuthFailed, "bad-token"); return null; }
         var pub = Wire.Unhex(hello.GetProperty("pub").GetString()!);
         try { P256KeyPair.AssertOnCurve(pub); }
@@ -379,7 +382,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
 
         return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello))
-            { TokenExpires = tokenExpires, PublicKey = pub };
+            { TokenExpires = tokenExpires, TokenRenewed = tokenRenewed, PublicKey = pub };
     }
 
     // Token renewal on an open connection (TokenRenewal; Eng m197): token-renew is answered with a fresh challenge (a new ephemeral and
@@ -1000,13 +1003,15 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         {
             version = Interlocked.Increment(ref presenceVersion);
             to = [.. devices.Values];
-            var list = to.Select(c => new { id = c.DeviceId, name = c.Name, kind = c.Kind, since = c.Since }).ToArray();
+            var list = to.Select(c => roster.FirstToken(accountId, c.DeviceId) is { } first
+                ? (object)new { id = c.DeviceId, name = c.Name, kind = c.Kind, since = c.Since, firstToken = first }
+                : new { id = c.DeviceId, name = c.Name, kind = c.Kind, since = c.Since }).ToArray();
             // known: the account's machines that are not here, with when each was last seen. Only
             // with a roster; older clients read devices alone and ignore it.
             var known = roster.Known(accountId, devices.ContainsKey);
             hasRoster = known is not null;
             object snapshot = known is not null
-                ? new { t = "presence", devices = list, known = known.Select(k => new { id = k.Id, name = k.Name, kind = k.Kind, lastSeen = k.LastSeen, start = k.Start }).ToArray() }
+                ? new { t = "presence", devices = list, known = known.Select(k => k.FirstToken is { } first ? (object)new { id = k.Id, name = k.Name, kind = k.Kind, lastSeen = k.LastSeen, start = k.Start, firstToken = first } : new { id = k.Id, name = k.Name, kind = k.Kind, lastSeen = k.LastSeen, start = k.Start }).ToArray() }
                 : new { t = "presence", devices = list };
             message = JsonSerializer.SerializeToUtf8Bytes(snapshot);
         }

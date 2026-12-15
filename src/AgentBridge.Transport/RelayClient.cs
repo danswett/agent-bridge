@@ -8,14 +8,29 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Transport;
 
-public sealed record PresenceEntry(string Id, string Name, string Kind, DateTimeOffset Since);
+// FirstToken: the relay's mark on a host new to the account whose first token was renewed or nearly ended (FirstTokens).
+public sealed record PresenceEntry(string Id, string Name, string Kind, DateTimeOffset Since, string? FirstToken = null);
 
 // One of the account's machines that is not connected, as the relay's roster remembers it
 // (docs/protocol/roster.md).
-public sealed record KnownMachine(string Id, string Name, string Kind, DateTimeOffset LastSeen, string? Start = null)
+public sealed record KnownMachine(string Id, string Name, string Kind, DateTimeOffset LastSeen, string? Start = null, string? FirstToken = null)
 {
     // The words for an offline machine whose start mode is recorded; "Offline" when it is not.
     public string StatusWords => StartModes.Words(Start);
+}
+
+// The relay's mark on a host new to the account (docs/protocol/roster.md, "firstToken"; Eng m201): its first connection came with a
+// renewed token, or one near its end, which is what a token taken from another machine looks like. Anything else is no mark.
+public static class FirstTokens
+{
+    public const string Renewed = "renewed", NearExpiry = "near-expiry";
+    public static string? Clean(string? s) => s is Renewed or NearExpiry ? s : null;
+    public static string? Words(string? s) => Clean(s) switch
+    {
+        Renewed => "First joined with a renewed sign-in, not a new one: make sure this machine is yours",
+        NearExpiry => "First joined with a sign-in near its end, not a new one: make sure this machine is yours",
+        _ => null,
+    };
 }
 
 // How a host starts, as it declares it in hello (docs/protocol/roster.md): "boot" starts without
@@ -640,17 +655,20 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     {
         IReadOnlyList<PresenceEntry> presence = [.. j.GetProperty("devices").EnumerateArray().Select(d => new PresenceEntry(
             d.GetProperty("id").GetString()!, d.GetProperty("name").GetString()!,
-            d.GetProperty("kind").GetString()!, d.GetProperty("since").GetDateTimeOffset()))];
+            d.GetProperty("kind").GetString()!, d.GetProperty("since").GetDateTimeOffset(), FirstTokenOf(d)))];
         IReadOnlyList<KnownMachine>? known = j.TryGetProperty("known", out var k) && k.ValueKind == JsonValueKind.Array
             ? [.. k.EnumerateArray().Select(d => new KnownMachine(
                 d.GetProperty("id").GetString()!, d.GetProperty("name").GetString()!,
                 d.GetProperty("kind").GetString()!, d.GetProperty("lastSeen").GetDateTimeOffset(),
-                d.TryGetProperty("start", out var st) && st.ValueKind == JsonValueKind.String ? StartModes.Clean(st.GetString()) : null))]
+                d.TryGetProperty("start", out var st) && st.ValueKind == JsonValueKind.String ? StartModes.Clean(st.GetString()) : null, FirstTokenOf(d)))]
             : null;
         var previous = Snapshot with { Previous = null };
         Volatile.Write(ref snapshot, new PresenceSnapshot(presence, known) { Previous = previous });
         PresenceChanged?.Invoke(presence);
     }
+
+    static string? FirstTokenOf(JsonElement d) =>
+        d.TryGetProperty("firstToken", out var f) && f.ValueKind == JsonValueKind.String ? FirstTokens.Clean(f.GetString()) : null;
 
     public async Task<PresenceEntry> WaitForPeerAsync(Func<PresenceEntry, bool> match, TimeSpan timeout)
     {

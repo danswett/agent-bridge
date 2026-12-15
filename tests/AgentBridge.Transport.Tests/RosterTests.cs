@@ -366,6 +366,63 @@ public class RosterTests
         Assert.Equal("unsupported", await app.Relay.ForgetAsync(host.Id));
     }
 
+    static string Renewed(TestRelay relay, long id, string login) =>
+        relay.App.Services.GetRequiredService<Tokens>().Issue(new Account(id.ToString(), login), renewed: true).Token;
+
+    // Eng m201 (token renewal's residual): a machine new to the account whose first connection came with a renewed token, or one near
+    // its end, is marked in the machine list, online and offline; one the account already had is not, whatever token it uses later.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_new_machine_whose_first_token_was_renewed_or_nearly_ended_is_marked_and_a_known_one_is_not()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        var app = await relay.ConnectAsync(token, "app", "app");
+        using var homeKey = P256KeyPair.Generate();
+        await LeaveAsync(relay, await relay.ConnectAsync(token, "home", "host", homeKey), app);
+        var home = await relay.ConnectAsync(Renewed(relay, 1, "octo"), "home", "host", homeKey);
+        var copied = await relay.ConnectAsync(Renewed(relay, 1, "octo"), "elsewhere", "host");
+
+        Assert.Null((await app.Relay.WaitForPeerAsync(p => p.Id == home.Id, Patience)).FirstToken);
+        Assert.Equal(FirstTokens.Renewed, (await app.Relay.WaitForPeerAsync(p => p.Id == copied.Id, Patience)).FirstToken);
+        await LeaveAsync(relay, copied, app);
+        Assert.Equal(FirstTokens.Renewed, (await UntilKnownAsync(app, copied.Id)).FirstToken);
+
+        await using var shortLived = await TestRelay.StartAsync(o => o.TokenLifetime = TimeSpan.FromDays(5));
+        var watcher = await shortLived.ConnectAsync(shortLived.TokenFor(2, "dana"), "app", "app");
+        var late = await shortLived.ConnectAsync(shortLived.TokenFor(2, "dana"), "late", "host");
+        Assert.Equal(FirstTokens.NearExpiry, (await watcher.Relay.WaitForPeerAsync(p => p.Id == late.Id, Patience)).FirstToken);
+    }
+
+    // A relay that has not yet read the account's stored roster cannot tell a new machine from a known one: the stored copy decides,
+    // so a machine it has is never marked by a reconnect, and a mark it has survives a restart.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task After_a_restart_the_stored_roster_decides_which_machines_are_marked()
+    {
+        var store = new MemoryRosterStore();
+        var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        using var homeKey = P256KeyPair.Generate();
+        string copiedId;
+        await using (var relay = await TestRelay.StartAsync(o => { o.TokenKey = key; o.Roster.Store = store; }))
+        {
+            var app = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "app", "app");
+            await LeaveAsync(relay, await relay.ConnectAsync(relay.TokenFor(1, "octo"), "home", "host", homeKey), app);
+            var copied = await relay.ConnectAsync(Renewed(relay, 1, "octo"), "elsewhere", "host");
+            copiedId = copied.Id;
+            await LeaveAsync(relay, copied, app);
+            await UntilKnownAsync(app, copiedId);
+            await relay.App.StopAsync();
+        }
+
+        await using var again = await TestRelay.StartAsync(o => { o.TokenKey = key; o.Roster.Store = store; });
+        var home = await again.ConnectAsync(Renewed(again, 1, "octo"), "home", "host", homeKey);
+        var phone = await again.ConnectAsync(again.TokenFor(1, "octo"), "phone", "pwa");
+        Assert.Equal(FirstTokens.Renewed, (await UntilKnownAsync(phone, copiedId)).FirstToken);
+        await Wait.UntilAsync(() => phone.Relay.Presence.Any(p => p.Id == home.Id), "home online");
+        Assert.Null(phone.Relay.Presence.Single(p => p.Id == home.Id).FirstToken);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_restarted_relay_still_knows_the_accounts_machines_from_its_store()
@@ -480,6 +537,148 @@ public class RosterTests
 
     static RosterDocument Read(MemoryRosterStore store, MachineRoster roster, string account) =>
         JsonSerializer.Deserialize<RosterDocument>(store.ReadAsync(roster.NameOf(account), default).Result!.Body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+
+    // A machine marked as it connected while the stored roster could not be read keeps the mark for the read that settles it.
+    [Fact]
+    public async Task A_mark_waits_out_a_store_that_cannot_be_read_and_is_kept_once_it_can()
+    {
+        var store = new FlakyStore { Down = true };
+        var (roster, time) = Replica(store, Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)), configure: r => r.StoreTimeout = TimeSpan.FromMilliseconds(50));
+        var host = Id();
+        await roster.ConnectedAsync("1", host, "elsewhere", "host", firstToken: FirstTokens.Renewed);
+        Assert.Null(roster.FirstToken("1", host));
+
+        store.Down = false;
+        time.Advance(TimeSpan.FromMinutes(1));
+        await roster.FlushAsync();
+        Assert.Equal(FirstTokens.Renewed, roster.FirstToken("1", host));
+        Assert.Equal(FirstTokens.Renewed, Read(store.Inner, roster, "1").Machines.Single().FirstToken);
+    }
+
+    // A machine forgotten and back is new again, and a later read of the copy from before the forget does not take its mark away.
+    [Fact]
+    public async Task A_forgotten_machine_back_with_a_renewed_token_keeps_its_mark_over_an_older_stored_copy()
+    {
+        var store = new MemoryRosterStore();
+        var (roster, time) = Replica(store, Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)));
+        var host = Id();
+        await roster.ConnectedAsync("1", host, "desk", "host");
+        roster.Disconnected("1", host, "host");
+        time.Advance(TimeSpan.FromSeconds(50));
+        await roster.FlushAsync();
+        time.Advance(TimeSpan.FromSeconds(11));
+        Assert.Null(roster.Forget("1", host, _ => false));
+        await roster.ConnectedAsync("1", host, "desk", "host", firstToken: FirstTokens.Renewed);
+        Assert.Equal(FirstTokens.Renewed, roster.FirstToken("1", host));
+
+        // The read due a minute after the first one, of the copy written before the forget.
+        await roster.FlushAsync();
+        Assert.Equal(FirstTokens.Renewed, roster.FirstToken("1", host));
+    }
+
+    // And the other way: one marked before it was forgotten, back with a fresh sign-in, does not take the old mark back from that copy.
+    [Fact]
+    public async Task A_forgotten_machine_back_with_a_fresh_sign_in_does_not_take_its_old_mark_back()
+    {
+        var store = new MemoryRosterStore();
+        var (roster, time) = Replica(store, Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)));
+        var host = Id();
+        await roster.ConnectedAsync("1", host, "desk", "host", firstToken: FirstTokens.Renewed);
+        roster.Disconnected("1", host, "host");
+        time.Advance(TimeSpan.FromSeconds(50));
+        await roster.FlushAsync();
+        Assert.Equal(FirstTokens.Renewed, Read(store, roster, "1").Machines.Single().FirstToken);
+        time.Advance(TimeSpan.FromSeconds(11));
+        Assert.Null(roster.Forget("1", host, _ => false));
+        await roster.ConnectedAsync("1", host, "desk", "host");
+
+        await roster.FlushAsync();
+        Assert.Null(roster.FirstToken("1", host));
+    }
+
+    // Two relays in a deploy: the draining one saw the machine's marked first connection, the next a later plain one. The mark is kept.
+    [Fact]
+    public async Task A_later_sighting_on_another_relay_does_not_take_away_the_first_connections_mark()
+    {
+        var store = new MemoryRosterStore();
+        var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var (draining, _) = Replica(store, key, time);
+        var (next, _) = Replica(store, key, time);
+        var host = Id();
+        await draining.ConnectedAsync("1", host, "desk", "host", firstToken: FirstTokens.Renewed);
+        draining.Disconnected("1", host, "host");
+        await next.ConnectedAsync("1", Id(), "phone", "pwa");
+        time.Advance(TimeSpan.FromSeconds(1));
+        await next.ConnectedAsync("1", host, "desk", "host");
+        next.Disconnected("1", host, "host");
+
+        await draining.FlushAsync();
+        await next.FlushAsync();
+        Assert.Equal(FirstTokens.Renewed, next.FirstToken("1", host));
+        Assert.Equal(FirstTokens.Renewed, Read(store, next, "1").Machines.Single(m => m.Id == host).FirstToken);
+    }
+
+    // Nor from another relay that still holds the copy from before the forget: the copy after it is a generation on, and decides.
+    [Fact]
+    public async Task Another_relay_holding_the_machine_from_before_its_forget_does_not_give_its_mark_back()
+    {
+        var store = new MemoryRosterStore();
+        var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var (a, _) = Replica(store, key, time);
+        var (b, _) = Replica(store, key, time);
+        var host = Id();
+        await a.ConnectedAsync("1", host, "desk", "host", firstToken: FirstTokens.Renewed);
+        a.Disconnected("1", host, "host");
+        await a.FlushAsync();
+        await b.ConnectedAsync("1", Id(), "phone", "pwa");
+        Assert.Equal(FirstTokens.Renewed, b.Known("1", _ => false)!.Single(m => m.Id == host).FirstToken);
+
+        time.Advance(TimeSpan.FromSeconds(31));
+        Assert.Null(a.Forget("1", host, _ => false));
+        await a.ConnectedAsync("1", host, "desk", "host");
+        a.Disconnected("1", host, "host");
+        await a.FlushAsync();
+        time.Advance(TimeSpan.FromSeconds(61));
+        await b.FlushAsync();
+        time.Advance(TimeSpan.FromSeconds(61));
+        await a.FlushAsync();
+
+        Assert.Null(b.Known("1", _ => false)!.Single(m => m.Id == host).FirstToken);
+        Assert.Null(a.FirstToken("1", host));
+        Assert.Null(Read(store, a, "1").Machines.Single(m => m.Id == host).FirstToken);
+    }
+
+    // Back on a relay that has not yet read the account: its read of the forget makes the machine a generation on all the same.
+    [Fact]
+    public async Task A_machine_back_on_a_restarted_relay_before_its_first_read_is_still_a_generation_on()
+    {
+        var store = new MemoryRosterStore();
+        var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var (a, _) = Replica(store, key, time);
+        var (b, _) = Replica(store, key, time);
+        var host = Id();
+        await a.ConnectedAsync("1", host, "desk", "host", firstToken: FirstTokens.Renewed);
+        a.Disconnected("1", host, "host");
+        await a.FlushAsync();
+        await b.ConnectedAsync("1", Id(), "phone", "pwa");
+        time.Advance(TimeSpan.FromSeconds(31));
+        Assert.Null(a.Forget("1", host, _ => false));
+        await a.FlushAsync();
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        var (restarted, _) = Replica(store, key, time);
+        await restarted.ConnectedAsync("1", host, "desk", "host");
+        restarted.Disconnected("1", host, "host");
+        await restarted.FlushAsync();
+        time.Advance(TimeSpan.FromSeconds(61));
+        await b.FlushAsync();
+
+        Assert.NotNull(Read(store, restarted, "1").Machines.Single(m => m.Id == host).Rejoined);
+        Assert.Null(b.Known("1", _ => false)!.Single(m => m.Id == host).FirstToken);
+    }
 
     [Theory]
     [InlineData(false)]
