@@ -357,4 +357,23 @@ public sealed partial class DeliveryLaneSchedulerTests
         store.Put(person.Public, TrustedPeerStore.Person, fixture.Time.GetUtcNow().AddHours(1));
         Assert.False(proof.Current(trust, "account"));
     }
+
+    // #6215: a typed offer the composer cannot show is refused at offer by name, telling the sender about how much fits now
+    // (always less than the body, never the documented limit), and a body of emoji is sized between scalars, never thrown on.
+    [Fact]
+    public void A_typed_offer_too_large_for_the_composer_names_about_how_much_fits_now()
+    {
+        using var f = new Fake(dispatch: true);
+        foreach (var sender in new[] { new DeliverySender("agent"), new DeliverySender("me", Owner: true) })
+        {
+            var refused = f.Scheduler.Offer(Guid.NewGuid(), "target", sender, new string('x', 4096), () => true, composerFit: t => t.Length <= 512);
+            Assert.Equal((DeliveryOfferState.Refused, "tooLargeToVerify"), (refused.State, refused.Code));
+            var room = int.Parse(System.Text.RegularExpressions.Regex.Match(refused.Reason ?? "", @"about (\d+) characters fit now").Groups[1].Value);
+            Assert.InRange(room, 1, 511);
+            var emoji = f.Scheduler.Offer(Guid.NewGuid(), "target", sender, string.Concat(Enumerable.Repeat("\U0001F600", 500)), () => true,
+                composerFit: t => t.Length <= 512);
+            Assert.Equal("tooLargeToVerify", emoji.Code);
+            Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "short", () => true, composerFit: t => t.Length <= 512).State);
+        }
+    }
 }
