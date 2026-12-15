@@ -1156,7 +1156,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     string? TypedByDefault(Plan plan, LaunchRequest request) =>
         options.Headless is not { Composed: true } ? "this host's headless path is not composed"
         : options.HeadlessOn?.Invoke() != true ? "agents.headless.copilot is off"
-        : options.Headless.Admits() is { } refused ? refused
         : plan.Launcher.Id != "copilot" ? "only Copilot runs headless"
         : plan.Resume is not null || plan.Transfer is not null || plan.OneShot ? "only a new session runs headless"
         : plan.Isolated is not null ? "a new worktree runs typed"
@@ -1166,7 +1165,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Asked for by the launcher; the host's own defaults alone do not keep it typed (they are not applied, logged in RunAsync).
         : request.Effort is not null || request.Context is not null ? "an effort or context was asked for (the headless runtime applies only the model)"
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
-        : null;
+        // Last: it may open the headless store, so a launch that is typed anyway never touches it.
+        : options.Headless.Admits();
 
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)

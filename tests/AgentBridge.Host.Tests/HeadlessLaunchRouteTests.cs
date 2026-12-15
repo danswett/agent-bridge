@@ -19,7 +19,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool Composed { get; init; } = true;
         // What the headless side would refuse a new launch for (its account, its launch store's room).
         public string? Refuses { get; init; }
-        public string? Admits() => Refuses;
+        public int Probed { get; private set; }
+        public string? Admits() { Probed++; return Refuses; }
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
             Seen.Add(start);
@@ -113,6 +114,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal((headless ? 1 : 0, headless || which == "worktree" ? 0 : 1), (taken.Seen.Count, starter.Specs.Count));
         Assert.Equal(why is not null, logged.Any(l => l.Contains("typed, not headless by default", StringComparison.Ordinal)));
         if (why is not null) { Assert.Contains(logged, l => l.Contains(why, StringComparison.Ordinal)); }
+        // A launch that is typed anyway never opens the headless store.
+        if (which is "worktree" or "switch off") { Assert.Equal(0, taken.Probed); }
     }
 
     // Chief ruling (Dec 15, the owner's full default): an effort the host's own defaults give is not applied and the launch is headless, said in

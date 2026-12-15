@@ -106,10 +106,21 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
 
     // What LaunchAsync would refuse a new launch for before spawning anything, read without starting or persisting.
-    public string? Admits() => !enabled() ? Off
-        : Launch() is null ? "this host is not signed in to an account"
-        : !Composed ? NotComposed
-        : Existing()?.LaunchRoom() is { } full ? $"the headless launch store has no room ({full})" : null;
+    // A store that cannot be opened or measured is a fixed reason, never a throw: the caller then launches typed.
+    public string? Admits()
+    {
+        try
+        {
+            return !enabled() ? Off
+                : Launch() is null ? "this host is not signed in to an account"
+                : !Composed ? NotComposed
+                : Existing()?.LaunchRoom() is { } full ? $"the headless launch store has no room ({full})" : null;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            return $"the headless launch store could not be read ({e.GetType().Name})";
+        }
+    }
 
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.

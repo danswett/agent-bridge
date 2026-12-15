@@ -51,6 +51,16 @@ public sealed class HeadlessLauncherTests : IDisposable
         return (key, nonce, launching);
     }
 
+    // #7634: the headless-by-default probe never throws; a store that cannot be opened is a reason, so the launch goes typed.
+    [Fact]
+    public void Admits_turns_a_store_that_cannot_be_opened_into_a_reason()
+    {
+        var headless = new HeadlessLauncher(() => true, () => throw new StoreBackpressureException("db"), () => "acct", root,
+            () => @"C:\fake\copilot.exe", (_, _) => Keeper);
+        Assert.Equal("the headless launch store could not be read (StoreBackpressureException)", headless.Admits());
+        Assert.Null(Open().Admits());
+    }
+
     [Fact]
     public async Task A_launch_starts_one_keeper_and_answers_started_with_the_session_its_keeper_named()
     {
