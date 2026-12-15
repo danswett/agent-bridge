@@ -207,6 +207,43 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         Assert.Equal(cut ? 2 : 1, offered.Count);
     }
 
+    // A page of only refused sessions is still cut, and a session past both lists is still Agency's to resume.
+    [Fact]
+    public async Task Past_a_cut_Agency_list_an_old_session_found_by_its_id_resumes_under_Agency()
+    {
+        const string Old = "88888888-8888-4888-8888-888888888888";
+        var now = DateTime.UtcNow;
+        void Stored(string id, string summary, DateTime at, bool transcript)
+        {
+            Resumable(id, app, summary);
+            var dir = Path.Combine(f.CopilotHome, "session-state", id);
+            if (transcript) { File.WriteAllText(Path.Combine(dir, "events.jsonl"), "{}\n"); File.SetLastWriteTimeUtc(Path.Combine(dir, "events.jsonl"), at); }
+            Directory.SetLastWriteTimeUtc(dir, at);
+        }
+        Stored(First, "Recent", now, true);
+        Stored(Old, "Long ago", now.AddYears(-1), true);
+        for (var i = 0; i < ResumableStore.ScanLimit; i++) { Stored($"{i:x8}-0000-4000-8000-000000000000", "Filler", now.AddDays(-1), false); }
+        var output = JsonSerializer.Serialize(new
+        {
+            sessions = new[] { new { session_id = Second, can_resume = false, summary = "Refused", folder = app } },
+            next_cursor = "more",
+        });
+        var agency = new Scans { Answer = () => Task.FromResult(new CommandResult(true, false, 0, output)) };
+        var catalog = new AgencyCatalog(agency);
+        var service = Service(catalog);
+        await catalog.SessionsAsync(AgencyExe);
+
+        var offered = (await service.OptionsAsync()).Resumable;
+        var listed = Assert.Single(offered, r => r.Id is First or Second or Old);
+        Assert.Equal((First, "agency"), (listed.Id, listed.Launcher));
+        starter.AfterStart = _ => Resumable(Old, app, "Long ago");
+
+        var result = await service.LaunchAsync(Resume(Old), "phone").WaitAsync(Patience);
+
+        Assert.Equal((LaunchOutcome.Started, Old), (result.Outcome, result.Session));
+        Assert.Equal(AgencyExe, Assert.Single(starter.Specs).Executable);
+    }
+
     [Fact]
     public async Task A_restore_with_no_scan_that_ever_worked_waits_for_one_scan_not_two()
     {

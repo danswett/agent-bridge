@@ -609,7 +609,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     async Task<(List<Offered> Offered, bool Pending, Omission? Omitted)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, bool cached, CancellationToken ct, CancellationToken budget)
     {
         if (Config.ResumeCount <= 0) { return ([], false, null); }
-        var (candidates, pending) = await CandidatesAsync(executables, cached, ct);
+        var (candidates, pending, _) = await CandidatesAsync(executables, cached, ct);
         var once = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var ordered = candidates.Where(e => once.Add(e.Id))
             .OrderByDescending(e => e.Updated ?? DateTimeOffset.MinValue)
@@ -731,7 +731,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Every installed agent's stored sessions, each under the launcher that resumes it (Agency's own
     // list when it has one, Copilot's store otherwise), before any is checked or cut.
-    async Task<(IEnumerable<ResumeEntry> Entries, bool Pending)> CandidatesAsync(IReadOnlyDictionary<string, string> executables, bool cached, CancellationToken ct)
+    async Task<(IEnumerable<ResumeEntry> Entries, bool Pending, IReadOnlySet<string>? Cut)> CandidatesAsync(IReadOnlyDictionary<string, string> executables, bool cached, CancellationToken ct)
     {
         var kinds = new HashSet<string>(StringComparer.Ordinal);
         if (executables.ContainsKey("claude")) { kinds.Add("claude"); }
@@ -743,7 +743,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             if (cached) { var last = agency.CachedSessions(a); fromAgency = last.Entries; pending = !last.Ready; }
             else { fromAgency = await agency.SessionsAsync(a, ct); }
-            cut = fromAgency.Count > 0 ? agency.Cut(a) : null;
+            cut = (fromAgency as AgencyCatalog.CutSessions)?.Refused;
         }
         var copilotLauncher = executables.ContainsKey("copilot") ? "copilot" : executables.ContainsKey("agency") ? "agency" : null;
         if ((fromAgency.Count == 0 || cut is not null) && copilotLauncher is not null) { kinds.Add("copilot"); }
@@ -753,15 +753,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // the sessions Agency would have listed past the cut: under Agency, and after its own, which win a repeat. Not
         // one Agency's page said cannot be resumed, nor one with no conversation, which Agency does not list either.
         var copilot = stored.Where(e => e.Agent == AgentKind.Copilot);
-        if (cut is not null) { copilot = copilot.Where(e => !cut.Contains(e.Id) && HasTranscript(e.Id)); }
+        if (cut is not null) { copilot = copilot.Where(e => PastCut(cut, e.Id)); }
         var candidates = stored.Where(e => e.Agent != AgentKind.Copilot).Concat(fromAgency.Select(WithCopilotActivity))
             .Concat(copilot.Select(e => e with { Launcher = cut is not null ? "agency" : copilotLauncher! }));
         // An agent whose discovery is held may have a live session discovery could not see, and
         // offering it would put two CLIs on one transcript; none of its sessions is offered
         // until a complete pass (§6.3 invariants 6 and 10).
         if (source.Held is { } held) { candidates = candidates.Where(e => !held.Agents.Contains(e.Agent)); }
-        return (candidates, pending);
+        return (candidates, pending, cut);
     }
+
+    bool PastCut(IReadOnlySet<string> cut, string id) => !cut.Contains(id) && HasTranscript(id);
 
     bool HasTranscript(string id)
     {
@@ -798,14 +800,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Building the resume list just waited for a scan, so the list is taken as held: with no
         // scan that ever worked, waiting again doubled a restore's delay. With resume lists off
         // (resumeCount 0) nothing has scanned yet, and this does.
-        if ((await CandidatesAsync(executables, Config.ResumeCount > 0, ct)).Entries.FirstOrDefault(Same) is { } listed) { return listed; }
+        var (candidates, _, cut) = await CandidatesAsync(executables, Config.ResumeCount > 0, ct);
+        if (candidates.FirstOrDefault(Same) is { } listed) { return listed; }
         var kinds = new HashSet<string>(StringComparer.Ordinal);
         if (executables.ContainsKey("claude")) { kinds.Add("claude"); }
         if (executables.ContainsKey("codex")) { kinds.Add("codex"); }
         var copilotLauncher = executables.ContainsKey("copilot") ? "copilot" : executables.ContainsKey("agency") ? "agency" : null;
         if (copilotLauncher is not null) { kinds.Add("copilot"); }
         if (await Task.Run(() => resumable.Find(id, kinds), ct) is not { } found) { return null; }
-        if (found.Agent == AgentKind.Copilot) { found = found with { Launcher = copilotLauncher! }; }
+        // Past a cut Agency list, as in the top-up: Agency would have listed it, and resumes it with its profile.
+        if (found.Agent == AgentKind.Copilot) { found = found with { Launcher = cut is not null && PastCut(cut, found.Id) ? "agency" : copilotLauncher! }; }
         return source.Held is { } held && held.Agents.Contains(found.Agent) ? null : found;
     }
 

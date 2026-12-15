@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text.Json;
 using AgentBridge.Host.Core.Usage;
@@ -25,8 +26,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     readonly Action<string> log = log ?? (_ => { });
     // The newest-started scan that worked, and whether a background scan must run again.
     readonly object scanLock = new();
-    // Cut: null unless Agency had more than the limit (it printed a next cursor); then the ids its page listed as not resumable.
-    (string Exe, IReadOnlyList<ResumeEntry> Entries, IReadOnlySet<string>? Cut)? scanned;
+    (string Exe, IReadOnlyList<ResumeEntry> Entries)? scanned;
     long nextScan, publishedScan;
     bool scanning, again;
     long? backgroundEnded;
@@ -79,12 +79,13 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         finally { sessionsGate.Release(); }
     }
 
-    // Null unless the held list is only Agency's newest SessionLimit; then the ids that page listed as not resumable.
-    // Agency ranks by its own updated_at, which can stay at a session's start, so the caller tops a cut list up from
-    // Copilot's store, ranked by transcript activity, leaving out what Agency said cannot be resumed.
-    public IReadOnlySet<string>? Cut(string agency)
+    // A list that is only Agency's newest SessionLimit (it printed a next cursor), with the ids that page listed as not
+    // resumable. Agency ranks by its own updated_at, which can stay at a session's start, so the caller tops a cut list
+    // up from Copilot's store, ranked by transcript activity, leaving out what Agency said cannot be resumed. The cut
+    // rides on the list, so the two always come from one scan, and a page of only refused sessions is still cut.
+    public sealed class CutSessions(IList<ResumeEntry> entries, IReadOnlySet<string> refused) : ReadOnlyCollection<ResumeEntry>(entries)
     {
-        lock (scanLock) { return scanned is { } s && s.Exe == agency ? s.Cut : null; }
+        public IReadOnlySet<string> Refused => refused;
     }
 
     IReadOnlyList<ResumeEntry>? Held(string agency)
@@ -156,11 +157,10 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         }
         var ms = (long)time.GetElapsedTime(started).TotalMilliseconds;
         IReadOnlyList<ResumeEntry>? entries = null;
-        IReadOnlySet<string>? cut = null;
         var failure = r.TimedOut ? "timed out" : "failed";
         if (r.Ran && !r.TimedOut && r.ExitCode == 0)
         {
-            try { entries = ParseSessions(r.Output, out cut); }
+            try { entries = ParseSessions(r.Output); }
             catch (JsonException) { failure = "returned invalid data"; }
         }
         var cached = r.TimedOut ? $"cached {Held(agency)?.Count.ToString(CultureInfo.InvariantCulture) ?? "unknown"} sessions, " : "";
@@ -171,7 +171,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             {
                 if (scan > publishedScan)
                 {
-                    scanned = (agency, entries, cut);
+                    scanned = (agency, entries);
                     publishedScan = scan;
                 }
             }
@@ -199,9 +199,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         return names;
     }
 
-    internal static IReadOnlyList<ResumeEntry> ParseSessions(string output) => ParseSessions(output, out _);
-
-    internal static IReadOnlyList<ResumeEntry> ParseSessions(string output, out IReadOnlySet<string>? cut)
+    internal static IReadOnlyList<ResumeEntry> ParseSessions(string output)
     {
         // Agency prints a banner and a log path before the payload.
         var start = output.IndexOf('{');
@@ -222,8 +220,8 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             DateTimeOffset? updated = Str(item, "updated_at") is { } u && DateTimeOffset.TryParse(u, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var t) ? t : null;
             list.Add(new ResumeEntry(id.ToLowerInvariant(), AgentKind.Copilot, "agency", Str(item, "summary") ?? "", Str(item, "folder"), updated));
         }
-        cut = doc.RootElement.TryGetProperty("next_cursor", out var next) && next.ValueKind == JsonValueKind.String && next.GetString() is { Length: > 0 } ? refused : null;
-        return list;
+        return doc.RootElement.TryGetProperty("next_cursor", out var next) && next.ValueKind == JsonValueKind.String && next.GetString() is { Length: > 0 }
+            ? new CutSessions(list, refused) : list;
     }
 
     static string? Str(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
