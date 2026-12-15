@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 
 namespace AgentBridge.App.Core;
 
@@ -19,6 +20,7 @@ public sealed class MachineRowViewModel : Observable
     bool canShowSessions;
     bool canCheckHere;
     string hostVersionText = "Host version: Not confirmed yet";
+    string? firstTokenText;
     MachineUpdateViewModel? update;
     MachineDiagnosisViewModel? diagnosis;
 
@@ -112,6 +114,14 @@ public sealed class MachineRowViewModel : Observable
         internal set { if (Set(ref diagnosis, value)) { Raise(nameof(HasDiagnosis)); } }
     }
     public bool HasDiagnosis => diagnosis is not null;
+    // Shown on the row, never only in a tooltip (Eng m201): a machine new to the account whose first connection came with a renewed
+    // or nearly ended sign-in, which is what one taken from another machine looks like (FirstTokens).
+    public string? FirstTokenText
+    {
+        get => firstTokenText;
+        internal set { if (Set(ref firstTokenText, value)) { Raise(nameof(HasFirstToken)); } }
+    }
+    public bool HasFirstToken => firstTokenText is not null;
     public OfflineMachineViewModel? Offline { get; }
     public bool IsOffline => Offline is not null;
     public string ShowSessionsName => $"Show the sessions on {name}";
@@ -156,6 +166,7 @@ public sealed partial class MainViewModel
             row.CanCheckHere = m.IsLocal && CheckLocal is not null;
             row.Update = MachineUpdates.FirstOrDefault(u => u.Key == m.Key);
             var version = m.Host.Hello?.Machine.HostVersion;
+            row.FirstTokenText = m.IsLocal ? null : FirstTokens.Words(m.FirstToken);
             row.HostVersionText = connected && !m.Offline && m.SnapshotCurrent && m.Host.Sessions.Held is null
                 ? string.IsNullOrWhiteSpace(version) ? "Host version: Not reported" : $"Host version: {version}"
                 : "Host version: Not confirmed yet";
@@ -171,6 +182,7 @@ public sealed partial class MainViewModel
             var row = MachineRows.FirstOrDefault(r => r.Key == key && r.Offline == o) ?? new MachineRowViewModel(key, o);
             row.Name = o.Name;
             row.Status = restartingRows.Contains(o.Id) ? UpdateNowWords.Restarting : o.Status;
+            row.FirstTokenText = FirstTokens.Words(o.FirstToken);
             want.Add(row);
         }
         foreach (var gone in MachineRows.Except(want).ToList()) { MachineRows.Remove(gone); }

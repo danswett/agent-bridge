@@ -699,6 +699,24 @@ public sealed class FleetTests : IAsyncLifetime
         Assert.Single(main.AllMachines);
     }
 
+    // Eng m201: a machine new to the account whose first connection came with a renewed or nearly ended token says so on its row, in
+    // words, online and offline; this machine and an unmarked one say nothing.
+    [Fact]
+    public async Task A_machine_the_relay_marks_says_so_on_its_row_online_and_offline()
+    {
+        string? Words(string key) => TestUi.Read(() => main.MachineRows.SingleOrDefault(r => r.Key == key)?.FirstTokenText);
+        link.Known = [];
+        await BothMachinesAsync();
+        Assert.Null(Words("remote-id"));
+        link.Set(FleetState.Connected, [new FleetHost("host-id", "Test PC", FirstTokens.Renewed), new FleetHost("remote-id", "Build server", FirstTokens.Renewed)]);
+        await Wait.UntilAsync(() => Words("remote-id") == FirstTokens.Words(FirstTokens.Renewed), "the online row's mark");
+        Assert.Null(Words("local"));
+
+        link.Known = [new KnownMachine("remote-id", "Build server", "host", Make.T0, FirstToken: FirstTokens.NearExpiry)];
+        await GoneAsync();
+        await Wait.UntilAsync(() => Words("offline:remote-id") == FirstTokens.Words(FirstTokens.NearExpiry), "the offline row's mark");
+    }
+
     [Fact]
     public async Task An_offline_machines_rows_go_after_fifteen_minutes_and_it_stays_listed_with_the_offline_machines()
     {
@@ -1978,10 +1996,12 @@ public sealed class FleetTests : IAsyncLifetime
             hosts = [.. now.Select(h => new FleetHost(h.Id, h.Name))];
         }
 
-        public void Set(FleetState state, params (string Id, string Name)[] hosts)
+        public void Set(FleetState state, params (string Id, string Name)[] hosts) => Set(state, [.. hosts.Select(h => new FleetHost(h.Id, h.Name))]);
+
+        public void Set(FleetState state, FleetHost[] hosts)
         {
             State = state;
-            Hosts = [.. hosts.Select(h => new FleetHost(h.Id, h.Name))];
+            Hosts = hosts;
             DropAbsent();
             Changed?.Invoke();
         }

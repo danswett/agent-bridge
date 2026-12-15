@@ -26,12 +26,15 @@ public sealed class OfflineMachineViewModel : Observable
         name = m.Name;
         lastSeen = m.LastSeen;
         start = m.Start;
+        FirstToken = m.FirstToken;
         this.forget = forget;
         this.time = time;
     }
 
     public string Id { get; }
     public string Name => name;
+    // The relay's mark on it (FirstTokens).
+    public string? FirstToken { get; private set; }
     public DateTimeOffset LastSeen => lastSeen;
     // "Offline", or the plain words for a machine that said how it starts (a VM with no one
     // signed in; a laptop that starts only at sign-in).
@@ -52,6 +55,7 @@ public sealed class OfflineMachineViewModel : Observable
     {
         if (name != m.Name) { name = m.Name; Raise(nameof(Name)); Raise(nameof(ForgetName)); }
         if (start != m.Start) { start = m.Start; Raise(nameof(Status)); Raise(nameof(LastSeenText)); }
+        if (FirstToken != m.FirstToken) { FirstToken = m.FirstToken; Raise(nameof(FirstToken)); }
         if (lastSeen == m.LastSeen) { return; }
         lastSeen = m.LastSeen;
         Raise(nameof(LastSeen));

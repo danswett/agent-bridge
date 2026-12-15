@@ -54,6 +54,8 @@ public sealed class Machine : IAsyncDisposable
     public ToastPlanner? Toasts { get; }
     // What the relay's presence calls it, until its host says hello.
     public string? PresenceName { get; set; }
+    // The relay's mark on it (FirstTokens), from the same presence.
+    public string? FirstToken { get; set; }
     // The account (its id) the fleet listed it for, when known: its usage is that account's only
     // (#172). Null for this machine, and for a machine from a link that does not say.
     public string? ListedFor { get; set; }
@@ -123,8 +125,8 @@ public sealed class Machine : IAsyncDisposable
 // relay link (the same device key can be connected once).
 public enum FleetState { Off, SignedOut, Connecting, Connected, Refused, Elsewhere }
 
-// A host the relay says is online for the account.
-public sealed record FleetHost(string Id, string Name);
+// A host the relay says is online for the account. FirstToken: the relay's mark on it (FirstTokens).
+public sealed record FleetHost(string Id, string Name, string? FirstToken = null);
 
 // The app's way to the account's other machines: the relay's presence, and a channel to any
 // host in it. The relay in the app; a stand-in in tests and the demo.
@@ -364,6 +366,7 @@ public sealed class Fleet : IAsyncDisposable
             if (machines.TryGetValue(id, out var known))
             {
                 known.PresenceName = h.Name;
+                known.FirstToken = h.FirstToken;
                 if (known.Offline)
                 {
                     known.BackOnline();
@@ -373,6 +376,7 @@ public sealed class Fleet : IAsyncDisposable
             }
             var m = create(h);
             m.PresenceName = h.Name;
+            m.FirstToken = h.FirstToken;
             // Each machine, not the fleet, carries its account: the last account's machines are
             // still listed while the next one's are added, and leave one at a time.
             m.ListedFor = from;
@@ -555,7 +559,7 @@ public sealed class RelayFleetLink : IFleetLink
     public IReadOnlyList<FleetHost> Hosts => current is { } c ? HostsOf(c, c.Relay.Presence) : [];
 
     static IReadOnlyList<FleetHost> HostsOf(Current c, IReadOnlyList<PresenceEntry> presence) =>
-        [.. presence.Where(p => p.Kind == "host" && p.Id != c.Relay.DeviceId).Select(p => new FleetHost(p.Id, p.Name))];
+        [.. presence.Where(p => p.Kind == "host" && p.Id != c.Relay.DeviceId).Select(p => new FleetHost(p.Id, p.Name, p.FirstToken))];
 
     public IReadOnlyList<KnownMachine>? Offline => current?.Relay.Known;
 
