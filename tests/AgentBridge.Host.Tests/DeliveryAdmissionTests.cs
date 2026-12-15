@@ -90,7 +90,7 @@ public sealed class DeliveryAdmissionTests
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
         Assert.Single(Regex.Matches(program, @"new DeliveryGate\(").Cast<Match>());
-        Assert.Matches(@"relayBlobs, codexUnsettled, deliveryGate(, Fenced)?(, inputOwnership)?(, headless)?\)", program);
+        Assert.Matches(@"relayBlobs, codexUnsettled, deliveryGate(, Fenced)?(, inputOwnership)?(, headless)?(, inboxDelivery)?\)", program);
         Assert.Matches(@"Launcher\(source, g5, attachments, transfers, deliveryGate(, restore)?(, agentCredentials)?(, diagnosticsJournal)?, machine\.Name, agentAudit(, id => hooksNotSetUp\(id\))?(, Fenced)?(, inputOwnership)?(, headless)?\)", program);
         // Launches only carry an agent credential when the host hands its store to the launcher and the launcher on to LaunchService (#720).
         Assert.Matches(@"restore, agentCredentials, diagnosticsJournal, machine\.Name, agentAudit, id => hooksNotSetUp\(id\)(, Fenced)?(, inputOwnership)?(, headless)?\)", program);

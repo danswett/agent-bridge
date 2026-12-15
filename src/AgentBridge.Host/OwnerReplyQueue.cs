@@ -30,6 +30,9 @@ internal sealed class OwnerReplyQueue
     readonly Func<string, string?> launchHeld;
     readonly Action<string> log;
     internal Action? BeforeAdmission { get; init; }
+    // L5: a session whose input the inbox owns is never admitted here (its console is fenced, so a queued reply would never be typed); the
+    // owner's reply falls through to the replier, whose inbox route appends it. A same-ID lane replay still answers first.
+    internal IInputOwnership? InputOwnership { get; init; }
     internal OwnerReplyQueue(LaneComposition lane, ISessionSource source, ISessionReplier replier,
         IConsoleInjector injector, Func<string?> account, Func<OwnerReplyAuthority, bool> authorized,
         Func<string?> readOnly, Func<string, string?> launchHeld, Action<string>? log = null)
@@ -51,6 +54,7 @@ internal sealed class OwnerReplyQueue
         var unsupported = request.Clear is not null || request.Attachments is { Count: > 0 };
         if (lane.Replay(id, request.Id, sender, request.Text ?? "") is { } replay)
         { return unsupported ? Refuse("a queued text reply cannot become a clear or attachment reply") : Result(replay); }
+        if (InputOwnership?.InboxOwns(request.Id) == true) { return null; }
         var resolution = lane.Resolve();
         if (resolution.Status != LaneStatus.Ready)
         {
