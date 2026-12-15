@@ -448,7 +448,9 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
             // Thrown, not false: the caller retries a store that cannot be written, and false means only that there is no token to name.
             if (problem is not null) { throw new InvalidOperationException($"agent credentials are unavailable: {problem}"); }
             var now = time.GetUtcNow();
-            bool Unnamed(Record r) => r.Credential.Kind == "session" && r.Credential.Session == provisional && r.Credential.ExpiresAt > now;
+            // Bound to its keeper (at spawn) only: a token bound to nothing (a replayed launch's, prepared before it answered with the session
+            // its first keeper named) is never named, so it cannot revoke that session's live, keeper-bound credential.
+            bool Unnamed(Record r) => r.Credential.Kind == "session" && r.Credential.Session == provisional && r.Credential.ExpiresAt > now && r.Credential.RootPid != 0;
             if (records.FindIndex(Unnamed) < 0) { return false; }
             var replaced = records.Where(r => r.Credential.Session == session).ToList();
             var next = records.Where(r => r.Credential.Session != session).ToList();
@@ -469,9 +471,11 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     }
 
     // A keeper that named a second, different session (keeper.session refused "session-named"): its launch's credential is revoked.
-    public void RevokeLaunch(string launchId)
+    public void RevokeLaunch(string launchId) => RevokeLaunch(launchId, "its keeper named another session");
+
+    public void RevokeLaunch(string launchId, string why)
     {
-        lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.LaunchId == launchId, "its keeper named another session"); }
+        lock (gate) { Remove(r => r.Credential.Kind == "session" && r.Credential.LaunchId == launchId, why); }
     }
 
     // Whether this script credential may be used from this ancestry: not inside an agent session, and, for a task-bound one, only from a running instance of its
