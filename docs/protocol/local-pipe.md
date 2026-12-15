@@ -1120,7 +1120,8 @@ registers `agent-bridge-host.exe mcp` as before, as does an installed host whose
 host's log says why).
 On startup/update only a previously owned registration is refreshed, subject to read-only
 and messaging/kill guards; a deleted entry requires fresh setup consent, not automatic recreation.
-Existing stdio MCP children are not serving-host update blockers.
+Existing stdio MCP children, and readable `agent-bridge-host` runs of `send`, `inbox read`, `fleet list` and `fleet end`,
+are clients, not serving-host update blockers; the app waits up to 10 s for non-MCP ones to end.
 
 The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
 is what Copilot, Claude and Codex run, from a copy outside the installation, since Update.exe ends every
