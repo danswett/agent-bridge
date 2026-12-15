@@ -111,10 +111,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         try
         {
+            // Never creates the store (launch.options asks too): one made for an account the host later leaves makes HostInbox.Owns fail
+            // closed. A host with no store yet has room.
             return !enabled() ? Off
-                : Launch() is null ? "this host is not signed in to an account"
+                : account() is not { Length: > 0 } signedIn ? "this host is not signed in to an account"
                 : !Composed ? NotComposed
-                : Existing()?.LaunchRoom() is { } full ? $"the headless launch store has no room ({full})" : null;
+                : !File.Exists(InboxStore.FileOf(root, signedIn)) ? null
+                : store()?.LaunchRoom() is { } full ? $"the headless launch store has no room ({full})" : null;
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
