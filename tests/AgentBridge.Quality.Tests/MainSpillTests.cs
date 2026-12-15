@@ -87,8 +87,7 @@ public sealed class MainSpillTests
             .Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "main-spill");
         Assert.Equal("github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != ''", step["if"].ToString());
         Assert.Equal("true", step["continue-on-error"].ToString());
-        Assert.Contains("needs.plan.outputs.main-spill != 'true'", RunnerRouting.MainPushShards, StringComparison.Ordinal);
-        Assert.StartsWith("((vars.AB_CI_RUNNER_POOLS != 'true' && needs.plan.outputs.main-spill != 'true') || ", RunnerRouting.ProductCapacity, StringComparison.Ordinal);
+        Assert.StartsWith("(needs.plan.outputs.main-spill != 'true' && (", RunnerRouting.ProductCapacity, StringComparison.Ordinal);
     }
 
     static Func<string, string?> Env(string ahead, string outputFile) => name => name switch

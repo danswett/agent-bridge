@@ -126,7 +126,8 @@ interleave and none finishes: on Dec 15, 17 merges in two minutes put about 85 j
 run's `product-complete` queued 74 minutes while newer runs' shards ran. With the repository variable
 `AB_CI_MAIN_SPILL_AHEAD` set to a whole number (1-20), `plan` on a main push counts the earlier main-push `ci.yml`
 runs still unfinished (one page of 100, read with `github.token`); at that many or more it outputs `main-spill=true`,
-and this run's Windows shards and `product-complete` go hosted, with or without `AB_CI_RUNNER_POOLS` (`plan` itself,
+and this run's Windows shards and `product-complete` go hosted, whether the static list, `runner-pool`'s admission or an unset `AB_CI_RUNNER_POOLS` would have
+placed them (`plan` itself,
 already running, stays). Unset or empty is
 the kill switch. A failed or malformed read writes nothing, which keeps the run on the pool. The Linux list and pull
 requests are unchanged.
