@@ -214,10 +214,12 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 && inbound?.Profiles.Contains(profile, StringComparer.Ordinal) != true
             || settings.Agents.Excludes(session)
             || settings.Agents.ExcludedWorkspaces.Contains(input.Workspace)) { throw new FleetLaunchDenied("scope"); }
-        if (input.Target is not null && input.Target != device && input.Target != "agent_bridge_" + device[..16])
-        { throw new FleetLaunchDenied("target-offline"); }
+        if (!Local(input.Target, device)) { throw new FleetLaunchDenied("target-offline"); }
         return settings;
     }
+    // No target, this device's id or its node id (fleet-grants-cli.md: "the local node id counts as local").
+    internal static bool Local(string? target, string device) =>
+        target is null || target == device || target == "agent_bridge_" + device[..16];
     internal string? Check(FleetLaunchContext context, AgentCredential caller) =>
         credentials.IsLive(caller) ? Check(context, caller.Session) : "policy";
     // The source host attested the live agent; there is no local credential to recheck for a remote subject.
