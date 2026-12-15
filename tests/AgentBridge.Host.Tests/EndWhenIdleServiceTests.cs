@@ -156,6 +156,51 @@ public sealed class EndWhenIdleServiceTests
         else { Assert.False(Assert.Single(rig.Stops).Dispatched); }
     }
 
+    // #6783 (Chief S54 ruling, Dec 15, option A): a one-off reader whose last turn ended on an agent error (a provider decline, say) never
+    // finishes alone, and nobody answers it. Idle with that Error attention, it ends after ReviewerGrace with no new turn, as a quiet reader
+    // does. Only a reviewer and only Error: an end-when-idle session that is no reviewer, a sign-in wait and a session not responding are kept.
+    static Session Errored(AttentionKind kind = AttentionKind.Error) =>
+        Make(SessionStatus.Idle) with { Attention = new Attention { Kind = kind, Since = DateTimeOffset.UnixEpoch } };
+
+    [Theory]
+    [InlineData(true, AttentionKind.Error, 1)]
+    [InlineData(true, AttentionKind.SignInNeeded, 0)]
+    [InlineData(true, AttentionKind.NotResponding, 0)]
+    [InlineData(false, AttentionKind.Error, 0)]
+    public async Task An_idle_reviewer_stopped_by_an_agent_error_is_ended_after_the_reviewer_grace_and_nothing_else_errored_is(bool reviewer,
+        AttentionKind kind, int ended)
+    {
+        var rig = new Rig { EndsWhenIdle = !reviewer, Reviewer = reviewer };
+        await rig.After(TimeSpan.Zero);
+        rig.Row = Errored(kind);
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.ReviewerGrace - TimeSpan.FromSeconds(1));
+        Assert.Empty(rig.Stops);
+        await rig.After(TimeSpan.FromSeconds(1));
+        for (var i = 0; i < 3; i++) { await rig.After(EndWhenIdleService.ReviewerGrace); }
+        Assert.Equal(ended, rig.Stops.Count(s => s.Dispatched));
+    }
+
+    // The same reviewer that is also launched --end-when-idle is held for ReviewerGrace too, never the 30 s grace, while it is errored; a turn
+    // in between starts it again, and an error gone by dispatch time is a quiet reader's ordinary end.
+    [Fact]
+    public async Task An_errored_reviewer_waits_the_reviewer_grace_even_when_launched_to_end_when_idle_and_a_new_turn_restarts_it()
+    {
+        var rig = new Rig { EndsWhenIdle = true, Reviewer = true };
+        await rig.After(TimeSpan.Zero);
+        rig.Row = Errored();
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.Grace);
+        Assert.Empty(rig.Stops);
+        await rig.After(EndWhenIdleService.ReviewerGrace / 2);
+        rig.Row = Errored() with { Activity = new() { TurnCount = 2 } };
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.ReviewerGrace - TimeSpan.FromSeconds(1));
+        Assert.Empty(rig.Stops);
+        await rig.After(TimeSpan.FromSeconds(1));
+        Assert.True(Assert.Single(rig.Stops).Dispatched);
+    }
+
     public static TheoryData<string> Holds => ["question", "background agent", "not launched to end", "switch off", "never worked"];
 
     [Theory, MemberData(nameof(Holds))]
