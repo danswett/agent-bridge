@@ -793,6 +793,26 @@ Reasons: `headless-off` (the headless launch path is not composed on this host a
 `unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each a UUID), `keeper-not-spawned`, and the
 launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
 
+### `keeper.session` (headless launch, L3)
+
+After ACP `session/new`, and before any prompt, the keeper names the session it started (agreed with MESSAGING, Dec 13):
+
+```json
+{ "id": 2, "op": "keeper.session", "data": { "request": "<launch request id>", "session": "<lowercase session UUID>" } }
+```
+
+The host takes it only from the keeper registered for that request, identified by the pipe exactly as for `keeper.register`, and persists the
+session's input as inbox-owned before it acks; the first prompt is then an ordinary inbox append, never typed. The reply is
+`{ "result": "committed" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `headless-off`, `unavailable`, `bad-argument`,
+`keeper-not-spawned` (the client process could not be read), `unknown-request`, `not-registered`, `wrong-keeper`, `bad-session`,
+`session-named` (this launch already named another session), `session-owned` (the session is already inbox-owned by something else),
+`session-released` (this launch's session is no longer inbox-owned: ended or moved back to the console; a late replay never re-owns it),
+`session-named-elsewhere` (another launch named this session, so a launch is found by its session unambiguously), and the sessions gate's
+`backpressure: sessions`. The launch row records the named session in the same transaction, so the same keeper naming the same session again,
+after a lost ack or a host restart (reattach), is acked again while the session is inbox-owned. `agents.headless.copilot` admits new launches
+only: an admitted keeper names its session while it is off; `headless-off` means the path is not composed and the switch is off. On a refusal
+the keeper ends its runtime. Windows only.
+
 ### `inbox.register` (#6156)
 
 How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).

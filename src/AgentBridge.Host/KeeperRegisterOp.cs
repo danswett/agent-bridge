@@ -35,7 +35,7 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         return refused is null ? new { result = "registered" } : Refused(refused, "the registration was refused");
     }
 
-    static KeeperProcess? PipeClient(IProtocolChannel channel) => PipeClient((channel as LocalChannel)?.Peer);
+    internal static KeeperProcess? PipeClient(IProtocolChannel channel) => PipeClient((channel as LocalChannel)?.Peer);
 
     // The client process itself: the first in the pipe peer's ancestry and the very pid the pipe reported, never an ancestor; null when
     // the host could not read its pid or start time.

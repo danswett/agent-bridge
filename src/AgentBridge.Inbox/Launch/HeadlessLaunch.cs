@@ -16,10 +16,12 @@ public sealed record LaunchReply(LaunchStatus Status, string? Refused = null);
 // - Reattach runs before this incarnation launches anything and snapshots the rows still starting, each with its replacement nonce; from
 //   RegistrationGrace later the sweep works through that snapshot only, so neither a replacement still starting (the §7 budget allows it
 //   15 s) nor a launch of this incarnation is replaced. A candidate leaves it only once handled, so a failed sweep resumes on the next call.
+
 public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Func<DateTimeOffset> clock)
 {
     public static readonly TimeSpan RegistrationGrace = TimeSpan.FromSeconds(10);
     readonly Lock gate = new();
+
     readonly Queue<(Guid Request, Guid Old, Guid Fresh)> candidates = [];
     DateTimeOffset? reattachedAt;
     bool sweeping;
@@ -36,6 +38,11 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
 
     // The caller acks the keeper only on null: the identity is committed first, and a same nonce and identity retry is acked again.
     public string? Register(Guid requestId, Guid nonce, string keeper) => store.Register(requestId, nonce, keeper);
+
+    // L3 (keeper.session, agreed with MESSAGING Dec 13 17:57): after ACP session/new the registered keeper of a request names its session, and
+    // the session's input is inbox-owned from then on, persisted before anything is published or any prompt goes in. The caller acks only on
+    // null; the same keeper naming the same session again (a retry after a lost ack, or a reattach after a host restart) is acked again.
+    public string? CommitSession(Guid requestId, string keeper, string session) => store.NameSession(requestId, keeper, session);
 
     public LaunchReply Status(Guid requestId) => store.Launch(requestId) switch
     {
