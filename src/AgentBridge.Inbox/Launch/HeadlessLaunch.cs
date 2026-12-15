@@ -63,6 +63,9 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
         }
     }
 
+    // Rows snapshotted at Reattach not yet handled: a sweep before the grace (a wall clock set back) handles none.
+    public bool Waiting { get { lock (gate) { return candidates.Count > 0; } } }
+
     // After the grace, each row still starting at Reattach is given up by compare-and-set (InboxStore.GiveUpStarting): it answers refused
     // "host-restarted" from then on, and a late original keeper is refused "given-up". Losing the compare-and-set means the row registered or
     // was given up meanwhile: leave it. Returns how many were given up.

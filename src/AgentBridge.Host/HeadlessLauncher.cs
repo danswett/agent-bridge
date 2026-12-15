@@ -118,18 +118,20 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     async Task SweepAsync(HeadlessLaunch launch)
     {
-        // A failed pass resumes where it stopped (HeadlessLaunch keeps its candidates): tried three times, a grace apart.
-        for (var attempt = 1; attempt <= 3; attempt++)
+        // A failed pass resumes where it stopped (HeadlessLaunch keeps its candidates): tried three times, a grace apart. A pass that ran
+        // before the grace (the wall clock set back meanwhile) handles none and leaves them waiting: it is waited out again, not counted.
+        for (var failures = 0; failures < 3;)
         {
             try
             {
                 await (SweepDelay?.Invoke() ?? Task.Delay(SweepAfter));
                 if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
-                return;
+                if (!launch.Waiting) { return; }
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
-                log(attempt < 3 ? $"headless: the restart sweep failed ({e.GetType().Name}); retrying"
+                failures++;
+                log(failures < 3 ? $"headless: the restart sweep failed ({e.GetType().Name}); retrying"
                     : $"headless: the restart sweep failed ({e.GetType().Name}); it runs again at the next host start or sign-in");
             }
         }
