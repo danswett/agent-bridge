@@ -1007,6 +1007,7 @@ async Task<int> ServeAsync(HostHandover handover)
             AuthenticatedActivity = recentFleetActivity.Observe },
         LiteKill = liteKill,
         FleetFlags = fleetFlags,
+        LiteAttach = new AgentBridge.Host.Lite.LiteAttachments.Receiver(liteMode, () => attachments),
     };
     Log(settings.LoadStatus);
     // Who is on the other end of the pipe: the app beside this host, or something inside an

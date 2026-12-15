@@ -8,7 +8,7 @@ namespace AgentBridge.Host;
 // (Attach is called on every connect and disconnect). It asks the relay for a read URL, which
 // it follows only to Azure Storage or the relay itself, opens the blob as it streams in
 // (BlobFormat), and deletes it once the store has checked the file's hash.
-public sealed class RelayBlobs : IBlobSource, IDisposable
+public sealed class RelayBlobs : IBlobSource, Lite.ILiteBlobs, IDisposable
 {
     readonly HttpClient http = BlobHttp.CreateClient();
     RelayClient? relay;
@@ -32,6 +32,21 @@ public sealed class RelayBlobs : IBlobSource, IDisposable
         try { await BlobTransfer.ReceiveAsync(r, http, blob.Id, key, size, output, progress, limit.Token); }
         catch (BlobIntegrityException e) { throw new InvalidDataException(e.Message, e); }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { throw new TimeoutException("fetching the blob took over 20 minutes"); }
+    }
+
+    // Agent attachments, slice S2: seals the file at path into the store for the host `to`, as a session transfer is sealed. A file
+    // that is no longer the one hashed is deleted from the store again and refused.
+    public async Task<BlobRef> PutAsync(string to, string path, string sha256, CancellationToken ct)
+    {
+        var r = Volatile.Read(ref relay) ?? throw new IOException("the host is not connected to the relay");
+        var sent = await BlobTransfer.SendFileAsync(r, http, to, path, ct);
+        if (Attachments.Base64Url(sent.Sha256) != sha256 || sent.Size > Limit(r))
+        {
+            try { await r.BlobDeleteAsync(sent.Blob, CancellationToken.None); }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
+            throw new ArgumentException($"{Path.GetFileName(path)} changed while it was read; send it again");
+        }
+        return new BlobRef { Id = sent.Blob, Key = Attachments.Base64Url(sent.Key) };
     }
 
     public async Task ForgetAsync(BlobRef blob)

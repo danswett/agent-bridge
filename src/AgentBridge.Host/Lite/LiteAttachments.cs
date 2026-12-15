@@ -12,14 +12,27 @@ namespace AgentBridge.Host.Lite;
 // same files again under new ids is the same message.
 public sealed record LiteFile(string Id, string Name, long Size, string Sha256);
 
+// Where a send to another machine seals its files (slice S2): the relay's blob store, for one host (docs/protocol/blobs.md). RelayBlobs.
+public interface ILiteBlobs
+{
+    // The largest file it can seal now; 0 while the host has no relay with a blob store.
+    long MaxBytes { get; }
+    // Seals the file at path into the store for the host `to`, or throws ArgumentException when it is no longer the file hashed as sha256.
+    Task<BlobRef> PutAsync(string to, string path, string sha256, CancellationToken ct);
+    Task ForgetAsync(BlobRef blob);
+}
+
 // Agent-to-agent attachments, slice S1: files an agent sends with a message to a headless session on this same machine. The host reads
 // each file the caller names, checks it as an owner upload from this machine's own app is checked (AttachmentLimits: at most PerReply files
 // of DirectBytes each), and puts it in its attachment store under the sender's principal: the peer the inbox claims it as (#7518's custody).
-// Another machine, and a typed session, refuse them for now (Unsupported).
+// Slice S2, the target side: another host of this account asks this one (Op, Receiver) to fetch its agent's files from the relay's blob
+// store under the same principal. Sending files to another machine, and to a typed session, is refused for now (Unsupported).
 public static class LiteAttachments
 {
     public const string Unsupported = "unsupported:attachments";
     public const string Remote = "attachments go only to a session on this machine for now; nothing was sent";
+    // Host to host: fetch these blobs into your attachment store for this sender, and say how far each has got.
+    public const string Op = "agent.lite.attach";
     const string Field = "attachments";
     // A byte no UTF-8 text starts with: data that binds files can never be the bytes of some text alone.
     const byte Marker = 0xFF;
@@ -42,26 +55,45 @@ public static class LiteAttachments
     }
 
     // The files a received message names, or null when they are malformed. None is an empty list.
-    public static IReadOnlyList<LiteFile>? Read(JsonElement data)
+    public static IReadOnlyList<LiteFile>? Read(JsonElement data) => ReadList(data, Field, blob: false)?.Select(f => f.File).ToList();
+
+    static List<(LiteFile File, BlobRef? Blob)>? ReadList(JsonElement data, string field, bool blob)
     {
-        if (!data.TryGetProperty(Field, out var list) || list.ValueKind == JsonValueKind.Null) { return []; }
+        if (!data.TryGetProperty(field, out var list) || list.ValueKind == JsonValueKind.Null) { return blob ? null : []; }
         if (list.ValueKind != JsonValueKind.Array || list.GetArrayLength() is 0 or > AttachmentLimits.PerReply) { return null; }
-        var files = new List<LiteFile>();
+        var files = new List<(LiteFile, BlobRef?)>();
         foreach (var f in list.EnumerateArray())
         {
             if (f.ValueKind != JsonValueKind.Object || Text(f, "id") is not { } id || !Guid.TryParseExact(id, "D", out var parsed) || parsed.ToString("D") != id
                 || Text(f, "name") is not { } name || Text(f, "sha256") is not { } sha || Attachments.Sha256(sha) is null
                 || !f.TryGetProperty("size", out var s) || s.ValueKind != JsonValueKind.Number || !s.TryGetInt64(out var size)
-                || size is <= 0 or > AttachmentLimits.DirectBytes || !GoodName(name) || files.Any(x => x.Id == id)) { return null; }
-            files.Add(new(id, name, size, sha));
+                || size is <= 0 or > AttachmentLimits.DirectBytes || !GoodName(name) || files.Any(x => x.Item1.Id == id)) { return null; }
+            BlobRef? where = null;
+            if (blob)
+            {
+                if (!f.TryGetProperty("blob", out var b) || b.ValueKind != JsonValueKind.Object || Text(b, "id") is not { } ticket || Text(b, "key") is not { } key) { return null; }
+                where = new BlobRef { Id = ticket, Key = key };
+            }
+            files.Add((new(id, name, size, sha), where));
         }
         return files;
     }
 
     public static void Write(Dictionary<string, object?> message, IReadOnlyList<LiteFile> files)
     {
-        if (files.Count > 0) { message[Field] = files.Select(f => new Dictionary<string, object> { ["id"] = f.Id, ["name"] = f.Name, ["size"] = f.Size, ["sha256"] = f.Sha256 }).ToList(); }
+        if (files.Count > 0) { message[Field] = files.Select(f => Entry(f, null)).ToList(); }
     }
+
+    static Dictionary<string, object> Entry(LiteFile f, BlobRef? blob)
+    {
+        var entry = new Dictionary<string, object> { ["id"] = f.Id, ["name"] = f.Name, ["size"] = f.Size, ["sha256"] = f.Sha256 };
+        if (blob is not null) { entry["blob"] = new Dictionary<string, object> { ["id"] = blob.Id, ["key"] = blob.Key }; }
+        return entry;
+    }
+
+    // What a sending host asks the target host to fetch (Op): the sender's session, and each file with its blob.
+    public static Dictionary<string, object?> Stage(string session, IReadOnlyList<(LiteFile File, BlobRef Blob)> files) =>
+        new() { ["session"] = session, ["files"] = files.Select(f => Entry(f.File, f.Blob)).ToList() };
 
     // A name the person would see: what an owner upload may be called, and no control characters (a name is one line in a prompt).
     static bool GoodName(string name) => !string.IsNullOrWhiteSpace(name) && Encoding.UTF8.GetByteCount(name) <= AttachmentLimits.Name && !name.Any(char.IsControl);
@@ -131,5 +163,33 @@ public static class LiteAttachments
     public static void Discard(AttachmentStore store, string peer, IReadOnlyList<LiteFile> files)
     {
         foreach (var f in files) { store.Discard(peer, f.Id); }
+    }
+
+    // S2, on the target host: Op from a present host of this account (LiteKill's channel rule), with messaging on. Starts each file's fetch
+    // from the blob store into this host's attachment store under the sending agent's principal (the sending host's device id, from the
+    // channel, and the session it names), or reports how far an earlier start has got. Fetching runs in the store; asking again is how the
+    // sender waits. Only that agent's signed message can then claim them (LiteDeliver); unclaimed, they expire with the store's hold.
+    public sealed class Receiver(ILiteMode mode, Func<AttachmentStore?> store)
+    {
+        public object Serve(LiteChannel channel, JsonElement data)
+        {
+            if (channel.Untrusted is { } why) { return new { refused = why }; }
+            if (!mode.On) { return new { refused = LiteReceiver.Off }; }
+            if (store() is not { BlobBytes: > 0 } s) { return new { refused = Unsupported }; }
+            if (data.ValueKind != JsonValueKind.Object || Text(data, "session") is not { Length: > 0 and <= 256 } session || session.Any(char.IsControl)
+                || ReadList(data, "files", blob: true) is not { } files) { return new { refused = LiteReceiver.Malformed }; }
+            var peer = Peer(channel.PeerId, session);
+            var states = new List<object>();
+            foreach (var (f, blob) in files)
+            {
+                try
+                {
+                    var state = s.Start(peer, new AttachmentStart { Attachment = f.Id, Name = f.Name, Type = AttachmentFiles.MimeType(f.Name), Size = f.Size, Sha256 = f.Sha256, Blob = blob });
+                    states.Add(new { id = f.Id, received = state.Received, complete = state.Complete });
+                }
+                catch (Exception e) when (e is ArgumentException or InvalidOperationException) { states.Add(new { id = f.Id, error = e.Message }); }
+            }
+            return new { files = states };
+        }
     }
 }
