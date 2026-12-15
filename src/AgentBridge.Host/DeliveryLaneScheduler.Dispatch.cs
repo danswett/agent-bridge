@@ -222,7 +222,7 @@ internal sealed partial class DeliveryLaneScheduler
                 state == DeliveryOfferState.Unconfirmed && record.Reason is { } typed && (typed == TypedUnconfirmed || typed.StartsWith(TypedUnconfirmed + "; ", StringComparison.Ordinal))
                     ? $"unconfirmed: {TypedUnconfirmed} since {record.RecordedAt:O}{typed[TypedUnconfirmed.Length..]}" : record.Reason;
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
-                state == DeliveryOfferState.Queued ? QueuedText :
+                state == DeliveryOfferState.Queued ? DraftHeld(target) ? HeldText : QueuedText :
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
             var overdue = state is DeliveryOfferState.Queued or DeliveryOfferState.Pending && time.GetUtcNow() - record.Header.At > OverdueAfter;
             return new(state, text.Length > 0 ? text : null,
@@ -233,7 +233,13 @@ internal sealed partial class DeliveryLaneScheduler
     }
 
     internal const string QueuedText = "accepted; typing at next safe point";
+    // R7: a lane held two minutes by text in the target's input box says so, not "accepted", so the sender sees the real state.
+    internal const string HeldText = "held: input box not empty";
     static readonly TimeSpan OverdueAfter = TimeSpan.FromSeconds(30);
+
+    // Called under sync: the draft-blocked verdict (NoteReadiness) still observed, with no park, which names its own state.
+    bool DraftHeld(string session) => !parked.ContainsKey(session) && deferrals.GetValueOrDefault(session) is
+        { Reason: "composerNotEmpty", Snapshot.DraftBlocked: true } held && time.GetElapsedTime(held.Observed) <= ObservationLifetime;
 
     // Called under sync. A parked lane or doorbell names its park; otherwise only a readiness verdict observed within its lifetime counts.
     // Dispatch stops at a ringing doorbell before any readiness verdict, so without the ring park typed work behind it read as plain "accepted".
