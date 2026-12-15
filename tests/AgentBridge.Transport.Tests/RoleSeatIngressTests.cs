@@ -197,6 +197,42 @@ public sealed class RoleSeatIngressTests
         Assert.Equal("noMatch", (await Send("app", Message("custody-read", new { roleClass = "builder", subject = Pr }), device: "laptop")).GetProperty("outcome").GetString());
     }
 
+    // #6865 slice 4: the roster projection. Any admitted device lists this account's custody, or one class's, custody fields only.
+    [Fact]
+    public async Task Any_admitted_device_lists_the_accounts_custody_by_class_with_custody_fields_only()
+    {
+        Assert.Null(Error(await Send("host", Message("seat-open", new { roleId = Seat, roleClass = "builder" }))));
+        Assert.Null(Error(await Send("host", Claim(0))));
+        var lane = new { kind = "lane", @namespace = "roster", key = "seats" };
+        Assert.Null(Error(await Send("host", Custody("custody-assign"))));
+        Assert.Null(Error(await Send("host", Custody("custody-assign", subject: lane))));
+        Assert.Null(Error(await Send("host", Custody("custody-release", revision: 1, subject: lane))));
+
+        var all = await Send("pwa", Message("custody-list"), device: "phone-1");
+        var records = all.GetProperty("records").EnumerateArray().ToList();
+        Assert.Equal(("custody-result", (string?)null), (all.GetProperty("t").GetString(), Error(all)));
+        Assert.Equal([("lane", "released", 2L), ("pr", "assigned", 1L)],
+            records.Select(r => (r.GetProperty("subject").GetProperty("kind").GetString()!, r.GetProperty("state").GetString()!, r.GetProperty("revision").GetInt64())));
+        Assert.All(records, r => Assert.Equal(Seat, r.GetProperty("roleId").GetString()));
+        Assert.DoesNotContain("host-a", all.GetRawText());
+        Assert.DoesNotContain(A, all.GetRawText());
+        Assert.DoesNotContain(ActA, all.GetRawText());
+
+        Assert.Equal(2, (await Send("app", Message("custody-list", new { roleClass = "builder" }), device: "laptop")).GetProperty("records").GetArrayLength());
+        Assert.Equal(0, (await Send("app", Message("custody-list", new { roleClass = "reviewer" }), device: "laptop")).GetProperty("records").GetArrayLength());
+        Assert.Equal("bad-request", Error(await Send("app", Message("custody-list", new { roleClass = "Not a class" }), device: "laptop")));
+        Assert.Equal("bad-request", Error(await Send("app", Message("custody-list", new { roleClass = (string?)null }), device: "laptop")));
+        Assert.Equal("bad-request", Error(await Send("app", Message("custody-list", new { subject = Pr }), device: "laptop")));
+        // Too big for one frame: refused whole, never cut short (a missing key would read as no custody).
+        var small = new RoleSeatIngress(store, (_, _, _) => true, (_, _, _) => Task.FromResult(true), listBudget: all.GetRawText().Length - 1);
+        var refused = await small.HandleAsync(Account, "laptop", "app", false, Message("custody-list"));
+        Assert.Equal("too-many", Error(refused));
+        Assert.True(refused.GetProperty("records").ValueKind == JsonValueKind.Null);
+        removed.Add("laptop");
+        Assert.Equal(("custody-result", "not-allowed"), ((await Send("app", Message("custody-list"), device: "laptop")).GetProperty("t").GetString(),
+            Error(await Send("app", Message("custody-list"), device: "laptop"))));
+    }
+
     [Fact]
     public async Task Custody_changes_are_refused_for_people_other_hosts_bad_subjects_and_pending_devices()
     {
