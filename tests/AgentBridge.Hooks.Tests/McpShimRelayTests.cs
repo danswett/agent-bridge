@@ -93,6 +93,42 @@ public sealed class McpShimRelayTests
         Assert.Equal(1, run.Written);
     }
 
+    [Fact]
+    public async Task A_call_whose_write_failed_after_the_server_may_have_read_it_is_answered_as_interrupted_once_and_never_sent_again()
+    {
+        var servers = new List<FakeServer>();
+        await using var run = new Run(_ => { var s = new FakeServer(servers.Count + 1) { BreaksOn = servers.Count == 0 ? "tools/call" : null }; servers.Add(s); return s; });
+        run.Send("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""");
+        await run.NextAsync();
+        const string send = """{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"send_to_agent_session"}}""";
+        run.Send(send);
+
+        var interrupted = JsonDocument.Parse(await run.NextAsync()).RootElement;
+        Assert.Equal("a", interrupted.GetProperty("id").GetString());
+        Assert.Equal(Relay.Interrupted, interrupted.GetProperty("error").GetProperty("message").GetString());
+
+        run.Send("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""");
+        Assert.Equal("""{"jsonrpc":"2.0","id":2,"result":{"server":2}}""", await run.NextAsync());
+        await run.EndAsync();
+        Assert.Equal(1, servers.Sum(s => s.Received.Count(r => r == send)));
+        Assert.Equal(3, run.Written);
+    }
+
+    [Fact]
+    public async Task A_call_whose_write_failed_is_interrupted_not_updating_when_no_server_can_start_after_it()
+    {
+        var starts = 0;
+        var server = new FakeServer(1) { BreaksOn = "tools/call" };
+        await using var run = new Run(_ => ++starts == 1 ? server : throw new HostImageException("no host"));
+        run.Send("""{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"launch_agent_session"}}""");
+
+        var answer = JsonDocument.Parse(await run.NextAsync()).RootElement;
+        Assert.Equal(Relay.Interrupted, answer.GetProperty("error").GetProperty("message").GetString());
+        await run.EndAsync();
+        Assert.Equal(1, starts);
+        Assert.Equal(1, run.Written);
+    }
+
     sealed class Run : IAsyncDisposable
     {
         readonly Channel<string?> input = Channel.CreateUnbounded<string?>();
@@ -151,6 +187,9 @@ public sealed class McpShimRelayTests
 
         public string? Holds { get; init; }
 
+        // The server reads this method's line, then its pipe breaks before the write completes.
+        public string? BreaksOn { get; init; }
+
         public bool Disposed { get; private set; }
 
         public IReadOnlyList<string> Received { get { lock (received) { return [.. received]; } } }
@@ -172,6 +211,11 @@ public sealed class McpShimRelayTests
             if (ended) { throw new IOException("The pipe has been ended."); }
             lock (received) { received.Add(line); }
             var message = JsonDocument.Parse(line).RootElement;
+            if (BreaksOn is not null && message.TryGetProperty("method", out var m) && m.GetString() == BreaksOn)
+            {
+                End();
+                throw new IOException("The pipe is being closed.");
+            }
             if (message.TryGetProperty("id", out var id) && message.GetProperty("method").GetString() is { } method && method != Holds)
             {
                 var written = id.ValueKind == JsonValueKind.String ? "\"" + JsonEncodedText.Encode(id.GetString()!) + "\"" : id.GetRawText();

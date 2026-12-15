@@ -403,6 +403,7 @@ Rows cover the package and external deployments. "Restart now" and "Target" mean
 | `AgentBridge.HostLauncher` | exe, launcher | yes | with AgentBridge.Host | Today `Update.exe` stops it. Target: root observer/watchdog stay running; isolated committer mode owns transaction writes; only slot hostw restarts with its host (HostJob), with no separate update restart (§5). |
 | `AgentBridge.Hook` | exe, per call | no | no | Each call is new. The host refreshes its serve copy at start, and calls spool while the host is away. |
 | `AgentBridge.Hooks` | library | with AgentBridge.Hook | with AgentBridge.Hook | Also loaded by the host through Host.Core. |
+| `AgentBridge.McpShim` | exe, per CLI session | no | no | The stable MCP server an agent CLI runs once it is registered (#7455), from a private copy outside the installation, so an update does not end it; it starts the host's `mcp` server again after the update. |
 | `AgentBridge.Injector` | exe, per call | yes | no | Today a run in flight under the install root is stopped. Target: it ends on its leased old slot, and new runs use the new one. |
 | `AgentBridge.Local` | library | with AgentBridge.Host | with AgentBridge.Host | Pipe contract. The app loads it too, through App.Core. |
 | `AgentBridge.Transport` | library | with AgentBridge.Host | with AgentBridge.Host | Relay transport. The app and relay load it too. |
