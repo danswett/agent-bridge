@@ -1018,6 +1018,11 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     // are delivered), ResumeWatching when it may unpark but the agent may yet record them (#6110), or the reason the lane stays parked.
     [JsonIgnore]
     public Func<Task<string?>>? ResumeHandoff { get; init; }
+    // #6858: an unconfirmed lane handoff whose keys went but that has no resume of its own (the session was busy, say) still says,
+    // read-only, whether the agent has since recorded its words: true, never (false), or not yet (null). A busy agent's own later
+    // submit then delivers the parked sends, as a recorded recovery Enter does.
+    [JsonIgnore]
+    public Func<bool?>? Recorded { get; init; }
     public const string ResumeDelivered = "delivered";
     public const string ResumeWatching = "watching";
     // Owner (A), Dec 12: the host took its own never-submitted text back out of the box and nothing was recorded since, so the
