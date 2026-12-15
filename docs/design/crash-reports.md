@@ -190,7 +190,15 @@ Proven-unsent failures retry on a later launch's foreground recovery dialog, at 
 once per run. A durable request-started disposition survives process death; uncertain
 uploads remain local and are never automatically replayed, including after relaunch.
 Receiver-side idempotency is deferred to the inbox follow-up (#6309); no exactly-once
-receiver guarantee is claimed. Consent, quotas and other proposed behavior remain unshipped.
+receiver guarantee is claimed.
+Each report also carries `UncleanExits`: how many runs of that version (1 to 9999) ended
+uncleanly on this profile, so the team can track crash frequency per version even when an
+earlier report was dropped or never sent. The app keeps a local count (`unclean-exits.state`,
+the eight newest versions) and adds every recovered abandoned run once, not only the one
+reported: the last 64 counted markers are remembered, so one read again after a failed cleanup
+is not counted again. A run an update ended is never counted, and a count that cannot be kept is
+sent as null, never guessed. The field is optional when read, so reports stored before it
+existed stay valid. Consent, quotas and other proposed behavior remain unshipped.
 
 Automatic crash reports are **off by default, worldwide**. A person's local
 Settings choice explains exactly which closed metadata is sent, its destination,

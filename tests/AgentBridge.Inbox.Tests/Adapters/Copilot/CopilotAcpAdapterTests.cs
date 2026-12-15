@@ -65,9 +65,9 @@ public sealed class CopilotAcpAdapterTests
         var caps = n.Capabilities.Declared;
         Assert.Equal((Support.Unsupported, "acp:one-prompt-per-turn"), (caps[Cap.Steer].Level, caps[Cap.Steer].Reason));
         Assert.Equal((Support.Qualified, "session", "cancel-unknown-only"), (caps[Cap.CancelScope].Level, caps[Cap.CancelScope].Reason, caps[Cap.CancelTurn].Reason));
-        // Questions and answers are qualified, but with no resolution evidence yet core routes no answer here.
-        Assert.Equal((Support.Qualified, Support.Qualified, Support.Unsupported, "unsupported:answer-resolution"), (caps[Cap.Questions].Level,
-            caps[Cap.Answer].Level, caps[Cap.AnswerResolution].Level, n.Capabilities.Missing(Answer(Guid.NewGuid(), "allow_once"))));
+        // Questions, answers and their resolution (the tool call progressing after the response) are qualified.
+        Assert.Equal((Support.Qualified, Support.Qualified, Support.Qualified, "acp:tool-call-update-after-response"), (caps[Cap.Questions].Level,
+            caps[Cap.Answer].Level, caps[Cap.AnswerResolution].Level, caps[Cap.AnswerResolution].Reason));
         Assert.Equal((true, false), (n.Capabilities.Allows(Cap.Append) && n.Capabilities.Allows(Cap.NextTurn),
             n.Capabilities.Allows(Cap.NextEligibleBoundary) || n.Capabilities.Allows(Cap.EffectTimeFencing)));
         Assert.Equal((256 * 1024, (string?)null, adapter.RuntimeEpoch), (n.Capabilities.MaxInputBytes, n.Snapshot.TurnId, n.RuntimeEpoch));
@@ -224,6 +224,28 @@ public sealed class CopilotAcpAdapterTests
         Assert.Null(adapter.Question(q));
         Assert.True(await agent.Silent());
 
+        // Resolution is the agent's own evidence: its tool call moving on after the response, never the write.
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","status":"in_progress"}}}""");
+        var resolved = await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question-resolved").AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal((q, answer.Fields.OperationId, S.AnswerResolved), (resolved.QuestionId!.Value, resolved.OperationId!.Value, resolved.State!.Value));
+    }
+
+    [Fact]
+    public async Task A_written_answer_without_the_agents_evidence_is_never_resolved()
+    {
+        await Ready();
+        await adapter.SendAsync(Env("write it"), default);
+        await Prompted("write it");
+        AskPermission();
+        var q = await Asked();
+        await adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Next();
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_other","status":"in_progress"}}}""");
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","status":"pending"}}}""");
+        agent.Close();
+        var kinds = await adapter.SubscribeAsync(0, default).Select(e => e.Kind).TakeWhile(k => k != "unknown").ToListAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains("question-answered", kinds);
+        Assert.DoesNotContain("question-resolved", kinds);
     }
 
     [Theory]
@@ -367,6 +389,40 @@ public sealed class CopilotAcpAdapterTests
         Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
         Assert.Equal((Outcome.Stale, true), await adapter.AnswerAsync(q, Answer(q, "allow_once"), default) is var late ? (late.Outcome, late.ProvenNoEffect) : default);
         Assert.True(await agent.Silent());
+    }
+
+    [Fact]
+    public async Task A_replayed_request_never_reopens_a_question_already_answered()
+    {
+        await Working();
+        AskPermission("7");
+        var q = await Asked();
+        await adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Next();
+        AskPermission("7");
+        Assert.True(await agent.Silent());
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(q, Answer(q, "reject_once"), default)).Outcome);
+        Assert.True(await agent.Silent());
+    }
+
+    [Fact]
+    public async Task Refused_requests_never_crowd_out_the_record_of_an_answered_question()
+    {
+        await Working();
+        AskPermission("7");
+        var q = await Asked();
+        await adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Next();
+        for (var i = 100; i < 100 + CopilotAcpAdapter.Capacity + 5; i++)
+        {
+            agent.Say($$$"""{"jsonrpc":"2.0","id":{{{i}}},"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"x"},"options":[{"optionId":"allow_once"}]}}""");
+        }
+        AskPermission("7");
+        await adapter.NegotiateAsync(default);
+        await Task.Delay(200);
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(q, Answer(q, "reject_once"), default)).Outcome);
     }
 
     [Fact]

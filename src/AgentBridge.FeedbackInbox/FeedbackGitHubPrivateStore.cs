@@ -70,7 +70,7 @@ public sealed class FeedbackGitHubPrivateStore : IFeedbackPrivateStore, IDisposa
         RequireFingerprint(fingerprint);
         if (issue.Number <= 0) { throw new ArgumentOutOfRangeException(nameof(issue)); }
         await EnsurePrivateAsync(cancellationToken);
-        var issueNumber = await FindIssueAsync("group-" + fingerprint, cancellationToken)
+        var issueNumber = (await FindIssueAsync("group-" + fingerprint, cancellationToken))?.Number
             ?? throw new FeedbackInboxTransientException("The private feedback group is unavailable.");
         var marker = $"<!-- slipgates-public-issue:{issue.Number} -->";
         var comments = await ListCommentsAsync(issueNumber, cancellationToken);
@@ -82,8 +82,11 @@ public sealed class FeedbackGitHubPrivateStore : IFeedbackPrivateStore, IDisposa
     async Task StoreAsync(string group, FeedbackPrivateRecord record, CancellationToken cancellationToken)
     {
         await EnsurePrivateAsync(cancellationToken);
-        var number = await FindIssueAsync(group, cancellationToken)
-            ?? await CreateIssueAsync(group, cancellationToken);
+        var (title, header) = FeedbackIssueSummary.Of(record);
+        var found = await FindIssueAsync(group, cancellationToken);
+        // An issue filed before it had a readable title (only the group's hash) is retitled once, with the same marker first.
+        if (found is { Title: var old } && old == LegacyTitle(group)) { await UpdateIssueAsync(found.Value.Number, group, title, header, cancellationToken); }
+        var number = found?.Number ?? await CreateIssueAsync(group, title, header, cancellationToken);
         var bundleHash = Hash(record.BundleName);
         var complete = $"<!-- slipgates-bundle-complete:{bundleHash} -->";
         var comments = await ListCommentsAsync(number, cancellationToken);
@@ -129,10 +132,13 @@ public sealed class FeedbackGitHubPrivateStore : IFeedbackPrivateStore, IDisposa
         if (isPrivate is null) { throw new FeedbackInboxTransientException("Private feedback repository status is unavailable."); }
     }
 
-    async Task<int?> FindIssueAsync(string group, CancellationToken cancellationToken)
+    static string LegacyTitle(string group) => "[feedback] " + group;
+    static string Body(string group, string header) => $"<!-- slipgates-feedback-group:{group} -->\n{header}";
+
+    async Task<(int Number, string? Title)?> FindIssueAsync(string group, CancellationToken cancellationToken)
     {
         var marker = $"<!-- slipgates-feedback-group:{group} -->";
-        int? found = null;
+        (int Number, string? Title)? found = null;
         for (var page = 1; ; page++)
         {
             using var response = await SendAsync(HttpMethod.Get, $"{IssuePath}?state=all&per_page=100&page={page}", null, cancellationToken);
@@ -151,18 +157,23 @@ public sealed class FeedbackGitHubPrivateStore : IFeedbackPrivateStore, IDisposa
                     throw InvalidResponse();
                 }
                 if (found is not null) { throw new InvalidOperationException("Duplicate private feedback groups require reconciliation."); }
-                found = value;
+                found = (value, item.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String ? title.GetString() : null);
             }
             if (count < 100) { return found; }
         }
     }
 
-    async Task<int> CreateIssueAsync(string group, CancellationToken cancellationToken)
+    async Task UpdateIssueAsync(int number, string group, string title, string header, CancellationToken cancellationToken)
     {
         await EnsurePrivateAsync(cancellationToken);
-        using var response = await SendAsync(HttpMethod.Post, IssuePath,
-            new { title = "[feedback] " + group, body = $"<!-- slipgates-feedback-group:{group} -->\nPrivate feedback." },
-            cancellationToken);
+        using var response = await SendAsync(HttpMethod.Patch, $"{IssuePath}/{number}", new { title, body = Body(group, header) }, cancellationToken);
+        await RequireSuccessAsync(response);
+    }
+
+    async Task<int> CreateIssueAsync(string group, string title, string header, CancellationToken cancellationToken)
+    {
+        await EnsurePrivateAsync(cancellationToken);
+        using var response = await SendAsync(HttpMethod.Post, IssuePath, new { title, body = Body(group, header) }, cancellationToken);
         await RequireSuccessAsync(response);
         using var json = await ReadJsonAsync(response, cancellationToken);
         if (!json.RootElement.TryGetProperty("number", out var number) || !number.TryGetInt32(out var value) || value <= 0)

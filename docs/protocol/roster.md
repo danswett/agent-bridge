@@ -234,6 +234,27 @@ whenever its relay advertises `rosterDurableErrorV1`** (Eng flip, #6398); reader
 and without the capability the old path is unchanged. With the widened stamps also on, readers synthesize their decisions
 (`sessionsByState`) from them.
 
+### Execution identity (roster cut 7, dark)
+
+Relays advertise `rosterExecutionIdentityV1` (#6122; design/roster-contract.md "Exact fields"). Only on that connection, and
+only once a host floor is confirmed (it is passed as off today, since hosts before it refuse shard rows with members their
+catalog lacks), does a host add optional session `agentKind` (`copilot`, `claude`, `codex` or `unknown`) and `hostVersion`
+(the host's version as machine health reads it). `cliVersion` (the agent CLI's version) is admitted too and comes in a later
+slice. A version is printable ASCII of at most 64 characters; anything else is left out, never guessed, and an unknown kind or
+a malformed version rejects the record.
+
+### Draft-held lanes
+
+Relays advertise `rosterLaneHoldV1`. Only on that connection does a host add optional session
+`laneHold: { kind: "draft", since }` while messages wait on a lane whose input box has read non-empty for 2 minutes
+(`since` is when that reading began); it clears when the box reads empty, and a parked lane (delivery deferral
+`lane-parked`) carries none. Where the row also carries the lane error (a non-parked draft reads `composer-unverified`),
+both describe the same draft. `kind` is closed and the object has exactly those two members; anything else rejects the record.
+It is display only: it never grants or refuses delivery, and it is never stamped in `fieldObservedAt` (older readers refuse
+a stamp outside their catalog). `fleet list --json` carries it on the row, and the text
+output adds a trailing `held: input box not empty` column. Host readers other than the dark shard reader ignore a member
+they lack, so it publishes live; the shard flip's reader floor must include this member.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add

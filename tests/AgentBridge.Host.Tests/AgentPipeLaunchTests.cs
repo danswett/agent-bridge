@@ -300,6 +300,22 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Fact]
+    public async Task An_ungranted_headless_copilot_launch_reaches_the_launcher_as_headless()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
+        LaunchRequest? seen = null;
+        launcher.BeforeTerminal = (r, _, _) => seen = r;
+        var input = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Agent = "copilot", Headless = true };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        Assert.Equal(1, launcher.Launches);
+        Assert.True(seen?.Headless);
+    }
+
+    [Fact]
     public async Task Launch_status_reads_a_started_launch_and_keeps_it_for_the_retention_window()
     {
         var pipe = Open();
@@ -2408,14 +2424,17 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Null(receipt.Reason);
     }
 
-    [Fact]
-    public async Task A_peer_reply_with_a_reason_outside_the_fixed_codes_is_a_refusal_with_one_generic_code()
+    [Theory]
+    [InlineData(LaunchOutcome.Refused, "made-up-code", "policy")]
+    [InlineData(LaunchOutcome.Unconfirmed, "made-up-code", "unconfirmed")]
+    [InlineData(LaunchOutcome.Unconfirmed, "target-not-ready", "target-not-ready")]
+    public async Task A_peer_reply_with_a_reason_outside_the_fixed_codes_gets_the_generic_code_of_its_outcome(LaunchOutcome outcome, string code, string shown)
     {
         using var key = P256KeyPair.Generate();
         var s = OpenSender(key, serve: data => Task.FromResult(JsonSerializer.SerializeToElement(
-            FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), data.GetProperty("launch").Deserialize<FleetLaunchInput>(ProtocolJson.Options), "made-up-code"), ProtocolJson.Options)));
+            FleetGrantLaunch.Receipt(null, new(outcome), data.GetProperty("launch").Deserialize<FleetLaunchInput>(ProtocolJson.Options), code), ProtocolJson.Options)));
         var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
-        Assert.Equal((LaunchOutcome.Refused, "policy", 1), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
+        Assert.Equal((outcome, shown, 1), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
     }
 
     // G9c2: a present host that is not a trusted own-account peer is peer-not-trusted (CLI doc refusal table), not target-offline.
@@ -2528,7 +2547,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public bool SkipTerminal;
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new LaunchOptions
         { Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Models = ["small"], Efforts = ["medium"], Contexts = ["default"] },
-            new() { Id = "agency", Label = "Agency", Kind = AgentKind.Copilot, Profiles = ["allowed"] }],
+            new() { Id = "agency", Label = "Agency", Kind = AgentKind.Copilot, Profiles = ["allowed"] },
+            new() { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot }],
             Workspaces = [new() { Label = "App", Path = "unused", Isolate = true }], Defaults = new() { Permissions = "ask" } });
         public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
             Func<string?> dispatch, CancellationToken cancellationToken = default)

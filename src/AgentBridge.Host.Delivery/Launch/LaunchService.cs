@@ -116,6 +116,13 @@ public sealed class LaunchServiceOptions
     // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
     // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
     public Func<bool>? AgentLaunchOn { get; init; }
+    // The headless path (L3); without it, or until it is Composed, a headless request is refused, never started as a console.
+    public IHeadlessLauncher? Headless { get; init; }
+    // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
+    public Func<bool>? HeadlessOn { get; init; }
+    // L5 (inbox-contract §6): whether a session's input is its inbox. Such a session is never resumed into a console: that process would be
+    // typed into (folder trust, sizing) and would run beside its keeper. Null: no session is inbox-owned.
+    public IInputOwnership? InputOwnership { get; init; }
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
     public bool HomeAssistantEnabled { get; init; }
     public Uri? HomeAssistantBaseUrl { get; init; }
@@ -290,6 +297,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
     readonly Dictionary<Guid, Started> registering = [];
+    // A headless launch's session while its RequestRegistered handlers run: the process it registered with (RegisteredLaunch).
+    readonly Dictionary<Guid, SessionProcess> headlessRegistering = [];
     // Launches no longer followed whose process still runs with no session, at a question only a person at the
     // machine answers (#4742), each as it is listed from then on. Under pendingGate.
     readonly List<(Pending Launch, TrustQuestion Listed)> leftAsking = [];
@@ -358,7 +367,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool RegisteredLaunch(Guid request, string session, SessionProcess? process)
     {
         Started? launch;
-        lock (pendingGate) { launch = registering.GetValueOrDefault(request); }
+        SessionProcess? headlessBound;
+        lock (pendingGate) { launch = registering.GetValueOrDefault(request); headlessBound = headlessRegistering.GetValueOrDefault(request); }
+        // A headless launch has no console starter: its session is the one its authenticated keeper named, bound to the process it registered with.
+        if (headlessBound is not null) { return process == headlessBound && provenance.Matches(request, session, process); }
         return launch is not null && process is { Id: > 0, StartedAt: not null }
             && starter.Owns(launch, process.Id) == true && provenance.Matches(request, session, process);
     }
@@ -514,6 +526,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
+            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true ? true : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumablePending = pending ? true : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
@@ -1065,6 +1078,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 return Refused("Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo");
             }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
+            if (request.Headless == true && options.Headless is not { Composed: true }) { return Refused("headless launch is not available on this host"); }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
             if (request.CoordinatorRole is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))
             { return Refused("a coordinator role is for a person's launch, not an agent's or a script's"); }
@@ -1103,6 +1117,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             var (plan, problem) = Settle(request, resolved);
             if (plan is null) { return Refused(problem!); }
+            if (request.Headless == true) { return await HeadlessAsync(plan, request, key, peer, ct, prepare, fleet, dispatch, worker); }
 
             Claim? claim = null;
             if (request.Attachments is { Count: > 0 } refs)
@@ -1160,6 +1175,188 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     const string Withdrawn = "the restore was withdrawn (the host is stopping, or its caller cancelled it) before anything started";
+
+    // L3 (inbox-contract §6): a settled headless request goes to the host's keeper path with the session's environment, the launch's checked
+    // Copilot account in it as for a console launch (#1518). The pilot is a new Copilot session in a plain approved workspace. An audited launch
+    // is held to what a console launch is (MESSAGING's m144): the audit's intent and the launch's record before the keeper starts; once the
+    // session the keeper named registers (Copilot's hooks register an ACP session as a console one), the record bound to its process, the
+    // audit's terminal row and RequestRegistered. An agent's is the plain ungranted worker's only; no agent credential is issued yet (H2).
+    async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
+        Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
+    {
+        // #7338 P1: this path does not run a remote launch's required slot proof (StartAsync does), so such a launch is refused and its
+        // proof dropped before anything starts. Lifted once HeadlessAsync runs and honors the proof.
+        if (slotProofs.TryRemove(key, out _)) { return Refused("unavailable: a remote headless launch cannot run its source's slot proof yet; nothing was started"); }
+        if (options.Headless is not { Composed: true } headless) { return Refused("headless launch is not available on this host"); }
+        if (plan.Launcher.Id != "copilot" || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
+        { return Refused("a headless launch is a new Copilot session in a plain approved workspace"); }
+        var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
+        if (agentPrincipal is not null && (fleet || !worker))
+        { return Refused("an agent's headless launch is an ungranted fleet worker's new session in a plain workspace; nothing was started"); }
+        if (plan.AgentScope is not null) { return Refused("a headless session cannot be given the agent launch scope yet; nothing was started"); }
+        // launch.workerMcp narrows a role's MCP servers by Copilot's command line (#1525), which the keeper's ACP runtime does not take yet.
+        if (plan.Role is not null) { return Refused("a headless session cannot take a worker role yet (launch.workerMcp is not applied to it); nothing was started"); }
+        var launched = new LaunchedWith
+        {
+            Agent = plan.Launcher.Id,
+            Workspace = plan.Workspace,
+            Cwd = plan.Directory,
+            Model = plan.Model.Length > 0 ? plan.Model : null,
+            Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
+        };
+        async Task<LaunchResult> Registered(Task<LaunchResult> registering, string? session)
+        {
+            var waited = await Task.WhenAny(registering, Task.Delay(options.RegistrationWait, options.Time, CancellationToken.None));
+            return waited == registering ? await registering : new(LaunchOutcome.Unconfirmed,
+                $"the headless Copilot session started in {plan.Where}, but it had not registered after {options.RegistrationWait.TotalSeconds:0} s; check the host log")
+            { Session = session, Launched = launched };
+        }
+        // A replay (a host restart between the keeper naming its session and that session registering) finishes the launch's record; nothing
+        // is spawned or audited again (the audit's own replay answers an audited one).
+        if (headless.Named(key) is { } named)
+        {
+            return provenance.Unfinished(key) ? await Registered(FollowHeadless(key, named, peer, launched, null), named) : new(LaunchOutcome.Started) { Session = named };
+        }
+        if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
+        var account = await CheckAccount(key, ct);
+        if (account.Refusal is { } why) { return Refused(why); }
+        var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
+            locator.ChildPath(), options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
+        environment[Launchers.SessionVariable] = "launched";
+        environment[Launchers.TokenVariable] = null;
+        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
+        if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
+        Action<string>? auditRegistered = null;
+        if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
+        // Marked headless, so a restart before the keeper's launch row exists is still recovered (RecoverHeadless).
+        provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: agentPrincipal is not null ? 1 : 0,
+            sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true);
+        // The launching call's own follow: the first commit (or Started answer) starts it, and only its result answers this launch.
+        var registered = new TaskCompletionSource<LaunchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var following = 0;
+        // The keeper gone before it named a session: the record is given up unless a follower bound it first.
+        void GiveUp(bool failed)
+        {
+            bool gone;
+            try { gone = provenance.AbandonUnbound(key); }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            { log($"launch {Short(key)}: the headless launch record could not be given up: {e.Message}"); return; }
+            if (!gone) { return; }
+            if (failed) { RequestFailed?.Invoke(key); } else { RequestNotStarted?.Invoke(key); }
+        }
+        // The keeper's commit, or a Started answer with no commit (the keeper path found the session already named): one follower either way.
+        void Committed(string session)
+        {
+            if (Interlocked.Exchange(ref following, 1) != 0) { return; }
+            _ = FollowHeadless(key, session, peer, launched, auditRegistered).ContinueWith(t => registered.TrySetResult(t.Result), TaskScheduler.Default);
+        }
+        log($"launch {Short(key)}: headless Copilot in {plan.Where}");
+        LaunchResult result;
+        try
+        {
+            result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
+                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true) }, ct);
+        }
+        catch { GiveUp(failed: false); throw; }
+        if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
+        if (result.Outcome != LaunchOutcome.Started || result.Session is not { } answered) { return result; }
+        Committed(answered);
+        return await Registered(registered.Task, answered);
+    }
+
+    // One registration follower per headless launch request, whoever asks first: the keeper's commit, a Started answer, a replay or the
+    // recovery at host start. Forgotten once it ends; the record it settled is then bound or gone, so a later ask finds nothing to follow.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Lazy<Task<LaunchResult>>> headlessFollows = new();
+
+    Task<LaunchResult> FollowHeadless(Guid key, string session, string? principal, LaunchedWith? launched, Action<string>? auditRegistered)
+    {
+        Lazy<Task<LaunchResult>>? made = null;
+        made = new(() => Task.Run(async () =>
+        {
+            try { return await RegisterHeadlessAsync(key, session, principal, launched, auditRegistered); }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                log($"launch {Short(key)}: the headless session's registration could not be followed: {e.GetType().Name}");
+                return new LaunchResult(LaunchOutcome.Unconfirmed, "the headless session's registration could not be followed; check the host log");
+            }
+            finally { headlessFollows.TryRemove(new(key, made!)); }
+        }));
+        return headlessFollows.GetOrAdd(key, made).Value;
+    }
+
+    // After a host restart: a headless launch left unfinished (the host stopped before its session registered) is finished here, as the
+    // audit gate's replay of it answers without reaching HeadlessAsync. Its session, if its keeper named one, is bound once it registers
+    // under that keeper; one never named is given up. Called once at host start, before any launch is admitted, so nothing it gives up is
+    // a new launch's; only the following runs on. A store that cannot be read leaves its records as they are.
+    public void RecoverHeadless()
+    {
+        if (options.Headless is not { } headless) { return; }
+        IReadOnlyList<Guid> unfinished;
+        try { unfinished = provenance.UnfinishedHeadless(); }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { return; }
+        foreach (var key in unfinished)
+        {
+            string? session;
+            try { session = headless.Named(key); }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                log($"launch {Short(key)}: a headless launch left unfinished by a restart could not be read ({e.GetType().Name}); its record is kept");
+                continue;
+            }
+            if (session is not null) { _ = FollowHeadless(key, session, null, null, null); continue; }
+            log($"launch {Short(key)}: a headless launch left unfinished by a restart named no session; its launch record is given up");
+            try { provenance.AbandonUnbound(key); } catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    // The keeper named this session: followed until it registers from a process under that keeper (IHeadlessLauncher.Owns; a console launch's
+    // starter proves its own), then bound, only while the launch's record is still unbound, and registered. The record given up meanwhile
+    // ends the follow; not seen within FollowFor, the record is given up. principal null: a recovery after a restart, which binds only.
+    async Task<LaunchResult> RegisterHeadlessAsync(Guid key, string session, string? principal, LaunchedWith? launched, Action<string>? auditRegistered)
+    {
+        const string Ended = "the headless launch was given up before its session registered";
+        // Settled by another follower: bound to this session already (a replay racing the recovery), or given up.
+        LaunchResult Settled() => provenance.BoundTo(key, session) ? new(LaunchOutcome.Started) { Session = session, Launched = launched } : new(LaunchOutcome.Unconfirmed, Ended);
+        var until = options.Time.GetUtcNow() + options.FollowFor;
+        SessionProcess bound;
+        while (true)
+        {
+            if (!provenance.Unfinished(key)) { return Settled(); }
+            try { await source.RefreshAsync(); } catch (Exception) { }
+            if (source.Get(session) is not null && source.ProcessOf(session) is { StartedAt: not null } process && options.Headless!.Owns(key, process))
+            { bound = process; break; }
+            if (options.Time.GetUtcNow() >= until)
+            {
+                if (provenance.AbandonUnbound(key))
+                {
+                    log($"launch {Short(key)}: headless session {Short(session)} was not seen registering; its launch record is given up");
+                    RequestFollowingEnded?.Invoke(key, null);
+                }
+                return new(LaunchOutcome.Unconfirmed, "the headless session was not seen registering; check the host log") { Session = session, Launched = launched };
+            }
+            await Task.Delay(options.PollInterval, options.Time);
+        }
+        if (!provenance.BindUnfinished(key, session, bound)) { return Settled(); }
+        if (principal is null || launched is null)
+        {
+            log($"launch {Short(key)}: headless session {Short(session)} recovered after a restart (pid {bound.Id})");
+            return new(LaunchOutcome.Started) { Session = session };
+        }
+        try { options.RecordOwner?.Invoke(session, principal, bound.StartedAt!.Value); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record writer could not note session {Short(session)}: {e.Message}"); }
+        try { SessionStarted?.Invoke(session, launched); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the restore record could not note session {Short(session)}: {e.Message}"); }
+        try { SessionOwned?.Invoke(session, principal); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record could not note session {Short(session)}: {e.Message}"); }
+        auditRegistered?.Invoke(session);
+        lock (pendingGate) { headlessRegistering[key] = bound; }
+        try { RequestRegistered?.Invoke(key, session); }
+        finally { lock (pendingGate) { headlessRegistering.Remove(key); } }
+        var started = new LaunchResult(LaunchOutcome.Started) { Session = session, Launched = launched };
+        PublishStatus(principal, key, "started", started);
+        log($"launch {Short(key)}: headless session {Short(session)} registered (pid {bound.Id})");
+        return started;
+    }
 
     string NotOffered(string cause, string? value, IReadOnlyList<string> offered, string? agent = null)
     {
@@ -1470,6 +1667,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return Refused("that session is already running; two agents on one session would corrupt it");
             }
+            if (plan.Resume is { } owned && options.InputOwnership?.InboxOwns(owned.Id) == true) { return Refused(IInputOwnership.ConsoleRetired); }
             // Or whose agent's discovery became held meanwhile. And a new Codex session, which is
             // bound to its launch as the first new Codex session to appear: with Codex's
             // discovery held, one that was running unseen could appear first and be taken for it.
@@ -1832,6 +2030,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Session = follow.SessionId.Length > 0 ? follow.SessionId : null,
             Launched = launched,
+            Code = follow.RegisteredAt is not null ? NotReadyCode : NotRegisteredCode,
         };
         follow.Decided.TrySetResult(unconfirmed);
         return await follow.Decided.Task;
@@ -1897,7 +2096,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         log(FormattableString.Invariant($"launch unconfirmed: reads={p.Reads} unreadable={p.UnreadableReads} lastReadAgeMs={lastReadAgeMs:0} everReady={p.EverReady} footer={p.FooterSeen} inputBox={p.InputBoxSeen}"));
                         p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed,
                             $"{label} started in {p.Where}, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window")
-                        { Session = id, Launched = p.Launched });
+                        { Session = id, Launched = p.Launched, Code = NotReadyCode });
                     }
                 }
                 if (!p.HandedOn && !starter.Running(p.Started))
@@ -2786,6 +2985,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     static LaunchResult Refused(string reason) => new(LaunchOutcome.Refused, reason);
     static LaunchResult QueueTimedOut => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
+    // The fixed codes of an unconfirmed launch that did start: its session registered but its window was not seen
+    // ready, or its process started but no session appeared in time. A receipt carries them in place of the free text.
+    public const string NotReadyCode = "target-not-ready";
+    public const string NotRegisteredCode = "target-not-registered";
 
     // Needs-you text: Set up registers the hook; Codex then asks once for its hooks to be trusted, which
     // the host cannot read, so that is only a hint here and never a refusal.

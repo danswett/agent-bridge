@@ -253,6 +253,66 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.Equal(marker, api.Comments[2]);
     }
 
+    // Owner ask (Dec 14): a private issue says what it is: kind, version, run start, report time, exception and the person's note.
+    [Fact]
+    public async Task A_crash_report_issue_says_its_kind_version_times_and_exception()
+    {
+        var api = new FakeGitHub();
+        using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api);
+        var crash = """{"schema":"slipgates-feedback.v1","bundleId":"x","createdAt":"2026-12-15T05:09:12Z","recovery":{"Version":"0.1.13795","Stage":"crash","StartedAt":"2026-12-15T00:39:03Z","HangAt":null,"SecondsStalled":null,"ExceptionType":"System.Runtime.InteropServices.COMException","HResult":-2013261912,"UncleanExits":2}}""";
+        await store.StoreUnclassifiedAsync(Record(crash), CancellationToken.None);
+        var issue = Assert.Single(api.Issues);
+        Assert.Equal("[crash] 0.1.13795 · 2026-12-15 05:09Z · COMException 0x88000FA8", issue.Title);
+        Assert.StartsWith($"<!-- slipgates-feedback-group:unclassified-{BundleHash(Record(crash))} -->\n", issue.Body);
+        foreach (var part in new[] { "`crash`", "`0.1.13795`", "2026-12-15 00:39:03Z", "2026-12-15 05:09:12Z", "`System.Runtime.InteropServices.COMException`",
+            "`0x88000FA8` (LAYOUT_CYCLE)", "**Unclean exits in a row:** 2", "**Note:** none" })
+        { Assert.Contains(part, issue.Body); }
+        Assert.Equal(3, api.Comments.Count);
+    }
+
+    [Fact]
+    public async Task A_note_is_fenced_and_no_sender_text_reaches_the_title()
+    {
+        var api = new FakeGitHub();
+        using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api);
+        var note = "it froze ```` then\n@someone [link](https://x) <b>";
+        var sent = JsonSerializer.Serialize(new { schema = "slipgates-feedback.v1", createdAt = "2026-12-15T05:09:12Z",
+            versions = new { app = "0.1.13795 <i>" }, note });
+        await store.StoreUnclassifiedAsync(Record(sent), CancellationToken.None);
+        var issue = Assert.Single(api.Issues);
+        Assert.Equal("[feedback] unknown · 2026-12-15 05:09Z", issue.Title);
+        Assert.Contains("\n\n`````text\nit froze ```` then\n@someone [link](https://x) <b>\n`````\n", issue.Body);
+        Assert.Equal("[feedback] unreadable report (unclassified)",
+            FeedbackIssueSummary.Of(Record("not json") with { UnclassifiedReason = "unclassified" }).Title);
+        var hostile = """{"createdAt":"x","recovery":{"Version":"1.0](http://x)","Stage":"crash","ExceptionType":"a b","HResult":"0x1"}}""";
+        var (title, header) = FeedbackIssueSummary.Of(Record(hostile));
+        Assert.Equal("[crash] unknown", title);
+        Assert.Contains("**Exception:** none recorded", header);
+        Assert.DoesNotContain("http", header);
+        // An undecodable string is no value, never an exception that would stop the sweep.
+        var broken = FeedbackIssueSummary.Of(Record("""{"createdAt":"\uD800","note":"\uD800","recovery":{"Version":"\uD800","Stage":"\uD800","ExceptionType":"\uD800"}}"""));
+        Assert.Equal("[unknown] unknown", broken.Title);
+        var brokenTimes = FeedbackIssueSummary.Of(Record("""{"createdAt":"2026-01-01T00:00:00\uD800","recovery":{"Stage":"hang","StartedAt":"2026-01-01T00:00:00\uD800","HangAt":"2026-01-01T00:00:00\uD800"}}"""));
+        Assert.Equal("[hang] unknown", brokenTimes.Title);
+        Assert.Contains("**Run started:** unknown", brokenTimes.Header);
+    }
+
+    [Fact]
+    public async Task An_issue_filed_with_only_its_hash_is_retitled_once()
+    {
+        var api = new FakeGitHub();
+        using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api);
+        var record = Record("""{"createdAt":"2026-12-15T05:09:12Z","recovery":{"Version":"0.1.1","Stage":"unclean-exit"}}""");
+        var group = "unclassified-" + BundleHash(record);
+        api.Issues.Add(new FakeGitHub.Issue(1, $"<!-- slipgates-feedback-group:{group} -->\nPrivate feedback.", "[feedback] " + group));
+        await store.StoreUnclassifiedAsync(record, CancellationToken.None);
+        await store.StoreUnclassifiedAsync(record, CancellationToken.None);
+        Assert.Equal([1], api.Patched);
+        Assert.Equal("[unclean-exit] 0.1.1 · 2026-12-15 05:09Z", api.Issues[0].Title);
+        Assert.StartsWith($"<!-- slipgates-feedback-group:{group} -->\n- **What:**", api.Issues[0].Body);
+        Assert.Equal(3, api.Comments.Count);
+    }
+
     static FeedbackPrivateRecord Record(string text) => new(
         "synthetic-bundle", DateTimeOffset.UnixEpoch, Fingerprint, "fixture", text, null, null);
 
@@ -269,7 +329,8 @@ public sealed class FeedbackGitHubPrivateStoreTests
 
     sealed class FakeGitHub : HttpMessageHandler
     {
-        public sealed record Issue(int Number, string Body);
+        public sealed record Issue(int Number, string Body, string Title = "");
+        public List<int> Patched { get; } = [];
         public List<Issue> Issues { get; } = [];
         public List<string> Comments { get; } = [];
         public List<string> RequestPaths { get; } = [];
@@ -305,12 +366,21 @@ public sealed class FeedbackGitHubPrivateStoreTests
                 if (IssueStatus is { } issueStatus) { return new HttpResponseMessage(issueStatus); }
                 if (request.Method == HttpMethod.Get)
                 {
-                    return Json(Page(request, Issues.Select(i => new { number = i.Number, body = i.Body })));
+                    return Json(Page(request, Issues.Select(i => new { number = i.Number, body = i.Body, title = i.Title })));
                 }
                 using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
-                var issue = new Issue(Issues.Count + 1, body.RootElement.GetProperty("body").GetString()!);
+                var issue = new Issue(Issues.Count + 1, body.RootElement.GetProperty("body").GetString()!, body.RootElement.GetProperty("title").GetString()!);
                 Issues.Add(issue);
                 return Json(new { number = issue.Number });
+            }
+            if (path.StartsWith("/repos/danswett/slipgates-feedback/issues/", StringComparison.Ordinal) && request.Method == HttpMethod.Patch)
+            {
+                var number = int.Parse(path[(path.LastIndexOf('/') + 1)..]);
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                var index = Issues.FindIndex(i => i.Number == number);
+                Issues[index] = new Issue(number, body.RootElement.GetProperty("body").GetString()!, body.RootElement.GetProperty("title").GetString()!);
+                Patched.Add(number);
+                return Json(new { number });
             }
             if (path.EndsWith("/comments", StringComparison.Ordinal))
             {

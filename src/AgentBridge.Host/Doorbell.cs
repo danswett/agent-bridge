@@ -65,6 +65,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> submitted = new(StringComparer.Ordinal); // its Enter confirmed landed
     readonly ConcurrentDictionary<string, byte> unowned = new(StringComparer.Ordinal); // #6191: its recovery Enter given up for good
+    readonly ConcurrentDictionary<string, int> reentered = new(StringComparer.Ordinal); // re-armed recovery Enters per ring
     readonly ConcurrentDictionary<string, string> narrow = new(StringComparer.Ordinal); // #6412: the last too-wide pointer logged
     readonly ConcurrentDictionary<string, (DoorbellTarget Target, long Version)> recorded = new(StringComparer.Ordinal);
     internal bool RecordedFor(DoorbellTarget target, long version) => recorded.TryGetValue(target.Session, out var last) && last == (target, version);
@@ -200,21 +201,32 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (lane is { Ended: false, Idle: true, ComposerEmpty: true } && lastKey.GetValueOrDefault(ring.Id) is var last && last != DateTimeOffset.MaxValue &&
                 time.GetUtcNow() - (last > ring.At ? last : ring.At) >= ParkLimit(target.Session) + (lane.Unconsumed == true ? ClearWindow : TimeSpan.Zero))
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "park-timeout"; }
-            // Spent and fenced before the call: a landed Enter is never pressed again; only a refusal (no key) returns it.
+            // Owner P0 (Dec 14, CI idle 44 min behind "doorbell parked"): a ring whose Enter went (typed, or a recovery Enter) but whose
+            // words still sit in the box of an idle session never settles, and the park bound needs an empty box. Past that bound from
+            // its last key the composer is asked to enter its own words again (ReenterOwn: they went whole with an Enter and a fresh exact
+            // read still shows them), at most MaxReenter attempts per ring, so a person's words, a recall or a partial line get no key.
+            // A repeated pointer is harmless.
+            var reenter = lane is { Ended: false, Idle: true, ComposerEmpty: false } && !unsure.ContainsKey(ring.Id) && !unowned.ContainsKey(ring.Id)
+                && lastKey.TryGetValue(ring.Id, out var spent) && spent != DateTimeOffset.MaxValue && time.GetUtcNow() - spent >= ParkLimit(target.Session)
+                && reentered.GetValueOrDefault(ring.Id) < MaxReenter;
+            // Spent and fenced before the call: a landed Enter is not pressed again except as above; only a refusal (no key) returns it.
             // #5968: under the same session claim and typing slot as any typed reply; busy keeps it parked for a later check.
-            if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id) && !unowned.ContainsKey(ring.Id) && !InboxOwns(target.Session))
+            if (lane is { Ended: false, Idle: true } && (reenter || unsure.ContainsKey(ring.Id)) && !unowned.ContainsKey(ring.Id) && !InboxOwns(target.Session))
             {
                 var claim = Guid.NewGuid();
                 if (!gate.TryClaim(target.Session, claim)) { return "doorbell-parked"; }
                 if (!gate.TryTypeNow()) { gate.Release(target.Session, claim); return "doorbell-parked"; }
                 try
                 {
-                    if (unsure.TryRemove(ring.Id, out _))
+                    if (reenter ? reentered.AddOrUpdate(ring.Id, 1, (_, n) => n + 1) > 0 : unsure.TryRemove(ring.Id, out _))
                     {
                         var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), (bool?)null); lastKey[ring.Id] = DateTimeOffset.MaxValue;
-                        try { if ((keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => enter?.Invoke() != false && !journal.Uncertain && !gate.Uncertain && !InboxOwns(target.Session))) == true) { submitted[ring.Id] = 0; } }
-                        // Only a sure refusal (false) returns it; a landed or unknown (null, or a throw) Enter stays spent.
-                        finally { if (keyed != false) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
+                        Func<bool> fence = () => enter?.Invoke() != false && !journal.Uncertain && !gate.Uncertain && !InboxOwns(target.Session);
+                        var words = Text(target.Session, ring)!;
+                        try { if ((keyed = reenter ? composer.ReenterOwn(target.Session, words, fence) : composer.SubmitOwnPrefix(target.Session, words, fence)) == true) { submitted[ring.Id] = 0; } }
+                        // Only a sure refusal (false) returns it; a landed or unknown (null, or a throw) Enter stays spent. A refused re-entry
+                        // still counts against its bound.
+                        finally { if (keyed != false) { lastKey[ring.Id] = time.GetUtcNow(); } else if (reenter) { lastKey[ring.Id] = prior; } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
                     }
                 }
                 finally { gate.DoneTyping(); gate.Release(target.Session, claim); }
@@ -227,6 +239,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
 
     // The bound on a parked ring: 3, 10, then 30 minutes (Chief S52, Dec 12), by the unanswered rings retired since the last committed read.
     // Longer than lane-clear's 120 s window, so unknown evidence never retires a ring inside it (#5968, #6191); a ring still being worked keeps the session busy.
+    internal const int MaxReenter = 2;
     static readonly TimeSpan[] ParkBackoff = [TimeSpan.FromMinutes(3), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30)];
     TimeSpan ParkLimit(string session)
     {

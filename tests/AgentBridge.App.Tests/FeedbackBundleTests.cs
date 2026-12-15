@@ -394,6 +394,55 @@ public class FeedbackBundleTests
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<FeedbackSessionTurn>?>(null);
     }
 
+    // The owner's hang (#6312): the dialog gathers from the UI thread; with a long session's turns included, no read,
+    // redaction or encoding may run there.
+    [Fact]
+    public async Task Gathering_with_a_huge_session_never_runs_on_the_callers_ui_thread()
+    {
+        using var ui = new UiThread();
+        var sources = new Watched(ui.Thread);
+        var gathered = new TaskCompletionSource<Task<FeedbackGatherResult>>();
+        ui.Post(_ => gathered.SetResult(new FeedbackBundleSource(sources).GatherAsync(
+            new FeedbackRequest { Note = "Testing feedbac", ScreenshotPng = Png, SessionTurnsFor = "s54" }, null, default)), null);
+        var result = await (await gathered.Task.WaitAsync(TimeSpan.FromSeconds(10))).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.IsType<FeedbackGatherResult.Ready>(result);
+        Assert.Equal(6, sources.Reads);
+        Assert.False(sources.OnUi);
+    }
+
+    sealed class UiThread : SynchronizationContext, IDisposable
+    {
+        readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback, object?)> queue = new();
+        public Thread Thread { get; }
+        public UiThread()
+        {
+            Thread = new Thread(() => { SetSynchronizationContext(this); foreach (var (d, s) in queue.GetConsumingEnumerable()) { d(s); } }) { IsBackground = true };
+            Thread.Start();
+        }
+        public override void Post(SendOrPostCallback d, object? state) => queue.Add((d, state));
+        public void Dispose() => queue.CompleteAdding();
+    }
+
+    sealed class Watched(Thread ui) : IFeedbackSources
+    {
+        int reads;
+        public int Reads => reads;
+        public bool OnUi { get; private set; }
+        void Read() { Interlocked.Increment(ref reads); OnUi |= Thread.CurrentThread == ui; }
+        public FeedbackEnvironment Environment() { Read(); return new("0.1.42", "beta", "Windows 11", "x64", 1, []); }
+        public Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken ct) { Read(); return Task.FromResult<IReadOnlyList<FeedbackAgent>>([]); }
+        public Task<IReadOnlyDictionary<string, string>> ConfigAsync(CancellationToken ct) { Read(); return Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>()); }
+        public Task<IReadOnlyList<string>> JournalTailAsync(int max, CancellationToken ct) { Read(); return Task.FromResult<IReadOnlyList<string>>(Enumerable.Repeat("connected to the host", max).ToList()); }
+        public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) { Read(); return Task.FromResult<IReadOnlyList<string>>([]); }
+        public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct)
+        {
+            Read();
+            return Task.FromResult<IReadOnlyList<FeedbackSessionTurn>?>(Enumerable.Range(0, max)
+                .Select(i => new FeedbackSessionTurn(i % 2 == 0 ? "user" : "assistant", string.Join(' ', Enumerable.Repeat("words of a long turn", FeedbackLimits.MaxTurnChars / 21)), DateTimeOffset.UnixEpoch.AddMinutes(i))).ToList());
+        }
+    }
+
     [Fact]
     public async Task A_hung_source_times_out_and_cancellation_is_passed_on()
     {

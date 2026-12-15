@@ -1,3 +1,5 @@
+using AgentBridge.Protocol;
+
 namespace AgentBridge.App.Core.Feedback;
 
 // The shared interface of the Windows "Send feedback" flow (#738). S1 (gather and redact) owns it;
@@ -12,6 +14,9 @@ public static class FeedbackLimits
     public const int MaxScreenshotBytes = 1024 * 1024;
     public const int MaxJournalLines = 200;
     public const int MaxCrashRecords = 5;
+    // The diagnostics journal's records (#737): the newest, within both bounds.
+    public const int MaxDiagnosticsEntries = 200;
+    public const int MaxDiagnosticsBytes = 64 * 1024;
     public const int MaxSessionTurns = 20;
     public const int MaxTurnChars = 2000;
     public static readonly TimeSpan GatherTimeout = TimeSpan.FromSeconds(10);
@@ -148,4 +153,9 @@ public interface IFeedbackSources
     Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken cancellationToken);
     // Last turns of one session, newest last; null when the session is unknown.
     Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string sessionId, int max, CancellationToken cancellationToken);
+    // The diagnostics journal (#737), newest first: closed records only, no text. Null when there is none to read.
+    Task<FeedbackDiagnostics?> DiagnosticsAsync(int max, CancellationToken cancellationToken) => Task.FromResult<FeedbackDiagnostics?>(null);
 }
+
+// Records read, newest first, and how many more the journal kept beyond what was read.
+public sealed record FeedbackDiagnostics(IReadOnlyList<JournalEntry> Entries, int Omitted);
