@@ -4,7 +4,7 @@ using AgentBridge.Transport;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
-// #7608 / VM6: when a relay sign-in ends, read from the token the relay issued; anything else is unknown, never a guess.
+// #7608: when a relay sign-in ends, read from the token the relay issued; anything else is unknown, never a guess.
 public sealed class RelayTokenTests
 {
     [Fact]

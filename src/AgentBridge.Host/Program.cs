@@ -1047,7 +1047,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // The relay that issued the account in use: a sign-in during this run (the app's, or the
     // CLI's in another process) decides it, over --relay and AGENT_BRIDGE_RELAY, so a token
     // is never sent to a relay other than the one that gave it.
-    // At start too (#7608, VM6's 4001 after the 14021 update): the account read at start goes with the relay it was saved with,
+    // At start too (#7608, one VM's 4001 after the 14021 update): the account read at start goes with the relay it was saved with,
     // read together once, so --relay or AGENT_BRIDGE_RELAY never takes its token elsewhere (HostRelayChoice).
     Uri? signedInRelay = HostRelayChoice.AccountRelay(identity.Account is not null, () => SavedRelay(identity));
     Uri? ServeRelay() => signedInRelay ?? RelayUri(identity);
@@ -1516,7 +1516,7 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             diagnosticsJournal.Record(JournalEvents.RelayConnectFailed(e, e.Code, attempt.Elapsed, HostVersion()));
             // A sign-in lasts 30 days and is checked only as a connection opens, so a host connected past its end learns it at the
-            // next reconnect (an update's, VM6 at 14021): said so. Still tried again slowly: this machine's clock may be wrong, and
+            // next reconnect (an update's, one VM at 14021): said so. Still tried again slowly: this machine's clock may be wrong, and
             // the relay, not this reading, decides.
             var retry = HostRelayChoice.RefusedRetry(refusals++);
             var ended = e.Code == CloseCodes.AuthFailed && RelayToken.ExpiresAt(account.Token) is { } end && end <= DateTimeOffset.UtcNow ? end : (DateTimeOffset?)null;
