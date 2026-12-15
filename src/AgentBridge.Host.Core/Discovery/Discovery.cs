@@ -135,7 +135,12 @@ internal static class CopilotDiscovery
     //
     // unidentified are the runtimes whose command line could not be read: a lock one of them
     // wrote is a live session discovery cannot see, so it holds rather than being dropped.
-    public static IReadOnlyList<DiscoveredSession> Find(string copilotHome, IReadOnlyList<AgentProcess> processes, ICollection<string>? holds = null, IReadOnlyList<AgentProcess>? unidentified = null)
+    //
+    // relaunchOf (#7432): child pid -> the wrapper of a CLI that relaunched itself under one --session-id. Such a wrapper is not the session's
+    // process (its child is) unless it holds a lock in another session's folder (a /resume it made, which it may be in); one passed over is
+    // added to partOf, for the caller to account for once its child is.
+    public static IReadOnlyList<DiscoveredSession> Find(string copilotHome, IReadOnlyList<AgentProcess> processes, ICollection<string>? holds = null, IReadOnlyList<AgentProcess>? unidentified = null,
+        IReadOnlyDictionary<int, int>? relaunchOf = null, ICollection<int>? partOf = null)
     {
         unidentified ??= [];
         var root = Path.Combine(copilotHome, "session-state");
@@ -180,10 +185,17 @@ internal static class CopilotDiscovery
 
         var live = new Dictionary<string, DiscoveredSession>(StringComparer.OrdinalIgnoreCase);
         var settled = new HashSet<int>();
+        var wrappers = (relaunchOf ?? new Dictionary<int, int>()).Where(r => byPid.ContainsKey(r.Key) && byPid.ContainsKey(r.Value)).Select(r => r.Value).ToHashSet();
         foreach (var process in processes)
         {
             var named = CommandLine.CopilotSessionId(process.CommandLine);
             if (named is null) { continue; }
+            if (wrappers.Contains(process.Id) && !candidates.Any(c => c.Pid == process.Id && !string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase)))
+            {
+                settled.Add(process.Id);
+                partOf?.Add(process.Id);
+                continue;
+            }
             var dir = Path.Combine(root, named);
             var winner = candidates.FirstOrDefault(c => c.Pid == process.Id && string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase));
             if (winner is null)

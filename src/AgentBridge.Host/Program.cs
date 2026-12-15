@@ -1069,10 +1069,14 @@ async Task<int> ServeAsync(HostHandover handover)
     var agentSetup = standaloneHooks is null ? null : new AgentSetupService(standaloneHooks, ServeReadOnly, stop.Token);
     if (agentSetup is not null)
     {
+        try { standaloneHooks!.RefreshMcpPointer(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        { Log($"The MCP shim's host pointer could not be refreshed: {e.Message}"); }
         // An update may refresh prior consent, never opt a new profile in.
         try { agentSetup.MessagingMcp(AgentBridge.Host.Lite.LiteKill.IsOn(identity.Folder), ownedOnly: true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         { Log($"Owned Copilot MCP registration could not be refreshed: {e.Message}"); }
+        if (standaloneHooks!.McpShimProblem is { } problem) { Log(problem); }
     }
     if (agentSetup is not null) { manage.Hooks = new AgentSetupHookRepair(agentSetup, agentHomes, identity.Folder); }
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,
@@ -1473,6 +1477,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsLaneHold: relay.Capabilities.Contains(RosterLaneHold.RelayCapability),
                 // Cut 14 (#5728): same reader floor as laneHold.
                 relaySupportsLastTool: relay.Capabilities.Contains(RosterLastTool.RelayCapability),
+                relaySupportsTurn: relay.Capabilities.Contains(RosterTurn.RelayCapability),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
