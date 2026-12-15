@@ -625,15 +625,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      it: the win-arm64 compare step passed on six consecutive main commits (8d0749f2f, a320792cc, 16337cb96, d6b4a5462,
      c8ff97b9b, c8227e7bc; read Dec 11, 2026), so its three shard legs and its comparison were removed to free Arm64
      runners for `app-installer (win-arm64)`, which they starved. The gating `app (win-arm64)` job still runs the whole Arm64
-     self-test whenever the plan selects the app (and in every whole-ring run). The x64 shadow is **paused** (Dec 14, 2026)
-     unless the repository variable `AB_CI_APP_SHARDS_SHADOW` is `true`: shard 3 failed its high-contrast message picture on
-     every main run read (7 of 7, Dec 14: "pictures your message and its reply in high contrast ... (none)", a stage that
-     needs state an earlier stage makes), so its result was never uploaded and no comparison completed, while its four hosted
-     Windows jobs queued ahead of product-complete and quality-gate. Fix the stage's shard independence, then set the
-     variable to resume counting comparisons toward promotion.
+     self-test whenever the plan selects the app (and in every whole-ring run). The x64 shadow runs only while the repository
+     variable `AB_CI_APP_SHARDS_SHADOW` is `true`. It was paused on Dec 14, 2026, when shard 3 failed its high-contrast message
+     picture on every main run read (7 of 7: the launched session it pictures is made by the launch stage, in shard 1). #7405
+     has a shard that runs high contrast without the launch stage launch that session first, and the variable is on again.
      Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
-     Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
-     this first-stage join validates both complete stage sets independently, not check-count equality.
+     Each result records every stage's check count and time (`stageChecks`, `stageMs`), and the comparison
+     (`app-self-test-join --whole`) holds each stage's count in its shard to the whole run's, so a shard that misses state an
+     earlier stage leaves behind fails the comparison even when every check it made passed; it prints both stage times.
      No hosted parity, latency reduction, or under-15-minute publication is established by this wiring.
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that
@@ -1094,7 +1093,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Accepted residual, against the publication-barrier bar below: a re-read is not an atomic compare-and-post, so a
      success read just before main or a pull request changed can stand for one POST and one re-read (seconds) after
      a newer verdict; a writer lost in that window leaves it until the next event or sweep. Under the global lock the
-     same success stood until the queued sweep ran. No arming is added; exact-head publication, main-only
+     same success stood until the queued sweep ran.
+     Barrier slice 2 (Engineering ruling A, Dec 14): every head verdict a run posts with `--target-url` names the main
+     generation it was judged against, as `generation=<16 hex>` in the status's target_url. A success whose tag differs
+     from this run's generation is posted again, never skipped as unchanged. The 3-judgement hold covers every coalesced
+     scoped writer, head-locked or not; without the head lock, a moved main is usually not yet drained, so the next pass
+     is a sweep under the global lock. Residual (c) above is accepted only under the global lock: it is the pre-head-lock
+     baseline, bounded by the sweep main's CI finishing queues. The head lock stays off until the merge step of slice 4.
+     Reading the tag (a stale-generation success counts as stale, a sweep never overwrites a newer hold, arming only on a
+     current-generation success) is slice 3. No arming is added; exact-head publication, main-only
      evaluator, admission slots and kill switch are unchanged.
      The first [publication-barrier](../docs/design/merge-rule-publication-barrier.md) code stage
      extracts final revalidation and immutable-SHA publication into `MergeRulePublication.cs`.
@@ -1529,7 +1536,8 @@ so the owner can switch that back without a workflow change. On Dec 2 (20 main a
 shards queued behind them (#5034). Pool labels are now required even without inventory admission; no runner may have both.
 With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
-([ci-runners.md](../docs/design/ci-runners.md)). Fork PRs use hosted runners for all shards.
+([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
+set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. Fork PRs use hosted runners for all shards.
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.

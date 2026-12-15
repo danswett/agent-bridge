@@ -99,6 +99,20 @@ summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no
 run's own `plan` runner is not counted busy: plan runs beside the check and frees its runner before any shard starts
 (Dec 14: a main plan on a VM cut that VM's admission by one). If that read fails, the runner counts as before.
 
+**Static main-push admission (`AB_CI_MAIN_PUSH_SHARDS`, Eng ruling Dec 14).** The check above runs hosted, because it
+holds the App key, so a main push's product waited for a hosted runner before any shard could start (Dec 14 burst: 17
+minutes queued for a 20-second job). With the repository variable `AB_CI_MAIN_PUSH_SHARDS` set to a comma-separated
+Windows shard list without spaces (for example `7,5,6,8`), a push to main skips `runner-pool` and sends exactly those
+shards to `ab-ci-main`; the rest run hosted. `AB_CI_MAIN_PUSH_LINUX_SHARDS` (for example `2,3`) does the same for
+Ubuntu shards 2-4 on `ab-ci-linux` (shard 1 stays hosted); unset, a static main push runs every Ubuntu shard hosted.
+There is no idle snapshot and no per-VM cap: a listed shard queues for its pool rather than going hosted, so size the
+Windows list to fewer than the `ab-ci-main` runners online (leave one for the next push's `plan`) and lead with shard 7,
+the self-hosted NuGet cache writer. The list bounds Windows admission only while `AB_CI_RUNNER_POOLS` is `true`;
+without it every main-push Windows shard goes to `ab-ci-main` as before, and the variable only drops the hosted check.
+Pull requests and other events are unchanged. `AB_CI_MAIN_PUSH_SHARDS` unset or empty is the one kill switch: `runner-pool`
+runs and admits from inventory as above, and the Linux list is ignored. A value that names no shard admits no Windows
+shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, whole ring or not.
+
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
 when every page reports the same `total_count` and the runners read add up to it. A failed,

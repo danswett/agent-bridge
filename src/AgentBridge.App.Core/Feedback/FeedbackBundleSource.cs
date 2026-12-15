@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core.Feedback;
 
@@ -62,7 +64,9 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
 
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         limit.CancelAfter(timeout);
-        try { return await BuildAsync(request, note, progress, limit.Token); }
+        // Never on the caller's thread: the dialog gathers from the UI thread, and reading, redacting and encoding the
+        // journal, crash records, a screenshot and a long session's turns must not freeze typing (#6312 owner hang).
+        try { return await Task.Run(() => BuildAsync(request, note, progress, limit.Token), limit.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             throw new TimeoutException("Gathering feedback took too long.");
@@ -77,24 +81,25 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
 
         progress?.Report(FeedbackGatherStage.Versions);
         FeedbackEnvironment env;
-        try { env = await Task.Run(sources.Environment, ct).WaitAsync(ct); }
+        try { env = await Task.Run(sources.Environment, ct).WaitAsync(ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception) { env = new FeedbackEnvironment("unavailable", "unavailable", "unavailable", "unavailable", 0, []); }
         env = env with { HostVersions = env.HostVersions ?? [] };
         progress?.Report(FeedbackGatherStage.Agents);
-        var agents = await Safe(sources.DetectAgentsAsync, ct);
+        var agents = await Safe(sources.DetectAgentsAsync, ct).ConfigureAwait(false);
         progress?.Report(FeedbackGatherStage.Config);
-        var config = await Safe(sources.ConfigAsync, ct);
+        var config = await Safe(sources.ConfigAsync, ct).ConfigureAwait(false);
         progress?.Report(FeedbackGatherStage.Journal);
-        var journal = await Safe(c => sources.JournalTailAsync(FeedbackLimits.MaxJournalLines, c), ct);
+        var journal = await Safe(c => sources.JournalTailAsync(FeedbackLimits.MaxJournalLines, c), ct).ConfigureAwait(false);
         progress?.Report(FeedbackGatherStage.Crashes);
-        var crashes = await Safe(c => sources.CrashRecordsAsync(FeedbackLimits.MaxCrashRecords, c), ct);
+        var crashes = await Safe(c => sources.CrashRecordsAsync(FeedbackLimits.MaxCrashRecords, c), ct).ConfigureAwait(false);
+        var diagnostics = await Safe(c => sources.DiagnosticsAsync(FeedbackLimits.MaxDiagnosticsEntries, c), ct).ConfigureAwait(false);
 
         IReadOnlyList<FeedbackSessionTurn>? turns = null;
         if (request.SessionTurnsFor is { } session)
         {
             progress?.Report(FeedbackGatherStage.SessionTurns);
-            try { turns = await sources.SessionTurnsAsync(session, FeedbackLimits.MaxSessionTurns, ct).WaitAsync(ct); }
+            try { turns = await sources.SessionTurnsAsync(session, FeedbackLimits.MaxSessionTurns, ct).WaitAsync(ct).ConfigureAwait(false); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception) { turns = [new FeedbackSessionTurn("user", TurnsOmitted, DateTimeOffset.UnixEpoch)]; }
             if (turns is null) { return new FeedbackGatherResult.Refused(FeedbackRefusalReason.SessionNotFound); }
@@ -197,6 +202,39 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
                 ? CrashOmitted
                 : $"{crashRecords!.Length} recent, redacted", w, buffer, ref mark, false));
 
+            // #737: the journal's records exactly as its codec writes them, newest first. One the sender's checks would refuse
+            // (a name that reads as a credential field, or one Redact would change) is left out and counted, never sent.
+            // The item is written compact, so its whole value is within MaxDiagnosticsBytes.
+            w.WritePropertyName("diagnostics");
+            var diagnosticsKept = 0;
+            if (diagnostics is null) { w.WriteStringValue("unavailable"); }
+            else
+            {
+                List<byte[]> records = [];
+                // {"entries":[ ],"omitted":<10 digits>} and one comma a record: an upper bound on the value's length.
+                var size = 35;
+                foreach (var entry in diagnostics.Entries.Take(FeedbackLimits.MaxDiagnosticsEntries))
+                {
+                    if (Record(entry) is not { } record || size + record.Length + 1 > FeedbackLimits.MaxDiagnosticsBytes) { continue; }
+                    records.Add(record);
+                    size += record.Length + 1;
+                }
+                diagnosticsKept = records.Count;
+                var value = new System.Buffers.ArrayBufferWriter<byte>(size);
+                using (var item = new Utf8JsonWriter(value))
+                {
+                    item.WriteStartObject();
+                    item.WriteStartArray("entries");
+                    foreach (var record in records) { item.WriteRawValue(record); }
+                    item.WriteEndArray();
+                    item.WriteNumber("omitted", Math.Max(0, diagnostics.Omitted) + diagnostics.Entries.Count - diagnosticsKept);
+                    item.WriteEndObject();
+                }
+                w.WriteRawValue(value.WrittenSpan);
+            }
+            items.Add(Item("diagnostics", "Diagnostics journal", diagnostics is null ? "Unavailable"
+                : $"The last {diagnosticsKept} app events: kinds, outcomes, codes, timings, versions and our own exception types; never text", w, buffer, ref mark, false));
+
             if (note.Trim().Length > 0)
             {
                 var noteOmitted = FeedbackRedactor.MentionsSensitiveField(note);
@@ -255,10 +293,33 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
         throw new InvalidOperationException("Could not create a feedback bundle identifier.");
     }
 
+    // A journal record as its codec writes it and reads it back, when every name and string in it passes the sender's checks.
+    byte[]? Record(JournalEntry entry)
+    {
+        try
+        {
+            var record = JournalCodec.Write(entry);
+            if (!JournalCodec.TryRead(record, out _)) { return null; }
+            using var doc = JsonDocument.Parse(record);
+            return Plain(doc.RootElement) ? record : null;
+        }
+        catch (Exception e) when (e is ArgumentException or JsonException or RegexMatchTimeoutException) { return null; }
+
+        bool Plain(JsonElement e) => e.ValueKind switch
+        {
+            JsonValueKind.String => PlainText(e.GetString()!),
+            JsonValueKind.Array => e.EnumerateArray().All(Plain),
+            JsonValueKind.Object => e.EnumerateObject().All(p => PlainText(p.Name) && Plain(p.Value)),
+            _ => true,
+        };
+        bool PlainText(string s) => !FeedbackRedactor.MentionsSensitiveField(s) && !FeedbackRedactor.ContainsSecret(s)
+            && s == FeedbackRedactor.Redact(s, privateNames);
+    }
+
     // A source that fails leaves its item out; the reason is not recorded since it could carry content.
     static async Task<T?> Safe<T>(Func<CancellationToken, Task<T>> read, CancellationToken ct, T? fallback = default)
     {
-        try { return await read(ct).WaitAsync(ct); }
+        try { return await read(ct).WaitAsync(ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception) { return fallback; }
     }

@@ -55,8 +55,11 @@ public sealed class FeedbackReviewViewModel : Observable
     public string Note
     {
         get => note;
-        set { if (note != value) { note = value; Raise(nameof(Note)); Regather(); } }
+        set { if (note != value) { note = value; Raise(nameof(Note)); Regather(settle: true); } }
     }
+
+    // Typing gathers once the note settles, not per keystroke.
+    internal TimeSpan NoteSettle { get; init; } = TimeSpan.FromMilliseconds(400);
 
     public byte[]? ScreenshotPng
     {
@@ -95,7 +98,7 @@ public sealed class FeedbackReviewViewModel : Observable
         PreviewText = "";
     }
 
-    void Regather()
+    void Regather(bool settle = false)
     {
         FeedbackRequest request;
         CancellationTokenSource cancel;
@@ -118,7 +121,7 @@ public sealed class FeedbackReviewViewModel : Observable
         try { previous?.Cancel(); } catch (ObjectDisposedException) { }
         send.BeginGathering();
         PreviewText = "";
-        _ = GatherAsync(request, mine, cancel);
+        _ = GatherAsync(request, mine, cancel, settle && recovery is null ? NoteSettle : TimeSpan.Zero);
     }
 
     void RegatherAfterSend()
@@ -128,9 +131,14 @@ public sealed class FeedbackReviewViewModel : Observable
         Regather();
     }
 
-    async Task GatherAsync(FeedbackRequest request, int mine, CancellationTokenSource cancel)
+    async Task GatherAsync(FeedbackRequest request, int mine, CancellationTokenSource cancel, TimeSpan settle)
     {
         FeedbackGatherResult? result = null;
+        if (settle > TimeSpan.Zero)
+        {
+            try { await Task.Delay(settle, cancel.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+        }
         try { result = await source.GatherAsync(request, null, cancel.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { return; }
         catch { }

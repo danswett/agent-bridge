@@ -8,8 +8,8 @@ it, what is rough, what we collect, and how to reach us.
 **Invitations remain on hold.** The setup steps below describe existing Windows capabilities
 on [main at 35718467d](https://github.com/danswett/agent-bridge/commit/35718467de461114a7bc702c40cc6f15e9f9d6da),
 not a cleared invitation build or a completed first-run wizard. Use them only for an explicitly
-approved test. Final invitation instructions await setup and release clearance; the real-report
-and optional-diagnostics holds below are unchanged. No fleet checkout or Home Assistant setup is
+approved test. Final invitation instructions await setup and release clearance; the
+optional-diagnostics hold below is unchanged. No fleet checkout or Home Assistant setup is
 part of this tester path.
 
 ## What Slipgates is
@@ -322,7 +322,7 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    MCP `end_agent_session` uses only that narrow local route. Remote ending and errored/hung
    recovery require a grant; healthy busy sessions still need a person. Unconfirmed is not ended.
    **Resume remains on HOLD:** leave `agents.resume.roles` absent/empty; no enabling steps
-   are authorized. None of this lifts the invitation, real-report or diagnostics holds.
+   are authorized. None of this lifts the invitation or diagnostics holds.
 
 ### Turn everything on and confirm it
 
@@ -385,9 +385,9 @@ permission to enable every wide switch; normal CLI trust and paid-usage warnings
   and its limits are under "Support email and privacy requests" below.
 - Privacy notice: <https://slipgates.com/privacy>.
 
-Invitations are currently on hold. Real reports must not be sent through the in-app or staging
-feedback service while real-report collection and processing remain uncleared. You can still send
-privacy questions to support@slipgates.com.
+Invitations are currently on hold. Real feedback and crash reports are open: send them from the
+app (see "Getting help and sending feedback" below). You can still send privacy questions to
+support@slipgates.com.
 
 The operating details below are based on the November 7 deployed-build and settings reviews, plus
 the confirmed support contact and report-preview behavior. Those reviews are not an independent
@@ -544,12 +544,9 @@ law imposes.
 
 ### In-app feedback, the preview and the redactor
 
-The reviewed production relay has feedback uploads disabled: the reviewed deployed build has no
-feedback upload route and no feedback settings. The staging service can accept uploads from
-signed-in accounts and does not itself enforce the synthetic-only rule. Staging is for instructed
-synthetic testing, not real reports; do not submit real reports there. Client endpoint selection
-and enforcement of the current hold still need confirmation. A report-builder or preview screen is
-not permission to send real data while that hold applies.
+In-app feedback is open for real reports. The app encrypts a report on your PC before it uploads it,
+and it is decrypted only into the operator's private feedback store; it is never posted publicly.
+The staging service is for instructed synthetic testing only; do not submit real reports there.
 
 The client includes a report preview before you choose Send. The redactor removes values from
 recognized password, token and similar named fields. It does not catch secrets without a
@@ -572,15 +569,14 @@ and versioning off. The configured feedback read-audit period is 30 days; the cr
 90-day secret soft delete and purge protection. Credential and audit schedules are not
 report-content deadlines.
 
-Planned automated feedback handling would decrypt reports for authorized feedback staff and store
-plaintext in private GitHub issues. The approved design gives the supervising AI service status
-only, not report plaintext or keys; this isolation is not yet proven in a ready production worker.
-Real-report processing is not cleared. The adopted policy is to remove active plaintext within 30
-days of the original server-recorded upload time, earlier for actionable requests; implementation
-and complete deletion and replay suppression are not yet proven. Actual worker, App and
-key-custody readiness, GitHub readers, integrations, copies and locations, receipt, failure and
-private-copy schedules, and the complete deletion procedure and provider residuals remain
-unconfirmed. No configured backup is not a guarantee of no copies.
+Automated feedback handling decrypts reports for authorized feedback staff and stores plaintext in
+private GitHub issues. The approved design gives the supervising AI service status only, not report
+plaintext or keys; this isolation is not yet independently proven. The adopted policy is to remove
+active plaintext within 30 days of the original server-recorded upload time, earlier for
+actionable requests; implementation and complete deletion and replay suppression are not yet
+proven. Actual worker, App and key-custody readiness, GitHub readers, integrations, copies and
+locations, receipt, failure and private-copy schedules, and the complete deletion procedure and
+provider residuals remain unconfirmed. No configured backup is not a guarantee of no copies.
 
 ### Optional automatic diagnostics
 
@@ -620,8 +616,7 @@ See the beta guide for supported configurations, known issues and update instruc
 support or privacy questions, contact support@slipgates.com. Read the privacy notice at
 https://slipgates.com/privacy for the current data-handling facts, unresolved details and choices.
 Optional diagnostics are not a condition of participation and require separate opt-in if made
-available. Do not send real reports through an in-app or staging feedback path while that service
-remains held.
+available.
 
 You can stop participating, disconnect devices or uninstall. Uninstalling or revoking GitHub
 authorization does not itself erase server or support records. Use the privacy contact for separate
@@ -652,11 +647,16 @@ check the preview yourself. The app shows this warning:
 > preview shows the report content you would send. Do not choose Send if it includes anything you
 > do not want to share.
 
-While the real-report hold remains, it also shows:
+To send feedback, open **Settings > Send feedback**, write what happened and choose **Send**. A
+report holds the app and host versions, the agents found and their versions, a short list of safe
+settings, the app's recent activity log and crash records (redacted, or left out if they may hold a
+secret), and your note. A screenshot and the last turns of one session are added only if you choose
+them. "What's included" lists each part, and the preview shows exactly what is sent.
 
-> Real reports are not open for submission. Do not send real session content or personal
-> information through this feedback path. Only explicitly instructed synthetic testing is
-> permitted.
+When the app did not close cleanly, the next launch opens a crash report and sends it once without a
+click. A crash report holds only the app version, when and at which stage it stopped, how long it
+was stalled, how many unclean exits there were, and the exception's type and error code: no stack,
+log text, paths or session content.
 
 ## Uninstall
 

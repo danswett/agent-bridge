@@ -339,6 +339,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.attach.direct` | `attachment.chunk` takes files up to 100 MiB, not only 256 KiB. Offered with `sessions.attach` on the local pipe only ([local-pipe.md](local-pipe.md)), where the bytes cost the relay nothing |
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
+| `sessions.input.clear` | `session.input.clear`: clear a Copilot session's input box ([Clear input](#sessioninputclear)). Offered on Windows hosts on the same terms as `sessions.window.show` |
 | `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
@@ -1556,6 +1557,30 @@ that Windows kept another window in front. `refused` means no verified current
 console can be shown or the host does not support it; `failed` means the attempt
 failed or its bounded helper did not answer. Both carry a reason. Unknown outcomes
 read as `failed`. This changes no keystroke delivery and launches no new session.
+
+### `session.input.clear`
+
+Clears a Copilot session's input box from afar, for a box a parked doorbell or stray
+typing has left full (owner P0, Dec 14). Request `data` is `{ "id": "<session id>",
+"confirm": "<optional digest>" }` (`ClearInputRequest`); callers are those of
+`session.window.show`. The host holds the session's delivery claim and the one typing
+slot, reads the box fresh, and types Ctrl+End then Ctrl+U through the composer guard,
+only while the session is idle with nothing asking, its box on the main screen in an
+insert mode, and the incarnation unchanged up to the keys. It never sends Esc, which
+can cancel or rewind a turn. Claude Code and Codex sessions, and a box of more than one
+row (Ctrl+U takes only the cursor's line), are refused.
+
+A box that holds exactly one row naming this session's own doorbell or probe is cleared
+at once. Any other text is not touched: the result is `confirm`, with `confirm`, a digest
+of this incarnation's box as read, and `chars`, its length. The box's words are never
+sent. Repeating the request with that digest clears the box only if it still reads the
+same; otherwise the answer is `confirm` again, with a reason and the new digest.
+
+Result is `{ "outcome", "reason"?, "confirm"?, "chars"? }` (`ClearInputResult`):
+`cleared` (read empty twice afterwards), `empty`, `confirm`, `refused` (nothing typed)
+or `failed` (keys may have gone; look at the session). Unknown outcomes read as
+`failed`. The host log records the session's short id, the outcome and the count, never
+the words. A parked doorbell retires once the box stays empty and the lane rings again.
 
 ### `push.subscribe`
 
