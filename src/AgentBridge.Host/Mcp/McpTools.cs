@@ -172,12 +172,17 @@ public static class McpTools
         var (prompt, tooLong) = FleetRoleCatalog.WithBrief(role, (string?)options["prompt"]);
         if (tooLong is not null) { throw new McpToolException(tooLong, McpFailure.Refused); }
         var machine = (string?)options["machine"];
+        // Owner (Dec 14): headless as fleet launch --headless. Its ACP runtime applies only the model, so effort or context (given or from a role)
+        // is refused here with the CLI's words; the host checks the rest (copilot, a plain workspace, agents.headless.copilot).
+        var headless = options["headless"] is JsonValue hv && hv.TryGetValue<bool>(out var on) && on;
+        var (effort, context) = role is null ? ((string?)options["effort"], (string?)options["context"]) : (role.Effort, role.Context);
+        if (headless && (effort is not null || context is not null))
+        { throw new McpToolException("refused: headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them", McpFailure.Refused); }
         // A machine pin is another device of this account: the host's grantless remote route, as fleet launch --target (G9c2).
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string)options["workspace"]!, (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
-            LaunchProfile: (string?)options["profile"], Effort: role is null ? (string?)options["effort"] : role.Effort,
-            Context: role is null ? (string?)options["context"] : role.Context, Permissions: permissions, Prompt: prompt,
-            DisplayRole: role?.Kind);
+            LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: prompt,
+            DisplayRole: role?.Kind, Headless: headless ? true : null);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         if (machine is not null) { answer["machine"] = machine; }
         try

@@ -117,11 +117,13 @@ public sealed class FeedbackDialogTests
                 bool feedbackDialogOpen, feedbackWhenLoaded;
                 readonly RootView Root = new();
                 Func<FeedbackDialog>? CreateFeedbackDialog;
+                readonly NoNotice architectureNotices = new();
                 public bool Deferred => feedbackWhenLoaded;
                 public Task<bool> Show(bool recovery) => ShowFeedbackAsync(recovery ? () => new FeedbackDialog() : null);
             """ + method + """
             }
             class RootView { public object? XamlRoot { get; set; } }
+            class NoNotice { public bool Defer(Action later) => false; }
             class FeedbackDialog {
                 public object? XamlRoot { get; set; }
                 public event Action<object, object>? Opened;

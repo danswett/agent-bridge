@@ -15,6 +15,8 @@ public sealed record PreviousRun(bool Unclean, string? Version = null, DateTimeO
     public bool LayoutCycle { get; init; }
     // Set only by RunMarker when it recovers this run (UncleanExitCount); never read from or written to a marker.
     [JsonIgnore] public int? UncleanExits { get; init; }
+    // #742: "host" for a host crash the app offers (HostCrashOffer); null for the app's own run. Never in a marker.
+    [JsonIgnore] public string? Component { get; init; }
 }
 
 // Local evidence only. Callers supply diagnostics, never conversation/transcript text.

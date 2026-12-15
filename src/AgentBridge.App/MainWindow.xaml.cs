@@ -249,8 +249,49 @@ public sealed partial class MainWindow : Window
         TryShowRecovery();
     }
 
+    // #2756: the other architecture's build, said once on an interactive start when the window is in front; the recovery
+    // offer waits behind it. Continue anyway is the default, and nothing is stopped or blocked either way.
+    readonly StartupNotice<ArchitectureCheck.Mismatch> architectureNotices = new();
+    Action? architectureAnswered;
+
+    internal void OfferArchitectureNotice(ArchitectureCheck.Mismatch notice, Action answered)
+    {
+        architectureAnswered = answered;
+        architectureNotices.Offer(notice);
+        TryShowRecovery();
+    }
+
+    async Task ShowArchitectureNoticeAsync(ArchitectureCheck.Mismatch notice, XamlRoot root)
+    {
+        var answered = false;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = root,
+            Title = "This build is for a different kind of PC",
+            Content = new TextBlock { Text = notice.Message, TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = notice.Button,
+            CloseButtonText = "Continue anyway",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        try
+        {
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary) { _ = Windows.System.Launcher.LaunchUriAsync(notice.Installer); }
+            answered = true;
+            architectureAnswered?.Invoke();
+        }
+        catch (Exception e) when (e is COMException or InvalidOperationException) { AppLog.Write($"architecture notice: cannot open dialog: {e.GetType().Name}"); }
+        finally { architectureNotices.Closed(notice, answered)?.Invoke(); }
+    }
+
     internal void TryShowRecovery()
     {
+        if (Root.XamlRoot is { } at && architectureNotices.Take(IsInFront && !closed && !feedbackDialogOpen
+            && VisualTreeHelper.GetOpenPopupsForXamlRoot(at).Count == 0) is { } notice)
+        {
+            _ = ShowArchitectureNoticeAsync(notice, at);
+            return;
+        }
+        if (architectureNotices.Showing) { return; }
         if (createRecoveryDialog is { } create
             && Root.XamlRoot is { } root
             && recoveryOffer.Take(IsInFront, !closed && !feedbackDialogOpen
@@ -268,6 +309,7 @@ public sealed partial class MainWindow : Window
     internal async Task<bool> ShowFeedbackAsync(Func<FeedbackDialog>? create = null)
     {
         if (feedbackDialogOpen) { return false; }
+        if (architectureNotices.Defer(() => _ = ShowFeedbackAsync(create))) { return false; }
         if (Root.XamlRoot is not { } root) { feedbackWhenLoaded |= create is null; return false; }
         feedbackDialogOpen = true;
         var opened = false;

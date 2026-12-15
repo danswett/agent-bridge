@@ -50,6 +50,25 @@ until SRE qualifies the pool. This source change does not set the variable, repa
 runners, provision credentials or enable routing. To roll Linux back, unset the variable
 or set it to `false`; already queued jobs retain their selected runner.
 
+### Light jobs on ab-ci-linux
+
+On a push to main, with `AB_CI_SELF_HOSTED` and `AB_CI_LINUX_PRODUCT` both `true`, `light-node`, `light-dotnet` and
+`light-pwa` run on `[self-hosted, linux, x64, ab-ci-linux]` (Engineering ruling, Dec 14). They sat up to 26 minutes in
+the hosted queue during a merge burst, on R0's path. Every pull request, fork and dispatched run keeps them on
+`ubuntu-latest`, and `ha-integration` always stays hosted: it runs Docker, which these runners don't offer.
+They hold no secret beyond the read-only `github.token` and run only main's code.
+Each sets npm's, NuGet's and .NET's folders under `RUNNER_TEMP` and cleans its workspace first, restores NuGet through
+the runner's mirror and stops its build servers last, as product's self-hosted legs do (`CachePolicy`).
+
+Unlike product shards, they are not admitted from the idle inventory: that check is the hosted `runner pool` job, which
+waited in the same queue (27.5 minutes, Dec 14). So there is no automatic hosted fallback, and a dead or saturated
+Linux pool stalls every main push's gate. **Noticing:** nobody is paged. A light job that sits queued for more than
+15 minutes is visible in the run's job list, and `runner pool`'s summary line reads `ab-ci-linux=0` (or `unknown`);
+main_green stays pending, which the CI lane's merge-to-validated measurements show. **Kill switch:** the CI lane
+(CI-1 or CI-2) or the Chief sets `AB_CI_LINUX_PRODUCT` to `false` when main pushes' light jobs wait on ab-ci-linux longer
+than 15 minutes, or its runners are offline. That also returns the Ubuntu product shards to hosted. Queued jobs keep their
+runner, and so does a rerun: cancel the stuck run, and the next main push validates main on hosted.
+
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
 four-step hosted job and its inherited workflow environment are pinned, including
 credential admission, read-only token scope, bounded fail-open inventory and shard-list

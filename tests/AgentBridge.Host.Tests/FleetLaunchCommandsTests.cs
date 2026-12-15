@@ -142,21 +142,41 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal("started", json.RootElement.GetProperty("outcome").GetString());
     }
 
-    // A target naming the connected host itself (device id or node id) is a local launch: it keeps the 15-second pipe default.
+    // Launch P0 (Chief m62): a local, auto or self-named launch waits for the host's real answer, not the 15-second pipe default, so a
+    // start or refusal that takes longer (scan, ready and registration waits) is reported as what it was. A host that never answers is
+    // still bounded.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_launch_naming_this_host_keeps_the_ordinary_call_timeout(bool node)
+    [InlineData(null, true)]
+    [InlineData("auto", true)]
+    [InlineData("self", true)]
+    [InlineData("node", true)]
+    [InlineData(null, false)]
+    public async Task A_launch_on_this_host_waits_for_the_hosts_answer_within_the_caller_bound(string? target, bool answers)
     {
         var self = new string('c', 32);
         var time = new FakeTimeProvider();
         await using var channel = new SlowLaunchChannel(time, self);
         using var output = new StringWriter();
         using var error = new StringWriter();
-        var running = FleetLaunchCommands.RunAsync([.. Flags, "--target", node ? "agent_bridge_" + self[..16] : self], "unused", output, error,
+        string[] args = target switch { null => Flags, "auto" => [.. Flags, "--target", "auto"],
+            "self" => [.. Flags, "--target", self], _ => [.. Flags, "--target", "agent_bridge_" + self[..16]] };
+        var running = FleetLaunchCommands.RunAsync(args, "unused", output, error,
             "fixture", null, new StringReader(""), connect: _ => Task.FromResult<IClientChannel>(channel));
-        time.Advance(TimeSpan.FromSeconds(20));
-        Assert.Equal(7, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+        time.Advance(TimeSpan.FromSeconds(90));
+        Assert.False(running.IsCompleted);
+        if (answers)
+        {
+            var receipt = target == "auto" ? Receipt(true) with { Target = self, PlacementReason = "Recommendation only." } : Receipt(true);
+            channel.Response.SetResult(JsonSerializer.SerializeToElement(new { ok = true, result = receipt }, ProtocolJson.Options));
+            Assert.Equal(0, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+            using var json = JsonDocument.Parse(output.ToString());
+            Assert.Equal("started", json.RootElement.GetProperty("outcome").GetString());
+        }
+        else
+        {
+            time.Advance(AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait);
+            Assert.Equal(7, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
     }
 
     sealed class SlowLaunchChannel(FakeTimeProvider time, string id = "fixture") : IClientChannel
@@ -886,6 +906,19 @@ public sealed class FleetLaunchCommandsTests
             op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
         Assert.Equal(7, result.Exit);
         Assert.Equal(("unconfirmed", shown), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+    }
+
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("start-failed")]
+    [InlineData("credential")]
+    public async Task A_refused_receipt_with_a_launch_service_code_shows_that_code(string reason)
+    {
+        var receipt = new FleetLaunchReceipt(Request, Grant, 0, new(LaunchOutcome.Refused), null, false, null, null, reason);
+        var result = await Run(Flags, (op, _) => Task.FromResult(JsonSerializer.SerializeToElement(
+            op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(5, result.Exit);
+        Assert.Equal(("refused", reason), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
     }
 
     [Fact]
