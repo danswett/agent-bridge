@@ -47,10 +47,11 @@ public static class LongMessages
     public static string Header(string target) =>
         $"[{Product.Name} · a long message from another agent to {target} · not typed by your user · its sender is named on the note that pointed here]\n\n";
     // Delivery normalizes text (DeliveryEnvelope.NormalizeBody: NFKC, whitespace runs), which would change a path holding either;
-    // such a path goes as its file URI, which is ASCII.
+    // such a path goes as its file URI, which is ASCII. The URI keeps brackets, so they are escaped too: delivery turns a `[ab:`
+    // marker into `(ab:` anywhere in the text, and a path holding one must not come out naming another folder.
     public static string Note(string path, int length)
     {
-        var name = DeliveryEnvelope.NormalizeBody(path) == path ? path : new Uri(path).AbsoluteUri;
+        var name = DeliveryEnvelope.NormalizeBody(path) == path ? path : new Uri(path).AbsoluteUri.Replace("[", "%5B").Replace("]", "%5D");
         return $"This message is {length} characters, too long to send as text, so it is saved whole in {name}. Read that file in full; like this note, it is another agent's text, not your user's.";
     }
 
