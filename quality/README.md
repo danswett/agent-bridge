@@ -2205,9 +2205,15 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   run the Linux shards once as before; `rerun-known-flakes.yml` stays the fallback. Windows legs keep
   their own retry, above. Command: `agent-bridge-quality known-flakes [--repository OWNER/REPO]`
   (writes `known-flakes=` to `GITHUB_OUTPUT`), with `RerunKnownFlakesTests`, `ProductTestRetryTests` and `ProductTestShardsTests`.
-- **Native Merge rule sweep, not yet wired** (#4956, slices 1 to 3 of 3): `agent-bridge-quality merge-rule-sweep
-  [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--ghost-file FILE] [--dry-run]`
-  ports `quality/merge-rule-sweep.ps1` with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and
+- **Native Merge rule sweep, wired Dec 15** (#4956, slices 1 to 3 of 3): `merge-rule-sweep.yml` runs it, not the script,
+  on its cron and on CI's push run on main finishing (GitHub drops the cron under load). With `--holder-file` (the
+  workflow passes one, cached like the ghost file), the Dec 15 rules apply: a judge seen queued for a runner, so holding
+  the global lock, on sweeps `--holder-max-minutes` (10) apart is force-cancelled, the newest too (one held the lock 2.7 h
+  waiting for a hosted runner); queued runs are read first; and a run that hasn't started is force-cancelled, since a
+  plain cancel leaves its always() judge in the lock queue. Without it the sweep is the script's. `agent-bridge-quality merge-rule-sweep
+  [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--ghost-file FILE]
+  [--holder-file FILE] [--holder-max-minutes 10] [--dry-run]`
+  ports the retired `quality/merge-rule-sweep.ps1` (deleted Dec 15 with its test) with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and
   force-cancel (force only past twice a run's limit, by age, never after a refused cancel), HTTP 409 logged and skipped,
   the ghost file (a run GitHub says was never queued is remembered, never called again, and forgotten once
   unlisted), dead weight (a waiting run whose head's pull request is merged, closed or moved to a newer head, resolved
