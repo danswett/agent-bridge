@@ -178,7 +178,7 @@ Each slice ships off or behind its gate and is under the 400-line cap against it
 into the tool surface and the stdio server. PR4 can start once this design merges. **PR3 registers a server in the agent CLIs' own
 configuration**, which changes what every agent session can do and edits files those CLIs own, so it waits for the Chief's or owner's
 approval as well as for the .NET server. It writes no token or credential into the registration (the token stays the session's
-`AGENT_BRIDGE_TOKEN`), and it respects `launch.workerMcp` (launched workers keep no MCP server unless listed). PR4's control only chooses
+`AGENT_BRIDGE_TOKEN`), and it respects `launch.workerMcp` (launched workers keep no MCP server unless listed, except `slipgates` itself, which every worker keeps). PR4's control only chooses
 between `same-person` and `off`; it needs the app's `host.settings` path extended to this key, which PR4 names.
 
 ## 7. Tests first (what each slice proves)

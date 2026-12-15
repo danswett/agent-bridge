@@ -45,7 +45,7 @@ public sealed record LaunchConfig
     public SessionJobCaps SessionCaps { get; init; } = new();
     // launch.workerMcp: for each role a coordinator may launch a worker as, the MCP servers (by
     // name, as in the person's own mcp-config.json) that worker keeps (#1525). A role not here
-    // keeps none. Matched exactly, never by pattern.
+    // keeps none but the slipgates messaging server (WorkerMcp). Matched exactly, never by pattern.
     public IReadOnlyDictionary<string, IReadOnlyList<string>> WorkerMcp { get; init; } = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
     // launch.queue (Q5, #5551): agent launches kept waiting for their start turn, and how long one waits before it fails
     // queue-timeout; within LaunchStartQueue's caps of 32 and 10 minutes.
