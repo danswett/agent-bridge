@@ -257,8 +257,11 @@ public static class LocalApi
                 }
             }
             if (op == AgentBridge.Host.Lite.LiteAgentReceipt.Op) { return await AgentBridge.Host.Lite.LiteAgentReceipt.HandleAsync(credentials, (lite is AgentBridge.Host.Lite.LiteSendLimits limited ? limited.Inner : lite) as AgentBridge.Host.Lite.ILiteReceipts, channel, data, appendAttempt: audit is null ? null : audit.Append); }
-            if (op == AgentBridge.Host.Fleet.FleetList.Op) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).HandleAsync(channel, data, auditLog: audit); }
-            if (op == AgentBridge.Host.Fleet.FleetList.FindOp) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).FindAsync(channel, data, auditLog: audit); }
+            // Chief ruling (A), Dec 15: the person in the local app (never an agent, script or credentialed connection) reads fleet.list and
+            // fleet.find too, read-only, so the Fleet page is built from the roster; the same projection, paging and audit.
+            bool PersonRead() => channel is LocalChannel && credentials?.IsCredentialed(channel) != true && callers.Classify(channel, fresh: true).Kind == CallerKind.App;
+            if (op == AgentBridge.Host.Fleet.FleetList.Op) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).HandleAsync(channel, data, auditLog: audit, person: PersonRead()); }
+            if (op == AgentBridge.Host.Fleet.FleetList.FindOp) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).FindAsync(channel, data, auditLog: audit, person: PersonRead()); }
             if (op == AgentBridge.Host.Fleet.RoleSeatSelfClaim.Op)
             { return fleet?.SeatClaim is { } seatClaim ? await seatClaim.HandleAsync(channel, data) : throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
             if (op is InboxReadOps.Read or InboxReadOps.Commit) { return InboxReadOps.Handle(mailbox, channel, op, data, log); }
