@@ -85,6 +85,7 @@ public sealed record AcpClientCapabilities(AcpFs Fs, bool Terminal);
 public sealed record AcpFs(bool ReadTextFile, bool WriteTextFile);
 public sealed record AcpImplementation(string Name, string Version);
 public sealed record AcpNewSession(string Cwd, IReadOnlyList<JsonElement> McpServers);
+public sealed record AcpLoadSession(string SessionId, string Cwd, IReadOnlyList<JsonElement> McpServers);
 // A prompt ContentBlock (https://agentclientprotocol.com/protocol/v1/content): text and resource_link are baseline; image only when the agent
 // declared promptCapabilities.image. Fields a type does not use are left out.
 public sealed record AcpContent(string Type,
@@ -99,7 +100,7 @@ public sealed record AcpCancel(string SessionId);
 // https://agentclientprotocol.com/protocol/v1/tool-calls#requesting-permission: the client's answer to session/request_permission.
 public sealed record AcpPermissionOutcome(string Outcome, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OptionId);
 public sealed record AcpPermissionResult(AcpPermissionOutcome Outcome);
-[JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel)),
+[JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpLoadSession)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel)),
  JsonSerializable(typeof(AcpPermissionResult))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 public sealed partial class AcpJson : JsonSerializerContext;

@@ -5,11 +5,16 @@ namespace AgentBridge.Inbox.Store;
 // MaxNameBytes bound, so no schema change and no new rows (BootstrapDb unchanged); an identity never holds a space. Given up: an empty
 // keeper column, which no identity can be (Register refuses an empty one): a row still starting when a host restarted and its keeper never
 // registered within the grace. The row stays, so the request never starts again; the person relaunches under a new request.
+// Suspended ("* <session>"): an app update stopped the keeper between turns, and the session is kept for a new keeper to load (Resume, then
+// Register at the new nonce). Resume failed ("! <session>"): that load failed; the session stays the launch's and is not loaded again.
 public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset StartedAt, string? Session = null)
 {
-    public const string GiveUpCode = "given-up";
-    public bool Registered => Keeper is { Length: > 0 };
+    public const string GiveUpCode = "given-up", SuspendedCode = "suspended", ResumeFailedCode = "resume-failed";
+    internal const string SuspendedMark = "*", FailedMark = "!";
+    public bool Registered => Keeper is { Length: > 0 } and not (SuspendedMark or FailedMark);
     public bool GivenUp => Keeper is "";
+    public bool Suspended => Keeper is SuspendedMark;
+    public bool ResumeFailed => Keeper is FailedMark;
 
     internal static LaunchRow Read(Guid nonce, string? column, DateTimeOffset started) => column?.Split(' ', 2) is [var keeper, var session]
         ? new(nonce, keeper, started, session) : new(nonce, column, started);
@@ -42,6 +47,8 @@ public sealed partial class InboxStore
             using var t = Begin();
             if (Launch(requestId) is not { } row) { return "unknown-request"; }
             if (row.GivenUp) { return LaunchRow.GiveUpCode; }
+            if (row.Suspended) { return LaunchRow.SuspendedCode; }
+            if (row.ResumeFailed) { return LaunchRow.ResumeFailedCode; }
             if (row.Keeper is not { } registered) { return "not-registered"; }
             if (registered != keeper) { return "wrong-keeper"; }
             if (row.Session is { } named) { return named != session ? "session-named" : OwnerOf(session) == InputOwner.Inbox ? null : "session-released"; }
@@ -72,17 +79,27 @@ public sealed partial class InboxStore
     });
 
     // Registration compare-and-set: an unregistered row with this nonce commits the keeper identity before the caller acks. A registered row
-    // acks again only for the same nonce and identity; a replaced nonce or another identity is refused.
+    // acks again only for the same nonce and identity; a replaced nonce or another identity is refused. A suspended row at this nonce (its
+    // Resume's) takes the new keeper with the session it keeps, so that keeper's keeper.session for it is acked again.
     public string? Register(Guid requestId, Guid nonce, string keeper)
     {
-        // The row joins the keeper and its session with a space (NameSession), so an identity with one is never registered.
-        if (string.IsNullOrEmpty(keeper) || keeper.Contains(' ') || !Fits(keeper, MaxNameBytes)) { return "invalid-keeper"; }
+        // The row joins the keeper and its session with a space (NameSession), so an identity with one is never registered, nor a state mark.
+        if (string.IsNullOrEmpty(keeper) || keeper.Contains(' ') || keeper is LaunchRow.SuspendedMark or LaunchRow.FailedMark
+            || !Fits(keeper, MaxNameBytes)) { return "invalid-keeper"; }
         return Progress(() =>
         {
             using var t = Begin();
             if (Launch(requestId) is not { } row) { return "unknown-request"; }
             if (row.GivenUp) { return LaunchRow.GiveUpCode; }
             if (row.Nonce != nonce) { return "stale-nonce"; }
+            if (row.ResumeFailed) { return LaunchRow.ResumeFailedCode; }
+            if (row.Suspended)
+            {
+                if (!Fits($"{keeper} {row.Session}", MaxNameBytes)) { return "invalid-keeper"; }
+                Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper = $2", requestId, $"{keeper} {row.Session}", $"{LaunchRow.SuspendedMark} {row.Session}");
+                Commit();
+                return (string?)null;
+            }
             if (row.Keeper is { } registered) { return registered == keeper ? null : "wrong-keeper"; }
             Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper IS NULL", requestId, keeper);
             Commit();
@@ -109,6 +126,41 @@ public sealed partial class InboxStore
         if (Exec("UPDATE launches SET keeper = '' WHERE request = $0 AND nonce = $1 AND keeper IS NULL", requestId, nonce) != 1) { return false; }
         Commit();
         Fault?.Invoke("after-give-up");
+        return true;
+    });
+
+    // An app update suspends a registered keeper whose session is named (between turns: the caller asks the keeper first). The nonce turns
+    // over, so the stopping keeper never registers again; the session stays inbox-owned, and what arrives for it waits for the resume.
+    public bool Suspend(Guid requestId, string keeper) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Launch(requestId) is not { Registered: true, Session: { } session } row || row.Keeper != keeper) { return false; }
+        Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", requestId, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
+            $"{keeper} {session}");
+        Commit();
+        return true;
+    });
+
+    public IReadOnlyList<(Guid Request, string Session)> SuspendedLaunches() => Rows($"SELECT request, keeper FROM launches WHERE keeper LIKE '{LaunchRow.SuspendedMark} %'",
+        r => (r.GetGuid(0), r.GetString(1)[(LaunchRow.SuspendedMark.Length + 1)..]));
+
+    // Before a suspended row's keeper is spawned again: the nonce that keeper is given (only it can register). False when the row is not suspended.
+    public bool Resume(Guid requestId, Guid fresh) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh) != 1) { return false; }
+        Commit();
+        return true;
+    });
+
+    // The resumed keeper could not load its session (or never registered): the row keeps the session, marked failed, so it is not loaded again.
+    // From the resume's nonce only, suspended or registered by that resume's keeper; false when another state won.
+    public bool FailResume(Guid requestId, Guid nonce) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Launch(requestId) is not { Session: { } session } row || row.Nonce != nonce || row.ResumeFailed || row.GivenUp) { return false; }
+        Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND nonce = $2", requestId, $"{LaunchRow.FailedMark} {session}", nonce);
+        Commit();
         return true;
     });
 }
