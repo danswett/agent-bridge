@@ -90,8 +90,9 @@ pointer text; the mail stays readable. A wider console or the next pointer rings
 **Ring tag.** The tag makes each ring's text distinct, so a consumed sighting settles only its own
 ring, even when a replacement covers the same range. The host takes the next value, mod 100, that
 no ring of this session retired without a sighting in the last 24 hours holds; a late sighting of
-a retired ring counts only inside that 24 hours. If no value is free it types nothing and the
-roster names `doorbell-tags-exhausted`.
+a retired ring counts only inside that 24 hours. If no value is free (the 150 s park bound can
+retire a ring unsighted that often), the value whose latest such retirement is oldest is reused,
+and a sighting settles the pending ring before any retired one.
 
 Typed bodies cannot form a doorbell: the existing envelope escape turns any `[` before `ab:`
 in body text into `(`.
@@ -169,23 +170,27 @@ Rules:
     all three have held for 120 s since the ring record or its last key (the existing unconfirmed
     window, covering a delayed transcript append). This covers a crash after the flush but before
     any key, a paste that never landed, and an interrupted prefix later cleared at the machine.
-  - Bounded park (owner P0, Dec 12, 2026): at a positively idle prompt with a positively empty
-    composer, a ring still pending 3 minutes after its record or last key retires even when the
-    transcript cannot say whether it was taken, and the doorbell rings afresh. The bound backs off
-    to 10 and then 30 minutes with each such retirement since the last committed read. It is
+  - Bounded park (owner P0, Dec 12 and 14, 2026): at a positively idle prompt whose composer is
+    empty or cannot be read, a ring still pending 150 s after its record or last key retires even
+    when the transcript cannot say whether it was taken, and the doorbell rings afresh. The bound
+    is flat (it once backed off to 10 and 30 minutes, and an idle lead sat 38 minutes behind it).
+    A pending ring whose session has no known binding retires at the same bound. A clear window
+    already running in an empty box may finish first, at most 120 s more. Retiring presses
+    no key; the next ring still needs a positively empty composer and a bound incarnation. It is
     recorded as `lane-clear`, so an older host still replays the journal. A repeated pointer is
-    harmless; a mailbox stranded behind an unknown ring is not. The first bound stays above the
-    120 s window, so unknown evidence never retires a ring inside it.
+    harmless; a mailbox stranded behind an unknown ring is not. The bound stays above the 120 s
+    window, so unknown evidence never retires a ring inside it.
   - Re-entered pointer (owner P0, Dec 14, 2026): a ring whose Enter went (typed, or an own-prefix
     recovery Enter) but whose words still sit in the box of a positively idle session never settles,
-    and the bounded park needs an empty box. Past the same bound from its last key the host tries
+    and the bounded park skips a box holding words. Past the same bound from its last key the host tries
     one more Enter, at most twice per ring (a refused try counts). The composer presses it only for
     words it wrote whole into that incarnation's box and entered, on a fresh exact one-row read of
     them under the same fences as the recovery Enter; any other box spends that evidence, so a
     person's words, a longer line or a partial prefix get no Enter.
   - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
     changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
-    as `doorbell-parked` with the #5527 reason (an unknown transcript alone only until the bounded park above). A person clears the draft at the machine or runs
+    as `doorbell-parked` with the #5527 reason (an unknown transcript or composer, or no known binding, only until the bounded
+    park above; an uncertain or damaged journal until the host reopens it or a person repairs it). A person clears the draft at the machine or runs
     `inbox ring` (section 6), whose fresh ring is still refused until `lane-clear` holds.
   - `ring-retired` is flushed before the next `ring` record. Retirement changes no message state:
     nothing becomes read, settled or delivered.

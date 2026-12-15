@@ -22,13 +22,17 @@ public sealed class FeedbackGitHubPrivateStore : IFeedbackPrivateStore, IDisposa
     static readonly Regex FingerprintPattern = new(@"\A[0-9a-f]{64}\z", RegexOptions.CultureInvariant);
     readonly IFeedbackGitHubTokenProvider tokens;
     readonly HttpClient http;
+    // The reporters' user and machine names to mask in an issue's note (Eng ruling m242), as the worker was given them.
+    readonly IReadOnlyCollection<string> users, machines;
 
-    public FeedbackGitHubPrivateStore(IFeedbackGitHubTokenProvider tokens)
-        : this(tokens, new HttpClientHandler { AllowAutoRedirect = false }) { }
+    public FeedbackGitHubPrivateStore(IFeedbackGitHubTokenProvider tokens, IReadOnlyCollection<string>? users = null, IReadOnlyCollection<string>? machines = null)
+        : this(tokens, new HttpClientHandler { AllowAutoRedirect = false }, users, machines) { }
 
-    internal FeedbackGitHubPrivateStore(IFeedbackGitHubTokenProvider tokens, HttpMessageHandler handler)
+    internal FeedbackGitHubPrivateStore(IFeedbackGitHubTokenProvider tokens, HttpMessageHandler handler,
+        IReadOnlyCollection<string>? users = null, IReadOnlyCollection<string>? machines = null)
     {
         this.tokens = tokens;
+        (this.users, this.machines) = (users ?? [], machines ?? []);
         http = new HttpClient(handler) { BaseAddress = new Uri("https://api.github.com/") };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("slipgates-feedback-inbox");
         http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
@@ -82,7 +86,7 @@ public sealed class FeedbackGitHubPrivateStore : IFeedbackPrivateStore, IDisposa
     async Task StoreAsync(string group, FeedbackPrivateRecord record, CancellationToken cancellationToken)
     {
         await EnsurePrivateAsync(cancellationToken);
-        var (title, header) = FeedbackIssueSummary.Of(record);
+        var (title, header) = FeedbackIssueSummary.Of(record, users, machines);
         var found = await FindIssueAsync(group, cancellationToken);
         // An issue filed before it had a readable title (only the group's hash) is retitled once, with the same marker first.
         if (found is { Title: var old } && old == LegacyTitle(group)) { await UpdateIssueAsync(found.Value.Number, group, title, header, cancellationToken); }

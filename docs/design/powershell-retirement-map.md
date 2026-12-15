@@ -108,8 +108,11 @@ and its test are deleted.
 Native `agent-bridge-quality ci-speed` and its script-captured goldens replace
 `ci-speed.ps1`, so it and `test-ci-speed.ps1` are deleted.
 
+Native `agent-bridge-quality merge-rule-sweep` replaces `merge-rule-sweep.ps1` in `merge-rule-sweep.yml` (Dec 15), and
+native `MergeRuleSweepTests` replace `test-merge-rule-sweep.ps1`, so both are deleted.
+
 Automation group:
-`merge-rule-sweep.ps1`, `pages-candidate.ps1`,
+`pages-candidate.ps1`,
 `post-receipt.ps1`, `red-minutes.ps1`,
 `revert-culprit.ps1`.
 
@@ -125,7 +128,6 @@ and `test-ci-diagnostics.ps1`.
 
 Regression group: `efficiency-active-session.Tests.ps1`,
 `test-halts-upload.ps1`,
-`test-merge-rule-sweep.ps1`,
 `test-pages-workflow.ps1`, `test-post-receipt.ps1`,
 `test-product-crash.ps1`, `test-public-results.ps1`,
 `test-red-minutes.ps1`,

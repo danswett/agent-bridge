@@ -123,7 +123,8 @@ No new code is added, so `vectors/diagnostics.json` is unchanged.
 The host also records `HostStarted` (with its release, just before it starts serving) and
 `HostStopped` (when its serve loop ends: `ok` on a normal stop, `cancelled` or `failed` with the
 exception's type and frames, never its message, when something escaped). These are produced now
-(#1270, #737).
+(#1270, #737). Its hook intake records `HookFailed` (family `Crash`, outcome `Failed`) for each note
+a failed hook run left it (#742): the hook's release and the exception's type only, with no frames.
 
 The host also records `LaunchRequested` once for each launch or resume request that finishes (#1271,
 #737). The outcome is `Ok` for started, `TimedOut` for unconfirmed, `Unavailable` for busy,

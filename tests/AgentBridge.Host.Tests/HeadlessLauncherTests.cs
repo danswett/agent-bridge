@@ -27,7 +27,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, composed);
 
     static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
-        key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat" }) { Committed = committed, Ended = ended };
+        key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat", ["AGENT_BRIDGE_TOKEN"] = "agent-token" }) { Committed = committed, Ended = ended };
 
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Prompt, string Peer)> held = new();
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Session)> delivered = new();
@@ -62,6 +62,8 @@ public sealed class HeadlessLauncherTests : IDisposable
         var (start, arguments) = Assert.Single(spawned);
         Assert.Equal(("pat", key.ToString("D"), @"C:\work", "allowAll", "gpt-6.1-sol"),
             (start.Environment["COPILOT_GITHUB_TOKEN"], Value(arguments, "--request"), Value(arguments, "--cwd"), Value(arguments, "--permissions"), Value(arguments, "--model")));
+        // Secrets go to the keeper by its environment only, never its command line (Eng's H2 ruling (5)).
+        Assert.DoesNotContain(arguments, a => a.Contains("pat") || a.Contains("agent-token"));
         var nonce = Guid.Parse(Value(arguments, "--nonce"));
 
         // Only the process spawned for this request and nonce registers; then it is told the account, the store and the CLI.
@@ -215,6 +217,21 @@ public sealed class HeadlessLauncherTests : IDisposable
             .WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(LaunchOutcome.Failed, result.Outcome);
         Assert.Equal(1, ended);
+    }
+
+    // #7338 follow-up: a remote launch's slot proof is checked again at the keeper's spawn. Stale by then, no keeper is started, the launch is
+    // refused with the proof's own words (not told Ended: no keeper ran); nothing waits out the commit wait.
+    [Fact]
+    public async Task A_slot_proof_gone_stale_by_the_spawn_starts_no_keeper_and_refuses_the_launch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var ended = 0;
+        var headless = Open();
+        var result = await headless.LaunchAsync(Start(Guid.NewGuid(), ended: () => Interlocked.Increment(ref ended)) with { StillFresh = () => "refused: the source's slot went stale" },
+            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((LaunchOutcome.Refused, "refused: the source's slot went stale"), (result.Outcome, result.Reason));
+        Assert.Empty(spawned);
+        Assert.Equal(0, ended);
     }
 
     // The followers of one headless launch never undo each other: its record is bound or given up once, never both, each only while unbound;
