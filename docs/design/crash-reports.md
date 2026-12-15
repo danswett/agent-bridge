@@ -167,8 +167,17 @@ Host/hook evidence is read through a new, bounded, local person-app seam, not by
 reusing remote diagnostics on the local pipe: that contract excludes the pipe.
 The seam must verify the actual local person-app caller, current profile and
 incident identity, expose no arbitrary file reader and grant no agent access.
-Until that separately reviewed seam ships, the app reports host/hook evidence
-unavailable rather than scraping their logs or relaxing authorization.
+**Shipped for the host (#742):** that seam is `host.crashes` ([local-pipe.md](../protocol/local-pipe.md)),
+refused to anything but the app beside the host by the local pipe's existing `host.*` caller check, and it reads
+only the host's own journal: no file path, no other profile. The host's journal keeps an `UnhandledException` its
+handler saw, as type and frames only (written on the thread pool and waited for at most 2 s, so a stuck journal never
+holds the dying host), beside a failed `HostStopped`. On its next launch the app reads the newest crash it has not
+offered before (remembered by its record id, the journal seq and time, with any record within 10 s of it as the same failure, in the profile's `runs\<profile>\host-crash-offered.txt`, written only once
+its dialog has opened, sending or not, so an offer that waited and was never seen comes again) and offers it through the
+same recovery dialog and send path as its own run: "The Slipgates host stopped unexpectedly", a report with the
+host's release, the allowlisted exception type and `Component: "host"`, nothing else. The app's own unclean run is
+offered first; the host's waits for a later start. Hook crash evidence is still reported unavailable until its
+slice ships.
 
 ## Opt-in and automatic send
 

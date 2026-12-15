@@ -1584,6 +1584,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Serve(Config(c => c with { Workspaces = [new("API", api, true)] }));
         var refused = await LaunchAsync(ch, new { prompt = "go" });
         Assert.StartsWith("Launch refused: requested isolation failed. Cannot establish the repository for isolation", refused.Reason);
+        Assert.Equal("workspace", refused.Code);
         Assert.Single(starter.Specs);
     }
 

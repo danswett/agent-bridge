@@ -166,8 +166,12 @@ public sealed class RunCompletionTests : IDisposable
             }
             class Updater {
                 string Ready => "2"; Release pending = new(); Asset local; string source = "", profile = "", profileFolder = Path.Combine(State.Folder, "profile");
-                Handoff Handoff = new(); IDisposable handedOver; Action<string> log = AppLog.Write;
+                Handoff Handoff = new(); IDisposable handedOver; Action<string> log = AppLog.Write; bool? pinnedKeep;
+                DownloadMark mark = new(Path.Combine(State.Folder, "update-downloaded.txt"));
                 void Manager() { } string PackageFile(Asset asset) => Path.Combine(State.Folder, "Update.fake");
+                // The slot setting is off in the test folder, so only the legacy hand-over runs.
+                void ApplyThroughSlots(string root, string packages, string file, string version, string folder, PackageDigest digest, Action handedOverTo) =>
+                    throw new InvalidOperationException("slot install");
                 public static void Run(bool callbackThrows, bool fail) =>
                     new Updater { Handoff = new Handoff { Fail = fail } }.ApplyAndRestart("2",
                         () => { if (callbackThrows) throw new InvalidOperationException(); });

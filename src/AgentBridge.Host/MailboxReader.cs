@@ -57,6 +57,9 @@ internal sealed class MailboxReader
     internal MailboxReader(MailboxStore store, DeliveryJournal journal, DeliveryQueueStore queue, Func<DeliveryQueueItem, bool> authorized,
         Func<IReadOnlyList<InboxSession>> live, Action<string> log) : this(store, journal, queue.TryLoad, authorized, live, log) { }
 
+    // Whether a message with no retained offer fence (a restart's recovery) may be read: what the composition wired.
+    internal bool Authorized(DeliveryQueueItem item) => authorized(item);
+
     // Unread messages only, up to `through`; nothing is committed until the reader sends the page token back.
     internal InboxReply Read(string? session, ProcessAncestry caller, string? through = null, Action<InboxSession>? served = null) => Locked(session, caller, (bound, alive) =>
     {

@@ -2,6 +2,24 @@ namespace AgentBridge.Quality;
 
 internal static partial class MergeRuleCommand
 {
+    // Publication barrier slice 2: every head verdict names the main generation it was judged against, in its target_url
+    // and nothing else there but the run's link, so a reader can tell a success judged against a main that has moved on.
+    // Exactly one generation parameter, in the query and before any fragment: a URL that already names one never keeps it.
+    internal static string? WithGeneration(string? url, string generation)
+    {
+        if (string.IsNullOrEmpty(url)) return url;
+        var hash = url.IndexOf('#');
+        var (head, fragment) = hash < 0 ? (url, "") : (url[..hash], url[hash..]);
+        var query = head.IndexOf('?');
+        var parameters = (query < 0 ? [] : head[(query + 1)..].Split('&'))
+            .Where(p => p.Length > 0 && !p.StartsWith("generation=", StringComparison.Ordinal))
+            .Append("generation=" + generation[..16]);
+        return (query < 0 ? head : head[..query]) + "?" + string.Join('&', parameters) + fragment;
+    }
+
+    internal static string? GenerationTag(string? url) =>
+        url is null ? null : System.Text.RegularExpressions.Regex.Match(url, @"[?&]generation=([0-9a-f]{16})(?=[&#]|$)") is { Success: true } m ? m.Groups[1].Value : null;
+
     internal sealed record HeadPublication(List<(PullRequestFacts Pr, MergeVerdict Verdict)> Judged, MergeVerdict Combined,
         bool Drained, bool MainChanged, int Problems, string Action, bool Cancelled = false);
 
@@ -20,7 +38,7 @@ internal static partial class MergeRuleCommand
         var config = session.Config;
         var combined = MergeRule.Combine(judged);
         var drained = true;
-        if (post && !Unchanged(config, judged[0].Pr, combined))
+        if (post && !Unchanged(config, judged[0].Pr, combined, targetUrl))
         {
             // Probe main before final PR revalidation, including when revalidation first enables success.
             var probed = false;
@@ -46,7 +64,7 @@ internal static partial class MergeRuleCommand
             if (earlier.State == "success") combined = combined with { State = "pending" };
             else kept = true;
         }
-        var unchanged = kept || Unchanged(config, judged[0].Pr, combined);
+        var unchanged = kept || Unchanged(config, judged[0].Pr, combined, targetUrl);
         var action = !post ? "dry run, not posted" : kept ? "kept the earlier verdict: main's CI is unreadable for now"
             : unchanged ? "unchanged, not posted again" : "posted";
         if (post && !unchanged)

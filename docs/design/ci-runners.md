@@ -50,6 +50,25 @@ until SRE qualifies the pool. This source change does not set the variable, repa
 runners, provision credentials or enable routing. To roll Linux back, unset the variable
 or set it to `false`; already queued jobs retain their selected runner.
 
+### Light jobs on ab-ci-linux
+
+On a push to main, with `AB_CI_SELF_HOSTED` and `AB_CI_LINUX_PRODUCT` both `true`, `light-node`, `light-dotnet` and
+`light-pwa` run on `[self-hosted, linux, x64, ab-ci-linux]` (Engineering ruling, Dec 14). They sat up to 26 minutes in
+the hosted queue during a merge burst, on R0's path. Every pull request, fork and dispatched run keeps them on
+`ubuntu-latest`, and `ha-integration` always stays hosted: it runs Docker, which these runners don't offer.
+They hold no secret beyond the read-only `github.token` and run only main's code.
+Each sets npm's, NuGet's and .NET's folders under `RUNNER_TEMP` and cleans its workspace first, restores NuGet through
+the runner's mirror and stops its build servers last, as product's self-hosted legs do (`CachePolicy`).
+
+Unlike product shards, they are not admitted from the idle inventory: that check is the hosted `runner pool` job, which
+waited in the same queue (27.5 minutes, Dec 14). So there is no automatic hosted fallback, and a dead or saturated
+Linux pool stalls every main push's gate. **Noticing:** nobody is paged. A light job that sits queued for more than
+15 minutes is visible in the run's job list, and `runner pool`'s summary line reads `ab-ci-linux=0` (or `unknown`);
+main_green stays pending, which the CI lane's merge-to-validated measurements show. **Kill switch:** the CI lane
+(CI-1 or CI-2) or the Chief sets `AB_CI_LINUX_PRODUCT` to `false` when main pushes' light jobs wait on ab-ci-linux longer
+than 15 minutes, or its runners are offline. That also returns the Ubuntu product shards to hosted. Queued jobs keep their
+runner, and so does a rerun: cancel the stuck run, and the next main push validates main on hosted.
+
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
 four-step hosted job and its inherited workflow environment are pinned, including
 credential admission, read-only token scope, bounded fail-open inventory and shard-list
@@ -79,6 +98,20 @@ GitHub picks which idle runner takes a job, so the cap per VM is approximate; th
 summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no VM is not capped. On a push, this
 run's own `plan` runner is not counted busy: plan runs beside the check and frees its runner before any shard starts
 (Dec 14: a main plan on a VM cut that VM's admission by one). If that read fails, the runner counts as before.
+
+**Static main-push admission (`AB_CI_MAIN_PUSH_SHARDS`, Eng ruling Dec 14).** The check above runs hosted, because it
+holds the App key, so a main push's product waited for a hosted runner before any shard could start (Dec 14 burst: 17
+minutes queued for a 20-second job). With the repository variable `AB_CI_MAIN_PUSH_SHARDS` set to a comma-separated
+Windows shard list without spaces (for example `7,5,6,8`), a push to main skips `runner-pool` and sends exactly those
+shards to `ab-ci-main`; the rest run hosted. `AB_CI_MAIN_PUSH_LINUX_SHARDS` (for example `2,3`) does the same for
+Ubuntu shards 2-4 on `ab-ci-linux` (shard 1 stays hosted); unset, a static main push runs every Ubuntu shard hosted.
+There is no idle snapshot and no per-VM cap: a listed shard queues for its pool rather than going hosted, so size the
+Windows list to fewer than the `ab-ci-main` runners online (leave one for the next push's `plan`) and lead with shard 7,
+the self-hosted NuGet cache writer. The list bounds Windows admission only while `AB_CI_RUNNER_POOLS` is `true`;
+without it every main-push Windows shard goes to `ab-ci-main` as before, and the variable only drops the hosted check.
+Pull requests and other events are unchanged. `AB_CI_MAIN_PUSH_SHARDS` unset or empty is the one kill switch: `runner-pool`
+runs and admits from inventory as above, and the Linux list is ignored. A value that names no shard admits no Windows
+shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, whole ring or not.
 
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
