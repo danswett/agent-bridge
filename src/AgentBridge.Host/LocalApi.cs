@@ -444,6 +444,18 @@ public static class LocalApi
             }
             throw Refuse(op, agent, why, log);
         }
+        // A fleet launch (its body names a grant, empty when grantless, or a target) is taken only by the grant paths above. One that took none
+        // of them (its caller not seen as an agent with a live session credential) is refused: never started here as a plain launch with its
+        // target, name and role dropped and no fleet record or receipt.
+        if (op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp && data.ValueKind == JsonValueKind.Object
+            && (data.TryGetProperty("grant", out _) || data.TryGetProperty("target", out var aimed) && aimed.ValueKind != JsonValueKind.Null))
+        {
+            const string why = "fleetUnrouted: a fleet launch needs a live agent session credential; nothing was started";
+            var aiming = callers.Classify(channel, fresh: true);
+            if (FleetGrantLaunch.TryParse(data) is not { } refused) { throw Refuse(op, aiming, why, log); }
+            log?.Invoke($"local pipe: refused {op} from {aiming.Description}: fleetUnrouted");
+            return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), refused, "scope");
+        }
         // What a device says it shows decides whether the person is using it, and a device in use
         // holds back the person's pushes (#1190): an agent saying it would silence them.
         if (op == Ops.SessionsFocus && callers.Classify(channel) is { Kind: CallerKind.Agent } focused)
