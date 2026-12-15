@@ -16,6 +16,6 @@
   "      its authorized marker, under an hour old. --force-sweep always judges.",
   "      --head-lock (with --coalesce and --pr or --sha) is for a writer that holds only its own head's",
   "      lock, not the global one: it judges that head alone, never drains, sweeps or checkpoints,",
-  "      and after posting a success reads main again, judging the head again (at most 3 passes)",
-  "      if main changed meanwhile, so a newer verdict is never left behind an older read."
+  "      and after posting a success reads main again, judging the head again if main changed",
+  "      meanwhile; after 3 such judgements it holds the head (pending) for a sweep instead."
 ]}

@@ -200,14 +200,17 @@ jobs:
     # by a run that saw it green). Admission above coalesces duplicates; queue: max keeps admitted heads from
     # displacing a waiting sweep. Main is read inside the lock, by the evaluator, not before admission.
     concurrency:
+      # The same condition and key as LOCKED_HEAD below: the head this job locks is the head it judges (--sha).
+      # Labels (holds among them) keep the global lock, and MERGE_RULE_HEAD_LOCK=off restores it for every run.
       group: >-
-        ${{ vars.FLEET_MERGERULE != 'off'
+        ${{ vars.FLEET_MERGERULE != 'off' && vars.MERGE_RULE_HEAD_LOCK != 'off'
+        && !(github.event_name == 'pull_request_target' && (github.event.action == 'labeled' || github.event.action == 'unlabeled'))
         && (github.event.pull_request.head.sha || github.event.sha
         || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
         || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha)
-        && format('merge-rule-head-{0}', github.event.pull_request.head.sha || github.event.sha
+        && format('merge-rule-head-{0}', (github.event.pull_request.head.sha || github.event.sha
         || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
-        || github.event.workflow_run.head_sha) || 'merge-rule' }}
+        || github.event.workflow_run.head_sha)) || 'merge-rule' }}
       cancel-in-progress: false
       queue: max
     steps:
@@ -277,6 +280,15 @@ jobs:
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          LOCKED_HEAD: >-
+            ${{ vars.FLEET_MERGERULE != 'off' && vars.MERGE_RULE_HEAD_LOCK != 'off'
+            && !(github.event_name == 'pull_request_target' && (github.event.action == 'labeled' || github.event.action == 'unlabeled'))
+            && (github.event.pull_request.head.sha || github.event.sha
+            || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
+            || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha)
+            && (github.event.pull_request.head.sha || github.event.sha
+            || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
+            || github.event.workflow_run.head_sha) || '' }}
         run: |
           # Fast path: an event about one pull request or head judges only that (the evaluator
           # reads every open pull request on the head, so a shared head is still judged whole);
@@ -292,8 +304,9 @@ jobs:
               check_suite) [ -n "$SUITE_SHA" ] && [ "$SUITE_BRANCH" != main ] && scope=(--sha "$SUITE_SHA") ;;
               workflow_run) [ -n "$RUN_SHA" ] && { [ "$RUN_BRANCH" != main ] || [ "$RUN_REPOSITORY" != "$GITHUB_REPOSITORY" ]; } && scope=(--sha "$RUN_SHA") ;;
             esac
-            # A scoped run holds only its head's lock (concurrency above), so it must not drain or sweep.
-            if [ "${scope[0]}" != --all ]; then coalescing+=(--head-lock); fi
+            # A run holding only its head's lock (concurrency above) judges exactly that head, never a pull request's
+            # newer one, and never drains or sweeps.
+            if [ -n "$LOCKED_HEAD" ]; then scope=(--sha "$LOCKED_HEAD"); coalescing+=(--head-lock); fi
           fi
           echo "Judging: ${scope[*]}"
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule "${scope[@]}" \
