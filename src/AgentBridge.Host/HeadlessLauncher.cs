@@ -105,18 +105,22 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
 
-    readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> launched = new(StringComparer.Ordinal);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<(string Account, string Session), bool> launched = new();
 
-    // Whether a headless launch on this host named the session. Either answer is kept once the store read it: a session one launch named
-    // stays that launch's (InboxStore.NameSession), and it is named before its launch's fleet name is saved. No store, or one that cannot
-    // be read, is no, asked again.
+    // Whether a headless launch on this host named the session. Either answer is kept, per signed-in account (each has its own store), once
+    // that store read it: a session one launch named stays that launch's (InboxStore.NameSession), and it is named before its launch's fleet
+    // name is saved. No account or store, or one that cannot be read, is no, asked again.
     public bool Launched(string session)
     {
-        if (launched.TryGetValue(session, out var known)) { return known; }
         try
         {
+            if (account() is not { Length: > 0 } signedIn) { return false; }
+            if (launched.TryGetValue((signedIn, session), out var known)) { return known; }
             if (Existing() is not { } current) { return false; }
-            return launched[session] = current.LaunchOf(session) is not null;
+            var found = current.LaunchOf(session) is not null;
+            // A sign-in to another account meanwhile may have read its store: kept only for the account still signed in.
+            if (account() == signedIn) { launched[(signedIn, session)] = found; }
+            return found;
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
