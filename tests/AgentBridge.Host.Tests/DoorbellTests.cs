@@ -426,7 +426,9 @@ public sealed class DoorbellTests : IDisposable
         time.Advance(TimeSpan.FromTicks(1));
         Assert.Equal(("doorbell-parked", 0), (recovered.Check(target, Held() with { Idle = false }), composer.Reasked));
         Assert.Equal(("doorbell-parked", 1, 0), (recovered.Check(target, Held()), composer.Reasked, composer.Entered));
-        composer.Reown = true;
+        time.Advance(DoorbellRinger.ParkBound - TimeSpan.FromTicks(1));
+        Assert.Equal(("doorbell-parked", 1), (recovered.Check(target, Held()), composer.Reasked)); // a refusal spaces the next try
+        composer.Reown = true; time.Advance(TimeSpan.FromTicks(1));
         Assert.Equal(("doorbell-parked", 2, 1), (recovered.Check(target, Held()), composer.Reasked, composer.Entered));
         Assert.Equal([(42, 1234L), (42, 1234L)], composer.Recovered);
         time.Advance(TimeSpan.FromHours(1));

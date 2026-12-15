@@ -189,17 +189,21 @@ public sealed partial class MailboxActivationTests : IDisposable
     }
 
     // The restart also lost the real final-effect fence's paste anchor: a recovered Enter takes the paste's fresh proof (guard, running
-    // incarnation, launch not held, a readable settled transcript asking nothing) and anchors later keys on it.
-    [Theory, InlineData(false), InlineData(true)]
-    public void A_recovered_rings_Enter_takes_the_real_fences_fresh_proof(bool held)
+    // incarnation, launch not held, a readable transcript asking nothing and ending at a complete event) and anchors later keys on it.
+    [Theory, InlineData("ok"), InlineData("held"), InlineData("asking"), InlineData("partial"), InlineData("no-transcript")]
+    public void A_recovered_rings_Enter_takes_the_real_fences_fresh_proof(string why)
     {
         var transcript = Path.Combine(folder, "session-state", S, "events.jsonl"); Directory.CreateDirectory(Path.GetDirectoryName(transcript)!);
-        File.WriteAllText(transcript, "{\"type\":\"user.message\",\"data\":{\"content\":\"before\"}}\n");
+        if (why != "no-transcript")
+        {
+            File.WriteAllText(transcript, (why == "asking" ? "{\"type\":\"tool.execution_start\",\"data\":{\"toolName\":\"ask_user\",\"toolCallId\":\"q\"}}\n" : "")
+                + "{\"type\":\"user.message\",\"data\":{\"content\":\"before\"}}\n" + (why == "partial" ? "{\"type\":\"user.message\",\"data\":{\"content\":\"mi" : ""));
+        }
         var composer = new CopilotDoorbellComposer(source.GetForDelivery, source.ProcessOf, console, null,
-            LiteComposition.KeyFence(folder, new Guard(), new Running(), _ => held ? "launch-held" : null));
-        console.Rows = Box(Ring); Assert.Equal(!held, composer.ReenterOwn(S, Ring, () => true, (42, Started.UtcTicks)));
-        console.Rows = Box(Ring); Assert.Equal(!held, composer.ReenterOwn(S, Ring, () => true));
-        Assert.Equal(held ? 0 : 2, console.Sent.Count(s => s.Enter));
+            LiteComposition.KeyFence(folder, new Guard(), new Running(), _ => why == "held" ? "launch-held" : null));
+        console.Rows = Box(Ring); Assert.Equal(why == "ok", composer.ReenterOwn(S, Ring, () => true, (42, Started.UtcTicks)));
+        if (why == "ok") { console.Rows = Box(Ring); Assert.True(composer.ReenterOwn(S, Ring, () => true)); } // anchored: a later key holds on it
+        Assert.Equal(why == "ok" ? 2 : 0, console.Sent.Count(s => s.Enter));
     }
 
     [Fact]

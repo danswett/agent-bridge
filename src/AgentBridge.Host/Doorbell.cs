@@ -66,6 +66,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     readonly ConcurrentDictionary<string, byte> submitted = new(StringComparer.Ordinal); // its Enter confirmed landed
     readonly ConcurrentDictionary<string, byte> unowned = new(StringComparer.Ordinal); // #6191: its recovery Enter given up for good
     readonly ConcurrentDictionary<string, int> reentered = new(StringComparer.Ordinal); // re-armed recovery Enters per ring
+    readonly ConcurrentDictionary<string, DateTimeOffset> tried = new(StringComparer.Ordinal); // a recovered ring's last refused re-entry
     readonly ConcurrentDictionary<string, string> narrow = new(StringComparer.Ordinal); // #6412: the last too-wide pointer logged
     readonly ConcurrentDictionary<string, (DoorbellTarget Target, long Version)> recorded = new(StringComparer.Ordinal);
     internal bool RecordedFor(DoorbellTarget target, long version) => recorded.TryGetValue(target.Session, out var last) && last == (target, version);
@@ -213,7 +214,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             // takes the journal's incarnation (checked above) in place of that evidence, still on a fresh exact one-row read of its words.
             var recovered = !lastKey.ContainsKey(ring.Id);
             var reenter = lane is { Ended: false, Idle: true, ComposerEmpty: false } && !unsure.ContainsKey(ring.Id) && !unowned.ContainsKey(ring.Id)
-                && Spent(ring) is { } spent && time.GetUtcNow() - spent >= ParkBound
+                && (recovered && tried.TryGetValue(ring.Id, out var refused) ? refused : Spent(ring)) is { } spent && time.GetUtcNow() - spent >= ParkBound
                 && reentered.GetValueOrDefault(ring.Id) < MaxReenter;
             // Spent and fenced before the call: a landed Enter is not pressed again except as above; only a refusal (no key) returns it.
             // #5968: under the same session claim and typing slot as any typed reply; busy keeps it parked for a later check.
@@ -231,11 +232,11 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
                         var words = Text(target.Session, ring)!;
                         try { if ((keyed = reenter ? composer.ReenterOwn(target.Session, words, fence, recovered ? (ring.Pid, ring.StartedAt) : null) : composer.SubmitOwnPrefix(target.Session, words, fence)) == true) { submitted[ring.Id] = 0; } }
                         // Only a sure refusal (false) returns it; a landed or unknown (null, or a throw) Enter stays spent. A refused re-entry
-                        // still counts against its bound, and a recovered ring stays keyless, so its bound still counts from its record.
+                        // still counts against its bound; a recovered ring stays keyless, its tries spaced by the bound from the refusal.
                         finally
                         {
                             if (keyed != false) { lastKey[ring.Id] = time.GetUtcNow(); }
-                            else if (reenter && recovered) { lastKey.TryRemove(ring.Id, out _); }
+                            else if (reenter && recovered) { lastKey.TryRemove(ring.Id, out _); tried[ring.Id] = time.GetUtcNow(); }
                             else if (reenter) { lastKey[ring.Id] = prior; }
                             else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); }
                         }
