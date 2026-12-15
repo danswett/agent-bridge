@@ -11,6 +11,9 @@ public interface IMcpConnection : IMcpCalls
     string? Principal { get; }
     bool IsOpen { get; }
     bool Has(string capability);
+    // A tokenless hello the host answered "pending" (#7427): when to ask again, and the asking (true once attributed).
+    TimeSpan? RetryAttributionAfter => null;
+    Task<bool> RetryAttributionAsync(CancellationToken ct = default) => Task.FromResult(false);
 }
 
 // The MCP server over stdio (docs/design/beta-messaging.md section 5): JSON-RPC 2.0, one message per line, as mcp/src/server.mjs
@@ -21,6 +24,15 @@ public interface IMcpConnection : IMcpCalls
 public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest = null)
 {
     const int MaxText = 16 * 1024;
+    // How many times a pending attribution is asked again on one connection before the server stops asking.
+    const int MaxAttributionRetries = 60;
+
+    // One line at a time on stdout: replies and the tools/list_changed notification a completed attribution sends.
+    readonly SemaphoreSlim writing = new(1, 1);
+    StreamWriter? output;
+    CancellationToken running;
+    IMcpConnection? retrying;
+    internal Task Retries { get; private set; } = Task.CompletedTask;
 
     static readonly string Instructions = $"{Product.Name} messaging is connected on this machine. When you need to message, read or start another agent session, " +
         "use these tools instead of any other messaging route; they carry your identity and the permissions the owner gave you. " +
@@ -88,19 +100,65 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     {
         using var reader = new StreamReader(input, new UTF8Encoding(false));
         var writer = new StreamWriter(output, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
-        while (await reader.ReadLineAsync(ct) is { } line)
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        (this.output, running) = (writer, stop.Token);
+        try
         {
-            if (string.IsNullOrWhiteSpace(line)) { continue; }
-            commit = null;
-            var reply = await HandleAsync(line, ct);
-            using var log = commit?.Log; // released however this line ends, a failed write included (the session's log stays readable)
-            if (reply is not null) { await writer.WriteLineAsync(reply.ToJsonString()); await writer.FlushAsync(ct); }
-            if (commit is { } c)
+            while (await reader.ReadLineAsync(ct) is { } line)
             {
+                if (string.IsNullOrWhiteSpace(line)) { continue; }
                 commit = null;
-                // A crash before the mark replays these frames flagged with the same ids; an unrecorded showing is not committed.
-                try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
-                if (await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct)) { c.Log?.Compact(); }
+                var reply = await HandleAsync(line, ct);
+                using var log = commit?.Log; // released however this line ends, a failed write included (the session's log stays readable)
+                if (reply is not null) { await WriteAsync(reply, ct); }
+                if (commit is { } c)
+                {
+                    commit = null;
+                    // A crash before the mark replays these frames flagged with the same ids; an unrecorded showing is not committed.
+                    try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+                    if (await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct)) { c.Log?.Compact(); }
+                }
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            try { await Retries; } catch (Exception) { } // a retry that failed leaves the connection unattributed; nothing to report
+        }
+    }
+
+    async Task WriteAsync(JsonObject message, CancellationToken ct)
+    {
+        await writing.WaitAsync(ct);
+        try { await output!.WriteLineAsync(message.ToJsonString()); await output.FlushAsync(ct); }
+        finally { writing.Release(); }
+    }
+
+    // The connection the server uses, and while its attribution is pending (#7427), one loop that asks again as the host said and,
+    // once attributed, tells the client its tools changed.
+    async Task<IMcpConnection?> Connect()
+    {
+        var conn = await ensure();
+        if (conn is { RetryAttributionAfter: not null } && !ReferenceEquals(conn, retrying) && output is not null)
+        {
+            retrying = conn;
+            Retries = RetryAsync(conn, running);
+        }
+        return conn;
+    }
+
+    async Task RetryAsync(IMcpConnection conn, CancellationToken ct)
+    {
+        for (var i = 0; i < MaxAttributionRetries && conn.IsOpen && conn.RetryAttributionAfter is { } after; i++)
+        {
+            await Task.Delay(after, ct);
+            bool attributed;
+            try { attributed = await conn.RetryAttributionAsync(ct); }
+            catch (McpToolException) { return; }
+            if (attributed)
+            {
+                await WriteAsync(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "notifications/tools/list_changed" }, ct);
+                return;
             }
         }
     }
@@ -120,7 +178,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
         {
             case "initialize":
                 var version = message["params"]?["protocolVersion"] is JsonValue v && v.TryGetValue<string>(out var pv) ? pv : "2025-03-26";
-                result = new JsonObject { ["protocolVersion"] = version, ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
+                result = new JsonObject { ["protocolVersion"] = version, ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = true } },
                     ["serverInfo"] = new JsonObject { ["name"] = "slipgates", ["version"] = "0.1.0" }, ["instructions"] = Instructions };
                 break;
             case "ping": result = new JsonObject(); break;
@@ -135,7 +193,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     {
         var tools = new JsonArray();
         // No host: stay quiet so the agent falls back.
-        if (await ensure() is { } conn)
+        if (await Connect() is { } conn)
         {
             foreach (var tool in Tools.Where(t => Allowed(conn, t)))
             {
@@ -169,7 +227,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             var a = Validate(name, args);
             // Resolved before connecting: opening the connection already sends hello and registers the inbox reader (#6862 N8c).
             var role = name == "launch_agent_session" ? Role(a) : null;
-            if (await ensure() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
+            if (await Connect() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
             if (!Allowed(conn, tool)) { throw new McpToolException($"{name} is not available on this connection.", McpFailure.Refused); }
             if (name == "read_inbox")
             {

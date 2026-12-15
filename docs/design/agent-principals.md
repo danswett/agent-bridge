@@ -401,9 +401,10 @@ session's process id and start time. Nothing the caller claims is read. The host
 bound to that process (no token matches it), so expiry, one credential per session (a resume replaces it), process end and
 revocation work as for any other. A person's `agent.revoke` also stops that process from being attributed again until it
 ends, the session resumes, or the person adopts it; that list is fail-closed. A Copilot CLI in the chain whose session is
-not discovered yet gets `pending` and asks again. A launched or adopted session's own credential (bound to its launcher,
-keeper or process) is never replaced or widened this way, and a waiting adoption's scope is honoured. The same safety rail
-as step 2 applies: a same-user process that spoofs its parent gets through. Claude and Codex sessions are not
+not discovered yet gets `pending`, and the MCP server asks again and tells its client the tools changed. A launched or
+adopted session's own credential (bound to its launcher, keeper or process) is never replaced or widened this way, and a
+waiting adoption's scope is honoured. The same safety rail as step 2 applies: a same-user process that spoofs its parent
+gets through. Claude and Codex sessions are not
 attributed this way. Wire details: [local-pipe.md](../protocol/local-pipe.md#without-a-token-attribution-by-ancestry-7427).
 
 ### 3.6 How #45's MCP server fits

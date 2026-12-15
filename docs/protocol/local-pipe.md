@@ -436,7 +436,8 @@ ordinary session credential bound to that process, with a random hash no token m
 expires, ends with its process, is replaced when the session resumes under a new process, and is revoked by
 `agent.revoke` like any other. A credential already bound to a process in the chain (the session's own, or the launcher or
 keeper it runs under) is the one the caller gets, with its own scope, depth and expiry, never a wider one. A launched or
-adopted credential bound to a process outside the chain is never replaced: the hello is refused `outside-session`. An adoption waiting to be claimed sets the
+adopted credential bound to a process outside the chain is never replaced: the hello is refused `outside-session`. One
+that expires while its process runs blocks attribution of the session until that process ends or a person adopts it. An adoption waiting to be claimed sets the
 terms: its scope, `launchId` `adopted`, for its process only. A new record writes one audit row (`agent.hello`,
 `accepted`, `attributed by process ancestry`) before it is saved or used; if the row cannot be written nothing is saved
 and the hello is refused `audit-unavailable`.
@@ -452,6 +453,10 @@ but is answered with an error saying it holds only until the host restarts. A Co
 launch whose process is not bound yet, or a Copilot CLI nearer the caller than the one session that matched (a wrapper
 holding a lock in another session's folder must not lend the caller that session; once both are discovered it is
 `ancestry-ambiguous`), gets `{ "retryAfterMs": 2000, "pending": true }` and nothing is granted.
+
+The MCP server (`agent-bridge-host mcp`) with no `AGENT_BRIDGE_TOKEN` sends this hello when the host advertises it. A
+refusal leaves it unattributed as before. On `pending` it serves the unattributed tools, asks again on the same connection
+as told (at most 60 times), and once attributed sends `notifications/tools/list_changed` (it declares `tools.listChanged`).
 
 ### Renewing: `agent.renew`
 
