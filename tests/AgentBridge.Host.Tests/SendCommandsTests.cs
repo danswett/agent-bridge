@@ -1295,7 +1295,7 @@ public sealed class SendCommandsTests
             {
                 Assert.Equal(0, exit);
                 var file = Assert.Single(Directory.GetFiles(saved));
-                Assert.Equal(text, await File.ReadAllTextAsync(file));
+                Assert.Equal(LongMessages.Header(self + "/agent_bridge_0123456789abcdef") + text, await File.ReadAllTextAsync(file));
                 Assert.True(sentText!.Length <= LiteAgentSend.MaxText);
                 Assert.Equal(LongMessages.Note(file, text.Length), sentText);
             }

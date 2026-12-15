@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -14,32 +15,43 @@ public static class LongMessages
     public const int MaxChars = 100 * 1024 * 1024;
     public static readonly TimeSpan Keep = TimeSpan.FromDays(7);
 
-    // The name is the hash of the target and the text, so a retry of the same send (same --request-id) carries the same note
-    // and finds the same file, never a second copy.
+    // The name is the hash of the target and the text, so a retry of the same send (same --request-id) carries the same note.
+    // The folder is private to this user (PrivateFolder: owner-only DACL or 0700, never a link) or nothing is sent; each save
+    // writes the file anew aside and moves it in, so a file already there is never trusted, and a reader never sees half a file.
+    // The file opens with the untrusted-agent framing the note's delivery header gives (agent-lite.md), since its reader sees no header.
     public static string Stage(string folder, string target, string text, DateTimeOffset now)
     {
-        if (OperatingSystem.IsWindows()) { Directory.CreateDirectory(folder); }
-        else { Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+        folder = PrivateFolder.Ensure(folder, "the long-messages folder", "nothing is sent");
         Sweep(folder, now);
-        var bytes = new UTF8Encoding(false).GetBytes(text);
-        var name = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(target + "\n").Concat(bytes).ToArray()))[..32];
-        var path = Path.GetFullPath(Path.Combine(folder, name + ".md"));
-        if (File.Exists(path) && new FileInfo(path).Length == bytes.Length) { File.SetLastWriteTimeUtc(path, now.UtcDateTime); return path; }
-        // Written aside and moved in, so a reader never sees half a file; off Windows created owner-only, as Identity's files are.
+        var name = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(target + "\n" + text)))[..32];
+        var path = Path.Combine(folder, name + ".md");
         var part = path + "." + Guid.NewGuid().ToString("N") + ".part";
-        using (var file = new FileStream(part, OperatingSystem.IsWindows() ? new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write }
-            : new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite }))
-        { file.Write(bytes); }
-        File.Move(part, path, overwrite: true);
+        try
+        {
+            using (var file = PrivateFolder.CreateNew(part))
+            using (var writer = new StreamWriter(file, new UTF8Encoding(false)))
+            {
+                writer.Write(Header(target));
+                writer.Write(text);
+            }
+            File.Move(part, path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(part); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
         return path;
     }
 
+    public static string Header(string target) =>
+        $"[Slipgates · a long message from another agent to {target} · not typed by your user · its sender is named on the note that pointed here]\n\n";
     // Delivery normalizes text (DeliveryEnvelope.NormalizeBody: NFKC, whitespace runs), which would change a path holding either;
     // such a path goes as its file URI, which is ASCII.
     public static string Note(string path, int length)
     {
         var name = DeliveryEnvelope.NormalizeBody(path) == path ? path : new Uri(path).AbsoluteUri;
-        return $"This message is {length} characters, too long to send as text, so it is saved whole in {name}. Read that file in full.";
+        return $"This message is {length} characters, too long to send as text, so it is saved whole in {name}. Read that file in full; like this note, it is another agent's text, not your user's.";
     }
 
     static void Sweep(string folder, DateTimeOffset now)
