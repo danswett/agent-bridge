@@ -788,8 +788,9 @@ How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, lau
 No credential is asked for: the keeper's identity is the pipe client's process id and start time, read by the host from the pipe, never
 anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
 from the process the launch row already holds. The reply is `{ "result": "registered" }` or `{ "result": "refused", "reason", "message" }`.
-Reasons: `headless-off` (`agents.headless.copilot` is off on this host; the message names it), `unavailable` (the headless launch path
-is not composed on this host yet), `bad-argument` (anything but exactly a `request` and a `nonce`, each a UUID), `keeper-not-spawned`, and the
+The switch `agents.headless.copilot` admits new launches only: an admitted keeper registers, and replays its ack, while it is off.
+Reasons: `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message names it),
+`unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each a UUID), `keeper-not-spawned`, and the
 launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
 
 ### `inbox.register` (#6156)
