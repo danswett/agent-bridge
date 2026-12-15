@@ -120,6 +120,16 @@ Pull requests and other events are unchanged. `AB_CI_MAIN_PUSH_SHARDS` unset or 
 runs and admits from inventory as above, and the Linux list is ignored. A value that names no shard admits no Windows
 shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, whole ring or not.
 
+**Burst spill (`AB_CI_MAIN_SPILL_AHEAD`, Dec 15).** A main push puts `plan`, its listed shards and `product-complete` on
+`ab-ci-main`, and GitHub hands a pool's queued jobs out in no promised order. In a merge burst every run's jobs
+interleave and none finishes: on Dec 15, 17 merges in two minutes put about 85 jobs on six runners, and the oldest
+run's `product-complete` queued 74 minutes while newer runs' shards ran. With the repository variable
+`AB_CI_MAIN_SPILL_AHEAD` set to a whole number (1-100), `plan` on a main push counts the earlier main-push `ci.yml`
+runs still unfinished (one page of 100, read with `github.token`); at that many or more it outputs `main-spill=true`,
+and this run's Windows list and `product-complete` go hosted (`plan` itself, already running, stays). Unset or empty is
+the kill switch. A failed or malformed read writes nothing, which keeps the run on the pool. The Linux list and pull
+requests are unchanged.
+
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
 when every page reports the same `total_count` and the runners read add up to it. A failed,
