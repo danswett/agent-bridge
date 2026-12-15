@@ -325,6 +325,7 @@ public partial class App : Application
             autoUpdater = new AutoUpdater(updater, connection, manager, Prefs, SavePrefs, AppLog.Write, pid => PackageProcesses.Others(options.Profile, pid, manager.Participants, appsJoin: manager.ProfileApps is not null), ui: ui, preflight: InstallBlockers.Find)
             {
                 WindowOpen = () => shownIn.IsOpen,
+                Journal = CrashLog.Journal.Value,
                 SaveTaken = next => { next.Save(prefsFile); prefs = next; },
                 // After an update that took, the new host is watched for ten minutes (#1308).
                 Watch = announced is { Took: true }

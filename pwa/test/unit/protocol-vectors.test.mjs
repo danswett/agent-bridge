@@ -526,6 +526,8 @@ const NOT_REPLAYED = {
   SamePcPinResult: 'host.roster.pin is same-PC app/local pipe only; no PWA or relay channel serves it (#3450)',
   ShowWindowRequest: 'the PWA does not send session.window.show yet (#5058)',
   ShowWindowResult: 'the PWA does not read session.window.show results yet (#5058)',
+  ClearInputRequest: 'sent as a plain { id, confirm? } object by sessions-page clearInput; no typed writer yet (owner P0, Dec 14)',
+  ClearInputResult: 'read by ClearInput by outcome only, an unknown one shown as not cleared (clear-input.test.mjs)',
 
   JournalEntry: 'read by readEntry into what Review shows, not as sent; test/unit/diagnostics.test.mjs replays it',
   JournalStage: 'part of JournalEntry, read by readEntry',

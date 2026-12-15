@@ -41,6 +41,9 @@ public static class ExceptionShape
     }
 }
 
+// UpdateStep's code: the step of the app's update flow (AutoUpdater). Numbers are kept as they are once shipped.
+public enum UpdateStepCode { Check = 1, Download = 2, Install = 3, HostRestart = 4 }
+
 // Records for the journal's producers, from typed values only.
 public static class JournalEvents
 {
@@ -104,6 +107,12 @@ public static class JournalEvents
             _ => JournalOutcome.Failed,
         }, agentIndex);
     }
+
+    // An update step (#737 S5): which, as its closed code, how it ended, how long it took and the release it is for, and a
+    // failure's exception type and frames. Never the feed, a path or the exception's message.
+    public static JournalEntry UpdateStep(UpdateStepCode step, JournalOutcome outcome, TimeSpan took, string? version, Exception? failure = null) =>
+        JournalContract.Draft(JournalKind.UpdateStep, outcome, (int)step, JournalContract.IsVersion(version) ? version : null, Millis(took),
+            exception: failure is null ? null : ExceptionShape.Project(failure));
 
     // An assembly's release, as its informational version without build metadata; null when it
     // has none the journal can keep.

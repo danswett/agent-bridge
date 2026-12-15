@@ -134,6 +134,17 @@ a request that is invalid or blocked before it runs. The journal never records t
 prompt, the reason or an exception.
 
 The Windows app's crash records go to the app's own journal file, which is not part of this snapshot.
+The same file holds `UpdateStep` records from the app's updater (#737 S5), one for each step:
+
+| Code | Step | Recorded |
+| --- | --- | --- |
+| 1 | Check | `Ok` with the release found (none when nothing newer), `Refused` when the feed held checks back for its rate limit, `Failed` or `Cancelled` with the exception's type and frames |
+| 2 | Download | `Ok` or `Failed` with the exception's type and frames, for the release downloaded |
+| 3 | Install | `Ok` when it is handed to the installer (a real handoff ends the app, so nothing after it is recorded), `Refused` when the package changed or the conditions failed while it was being prepared, `Failed` with the exception's type and frames |
+| 4 | Host restart | `Ok` or `Failed` when the app restarts an older host onto its installed files, for the app's release |
+
+Each has its duration. A wait (for quiet, a usage probe, a delivery or the host's status) is not a step and adds nothing.
+The journal never records the feed, a path or an exception's message.
 Send feedback carries that file's records instead, in the bundle's `diagnostics` item ([feedback-bundle.md](../feedback-bundle.md)).
 
 ## Bounds
