@@ -126,6 +126,15 @@ public sealed class FleetLaunchGrantTests : IDisposable
     }
 
     [Fact]
+    public void An_unconfirmed_launch_carries_its_own_code_and_policy_stays_a_refusal()
+    {
+        Assert.Equal("target-not-ready", FleetGrantLaunch.Reason(new(LaunchOutcome.Unconfirmed, "Copilot started, but its window was not seen ready") { Code = "target-not-ready" }));
+        Assert.Equal("target-not-registered", FleetGrantLaunch.Reason(new(LaunchOutcome.Unconfirmed, "Copilot started, but its session had not appeared") { Code = "target-not-registered" }));
+        Assert.Equal("unconfirmed", FleetGrantLaunch.Reason(new(LaunchOutcome.Unconfirmed, "session started, but its fleet name was not saved")));
+        Assert.Equal("policy", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "some gate said no")));
+    }
+
+    [Fact]
     public void The_active_dispatch_workspace_must_match_current_approval()
     {
         Config();

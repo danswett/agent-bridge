@@ -16,10 +16,15 @@ static partial class ReviewNeed
 {
     internal const string ShadowUsage = """
           review-shadow --repo owner/name --verdicts DIR [--families gpt,sonnet] [--since-hours H] [--claim-minutes M]
+                        [--relay [--host PATH]]
               Compares each reader the watcher's loop launched (a claim in DIR/claims) with whether review-need would have
               launched that family just before, from DIR's verdicts and claims as they stood then. Appends every comparison to
               DIR/shadow/YYYY-MM-DD.txt, remembers it in DIR/shadow/compared.tsv, and prints the counts and the streak of
-              agreeing heads. Read-only on verdicts and claims; never launches, claims, posts or arms.
+              agreeing heads. With --relay, each such head whose required families all have a final verdict in DIR is also
+              read once from the relay's review records through this session's host (agent-bridge-host review read), and
+              each family's state must match: logged to DIR/shadow/relay-YYYY-MM-DD.txt and DIR/shadow/relay.tsv (per family),
+              with its own streak; a relay that cannot answer stops the pass, and the heads not yet read are read next run.
+              Read-only on verdicts, claims and records; never launches, claims, posts or arms.
 
         """;
 
@@ -28,18 +33,22 @@ static partial class ReviewNeed
     internal sealed record ShadowResult(Decision Decision, string? Head, bool Agree, string Detail);
 
     [QualityCommand("review-shadow", ShadowUsage, 12)]
-    static int DispatchShadow(IReadOnlyList<string> args, TextWriter output)
+    static int DispatchShadow(IReadOnlyList<string> args, TextWriter output) => RunShadow(args, output, host => new HostRelay(host));
+
+    internal static int RunShadow(IReadOnlyList<string> args, TextWriter output, Func<string, IRelay> relayAt)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Count; i++)
         {
-            if (args[i] is not ("--repo" or "--verdicts" or "--families" or "--since-hours" or "--claim-minutes")) throw new ArgumentException($"Unexpected argument '{args[i]}'.");
+            if (args[i] == "--relay" && options.TryAdd("relay", "")) continue;
+            if (args[i] is not ("--repo" or "--verdicts" or "--families" or "--since-hours" or "--claim-minutes" or "--host")) throw new ArgumentException($"Unexpected argument '{args[i]}'.");
             if (i + 1 == args.Count || !options.TryAdd(args[i][2..], args[++i])) throw new ArgumentException($"{args[i]} needs one value.");
         }
         var repo = options.GetValueOrDefault("repo") ?? throw new ArgumentException("review-shadow needs --repo.");
         var directory = options.GetValueOrDefault("verdicts") ?? throw new ArgumentException("review-shadow needs --verdicts.");
         if (!RepoPattern().IsMatch(repo)) throw new ArgumentException("--repo must be owner/name.");
         if (!Directory.Exists(directory)) throw new ArgumentException($"No verdict folder at {directory}.");
+        if (options.ContainsKey("host") && !options.ContainsKey("relay")) throw new ArgumentException("--host is only read with --relay.");
         var families = (options.GetValueOrDefault("families") ?? "gpt,sonnet").Split(',');
         if (families.Any(f => !FamilyPattern().IsMatch(f)) || families.Distinct(StringComparer.Ordinal).Count() != families.Length)
             throw new ArgumentException("--families must be distinct lowercase names, comma-separated.");
@@ -86,8 +95,54 @@ static partial class ReviewNeed
         var streak = heads.AsEnumerable().Reverse().TakeWhile(h => h.Agree).Count();
         output.WriteLine($"compared now: {results.Count} decisions ({results.Count(r => !r.Result.Agree)} disagree); all: {heads.Sum(h => h.Count)} decisions, {heads.Count} heads ({heads.Count(h => !h.Agree)} disagree); agreeing heads in a row: {streak}");
         foreach (var r in results.Select(r => r.Result).Where(r => !r.Agree)) output.WriteLine($"DISAGREE {repo}#{r.Decision.Pr}@{r.Head}/{r.Decision.Family} at {r.Decision.At.UtcDateTime:O}: review-need {r.Detail}");
+        if (options.ContainsKey("relay")) CompareRelay(repo, directory, shadow, families, claimLife, since, now, decisions, relayAt(options.GetValueOrDefault("host") ?? "agent-bridge-host"), output);
         return 0;
     }
+
+    /// <summary>Each launched-for head whose required families all have a final verdict in the folder, read from the relay until
+    /// each family is recorded (keys repo|pr|head8|family): every family's state must match. A relay that cannot answer stops the
+    /// pass; the heads read before it keep their results, and the rest are read next run.</summary>
+    static void CompareRelay(string repo, string directory, string shadow, IReadOnlyList<string> families, TimeSpan claimLife, DateTimeOffset since,
+        DateTimeOffset now, IReadOnlyList<Decision> decisions, IRelay relay, TextWriter output)
+    {
+        var statePath = Path.Combine(shadow, "relay.tsv");
+        var state = File.Exists(statePath) ? File.ReadAllLines(statePath).Where(l => l.Length > 0).Select(l => l.Split('\t')).Where(p => p.Length == 3).ToList() : [];
+        var seen = state.Select(p => p[0]).ToHashSet(StringComparer.Ordinal);
+        var name = repo.Split('/')[1];
+        var added = new List<string[]>();
+        var lines = new List<string>();
+        string? unavailable = null;
+        foreach (var (pr, head8) in decisions.Where(d => d.At >= since).Select(d => (d.Pr, d.Head8)).Distinct())
+        {
+            string Key(string family) => string.Join('|', repo, pr.ToString(CultureInfo.InvariantCulture), head8, family);
+            if (families.All(f => seen.Contains(Key(f))) || FullHead(directory, name, pr, head8) is not { } head) continue;
+            var files = Evaluate(repo, pr, head, families, new FolderRecords(directory), now, claimLife);
+            if (files.Any(f => f.State is not (State.Clean or State.NotClean))) continue;
+            var answer = relay.Read(repo, pr, head);
+            if (answer.Records is not { } records) { unavailable = answer.Error ?? "no answer"; break; }
+            var pairs = EvaluateRelay(repo, pr, head, families, records).Zip(files, (r, f) => (Relay: r, Files: f)).Where(x => !seen.Contains(Key(x.Files.Family))).ToList();
+            var differ = pairs.Where(x => x.Relay.State != x.Files.State)
+                .Select(x => $"{x.Files.Family} files={Name(x.Files.State)} relay={Name(x.Relay.State)}{(x.Relay.Why is null ? "" : " (" + x.Relay.Why + ")")}").ToList();
+            added.AddRange(pairs.Select(x => new[] { Key(x.Files.Family), now.UtcDateTime.ToString("O", CultureInfo.InvariantCulture), x.Relay.State == x.Files.State ? "agree" : "disagree" }));
+            lines.Add($"{now.UtcDateTime:O} {repo}#{pr}@{head} RELAY {(differ.Count == 0 ? "AGREE" : "DISAGREE: " + string.Join("; ", differ))}");
+        }
+        if (lines.Count > 0) File.AppendAllLines(Path.Combine(shadow, $"relay-{now.UtcDateTime:yyyy-MM-dd}.txt"), lines);
+        File.AppendAllLines(statePath, added.Select(a => string.Join('\t', a)));
+        state.AddRange(added);
+        // A head (repo|pr|head8) agrees when every recorded family does; heads are ordered by their latest comparison.
+        var mine = state.Where(p => p[0].StartsWith(repo + "|", StringComparison.Ordinal)).GroupBy(p => string.Join('|', p[0].Split('|')[..3]))
+            .Select(g => (Last: g.Select(p => p[1]).Max(StringComparer.Ordinal)!, Agree: g.All(p => p[2] == "agree"))).OrderBy(h => h.Last, StringComparer.Ordinal).ToList();
+        output.WriteLine($"relay: compared now: {lines.Count} heads ({lines.Count(l => l.Contains("RELAY DISAGREE", StringComparison.Ordinal))} disagree){(unavailable is null ? "" : $"; stopped, the relay could not answer: {unavailable}")}; all: {mine.Count} heads ({mine.Count(h => !h.Agree)} disagree); agreeing heads in a row: {mine.AsEnumerable().Reverse().TakeWhile(h => h.Agree).Count()}");
+        foreach (var line in lines.Where(l => l.Contains("RELAY DISAGREE", StringComparison.Ordinal))) output.WriteLine(line);
+    }
+
+    /// <summary>The 40-hex head a verdict for this pull request names, starting with head8; null while none does.</summary>
+    static string? FullHead(string directory, string name, int pr, string head8) =>
+        Directory.EnumerateFiles(directory, $"{name}-{pr.ToString(CultureInfo.InvariantCulture)}-{head8}-*.txt")
+            .Concat(Directory.Exists(Path.Combine(directory, "processed")) ? Directory.EnumerateFiles(Path.Combine(directory, "processed"), $"{name}-{pr.ToString(CultureInfo.InvariantCulture)}-{head8}-*.txt") : [])
+            .Select(p => HeaderPattern().Match(File.ReadLines(p).Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? ""))
+            .Where(m => m.Success && m.Groups["repo"].Value == name && m.Groups["pr"].Value == pr.ToString(CultureInfo.InvariantCulture))
+            .Select(m => m.Groups["head"].Value).FirstOrDefault(h => h.StartsWith(head8, StringComparison.Ordinal));
 
 
     /// <summary>The watcher's launch decisions: one per claim of a required family, wherever under claims/ it now lies.</summary>
@@ -109,10 +164,7 @@ static partial class ReviewNeed
     {
         var name = repo.Split('/')[1];
         var records = new AsOf(new FolderRecords(directory), decision.At, launches);
-        var head = families.SelectMany(f => new FolderRecords(directory).Verdicts(name, decision.Pr, f))
-            .Select(v => HeaderPattern().Match(v.Text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? ""))
-            .Where(m => m.Success && m.Groups["repo"].Value == name && m.Groups["pr"].Value == decision.Pr.ToString(CultureInfo.InvariantCulture))
-            .Select(m => m.Groups["head"].Value).FirstOrDefault(h => h.StartsWith(decision.Head8, StringComparison.Ordinal));
+        var head = FullHead(directory, name, decision.Pr, decision.Head8);
         if (head is null) return new(decision, null, false, "");
         var need = Evaluate(repo, decision.Pr, head, [decision.Family], records, decision.At.AddSeconds(-1), claimLife)[0];
         return new(decision, head, need.Launch, need.Launch ? "" : $"says {Name(need.State)} where the watcher launched it:{(need.Record is null ? "" : " " + Path.GetFileName(need.Record))}{(need.Why is null ? "" : " (" + need.Why + ")")}");

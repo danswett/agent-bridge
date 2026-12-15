@@ -2179,7 +2179,14 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   identity, declared SPDX expression and repository URL/commit, the restored `.nupkg` SHA-512,
   and the upstream notice's SHA-256. The notice and provenance are bundled verbatim and hashed;
   no network lookup or SPDX-only fallback is allowed. Markdig 0.43.0 (BSD-2-Clause) and
-  Velopack 1.2.161 (MIT) supply their upstream notices this way. A package declaring only a
+  Velopack 1.2.161 (MIT) supply their upstream notices this way. When the package declares its
+  git repository but no commit, provenance pins the reviewed commit itself, with
+  `repositoryCommitEvidence` (a URL in that repository) and a notice source under
+  `<repositoryUrl>/blob/<commit>/`; archive and notice hashes stay mandatory. Optional
+  `additionalNotices` (`file`, `sourceUrl`, `sha256`) bundle further pinned upstream notices the
+  licence requires, such as an Apache-2.0 `NOTICE`. The SQLitePCLRaw 2.1.14 packages
+  (Apache-2.0, built from the untagged `maint_21` commit `a8975063`) supply `LICENSE.TXT` and
+  `NOTICE.TXT` this way. A package declaring only a
   licence URL may instead pin the material obtained through that exact declared URL:
   provenance must match the package's
   licence URL and copyright, its notice source must be that URL, and both archive and notice

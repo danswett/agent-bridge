@@ -133,6 +133,21 @@ stored on the host's request record; nothing ends a session yet (S13 in
 `lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
 also exits 2.
 
+`--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
+Copilot session: it runs under a keeper over ACP and its input is inbox-owned
+([session-adoption.md section 4](session-adoption.md)). It needs the all-zero grant,
+`--agent copilot` and no `--isolated`; otherwise, or as `"headless": false` or given
+twice, it refuses `bad-argument` (exit 2) before contacting the host. The host still
+refuses it unless `agents.headless.copilot` is on and its headless path is composed,
+the workspace is a plain approved one, and no worker `role` (launch.workerMcp) or
+agent scope is asked for. A remote (`--target`) headless launch is refused, nothing
+started, until the headless path runs its source's signed slot proof. `--role` picks
+model, effort, context and brief from the
+role catalog, but the keeper's ACP runtime applies only the model: an effort or
+context, given or from the role's entry, refuses (exit 2 from the CLI, `bad-argument`
+from the host), never silently dropped. Without the flag nothing
+changes: the field is omitted and the request binds as before.
+
 ```json
 {
   "version": 1,
@@ -313,6 +328,12 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `audit-unavailable` | Audit intent could not be written; no action taken |
 | `warming-up` | The target host started in the last 2.5 minutes and its restart replay warm-up refuses every verified launch envelope ([fleet-grants.md](fleet-grants.md), "Restart replay"); nothing was started. The sending host retries it automatically with fresh envelopes and the same request id for up to 180 s, so a caller sees it only if the target was still warming up when that budget ran out. Retry with the same request id after the window. A host older than this change reports it as `policy` |
 | `policy` | Another receiving-host launch safety gate refused |
+| `target-not-ready` | Exit 7, not a refusal: the session started and registered, but its window was not seen ready within the target's ready wait (20 s), so whether a question is waiting there is not known; check its window |
+| `target-not-registered` | Exit 7, not a refusal: the agent's process started, but no session appeared within the target's registration wait; it may still be starting |
+| `unconfirmed` | Exit 7, not a refusal: any other unconfirmed result, including a remote reply that was lost. `policy` is only ever a refusal |
+
+A host older than the three exit-7 codes reports them as `policy`. A CLI older than them rejects one from its own host as an invalid receipt, as it does `diskLow`. A remote sender passes any code it does not know on as `unconfirmed` for an unconfirmed result, and as `policy` for anything else.
+
 `target-offline` is returned only when delivery provably did not happen; if the
 envelope may have arrived, the result is exit 7. `kill-switch` and `peer-not-trusted`
 never fall back to another route.

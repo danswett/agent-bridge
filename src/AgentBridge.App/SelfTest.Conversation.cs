@@ -96,6 +96,25 @@ static partial class SelfTest
     // in its own pass.
     static string? yoursId;
 
+    // The launch stage's prompt: a one-line message the demo answers with a short "Done".
+    const string YoursPrompt = "Summarize the open pull requests.";
+
+    // A shard that runs high contrast's pass but not the launch stage (#1755) launches the same session from the Launch page
+    // first, so its pictures are of what the whole run's are. No check of its own: the pictures' check says if it failed.
+    static async Task LaunchYours(MainWindow window, MainViewModel main, LaunchViewModel launch)
+    {
+        window.ShowPage("launch");
+        await Until(() => launch.ShowForm && launch.Machines.Count == 2, TimeSpan.FromSeconds(10));
+        var before = main.AllCards.Count();
+        launch.Prompt = YoursPrompt;
+        launch.Launch();
+        if (!await Until(() => launch.State == "started" && main.AllCards.Count() == before + 1, TimeSpan.FromSeconds(20))) { return; }
+        if (main.AllCards.FirstOrDefault(c => c.UserMessage == YoursPrompt) is { } card && await Until(() => card.HasResponse, TimeSpan.FromSeconds(10)))
+        {
+            yoursId = card.Id;
+        }
+    }
+
     // The light and dark pictures' third theme (#765): the launched session at the same three widths
     // in high contrast, while that pass has it on.
     static async Task PictureYoursInHighContrast(MainWindow window, Action<bool, string> check, string outFile)

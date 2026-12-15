@@ -55,7 +55,8 @@ public interface ILiteLaunches
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null, IProcessInspector? processes = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null, IProcessInspector? processes = null, IInputOwnership? ownership = null,
+        Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? inboxReply = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
@@ -75,20 +76,30 @@ public static class LiteComposition
             // O1 (amendment a): a relay item also needs its sender host still pinned in this account's own-peer record.
             var trusted = RelayTrust(modeOn, () => fenceSettings().RemoteEnabled, new OwnLitePeers(new OwnPeers(folder, modeOn, account)));
             var recovery = RecoveryFence(source, targetFence, account, trusted);
+            var mailRecovery = MailRecovery(recovery, () => lane?.OwnerRecovery, () => lane?.Enabled() == true);
             var adverts = new InboxReaderAdverts(source, folder); // a CLI read's proof outlives a host restart or update
             MailboxReader? reader = null;
             inbox = new InboxReadOps(() => reader, adverts);
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
-                recovery: recovery) { RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
+                recovery: recovery) { RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, mailRecovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
-                    id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers) };
+                    id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers, ownership) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
-        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
+        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox,
+            // L5 activation cut 2: mail to an inbox-owned session is an inbox append (HostInboxDelivery), never typed or put in the lane.
+            InputOwnership = inboxReply is null ? null : ownership, InboxReply = inboxReply, Notices = notices };
     }
+
+    // #6215: owner mail (a queued owner reply filed because the composer could not show it) recovers on the owner queue's fence
+    // behind the lane's switch, as its typed restore does; with no owner queue wired it is held, never judged by a Lite grant.
+    internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> MailRecovery(
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> lite, Func<Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>?> owner,
+        Func<bool> enabled) =>
+        item => item.Owner is null ? lite(item) : owner() is { } fence && fence(item) is var (current, revoked) ? (() => enabled() && current(), revoked) : (() => false, () => false);
 
     // The mailbox setting the lane runs: only the default profile on a writable host uses it; any other host is off.
     static string MailboxMode(string folder, Func<MessageDeliverySettings> settings, Func<string?>? readOnly) =>
@@ -99,7 +110,7 @@ public static class LiteComposition
     internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,
         InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, SessionProcess, bool, bool> keys, Func<string?>? readOnly = null,
-        Func<string, bool>? fleetLaunched = null, SessionDrivers? drivers = null) => (journal, on) =>
+        Func<string, bool>? fleetLaunched = null, SessionDrivers? drivers = null, IInputOwnership? ownership = null) => (journal, on) =>
     {
         bool Writable() => readOnly?.Invoke() is null;
         var defaultProfile = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "default";
@@ -121,7 +132,7 @@ public static class LiteComposition
             var turns = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys); // #6191: and the lane's switch
             // Owner, Dec 13: the doorbell's own lines are drawn as the mailbox's, never the person's (AttributedDoorbellComposer).
-            var ringer = new DoorbellRinger(store, journal, drivers is null ? composer : new AttributedDoorbellComposer(composer, drivers, time), time, log, gate, readers.Version);
+            var ringer = new DoorbellRinger(store, journal, drivers is null ? composer : new AttributedDoorbellComposer(composer, drivers, time), time, log, gate, readers.Version, ownership);
             var delivery = new MailboxDelivery(() => on() ? MailboxMode(folder, settings, readOnly) : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, Fleet, readers,
                 store, ringer, journal, s => { var now = source.Get(s); if (now?.Activity?.Turn is { } turn) { turns[s] = turn; } else { turns.TryRemove(s, out _); } return now is null ? 0 : Consumed(now); },
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())

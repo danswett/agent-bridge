@@ -43,6 +43,17 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
     public static FeedbackEnvironment Describe(string appVersion, string channel, IReadOnlyList<string> hostVersions) =>
         new(appVersion, channel, RuntimeInformation.OSDescription, RuntimeInformation.ProcessArchitecture.ToString(), ProtocolJson.Version, hostVersions);
 
+    // The app's diagnostics journal (#737), the one its crashes and update steps go to; null leaves the item unavailable.
+    // Opened on first use (its file is loaded then), so it is resolved off the caller's thread, within the gather's bound.
+    public Func<AgentBridge.Host.Core.Diagnostics.IDiagnosticsJournalReader?>? Diagnostics { get; init; }
+
+    public async Task<FeedbackDiagnostics?> DiagnosticsAsync(int max, CancellationToken cancellationToken)
+    {
+        if (Diagnostics is not { } open || await Task.Run(open, cancellationToken).WaitAsync(cancellationToken) is not { } journal) { return null; }
+        var read = await journal.ReadAsync(max, FeedbackLimits.MaxDiagnosticsBytes * 4, cancellationToken);
+        return new(read.Entries, read.OmittedByLimit);
+    }
+
     public FeedbackEnvironment Environment() => environment();
 
     public async Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken cancellationToken)

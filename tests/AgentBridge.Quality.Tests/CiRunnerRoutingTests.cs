@@ -30,14 +30,16 @@ public sealed class CiRunnerRoutingTests
     [InlineData("pull_request", 9, "true", "", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 9, "true", "false", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 9, "true", "1", false, "windows-latest", "windows-latest")]
-    // #5034, with AB_CI_RUNNER_POOLS on: main and opted-in PR shards each take their own pool, only while idle.
+    // #5034, with AB_CI_RUNNER_POOLS on: main and opted-in PR shards each take their own pool, only while idle; a PR takes any admitted shard.
     [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci-main", "true")]
     [InlineData("push", 4, "true", "", false, "windows-latest", "windows-latest", "true", false)]
     [InlineData("push", 9, "true", "", false, "windows-latest", "ab-ci-main", "true")]
     [InlineData("pull_request", 8, "true", "true", false, "windows-latest", "ab-ci-pr", "true")]
     [InlineData("pull_request", 9, "true", "true", false, "windows-latest", "windows-latest", "true", false)]
-    [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "windows-latest", "true")]
-    [InlineData("pull_request", 7, "true", "true", false, "windows-latest", "windows-latest", "true")]
+    [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "ab-ci-pr", "true")]
+    [InlineData("pull_request", 7, "true", "true", false, "windows-latest", "ab-ci-pr", "true")]
+    [InlineData("pull_request", 7, "true", "true", false, "windows-latest", "windows-latest", "true", false)]
+    [InlineData("pull_request", 7, "true", "", false, "windows-latest", "windows-latest", "true")]
     [InlineData("pull_request", 8, "true", "", false, "windows-latest", "windows-latest", "true")]
     [InlineData("pull_request", 9, "true", "true", true, "windows-latest", "windows-latest", "true")]
     [InlineData("push", 4, "false", "", false, "windows-latest", "windows-latest", "true")]
@@ -64,8 +66,33 @@ public sealed class CiRunnerRoutingTests
         string eventName, int shard, string enabled, bool fork, string admitted, string expected, string linuxEnabled = "true")
         => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, "", fork, "ubuntu-latest", "", true, admitted, linuxEnabled));
 
+    // Eng ruling Dec 14: a main push with AB_CI_MAIN_PUSH_SHARDS skips the hosted runner-pool check and sends exactly the
+    // listed shards to ab-ci-main (AB_CI_MAIN_PUSH_LINUX_SHARDS: ab-ci-linux, never shard 1), whatever the inventory said.
+    // Unset, another branch, a pull request, a fork or the master switch off admit nothing from the lists; without the
+    // Windows list (the kill switch) the Linux list admits nothing either.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "true", "7,5,6,8", "", 7, "windows-latest", "ab-ci-main")]
+    [InlineData("push", "refs/heads/main", "true", "7,5,6,8", "", 8, "windows-latest", "ab-ci-main")]
+    [InlineData("push", "refs/heads/main", "true", "7,5,6,8", "", 9, "windows-latest", "windows-latest")]
+    [InlineData("push", "refs/heads/main", "true", "17", "", 7, "windows-latest", "windows-latest")]
+    [InlineData("push", "refs/heads/main", "true", "7, 5", "", 5, "windows-latest", "windows-latest")]
+    [InlineData("push", "refs/heads/main", "true", "", "", 7, "windows-latest", "windows-latest")]
+    [InlineData("push", "refs/heads/other", "true", "7", "", 7, "windows-latest", "windows-latest")]
+    [InlineData("push", "refs/heads/main", "false", "7", "2", 7, "windows-latest", "windows-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "7", "2", 7, "windows-latest", "windows-latest")]
+    [InlineData("push", "refs/heads/main", "true", "7", "2,3", 2, "ubuntu-latest", "ab-ci-linux")]
+    [InlineData("push", "refs/heads/main", "true", "7", "2,3", 4, "ubuntu-latest", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "7", "1,2", 1, "ubuntu-latest", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "7", "", 2, "ubuntu-latest", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "", "2,3", 2, "ubuntu-latest", "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "", "2", 2, "ubuntu-latest", "ubuntu-latest")]
+    public void A_main_push_takes_the_static_shard_lists_and_nothing_else_does(
+        string eventName, string gitRef, string enabled, string windows, string linux, int shard, string os, string expected)
+        => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, "", false, os, "true", false, "[]",
+            extra: new() { ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = windows, ["vars.AB_CI_MAIN_PUSH_LINUX_SHARDS"] = linux }));
+
     static object? ProductRoute(string eventName, int shard, string enabled, string prShards, bool fork,
-        string os, string reserved, bool idle, string linux, string linuxEnabled = "true")
+        string os, string reserved, bool idle, string linux, string linuxEnabled = "true", Dictionary<string, string?>? extra = null)
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(RepositoryWorkflow()));
@@ -79,7 +106,7 @@ public sealed class CiRunnerRoutingTests
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'", "'ab-ci-pr'", StringComparison.Ordinal)
             .Replace("fromJSON(", "(", StringComparison.Ordinal);
         Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
-        return MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
+        var context = new Dictionary<string, string?>
         {
             ["github.event_name"] = eventName, ["matrix.shard"] = shard.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["matrix.os"] = os, ["vars.AB_CI_SELF_HOSTED"] = enabled, ["vars.AB_CI_PR_SHARDS"] = prShards,
@@ -88,7 +115,9 @@ public sealed class CiRunnerRoutingTests
             ["vars.AB_CI_RUNNER_POOLS"] = reserved, ["poolReady"] = idle ? "true" : "false",
             ["vars.AB_CI_LINUX_PRODUCT"] = linuxEnabled,
             ["linuxReady"] = System.Text.Json.JsonSerializer.Deserialize<int[]>(linux)!.Contains(shard) ? "true" : "false",
-        });
+        };
+        foreach (var (key, value) in extra ?? []) context[key] = value;
+        return MergeRuleTests.IfExpression.Value(route, context);
     }
 
     [Theory]
@@ -105,8 +134,9 @@ public sealed class CiRunnerRoutingTests
     }
 
     [Theory]
-    // Back to sending every PR shard to the pool, or back to PR shards 8-9 there without the owner's switch.
-    [InlineData(" && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '8' || matrix.shard == '9')))", "")]
+    // Back to sending every PR shard to the pool, PR shards there without the owner's switch, or every PR shard there without inventory admission.
+    [InlineData(" && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9')))", "")]
+    [InlineData("vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8'", "vars.AB_CI_RUNNER_POOLS != 'true' || matrix.shard == '8'")]
     [InlineData("vars.AB_CI_PR_SHARDS == 'true' && ", "")]
     public void Routing_lint_rejects_giving_PR_shards_the_self_hosted_pool_without_the_switch(string pinned, string edit)
     {

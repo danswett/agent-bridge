@@ -12,12 +12,18 @@ namespace AgentBridge.Inbox.Keeper;
 //   row allows the next attempt on the same row and ID;
 // - QueryOutcome: no row, or not-submitted, is proven no effect, since no call starts without a committed row and none commits once the claim
 //   is marked or settled. Otherwise the runtime's own declared query is asked first, then the journal: admitted is provider-admitted evidence,
-//   submitting stays unknown. Negotiation therefore qualifies DurableIngestionQuery for admission evidence only.
+//   submitting stays unknown. Negotiation therefore qualifies DurableIngestionQuery for admission evidence only;
+// - #7218 F1: an operation this journal's runtime admitted (this keeper's lifetime) is also asked of that runtime's adapter-lifetime query, and
+//   its answer counts only as evidence for the same turn the admission named. A replacement keeper's runtime never admitted it, so it asks nothing
+//   and the receipt keeps what the journal proved; no durable ingestion query is claimed for the runtime.
 public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IInboxAdapter
 {
     public const string Submitting = "keeper:submitting", NotSubmitted = "keeper:not-submitted";
     readonly Lock gate = new();
     readonly HashSet<Guid> inflight = [];
+    // Operations this runtime admitted, with the turn it named. Kept until the receipt is terminal (its evidence persisted: pruned at the next
+    // admission) or the runtime no longer knows the operation, so terminal evidence whose persist failed is found again on a later pass.
+    readonly Dictionary<Guid, string?> admitted = [];
     volatile Capabilities? declared;
 
     // Test-only crash points; internal, visible only to AgentBridge.Inbox.Tests.
@@ -31,7 +37,7 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
         {
             Capabilities = n.Capabilities with
             {
-                Declared = new Dictionary<Cap, Capability>(n.Capabilities.Declared) { [Cap.DurableIngestionQuery] = new(Support.Qualified, "keeper-journal:admission-only") },
+                Declared = new Dictionary<Cap, Capability>(n.Capabilities.Declared) { [Cap.DurableIngestionQuery] = new(Support.Qualified, "keeper-journal:admission;runtime:keeper-lifetime") },
             },
         };
     }
@@ -59,6 +65,8 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
             AdapterResult result;
             try { result = await call(); }
             catch (Exception error) when (error is not OutOfMemoryException) { return new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
+            // This runtime's admission is known here before it is recorded, so evidence still settles it if the record fails.
+            if (result.Outcome == Outcome.Admitted) { Track(id, result.NativeId); }
             Fault?.Invoke("after-call");
             // The runtime's answer is returned as is; if it cannot be recorded the row stays submitting, so a retry never resends.
             store.EndSubmit(id, attempt, result);
@@ -74,33 +82,65 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
     {
         var none = new AdapterResult(Outcome.Evidence, Reason: NotSubmitted, ProvenNoEffect: true);
         if (store.Submission(operationId) is not { State: not KeeperState.NotSubmitted } row) { return none; }
-        if (declared?.Allows(Cap.DurableIngestionQuery) == true && await RuntimeQuery(operationId, ct) is { Outcome: Outcome.Evidence } q)
+        Exception? failed = null;
+        if (declared?.Allows(Cap.DurableIngestionQuery) == true && await RuntimeQuery(operationId, ct, e => failed = e) is { Outcome: Outcome.Evidence } q)
         {
             if (q.State is not null) { return q; }
-            if (q.ProvenNoEffect && row.State == KeeperState.Submitting && await Absent(operationId, row.Attempt, ct)) { return none; }
+            if (q.ProvenNoEffect && row.State == KeeperState.Submitting && await Absent(operationId, row.Attempt, ct, e => failed = e)) { return none; }
         }
-        return row is { State: KeeperState.Admitted, Result: var r } ? new(Outcome.Evidence, r!.NativeId, State: ReceiptState.ProviderAdmitted) : new(Outcome.Unknown, Reason: Submitting);
+        if (row is { State: KeeperState.Admitted, Result: var r })
+        {
+            return await Live(operationId, r!.NativeId, ct) ?? new(Outcome.Evidence, r.NativeId, State: ReceiptState.ProviderAdmitted);
+        }
+        // Still submitting, but this runtime admitted it (the record failed): its own evidence for that turn settles it; nothing is resent.
+        if (await Live(operationId, null, ct) is { } seen) { return seen; }
+        // A runtime that could not be asked has not answered: the failure goes to the caller, which asks again, rather than a lasting unknown.
+        if (failed is not null) { throw new IOException("keeper: the runtime's outcome query failed", failed); }
+        return new(Outcome.Unknown, Reason: Submitting);
     }
 
     // The runtime's proof that an uncertain attempt never arrived clears it for a same-row retry. It is asked again holding the operation, so
     // no call of this keeper for it is in flight; if one is, there is no proof yet.
-    async Task<bool> Absent(Guid operationId, long attempt, CancellationToken ct)
+    async Task<bool> Absent(Guid operationId, long attempt, CancellationToken ct, Action<Exception> failed)
     {
         if (!Enter(operationId)) { return false; }
         try
         {
             return store.Submission(operationId) is { State: KeeperState.Submitting } row && row.Attempt == attempt
-                && await RuntimeQuery(operationId, ct) is { Outcome: Outcome.Evidence, State: null, ProvenNoEffect: true }
+                && await RuntimeQuery(operationId, ct, failed) is { Outcome: Outcome.Evidence, State: null, ProvenNoEffect: true }
                 && store.EndSubmit(operationId, attempt, new(Outcome.Refused, Reason: "runtime:no-effect", ProvenNoEffect: true)) is null;
         }
         finally { Leave(operationId); }
     }
 
+    // What this keeper's runtime has seen since it admitted the operation, for the turn that admission named (and the journal recorded, when
+    // given); null when it proves nothing more (another turn, still reconciling, a failed query, or an operation this runtime never admitted).
+    async Task<AdapterResult?> Live(Guid operationId, string? recorded, CancellationToken ct)
+    {
+        string? turn;
+        lock (gate) { if (!admitted.TryGetValue(operationId, out turn) || recorded is not null && turn != recorded) { return null; } }
+        if (await RuntimeQuery(operationId, ct, _ => { }) is not { } q) { return null; }
+        if (q is not { Outcome: Outcome.Evidence, State: not null } || q.NativeId != turn)
+        {
+            if (q.Reason == "unknown-operation") { lock (gate) { admitted.Remove(operationId); } }
+            return null;
+        }
+        return q;
+    }
+
+    void Track(Guid id, string? turn)
+    {
+        Guid[] known;
+        lock (gate) { known = [.. admitted.Keys]; }
+        var settled = known.Where(k => store.Outcome(k) is not { Receipt.IsTerminal: false }).ToArray();
+        lock (gate) { foreach (var k in settled) { admitted.Remove(k); } admitted[id] = turn; }
+    }
+
     // A failed runtime query is no answer; the committed journal still is.
-    async Task<AdapterResult?> RuntimeQuery(Guid operationId, CancellationToken ct)
+    async Task<AdapterResult?> RuntimeQuery(Guid operationId, CancellationToken ct, Action<Exception> failed)
     {
         try { return await runtime.QueryOutcomeAsync(operationId, ct); }
-        catch (Exception error) when (error is not OutOfMemoryException) { return null; }
+        catch (Exception error) when (error is not OutOfMemoryException) { failed(error); return null; }
     }
 
     public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => runtime.SubscribeAsync(afterCursor, ct);
