@@ -116,6 +116,8 @@ public sealed class LaunchServiceOptions
     // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
     // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
     public Func<bool>? AgentLaunchOn { get; init; }
+    // Whether agents.enabled is on, read fresh. False: a headless launch mints no agent credential (Eng's #7509 (4)). Null: not checked.
+    public Func<bool>? AgentsOn { get; init; }
     // The headless path (L3); without it a headless request is refused, never started as a console.
     public IHeadlessLauncher? Headless { get; init; }
     // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
@@ -1232,7 +1234,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
         // names its session (NameLaunched, on the first keeper.session ack). It reaches the keeper by its environment only (Eng's (5)), which
         // the keeper's Copilot and its agent-bridge MCP server inherit, so the session can send as a console one can (owner, pilot Dec 14).
-        if (credentials is not null)
+        if (credentials is not null && options.AgentsOn?.Invoke() != false)
         {
             try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(Provisional(key), Provisional(key), agentPrincipal is not null ? 1 : 0); }
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)

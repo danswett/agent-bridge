@@ -182,13 +182,29 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var issued = new Issued();
         var request = Request();
         var key = LaunchService.Provisional(Guid.Parse(request.Request));
-        await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+        var result = await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
         var start = Assert.Single(playing.Seen);
         Assert.Equal("issued-token", start.Environment[Launchers.TokenVariable]);
         Assert.Equal(how == "started" ? [$"prepare {key} {key} 1", $"bind {key} 7000", $"name {key} {Session}"] : [$"prepare {key} {key} 1", $"unnamed {key}"], issued.Calls);
-        // Eng's (5): the token never reaches the request, its arguments or the host's log.
+        // Eng's #7509 (1): the token never reaches the request, its prompt (the ACP prompt, so the transcript), the launch's answer (its
+        // receipt) or the host's log.
         Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(start.Request));
+        Assert.DoesNotContain("issued-token", start.Request.Prompt ?? "");
+        Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(result));
         Assert.DoesNotContain(logged, l => l.Contains("issued-token"));
+    }
+
+    // Eng's #7509 (4): with agents.enabled off on this host, a headless launch mints no agent credential (the session still starts, as a
+    // console launch's session would, with no token).
+    [Fact]
+    public async Task With_agents_off_a_headless_launch_mints_no_credential()
+    {
+        var playing = new Playing(f);
+        var issued = new Issued();
+        var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: () => false).LaunchAsync(Request(), "phone");
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.DoesNotContain(issued.Calls, c => c.StartsWith("prepare", StringComparison.Ordinal));
+        Assert.Null(Assert.Single(playing.Seen).Environment.GetValueOrDefault(Launchers.TokenVariable));
     }
 
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher

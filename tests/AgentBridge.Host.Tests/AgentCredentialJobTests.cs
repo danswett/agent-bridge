@@ -100,6 +100,11 @@ public sealed class AgentCredentialJobTests : IDisposable
         Assert.True(store.NameLaunched(provisional, "sess-k"));
 
         Assert.Equal((AgentProtocol.ScopeRead, 1), (store.Check(token, Inside()).Accepted?.Scope, store.Check(token, Inside()).Accepted?.Depth));
+        // Eng's #7509 (2): exactly a console launch's credential, scope and depth, nothing wider.
+        var console = store.Prepare("sess-console", "launch-console", 1)!;
+        store.Bind("launch-console", 100, Started);
+        var consoleAccepted = store.Check(console, Inside()).Accepted!;
+        Assert.Equal((consoleAccepted.Scope, consoleAccepted.Depth), (store.Check(token, Inside()).Accepted?.Scope, store.Check(token, Inside()).Accepted?.Depth));
         var stranger = new ProcessAncestry([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(999, Started, "other.exe")], true);
         Assert.Null(store.Check(token, stranger).Accepted);
 
