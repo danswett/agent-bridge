@@ -179,6 +179,83 @@ public sealed class FleetLaunchCommandsTests
         }
     }
 
+    // Eng m47 step 2: a launch whose answer is lost is resolved once by its request id, to what the host recorded; it is never launched
+    // again, and a host that keeps no such request (or cannot be asked) leaves it uncertain.
+    [Theory]
+    [InlineData("started", 0, "started", null)]
+    [InlineData("recorded", 5, "refused", "policy")]
+    [InlineData("scope", 7, "unconfirmed", "unconfirmed")]
+    [InlineData("lost", 7, "unconfirmed", "unavailable")]
+    public async Task A_lost_launch_answer_is_resolved_by_request_id_without_relaunching(string recorded, int exit, string outcome, string? reason)
+    {
+        string[] flags = [.. Flags];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var operations = new List<string>();
+        var result = await Run(flags, (op, data) =>
+        {
+            operations.Add(op);
+            if (op == LaunchProtocol.Launch) { return Task.FromException<JsonElement>(new IOException("the peer closed the pipe")); }
+            if (op == FleetLaunchCommands.WatchOp)
+            {
+                Assert.NotNull(Assert.IsType<FleetLaunchInput>(data).WatchUntil);
+                if (recorded == "lost") { return Task.FromException<JsonElement>(new IOException("the pipe is closed")); }
+                var started = recorded == "started";
+                return Task.FromResult(JsonSerializer.SerializeToElement(new FleetLaunchReceipt(Request, Guid.Empty, 0,
+                    new(started ? LaunchOutcome.Started : LaunchOutcome.Refused) { Session = started ? Session.ToString("D") : null },
+                    started ? "ask" : null, started, null, null, recorded == "scope" ? "scope" : null), ProtocolJson.Options));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+        });
+        Assert.Equal((exit, outcome, exit == 7), (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("uncertain").GetBoolean()));
+        Assert.Equal(reason, result.Json.TryGetProperty("reason", out var said) ? said.GetString() : null);
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch, FleetLaunchCommands.WatchOp }, operations);
+    }
+
+    [Fact]
+    public async Task A_launch_whose_pipe_breaks_reconnects_and_reads_its_outcome_once()
+    {
+        string[] flags = [.. Flags];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var channels = new List<LostReplyChannel>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await FleetLaunchCommands.RunAsync(flags, "unused", output, error, "fixture", null, new StringReader(""),
+            connect: _ => { var made = new LostReplyChannel(loses: channels.Count == 0); channels.Add(made); return Task.FromResult<IClientChannel>(made); });
+        Assert.Equal(0, exit);
+        using var json = JsonDocument.Parse(output.ToString());
+        Assert.Equal("started", json.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal(2, channels.Count);
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch }, channels[0].Calls);
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, FleetLaunchCommands.WatchOp }, channels[1].Calls);
+        Assert.True(channels.All(c => c.Disposed));
+        Assert.Contains("resolving by request id", error.ToString());
+    }
+
+    sealed class LostReplyChannel(bool loses) : IClientChannel
+    {
+        public readonly List<string> Calls = [];
+        public bool Disposed { get; private set; }
+        public string PeerId => "fixture";
+        public string PeerName => "Fixture";
+        public string PeerKind => "host";
+        public bool IsOpen { get; private set; } = true;
+        public Task Closed => throw new NotSupportedException();
+        public Exception? CloseReason => null;
+        public System.Threading.Channels.ChannelReader<ChannelEvent> Events => throw new NotSupportedException();
+        public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
+        {
+            Calls.Add(op);
+            if (op == LaunchProtocol.Launch && loses) { IsOpen = false; return Task.FromException<JsonElement>(new IOException("the peer closed the pipe")); }
+            object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), [])
+                : op == FleetLaunchCommands.WatchOp ? new FleetLaunchReceipt(Request, Guid.Empty, 0,
+                    new(LaunchOutcome.Started) { Session = Session.ToString("D") }, "ask", true, null, null) : new { };
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result }, ProtocolJson.Options));
+        }
+        public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) => throw new NotSupportedException();
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask DisposeAsync() { Disposed = true; return ValueTask.CompletedTask; }
+    }
+
     sealed class SlowLaunchChannel(FakeTimeProvider time, string id = "fixture") : IClientChannel
     {
         public readonly TaskCompletionSource<JsonElement> Response = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -255,6 +332,7 @@ public sealed class FleetLaunchCommandsTests
     public async Task Wait_is_bounded_even_when_submission_or_status_never_answers(bool submission)
     {
         var time = new FakeTimeProvider();
+        var start = time.GetUtcNow();
         var watches = 0;
         var launches = 0;
         var never = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -266,6 +344,8 @@ public sealed class FleetLaunchCommandsTests
                 op == LaunchProtocol.Launch ? (object)Receipt(false) : new { }, ProtocolJson.Options));
         }, time: time);
         time.Advance(TimeSpan.FromSeconds(1) + (submission ? TimeSpan.Zero : LaunchWatch.ReplyMargin));
+        // A submission with no answer by the deadline is resolved by one watch of its request id, held to the reply margin.
+        for (var i = 0; submission && i < 100 && !running.IsCompleted; i++) { await Task.Delay(20); time.Advance(TimeSpan.FromSeconds(1)); }
         try
         {
             var result = await running.WaitAsync(TimeSpan.FromSeconds(5));
@@ -273,7 +353,8 @@ public sealed class FleetLaunchCommandsTests
             Assert.Equal("pending", result.Json.GetProperty("outcome").GetString());
             Assert.True(result.Json.GetProperty("uncertain").GetBoolean());
             Assert.Equal(1, launches);
-            Assert.Equal(submission ? 0 : 1, watches);
+            Assert.Equal(1, watches);
+            Assert.True(time.GetUtcNow() - start <= TimeSpan.FromSeconds(1) + LaunchWatch.ReplyMargin + TimeSpan.FromSeconds(1));
         }
         finally { never.TrySetResult(JsonSerializer.SerializeToElement(new { })); }
     }

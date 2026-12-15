@@ -322,7 +322,12 @@ never fall back to another route.
 Exit 7 (`accepted`, `unconfirmed`, or a lost response on a remote call) means the
 launch or stop may have happened. `fleet launch` without `--wait` waits up to 12 minutes
 for the host's own answer on every target, this host and `auto` included (not the
-pipe's 15-second default), so a slow start or a late refusal is reported as itself. The reservation stays held and consumes hour and
+pipe's 15-second default), so a slow start or a late refusal is reported as itself. If that answer is still
+lost after the launch was sent (the pipe broke, or no answer came within the bound or the `--wait` deadline), the CLI
+itself asks once by request id, reconnecting if the pipe closed: the grantless `fleet.launch.watch` or the granted
+`launch.watch`, which never launch. It reports the recorded outcome (`started`, a recorded refusal or failure); a
+request the host does not keep, or a read that fails too, stays exit 7 with reason `unconfirmed` or `unavailable`.
+The reservation stays held and consumes hour and
 day capacity. Rules:
 
 1. **Never retry automatically** and never retry with a fresh request id: a fresh id
