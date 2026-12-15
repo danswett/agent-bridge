@@ -73,6 +73,7 @@ public static class KeeperCommand
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
+                    _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
                     return await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         (session, c) => link.NameAsync(async (over, c2) => Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed"), c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,

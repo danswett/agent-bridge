@@ -125,6 +125,30 @@ public static class KeeperServe
         catch (OperationCanceledException) { }
     }
 
+    // A headless session's prompt failures in the keeper's log under fixed codes (CopilotAcpAdapter): each error answer, the fault the keeper
+    // raises, and its recovery. The words are ours; the agent's error text is never logged.
+    public static async Task LogFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Action<string> log, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var e in events.WithCancellation(ct))
+            {
+                var code = e.Kind switch
+                {
+                    "prompt-error" => "acp-prompt-error: the prompt goes again after a backoff",
+                    "turn-end:error" => "acp-prompt-error: the turn ended on an error",
+                    "fault:prompt-failed" => "acp-prompt-failed: prompts keep failing",
+                    "fault:prompt-stalled" => "acp-prompt-stalled: a prompt has shown no progress",
+                    "recovered" => "acp-recovered",
+                    _ => null,
+                };
+                if (code is not null) { log($"keeper: {code} ({e.TurnId ?? "-"})"); }
+            }
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) { }
+    }
+
     static async Task<bool> Succeeded(Task started)
     {
         try { await started; return true; }

@@ -503,6 +503,133 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await next.WaitAsync(HangGuard)).Outcome);
     }
 
+    // The adapter's backoff and stall waits, each finishing only when a test releases it.
+    sealed class Clock
+    {
+        readonly List<(TimeSpan Delay, TaskCompletionSource Done)> waits = [];
+        public Task Wait(TimeSpan delay, CancellationToken ct)
+        {
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ct.Register(() => done.TrySetCanceled(ct));
+            lock (waits) { waits.Add((delay, done)); }
+            return done.Task;
+        }
+        public async Task<TaskCompletionSource> Pending(TimeSpan delay)
+        {
+            for (var until = DateTime.UtcNow + HangGuard; DateTime.UtcNow < until; await Task.Delay(5))
+            {
+                lock (waits) { if (waits.FirstOrDefault(w => w.Delay == delay && !w.Done.Task.IsCompleted) is { Done: { } done }) { return done; } }
+            }
+            throw new TimeoutException($"no {delay} wait");
+        }
+    }
+    readonly Clock clock = new();
+    void Clocked() => adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait);
+    // The CLI's own words for a managed policy it could not apply (1.0.126), never to be logged.
+    void Fail(JsonElement prompt, int code = -32603) => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}},"error":{"code":{{{code}}},"message":"Execution failed: GenericFailure, Managed MCP policy could not be applied"}}""");
+
+    [Fact]
+    public async Task An_error_answer_before_any_content_sends_that_prompt_again_after_a_backoff_ahead_of_held_work()
+    {
+        Clocked();
+        await Ready();
+        var env = Env("first");
+        await adapter.SendAsync(env, default);
+        Fail(await Prompted("first"));
+        var held = adapter.SendAsync(Env("second"), default);
+        var backoff = await clock.Pending(TimeSpan.FromSeconds(2));
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
+        backoff.SetResult();
+        var again = await Prompted("first");
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(again, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-start", "turn-end:end_turn", "turn-start"], await Events(6));
+        Assert.Equal((Outcome.Evidence, S.Processed, "acp-turn-2"), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var r ? (r.Outcome, r.State, r.NativeId) : default);
+        Assert.Null(adapter.Fault);
+    }
+    [Fact]
+    public async Task Error_answers_in_a_row_fault_the_session_under_fixed_log_codes_and_a_normal_turn_end_recovers_it()
+    {
+        Clocked();
+        await Ready();
+        var log = Channel.CreateUnbounded<string>();
+        using var stop = new CancellationTokenSource();
+        var logging = AgentBridge.Inbox.Keeper.KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, stop.Token), line => log.Writer.TryWrite(line), stop.Token);
+        await adapter.SendAsync(Env("x"), default);
+        for (var i = 1; i <= CopilotAcpAdapter.FaultAfter; i++)
+        {
+            Assert.Null(adapter.Fault);
+            Fail(await Prompted("x"));
+            (await clock.Pending(TimeSpan.FromSeconds(2 << (i - 1)))).SetResult();
+        }
+        Assert.Equal("prompt-failed", adapter.Fault);
+        agent.Reply(await Prompted("x"), """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-start", "prompt-error", "turn-start", "fault:prompt-failed", "prompt-error",
+            "turn-start", "turn-end:end_turn", "recovered"], await Events(11));
+        Assert.Null(adapter.Fault);
+        var lines = await log.Reader.ReadAllAsync().Take(5).ToListAsync().AsTask().WaitAsync(HangGuard);
+        Assert.Equal<string>(["keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)", "keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-2)",
+            "keeper: acp-prompt-failed: prompts keep failing (acp-turn-3)", "keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-3)", "keeper: acp-recovered (-)"], lines);
+        stop.Cancel();
+        await logging.WaitAsync(HangGuard);
+    }
+    // An error once the turn began settles it (the agent may have acted, so it is never sent again), as does one for a request the agent
+    // could not take; the next prompt goes at once.
+    [Theory]
+    [InlineData(-32603, true)]
+    [InlineData(-32602, false)]
+    public async Task An_error_answer_that_cannot_be_retried_ends_that_turn_and_the_next_prompt_goes(int code, bool content)
+    {
+        Clocked();
+        await Ready();
+        var env = Env("working");
+        await adapter.SendAsync(env, default);
+        var prompt = await Prompted("working");
+        if (content) { agent.Update("agent_message_chunk"); }
+        var held = adapter.SendAsync(Env("next"), default);
+        Assert.True(await agent.Silent());
+        Fail(prompt, code);
+        await Prompted("next");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", .. content ? ["ingested"] : Array.Empty<string>(), "turn-end:error", "turn-start"], await Events(content ? 5 : 4));
+        Assert.Equal((Outcome.Evidence, content ? S.RuntimeIngested : S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
+        Assert.Equal(Outcome.AlreadyCompleted, (await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-1", 0, CancelScope.Session, default)).Outcome);
+    }
+    [Fact]
+    public async Task A_prompt_with_no_content_past_the_stall_limit_faults_the_session_without_cancelling_and_its_content_recovers_it()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("slow"), default);
+        var prompt = await Prompted("slow");
+        (await clock.Pending(CopilotAcpAdapter.StallAfter)).SetResult();
+        Assert.Equal<string>(["negotiated", "turn-start", "fault:prompt-stalled"], await Events(3));
+        Assert.Equal("prompt-stalled", adapter.Fault);
+        Assert.True(await agent.Silent());
+        agent.Update("agent_message_chunk");
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "fault:prompt-stalled", "ingested", "recovered", "turn-end:end_turn"], await Events(6));
+        Assert.Null(adapter.Fault);
+    }
+    [Fact]
+    public async Task Transport_close_while_a_prompt_waits_to_go_again_leaves_it_reconciling_never_refused()
+    {
+        Clocked();
+        await Ready();
+        var env = Env("first");
+        await adapter.SendAsync(env, default);
+        Fail(await Prompted("first"));
+        var backoff = await clock.Pending(TimeSpan.FromSeconds(2));
+        agent.Close();
+        Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "unknown"], await Events(4));
+        Assert.Equal((Outcome.Unknown, "reconciling"), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.Reason) : default);
+        backoff.SetResult();
+        Assert.True(await agent.Silent());
+    }
+
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.
     [MethodImpl(MethodImplOptions.NoInlining)]
     static async Task<WeakReference> SendAndFinish(CancellationToken longLived)

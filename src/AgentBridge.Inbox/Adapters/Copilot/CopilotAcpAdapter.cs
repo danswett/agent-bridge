@@ -10,9 +10,15 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // §5/§8 Copilot over ACP (`copilot --acp`). ACP v1 runs one session/prompt per session at a time: a turn ends only when the agent answers
 // the prompt with a stopReason, and only then may the client prompt again (https://agentclientprotocol.com/protocol/v1/prompt-turn).
 // So a send during a turn is held in this adapter's FIFO, never refused or typed, and becomes the next session/prompt.
-public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity) : IInboxAdapter
+public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity, Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
+    // Prompt errors in a row that fault the session, and how long a written prompt may show no turn content before it is stalled.
+    public const int FaultAfter = 3;
+    public static readonly TimeSpan StallAfter = TimeSpan.FromMinutes(2);
+    // 2 s, doubling, at most 5 min between attempts.
+    internal static TimeSpan Backoff(int failures) => TimeSpan.FromSeconds(Math.Min(300, 2 << Math.Min(failures - 1, 8)));
+    readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
     const string OnePrompt = "acp:one-prompt-per-turn";
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
@@ -36,7 +42,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
-    sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End);
+    sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End) { public readonly CancellationTokenSource Stall = new(); }
     // An open session/request_permission: the agent's request id, to answer it, its tool call (for resolution evidence), the turn it was
     // asked in (closed at that turn's end) and what is shown.
     sealed record Asked(JsonElement NativeId, string? ToolCall, string Turn, AcpQuestion Question);
@@ -66,8 +72,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     Task<Negotiation>? negotiation;
     string? sessionId;
     Turn? current, writing; // writing: its prompt write has started; current: written, awaiting its stopReason
-    bool early, quiesced, lost; // early: turn content arrived for `writing` before its write completed
+    bool early, quiesced, lost, retrying; // early: turn content arrived for `writing` before its write completed
+    int failures; // prompt errors since the last turn that ended normally
+    string? fault; // "prompt-failed" or "prompt-stalled" until a turn ends normally
     long cursor, turns;
+    // Why this session is not taking its prompts, for the keeper to raise; null when it is.
+    public string? Fault { get { lock (gate) { return fault; } } }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
     // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
@@ -233,7 +243,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         Turn turn; InboxPromptBody body; string session;
         lock (gate)
         {
-            if (writing is not null || current is not null || holdPrompts > 0 || quiesced || lost || held.Count == 0) { return; }
+            if (writing is not null || current is not null || holdPrompts > 0 || quiesced || lost || retrying || held.Count == 0) { return; }
             (writing, early) = (turn = new($"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
             held[0].Withdrawal.Unregister();
             held.RemoveAt(0);
@@ -253,16 +263,58 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             Emit("turn-start", turn, ProviderAdmitted); if (early) { Emit("ingested", turn, RuntimeIngested); }
         }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
+        _ = Watch(turn);
         string stop;
         try { stop = (await response).GetProperty("stopReason").GetString() ?? throw new KeyNotFoundException(); }
+        catch (AcpException e) { await Failed(turn, body, e.Code); return; }
         // No definitive turn end: the op reconciles and `current` stays set, so one-prompt-per-turn keeps dispatch blocked until exit or close.
-        catch (Exception e) when (e is IOException or AcpException or KeyNotFoundException or InvalidOperationException) { Lose(turn); turn.End.TrySetResult(null); return; }
+        catch (Exception e) when (e is IOException or KeyNotFoundException or InvalidOperationException) { Lose(turn); turn.End.TrySetResult(null); return; }
+        await End(turn, stop);
+        _ = PumpAsync();
+    }
+    // A JSON-RPC error answering session/prompt ends that request, so the turn is over and the next prompt may go (prompt-turn): the session
+    // is never left blocked on it. A prompt the agent answered with an error before any turn content (a managed policy it could not apply,
+    // CLI 1.0.126) goes again first, after a backoff, so neither it nor the work behind it is lost; one the agent had begun ends there, and
+    // a request the agent could not take (JSON-RPC parse, request, method or params) is never sent again. FaultAfter errors in a row fault
+    // the session for the keeper to raise; a turn that ends normally recovers it.
+    async Task Failed(Turn turn, InboxPromptBody body, int code)
+    {
+        bool retry;
+        TimeSpan delay;
+        lock (gate)
+        {
+            retry = turn.Op.Now.State < RuntimeIngested && code is not (-32700 or -32600 or -32601 or -32602);
+            delay = Backoff(++failures);
+            if (retry) { (turn.Op.Prompt, retrying) = (body, true); held.Insert(0, turn.Op); }
+            if (failures >= FaultAfter) { Faulted("prompt-failed", turn); }
+        }
+        await End(turn, retry ? null : "error");
+        if (retry) { await after(delay, CancellationToken.None); lock (gate) { retrying = false; } }
+        _ = PumpAsync();
+    }
+    // A written prompt with no turn content for StallAfter (the CLI holding its queued turns while a managed policy is not applied) faults the
+    // session; its first turn content or any normal turn end recovers it. Nothing is cancelled or sent again: the prompt may still run.
+    async Task Watch(Turn turn)
+    {
+        try { await after(StallAfter, turn.Stall.Token); } catch (OperationCanceledException) { return; }
+        lock (gate) { if (current == turn && turn.Op.Now.State < RuntimeIngested && fault is null) { Faulted("prompt-stalled", turn); } }
+    }
+    // Under gate.
+    void Faulted(string why, Turn turn) { if (fault != why) { fault = why; Emit("fault:" + why, turn, null); } }
+    void Recovered() { failures = 0; if (fault is not null) { fault = null; Emit("recovered", null, null); } }
+    // The turn's end: stop is its stopReason, "error" for an error answer that settles it, or null for one whose prompt goes again.
+    async Task End(Turn turn, string? stop)
+    {
         Asked[] orphaned;
         lock (gate)
         {
-            // The prompt response is correlated turn evidence; "cancelled" ends the turn without proving the input was processed.
-            turn.Op.Now = turn.Op.Now with { State = stop == "cancelled" ? RuntimeIngested : Processed, Settled = true };
-            (ended[turn.Id], current) = (stop, null);
+            // The prompt response is correlated turn evidence; "cancelled" ends the turn without proving the input was processed, and an
+            // error proves nothing beyond what was seen.
+            if (stop is "error") { turn.Op.Now.Settled = true; }
+            else if (stop is not null) { turn.Op.Now = turn.Op.Now with { State = stop == "cancelled" ? RuntimeIngested : Processed, Settled = true }; }
+            if (stop is not null) { ended[turn.Id] = stop; }
+            current = null;
+            turn.Stall.Cancel();
             // Its tool calls are done: an answer still unresolved stays admitted, never resolved later by a stray update. One whose evidence
             // came while its response was still being written keeps it, and settles when that write does.
             foreach (var call in resolving.Where(x => x.Value.Turn == turn.Id && !(x.Value.Seen && !x.Value.Written)).Select(x => x.Key).ToArray()) { resolving.Remove(call); }
@@ -273,7 +325,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var gone in retired.Where(x => x.Value == turn.Id).Select(x => x.Key).ToArray()) { retired.Remove(gone); }
             // Their "cancelled" must reach the agent before any next prompt: a later turn may reuse a native request id.
             if (orphaned.Length > 0) { holdPrompts++; }
-            Emit("turn-end:" + stop, turn, stop == "cancelled" ? null : Processed);
+            Emit(stop is null ? "prompt-error" : "turn-end:" + stop, turn, stop is null or "cancelled" or "error" ? null : Processed);
+            if (stop is not (null or "error")) { Recovered(); }
         }
         if (orphaned.Length > 0)
         {
@@ -286,7 +339,6 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             finally { lock (gate) { holdPrompts--; } }
         }
         turn.End.TrySetResult(stop);
-        _ = PumpAsync();
     }
     // https://agentclientprotocol.com/protocol/v1/prompt-turn#cancellation: session/cancel is a session-scoped notification; the agent then
     // MUST answer the prompt with stopReason "cancelled". No expected-turn parameter exists, so the turn check is ours and pre-call only; results replay per turn.
@@ -384,6 +436,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (method != "session/update" || (current ?? writing) is not { Op.Now.State: < RuntimeIngested } t || Text(p, "sessionId") != sessionId
                 || !TurnContent.Contains(Text(p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var u) ? u : default, "sessionUpdate") ?? "")) { return; }
             if (t == writing) { early = true; } else { t.Op.Now.State = RuntimeIngested; Emit("ingested", t, RuntimeIngested); }
+            if (fault == "prompt-stalled") { fault = null; Emit("recovered", null, null); }
         }
     }
     static string? Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
@@ -432,7 +485,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             (lost, dropped) = (true, [.. held]);
-            if (current is { } t) { t.Op.Now.Reconciling = true; }
+            if (current is { } t) { t.Op.Now.Reconciling = true; t.Stall.Cancel(); }
             Emit("unknown", current, null);
             foreach (var q in questions.Values) { Retire(q.Question.Id, q.Turn); Emit("question-closed", null, null, q.Question.Id); } // no response can reach the agent any more
             questions.Clear();
@@ -442,7 +495,14 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     void Withdraw(Op op, string reason)
     {
-        lock (gate) { if (!held.Remove(op)) { return; } op.Withdrawal.Unregister(); ops.Remove(op.Key.Id); op.Prompt = null; }
+        lock (gate)
+        {
+            if (!held.Remove(op)) { return; }
+            op.Withdrawal.Unregister(); op.Prompt = null;
+            // An admitted prompt waiting to go again was written once: it reconciles, never forgotten as if it had no effect.
+            if (op.Admission.Task.IsCompleted) { op.Now.Reconciling = true; return; }
+            ops.Remove(op.Key.Id);
+        }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
     void Emit(string kind, Turn? t, ReceiptState? state, Guid? question = null, Guid? op = null)
