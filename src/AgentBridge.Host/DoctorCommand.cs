@@ -177,7 +177,11 @@ public static class DoctorCommand
             {
                 foreach (var child in (System.Collections.IEnumerable)folders)
                 {
-                    if (string.Equals((string?)Get(child, "Path"), @"\Microsoft", StringComparison.OrdinalIgnoreCase)) { Release(child); continue; }
+                    // Owned here until Walk takes it (and releases it): a Path that cannot be read releases it before the failure goes on.
+                    bool windows;
+                    try { windows = string.Equals((string?)Get(child, "Path"), @"\Microsoft", StringComparison.OrdinalIgnoreCase); }
+                    catch { Release(child); throw; }
+                    if (windows) { Release(child); continue; }
                     Walk(child, found);
                 }
             }
