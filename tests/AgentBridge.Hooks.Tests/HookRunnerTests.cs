@@ -406,6 +406,48 @@ public sealed class HookRunnerTests : IDisposable
         Assert.Equal("{}\n", Encoding.UTF8.GetString(output.ToArray()));
     }
 
+    // #742: the failure is left for the host as the hook's release and the exception's type only, at most three waiting.
+    [Fact]
+    public void An_unexpected_failure_leaves_the_host_a_closed_note_and_never_more_than_three()
+    {
+        Heartbeat(TimeSpan.Zero);
+        var env = new HookEnvironment
+        {
+            ExecutableDirectory = Bin,
+            Now = () => _now,
+            Version = "9.9.9",
+            Ancestors = () => throw new InvalidOperationException("C:\\Users\\dana secret"),
+        };
+        for (var i = 0; i < SpoolContract.MaxFailures + 2; i++) { Invoke("{}", env, "claude", "stop"); }
+
+        var notes = Directory.GetFiles(SpoolContract.FailureDirectory(Runtime));
+        Assert.Equal(SpoolContract.MaxFailures, notes.Length);
+        var bytes = File.ReadAllBytes(notes[0]);
+        Assert.DoesNotContain("dana", Encoding.UTF8.GetString(bytes), StringComparison.Ordinal);
+        Assert.Equal(("9.9.9", "System.InvalidOperationException"), SpoolContract.ParseFailure(bytes)!.Value);
+        Assert.Empty(SpoolFiles());
+    }
+
+    [Fact]
+    public void Hooks_failing_at_once_still_leave_at_most_three_notes()
+    {
+        Parallel.For(0, 24, i => SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, i));
+
+        Assert.Equal(Enumerable.Range(0, SpoolContract.MaxFailures).Select(i => SpoolContract.FailureSlot(SpoolContract.FailureDirectory(Runtime), i)),
+            Directory.GetFiles(SpoolContract.FailureDirectory(Runtime)).Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("""{"v":1,"version":"1.2.3","type":"System.Exception","message":"x"}""")]
+    [InlineData("""{"v":2,"version":"1.2.3","type":"System.Exception"}""")]
+    [InlineData("""{"v":1,"version":1,"type":"System.Exception"}""")]
+    [InlineData("""{"v":1,"version":"1.2.3"}""")]
+    [InlineData("""{"v":1,"type":"System.Exception","type":"System.Exception"}""")]
+    [InlineData("[]")]
+    [InlineData("not json")]
+    public void A_note_the_hook_did_not_write_is_refused(string note) =>
+        Assert.Null(SpoolContract.ParseFailure(Encoding.UTF8.GetBytes(note)));
+
     sealed class Unreadable : MemoryStream
     {
         public override int Read(byte[] buffer, int offset, int count) => throw new IOException("the pipe broke");

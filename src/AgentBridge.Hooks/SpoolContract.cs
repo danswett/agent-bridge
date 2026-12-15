@@ -280,6 +280,80 @@ public static class SpoolContract
     }
 
     public static string Utf8(ReadOnlySpan<byte> bytes) => Encoding.UTF8.GetString(bytes);
+
+    // #742: the hook's own failures, for the host to journal and the app to offer. A note is { v, version?, type }: the
+    // hook's release and the exception's type name, never its message, a path or the event. At most MaxFailures wait.
+    public const string FailureFolder = "agent-bridge-hook-failures";
+    public const int MaxFailures = 3;
+    public const int MaxFailureBytes = 1024;
+
+    public static string FailureDirectory(string runtimeRoot) => Path.Combine(runtimeRoot, FailureFolder);
+
+    // The only names a note has: a hook claims a free slot by a move that never replaces, so hooks failing at once
+    // still leave at most MaxFailures, and the host touches nothing else in the folder.
+    public static string FailureSlot(string directory, int slot) => Path.Combine(directory, $"failure-{slot}.json");
+
+    // Best effort and never throws: a hook never fails the agent for want of a note.
+    public static void RecordFailure(string runtimeRoot, string? version, string? exceptionType, DateTimeOffset now, int pid)
+    {
+        try
+        {
+            var directory = FailureDirectory(runtimeRoot);
+            if (OperatingSystem.IsWindows()) { Directory.CreateDirectory(directory); }
+            else { Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+            if (Enumerable.Range(0, MaxFailures).All(slot => File.Exists(FailureSlot(directory, slot)))) { return; }
+            var buffer = new ArrayBufferWriter<byte>(256);
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                writer.WriteNumber("v", Version);
+                if (version is { Length: > 0 and <= 64 }) { writer.WriteString("version", version); }
+                writer.WriteString("type", exceptionType is { Length: > 0 and <= 128 } ? exceptionType : "<unrecognized>");
+                writer.WriteEndObject();
+            }
+            Span<byte> suffix = stackalloc byte[4];
+            RandomNumberGenerator.Fill(suffix);
+            var temp = Path.Combine(directory, FileName(now, pid, suffix) + ".tmp");
+            WritePrivate(temp, buffer.WrittenSpan);
+            try
+            {
+                for (var slot = 0; slot < MaxFailures; slot++)
+                {
+                    try { File.Move(temp, FailureSlot(directory, slot), overwrite: false); return; }
+                    catch (IOException) when (File.Exists(FailureSlot(directory, slot))) { }
+                }
+            }
+            finally { File.Delete(temp); }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+    }
+
+    // A note as RecordFailure writes it, or null: anything else (another field, a repeated one, a wrong kind) is refused.
+    // The host still checks both values against the journal's closed sets before keeping them.
+    public static (string? Version, string Type)? ParseFailure(ReadOnlySpan<byte> utf8)
+    {
+        if (utf8.Length > MaxFailureBytes) { return null; }
+        try
+        {
+            var reader = new Utf8JsonReader(utf8, new JsonReaderOptions { MaxDepth = 2 });
+            using var doc = JsonDocument.ParseValue(ref reader);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) { return null; }
+            int? v = null;
+            string? version = null, type = null;
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                switch (p.Name)
+                {
+                    case "v" when v is null && p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt32(out var n): v = n; break;
+                    case "version" when version is null && p.Value.ValueKind == JsonValueKind.String: version = p.Value.GetString(); break;
+                    case "type" when type is null && p.Value.ValueKind == JsonValueKind.String: type = p.Value.GetString(); break;
+                    default: return null;
+                }
+            }
+            return v == Version && type is not null ? (version, type) : null;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return null; }
+    }
 }
 
 // One event from the spool, as the hook recorded it.
