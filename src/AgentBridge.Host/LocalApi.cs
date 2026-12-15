@@ -202,8 +202,7 @@ public static class LocalApi
                     var revoke = data.Deserialize<AgentRevokeRequest>(ProtocolJson.Options);
                     if (string.IsNullOrEmpty(revoke?.Session) || !AgentCredentials.ValidSession(revoke.Session))
                     { throw new ArgumentException("agent.revoke needs a valid session"); }
-                    AgentBridge.Host.Core.SessionProcess? live;
-                    try { live = sessions?.ProcessForAdoption(revoke.Session); } catch (InvalidOperationException) { live = null; } // a launched session: its record names its process
+                    var live = sessions?.ProcessOf(revoke.Session);
                     var revoked = credentials.Revoke(revoke.Session, $"revoked by a person ({person.Description})", live);
                     if (credentials.Problem is not null) { throw new InvalidOperationException("refused: the credential store is unavailable"); }
                     return new AgentRevokeResult(revoke.Session, revoked);

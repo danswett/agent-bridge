@@ -116,6 +116,8 @@ public sealed class SessionService
     internal IReadOnlyList<(string Session, SessionProcess Process)> CopilotProcesses() =>
         [.. source.Snapshot().Where(s => s.Agent == AgentKind.Copilot).Select(s => (s.Id, Process: source.ProcessOf(s.Id))).Where(s => s.Process is not null).Select(s => (s.Id, s.Process!))];
 
+    internal SessionProcess? ProcessOf(string session) => source.ProcessOf(session);
+
     internal SessionProcess? ProcessForAdoption(string session)
     {
         var process = source.ProcessOf(session);
