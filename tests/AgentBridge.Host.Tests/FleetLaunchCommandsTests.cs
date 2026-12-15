@@ -888,6 +888,19 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(("unconfirmed", shown), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
     }
 
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("start-failed")]
+    [InlineData("credential")]
+    public async Task A_refused_receipt_with_a_launch_service_code_shows_that_code(string reason)
+    {
+        var receipt = new FleetLaunchReceipt(Request, Grant, 0, new(LaunchOutcome.Refused), null, false, null, null, reason);
+        var result = await Run(Flags, (op, _) => Task.FromResult(JsonSerializer.SerializeToElement(
+            op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(5, result.Exit);
+        Assert.Equal(("refused", reason), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+    }
+
     [Fact]
     public async Task Auto_target_returns_the_chosen_machine_and_placement_reason()
     {
