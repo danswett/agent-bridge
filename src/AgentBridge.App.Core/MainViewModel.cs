@@ -666,6 +666,8 @@ public sealed partial class MainViewModel : Observable
         foreach (var o in OfflineMachines) { o.Tick(); }
         SyncBanner();
         if (restarting.Count > 0) { SyncMachineRows(); }
+        // The Fleet page reads the roster while it is shown (F2, #7651).
+        if (fleetShown && ticks % RosterEvery == RosterEvery - 1) { _ = ReadRosterAsync(); }
         if (++ticks % 5 == 0)
         {
             foreach (var c in byId.Values) { c.RefreshTimes(); }
