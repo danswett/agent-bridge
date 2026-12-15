@@ -199,6 +199,39 @@ test.describe('on a phone', () => {
     expect(await page.evaluate(() => window.agentBridgeDemo.host.launches.size)).toBe(1);
   });
 
+  test('a machine that does not admit a headless launch offers no Headless tick', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const tick = field(page, 'headless');
+    await expect(tick).toBeHidden();
+  });
+
+  test('Headless is offered only while the machine admits it, for a new Copilot session, and is sent ticked', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
+    await openPanel(page);
+    const tick = field(page, 'headless');
+    await expect(tick).toBeVisible();
+    await field(page, 'agent').selectOption('codex');
+    await expect(tick).toBeHidden();
+    await field(page, 'agent').selectOption('copilot');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await expect(tick).toBeHidden();
+    await field(page, 'resume').selectOption('');
+    await tick.check();
+    // A headless session runs in the folder itself, so an isolating workspace is refused here, in the desktop's words.
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless.');
+    expect(await log(page)).toEqual([]);
+    await field(page, 'workspace').selectOption('notes');
+    await field(page, 'prompt').fill('Hello.');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'copilot', workspace: 'notes', headless: true, prompt: 'Hello.' });
+    await expect(tick).not.toBeChecked();
+  });
+
   test('a machine with no approved folder says how to approve one at the machine', async ({ page }) => {
     await openDemo(page);
     await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, workspaces: [], resumable: [] }; });

@@ -229,6 +229,8 @@ export class LaunchPanel {
     e.permissions = h('select', { name: 'permissions' },
       h('option', { value: ASK }, 'Ask permission'),
       h('option', { value: ALLOW_ALL }, 'Allow all'));
+    // The Headless tick (ACP pilot, session-adoption.md section 4), as the desktop Launch form has it: no console, its input its inbox.
+    e.headless = h('input', { type: 'checkbox', name: 'headless' });
     e.prompt = h('textarea', { name: 'prompt', rows: 4, placeholder: 'What should the session do first? (optional)', oninput: () => this.#drawCount() });
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
     for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt]) { c.classList.add('text-input'); }
@@ -241,6 +243,7 @@ export class LaunchPanel {
       effort: field('Effort', e.effort),
       context: field('Context', e.context),
       permissions: field('Permissions', e.permissions),
+      headless: h('label', { class: 'check launch-headless', hidden: true }, e.headless, ' Headless (no console: messages go to its inbox)'),
       prompt: field('First message', e.prompt, e.count),
     };
     e.note = h('p', { class: 'note launch-note', role: 'status' });
@@ -595,6 +598,8 @@ export class LaunchPanel {
     e.fields.workspace.hidden = (!!resume && !resume.remote) || o.workspaces.length === 0;
     e.fields.profile.hidden = !agent?.profiles;
     e.fields.permissions.hidden = false;
+    // Only while the machine offers it, for a new Copilot session.
+    e.fields.headless.hidden = !(o.headless && !resume && agent?.id === 'copilot');
     e.fields.prompt.hidden = false;
     e.prompt.placeholder = agent?.needsPrompt && !resume ? `${agent.label} starts on a first message: what should it do?` : 'What should the session do first? (optional)';
 
@@ -656,6 +661,7 @@ export class LaunchPanel {
       if (!e.fields[axis].hidden) { launch[axis] = e[axis].value; }
     }
     if (e.prompt.value.trim()) { launch.prompt = e.prompt.value; }
+    if (!e.fields.headless.hidden && e.headless.checked) { launch.headless = true; }
     return launch;
   }
 
@@ -673,6 +679,8 @@ export class LaunchPanel {
         : null)
       ?? (launch.transfer && !target.transfers ? `this machine does not take sessions from other machines` : null)
       ?? (launch.transfer ? null : checkLaunch(launch))
+      ?? (launch.headless && this.#options.workspaces.find((w) => w.label === launch.workspace)?.isolate
+        ? 'a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless' : null)
       ?? (agent?.needsPrompt && !launch.resume && !launch.transfer && !launch.prompt ? `${agent.label} starts its session only on a first message; give it a prompt` : null);
     if (problem) {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
@@ -975,6 +983,8 @@ export class LaunchPanel {
     this.#show(entry);
     this.#drawTrust();
     if (entry?.state !== 'done') { return; }
+    // Off again after a launch, as on the desktop: the next one is a console session unless ticked again.
+    if (['started', 'unconfirmed'].includes(entry.outcome)) { this.els.headless.checked = false; }
     if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the
