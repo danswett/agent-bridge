@@ -319,6 +319,19 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "yes"], root, TextWriter.Null, TextWriter.Null));
     }
 
+    // agents: null is a person turning agents off; setting the headless key under it must not quietly turn them back on.
+    [Fact]
+    public void A_config_set_under_agents_stated_null_is_refused_and_agents_stay_off()
+    {
+        Directory.CreateDirectory(root);
+        var file = Path.Combine(root, HostSettings.FileName);
+        File.WriteAllText(file, """{"version":1,"agents":null}""");
+        Assert.NotEqual(0, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "false"], root, TextWriter.Null, TextWriter.Null));
+        Assert.NotEqual(0, ConfigCommands.Run(["config", "unset", "agents.headless.copilot"], root, TextWriter.Null, TextWriter.Null));
+        Assert.Equal("""{"version":1,"agents":null}""", File.ReadAllText(file));
+        Assert.False(HostSettings.CurrentAgents(root).Policy.Enabled);
+    }
+
     // A malformed headless section is a problem, so the host's gate (Problem: null and true) keeps headless off.
     [Theory]
     [InlineData("""{"agents":{"headless":{"copilot":"true"}}}""")]

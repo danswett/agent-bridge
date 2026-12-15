@@ -195,6 +195,13 @@ public static class ConfigCommands
         using var held = HostConfigFile.Lock(Path.GetDirectoryName(path)!);
         var root = Read(path);
         var parent = root;
+        // agents: null is a person turning agents off; a set under it would quietly replace that with a
+        // section that reads as on (restrictions unstated), so it is refused like any malformed section.
+        if (parts[0] == "agents" && root.ContainsKey("agents") && root["agents"] is null)
+        {
+            error.WriteLine("agents is stated null (agents off); remove or fix it first");
+            return 1;
+        }
         foreach (var p in parts[..^1]) { parent = Object(parent, p); }
         if (value is null) { parent.Remove(parts[^1]); }
         else
