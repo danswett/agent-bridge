@@ -53,6 +53,11 @@ public class DriverTests
         Assert.False(d.PromptIsAgents);
         d.Observe(At(6, SessionStatus.Working, "[Slipgates · from an agent on A] three and more"), Fixture.T0.AddMinutes(24), drivers.Arm);
         Assert.False(d.PromptIsAgents);
+        // A long message's prompt is shown cut to its limit: its start still matches.
+        var whole = "[Slipgates · from an agent on C] " + new string('x', 4000);
+        d.ExpectAgentPrompt(Fixture.T0, whole, "agent:c/s3", "s3 on C");
+        d.Observe(At(7, SessionStatus.Working, Limits.KeepStart(whole, Limits.UserMessage)), Fixture.T0.AddMinutes(25), drivers.Arm);
+        Assert.Equal((true, "s3 on C"), d.PromptSender);
     }
 
     [Fact]

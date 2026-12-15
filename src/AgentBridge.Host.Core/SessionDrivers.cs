@@ -359,8 +359,8 @@ public sealed partial class SessionDriver
             else if (said is not null && said != lastMessage && expectedMail.Count > 0 && full.Activity.UserMessage is { } shown)
             {
                 expectedMail.RemoveAll(e => now - e.At >= ExpectedFor);
-                var words = Collapse(shown);
-                var i = expectedMail.FindIndex(e => e.Words == words);
+                // Exactly, or (a long message's prompt cut to its limit) its start, as Matches judges an arm's words.
+                var i = expectedMail.FindIndex(e => Matches(e.Words, shown));
                 if (i >= 0) { (agentPrompt, agentPromptLabel) = (said, expectedMail[i].Label); expectedMail.RemoveAt(i); }
             }
             if (prompts is not null) { lastPrompts = prompts; }
