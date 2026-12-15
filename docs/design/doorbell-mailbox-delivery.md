@@ -52,6 +52,10 @@ UUID, so a retry of mail filed earlier is never typed, even with the mailbox sin
 if it cannot load the journal, every reply is refused and nothing is typed.
 With lane delivery off the journal is still loaded, so that retry is refused and nothing is typed.
 The host does not file person replies yet: the mailbox reader still checks owner mail against a Lite grant, so #5865 wires it.
+One exception (#6215): a queued owner reply (the app's typed lane path) that the visible composer cannot show is filed as
+`owner` mail when the mailbox covers its session, and after a restart it is judged on the owner reply queue's own fence,
+never a Lite grant. Where the mailbox does not cover the session it is refused at offer (`tooLargeToVerify`, naming about
+how many characters fit now), so the person sees the refusal instead of a queued reply that is refused at handoff.
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.

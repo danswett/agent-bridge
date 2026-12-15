@@ -75,12 +75,13 @@ public static class LiteComposition
             // O1 (amendment a): a relay item also needs its sender host still pinned in this account's own-peer record.
             var trusted = RelayTrust(modeOn, () => fenceSettings().RemoteEnabled, new OwnLitePeers(new OwnPeers(folder, modeOn, account)));
             var recovery = RecoveryFence(source, targetFence, account, trusted);
+            var mailRecovery = MailRecovery(recovery, () => lane?.OwnerRecovery, () => lane?.Enabled() == true);
             var adverts = new InboxReaderAdverts(source, folder); // a CLI read's proof outlives a host restart or update
             MailboxReader? reader = null;
             inbox = new InboxReadOps(() => reader, adverts);
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
-                recovery: recovery) { RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
+                recovery: recovery) { RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, mailRecovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
                     id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers, ownership) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
@@ -89,6 +90,13 @@ public static class LiteComposition
         var busyStore = new BusyQueueStore(TimeProvider.System);
         return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
     }
+
+    // #6215: owner mail (a queued owner reply filed because the composer could not show it) recovers on the owner queue's fence
+    // behind the lane's switch, as its typed restore does; with no owner queue wired it is held, never judged by a Lite grant.
+    internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> MailRecovery(
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> lite, Func<Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>?> owner,
+        Func<bool> enabled) =>
+        item => item.Owner is null ? lite(item) : owner() is { } fence && fence(item) is var (current, revoked) ? (() => enabled() && current(), revoked) : (() => false, () => false);
 
     // The mailbox setting the lane runs: only the default profile on a writable host uses it; any other host is off.
     static string MailboxMode(string folder, Func<MessageDeliverySettings> settings, Func<string?>? readOnly) =>
