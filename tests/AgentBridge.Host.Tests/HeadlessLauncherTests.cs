@@ -217,6 +217,21 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(1, ended);
     }
 
+    // #7338 follow-up: a remote launch's slot proof is checked again at the keeper's spawn. Stale by then, no keeper is started, the launch is
+    // refused with the proof's own words (not told Ended: no keeper ran); nothing waits out the commit wait.
+    [Fact]
+    public async Task A_slot_proof_gone_stale_by_the_spawn_starts_no_keeper_and_refuses_the_launch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var ended = 0;
+        var headless = Open();
+        var result = await headless.LaunchAsync(Start(Guid.NewGuid(), ended: () => Interlocked.Increment(ref ended)) with { StillFresh = () => "refused: the source's slot went stale" },
+            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((LaunchOutcome.Refused, "refused: the source's slot went stale"), (result.Outcome, result.Reason));
+        Assert.Empty(spawned);
+        Assert.Equal(0, ended);
+    }
+
     // The followers of one headless launch never undo each other: its record is bound or given up once, never both, each only while unbound;
     // only records marked headless are recovered.
     [Fact]

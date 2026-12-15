@@ -223,35 +223,62 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    // #7338 P1: a remote caller's launch (its source's slot proof required) is refused on the headless path, which cannot run the proof yet:
-    // nothing is prepared or started and the proof is not left registered. A local headless launch (no proof) still starts.
+    // #7338 follow-up (Chief S54, Dec 14): a remote caller's headless launch runs its source's slot proof once, before anything is prepared or
+    // started, as a console launch does; its freshness is checked again at the keeper's spawn. A refused proof starts nothing; a proof gone
+    // stale by the spawn starts no keeper. A local headless launch (no proof) starts as before.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_headless_launch_with_a_required_slot_proof_is_refused_and_starts_nothing(bool remote)
+    [InlineData("none")]
+    [InlineData("proved")]
+    [InlineData("refused")]
+    [InlineData("throws")]
+    [InlineData("stale")]
+    public async Task A_remote_headless_launch_runs_its_sources_slot_proof_before_anything_starts(string proof)
     {
         var playing = new Playing(f);
         var launcher = Launcher(Config(), headless: playing);
         var request = Request();
         var key = Guid.Parse(request.Request!);
-        if (remote) { Assert.True(launcher.RequireSlotProof(key, _ => Task.FromResult(new SlotProof(null)))); }
+        var asked = 0;
+        if (proof != "none")
+        {
+            Assert.True(launcher.RequireSlotProof(key, _ =>
+            {
+                asked++;
+                return proof switch
+                {
+                    "refused" => Task.FromResult(new SlotProof("refused: the source's slot is gone")),
+                    "throws" => Task.FromException<SlotProof>(new IOException("source unreachable")),
+                    "stale" => Task.FromResult(new SlotProof(null, () => "refused: the source's slot went stale")),
+                    _ => Task.FromResult(new SlotProof(null, () => null)),
+                };
+            }));
+        }
         var prepared = 0;
 
         var result = await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", _ => { prepared++; return _ => { }; }, () => null);
 
-        if (remote)
+        Assert.Equal(proof == "none" ? 0 : 1, asked);
+        Assert.Empty(starter.Specs);
+        Assert.True(launcher.RequireSlotProof(key, _ => Task.FromResult(new SlotProof(null)))); // the proof was taken: none is left registered
+        switch (proof)
         {
-            Assert.Equal(LaunchOutcome.Refused, result.Outcome);
-            Assert.Contains("slot proof", result.Reason);
-            Assert.Equal(0, prepared);
-            Assert.Empty(playing.Seen);
-            Assert.Empty(starter.Specs);
-            Assert.True(launcher.RequireSlotProof(key, _ => Task.FromResult(new SlotProof(null))));
-        }
-        else
-        {
-            Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
-            Assert.Single(playing.Seen);
+            case "none" or "proved":
+                Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+                var start = Assert.Single(playing.Seen);
+                Assert.Equal(proof == "proved", start.StillFresh is not null);
+                if (proof == "proved") { Assert.Null(start.StillFresh!()); }
+                break;
+            case "refused" or "throws":
+                Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+                Assert.Contains(proof == "refused" ? "slot is gone" : "unavailable", result.Reason);
+                Assert.Equal(0, prepared);
+                Assert.Empty(playing.Seen);
+                break;
+            case "stale":
+                // The launch got as far as the keeper's spawn, which checks the proof again and starts nothing.
+                var stale = Assert.Single(playing.Seen);
+                Assert.Equal("refused: the source's slot went stale", stale.StillFresh!());
+                break;
         }
     }
 
