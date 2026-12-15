@@ -38,7 +38,8 @@ name: Merge rule
 #    below), and the next scheduled run posts instead.
 # An event about one pull request or head judges only that head (--pr or --sha); the schedule,
 # dispatch and main's own CI finishing sweep every open pull request into main. The run uses a
-# built evaluator cached per its source and doesn't wait for a burst to settle. Setting the
+# self-contained evaluator cached per main's exact commit and rules, from a sparse checkout of main's
+# quality/, and doesn't wait for a burst to settle. Setting the
 # repository variable FLEET_MERGERULE to `off` (read on every run) puts back the earlier path:
 # the 45 s wait, a build of main's evaluator, and every run judging every pull request, in one group.
 # The narrower triggers stay either way (#4104): CI's start on main and an unlisted status's success
