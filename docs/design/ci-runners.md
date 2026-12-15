@@ -99,6 +99,11 @@ summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no
 run's own `plan` runner is not counted busy: plan runs beside the check and frees its runner before any shard starts
 (Dec 14: a main plan on a VM cut that VM's admission by one). If that read fails, the runner counts as before.
 
+**Pull-request product parallelism (`AB_CI_PR_MAX_PARALLEL`).** A pull request runs at most 7 product shards at once, self-hosted
+and hosted together; a push runs all 13. The repository variable `AB_CI_PR_MAX_PARALLEL` (a whole number, 1-13) replaces the 7
+for pull requests; unset, 7 holds, and every selected shard still runs. It sheds hosted load in a burst: on Dec 15, 41
+hosted jobs (Pro's cap is 40) from about eight overlapping pull-request runs held Merge rule's hosted evaluate queued.
+
 **Static main-push admission (`AB_CI_MAIN_PUSH_SHARDS`, Eng ruling Dec 14).** The check above runs hosted, because it
 holds the App key, so a main push's product waited for a hosted runner before any shard could start (Dec 14 burst: 17
 minutes queued for a 20-second job). With the repository variable `AB_CI_MAIN_PUSH_SHARDS` set to a comma-separated
