@@ -381,6 +381,18 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     }
 
     [Fact]
+    public async Task A_worker_for_any_role_keeps_the_slipgates_messaging_server_so_it_can_send_and_reply()
+    {
+        OwnerMcp("alpha", "slipgates");
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App", Role = "default" };
+
+        await Launcher(Config(c => c with { WorkerMcp = new Dictionary<string, IReadOnlyList<string>> { ["default"] = [] } })).LaunchAsync(request, "phone");
+
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Equal(["alpha"], Denied(args));
+    }
+
+    [Fact]
     public async Task A_launch_without_a_role_keeps_the_owner_s_MCP_servers()
     {
         OwnerMcp("alpha");
