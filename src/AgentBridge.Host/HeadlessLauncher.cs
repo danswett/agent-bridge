@@ -38,12 +38,18 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         public volatile KeeperProcess? Keeper;
         public volatile bool SpawnFailed;
+        // The launch's slot proof went stale before its keeper was spawned: refused with the proof's words, nothing started.
+        public volatile string? Refusal;
     }
 
     // The keeper starts Copilot and ACP negotiates before it can name a session; past this the launch answers unconfirmed.
     public TimeSpan CommitWait { get; init; } = TimeSpan.FromSeconds(90);
     // Past CommitWait, how often the keeper is looked at until it names a session or is gone (HeadlessStart.Ended).
     public TimeSpan KeeperCheck { get; init; } = TimeSpan.FromSeconds(2);
+    // After a composition over a store, when the rows a host restart left starting are given up (HeadlessLaunch's registration grace).
+    public TimeSpan SweepAfter { get; init; } = HeadlessLaunch.RegistrationGrace;
+    // What the sweep waits on before it runs (tests release it); by default SweepAfter.
+    internal Func<Task>? SweepDelay { get; init; }
 
     // A session's keeper channel (L4): StopOptions.InboxEnd and the inbox's wake reach the keeper through it.
     public KeeperChannels Channels { get; }
@@ -84,7 +90,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             {
                 var spawner = new KeeperSpawner((request, nonce, _) => Task.FromResult(Spawn(request, nonce)));
                 var launch = new HeadlessLaunch(current, spawner, clock);
+                // Before this composition launches anything: the rows still starting (a keeper of the last incarnation that never registered) are
+                // snapshotted and given up after the grace (option (a), Dec 14). Such a keeper is refused here (it was not spawned by this
+                // incarnation) and exits; a keeper that had registered replays its registration and reconnects (KeeperLink), never a candidate.
+                launch.Reattach();
                 composed = held = (current, launch, new KeeperRegistration(launch, spawner, current));
+                _ = SweepAsync(launch);
             }
             return (held.Launch, held.Registration);
         }
@@ -93,6 +104,38 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Made on demand only while the switch is on; off, only a store a launch already made is read. A host that never ran the pilot gets none.
     InboxStore? Existing() =>
         enabled() || account() is { Length: > 0 } signedIn && File.Exists(InboxStore.FileOf(root, signedIn)) ? store() : null;
+
+    // At host start: composes over a store a launch already made (never making one, whatever the switch: an empty store of an account later
+    // signed out would make HostInbox.Owns fail closed), so a restart's starting rows are swept even if nothing launches or registers afterwards.
+    // A store that cannot be opened (corrupt, locked, a newer schema) never stops the host starting: only this pass is lost, and the launch
+    // and keeper ops that need the store refuse as before.
+    public void Recover()
+    {
+        if (account() is not { Length: > 0 } signedIn || !File.Exists(InboxStore.FileOf(root, signedIn))) { return; }
+        try { Compose(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: the inbox store could not be opened at host start ({e.GetType().Name}); restart recovery waits for the next composition"); }
+    }
+
+    async Task SweepAsync(HeadlessLaunch launch)
+    {
+        // A failed pass resumes where it stopped (HeadlessLaunch keeps its candidates): tried three times, a grace apart. A pass that ran
+        // before the grace (the wall clock set back meanwhile) handles none and leaves them waiting: it is waited out again, not counted.
+        for (var failures = 0; failures < 3;)
+        {
+            try
+            {
+                await (SweepDelay?.Invoke() ?? Task.Delay(SweepAfter));
+                if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
+                if (!launch.Waiting) { return; }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                failures++;
+                log(failures < 3 ? $"headless: the restart sweep failed ({e.GetType().Name}); retrying"
+                    : $"headless: the restart sweep failed ({e.GetType().Name}); it runs again at the next host start or sign-in");
+            }
+        }
+    }
 
     public HeadlessLaunch? Launch() => Compose()?.Launch;
     public KeeperRegistration? Registration() => Compose()?.Registration;
@@ -114,6 +157,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             && chain.Skip(1).Any(p => p.Id == keeper.Pid && p.StartedAt is { } started && Near(started, keeper.StartedAt));
     }
 
+    public bool KeeperAlive(Guid key) => alive is not null && Stored(key) is { } keeper && alive(keeper);
+
     KeeperProcess? Stored(Guid key)
     {
         if (Existing()?.Launch(key)?.Keeper is not { } identity) { return null; }
@@ -134,6 +179,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }
         var reply = await headless.LaunchAsync(start.Key, ct);
+        if (waiting.Refusal is { } refused) { return new(LaunchOutcome.Refused, refused); }
         if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
@@ -171,6 +217,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!pending.TryGetValue(request, out var waiting)) { throw new InvalidOperationException("no launch is waiting for this keeper"); }
         var start = waiting.Start;
         var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model);
+        // The source's slot proof, checked again last thing: stale now, no keeper is started and the launch is refused (it answers that itself,
+        // so it is not told Ended, which means a keeper that was started) (#7338 follow-up).
+        if (start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))
+        {
+            waiting.Refusal = stale;
+            log($"launch {request.ToString("D")[..8]}: its slot proof is no longer fresh; no headless keeper was started");
+            throw new InvalidOperationException("the launch's slot proof is no longer fresh");
+        }
         KeeperProcess keeper;
         try { keeper = startKeeper(start, arguments.ToArguments()); }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -185,6 +239,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
+        try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
+        catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
     }
 

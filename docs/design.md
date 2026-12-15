@@ -1009,7 +1009,7 @@ and typed answer. Its `KEY_EVENT_RECORD` has no `CharSet`, so dashes, smart quot
 CJK, symbols and emoji arrive mangled (reproduced live). The fix is one attribute, in
 agent-ha-bridge, through its own PR process.
 
-Every child process the host starts (probes, `git`, `agency hub list-local-sessions`)
+Every child process the host starts (probes, `git`, `agency config`)
 goes through one `StartWindowless` helper, which ports the
 `Start-BridgeWindowlessProcess` lesson (no flashing windows that steal focus).
 

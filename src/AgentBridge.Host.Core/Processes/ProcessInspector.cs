@@ -58,6 +58,9 @@ public sealed record AgentProcessObservation(IReadOnlyList<AgentProcess> Process
     public IReadOnlySet<int> SearchHelpers { get; init; } = new HashSet<int>();
     // The exact shim generation behind a single real Copilot child, even though the shim is filtered out.
     public IReadOnlyDictionary<int, AgentProcess> CopilotLauncherOf { get; init; } = new Dictionary<int, AgentProcess>();
+    // #7432: of Copilot's Processes, a CLI that relaunched itself (a /yolo toggle): child pid -> the wrapper above it that waits on it, both
+    // naming one --session-id. Both stay listed; discovery decides whether the wrapper is that session's (CopilotDiscovery.Find).
+    public IReadOnlyDictionary<int, int> CopilotRelaunchOf { get; init; } = new Dictionary<int, int>();
 }
 
 // The real machine, on Windows, macOS and Linux. Only reads: it opens a process for
@@ -343,6 +346,20 @@ public sealed partial class SystemProcessInspector : IProcessInspector
     // shell tool, and the first is still a session, perhaps one whose registration names no
     // process. A pid above it that started later is another process the pid went to.
         var foundIds = found.Select(p => p.Id).ToHashSet();
+        // #7432: a Copilot CLI that relaunched itself (a /yolo toggle) waits on a child copilot it started with the same --session-id. Read
+        // only: the one listed Copilot child naming that id, both start times known and the wrapper's no later. Both stay listed.
+        var relaunches = new Dictionary<int, int>();
+        if (agent == AgentKind.Copilot)
+        {
+            var parentOf = all.GroupBy(p => p.Id).ToDictionary(g => g.Key, g => g.First().Parent);
+            foreach (var wrapper in found)
+            {
+                if (CommandLine.CopilotSessionId(wrapper.CommandLine) is not { } id || wrapper.StartedAt is not { } born) { continue; }
+                var children = found.Where(c => c.Id != wrapper.Id && parentOf.GetValueOrDefault(c.Id) == wrapper.Id
+                    && string.Equals(CommandLine.CopilotSessionId(c.CommandLine), id, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (children is [var child] && child.StartedAt is { } childBorn && born <= childBorn) { relaunches[child.Id] = wrapper.Id; }
+            }
+        }
         var launchers = new HashSet<int>();
         foreach (var child in kept.Where(p => agent == AgentKind.Codex && p.Candidate is not ("node" or "bun") && foundIds.Contains(p.Id)
             && p.Ancestors is { Count: > 0 } && (string.IsNullOrEmpty(p.CommandLine) || Discovery.CodexLockDiscovery.IsInteractive(p.CommandLine))))
@@ -370,7 +387,7 @@ public sealed partial class SystemProcessInspector : IProcessInspector
             if (found.Any(p => p.Id == child.Parent && !string.IsNullOrWhiteSpace(p.CommandLine) && !CommandLine.IsClaudeSearchHelper(p.CommandLine)
                 && p.StartedAt <= child.StartedAt)) { searches.Add(child.Id); }
         }
-        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, CopilotLauncherOf = copilotLaunchers }, kept);
+        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, CopilotLauncherOf = copilotLaunchers, CopilotRelaunchOf = relaunches }, kept);
     }
 
     // A command line's arguments without its program, which differs between a launcher and

@@ -290,9 +290,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         conn.RegistryOffered = RegistryFitsReader(conn);
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, FleetLaunchOffers.SeatRolesCapability, MachineHealth.RelayCapability,
-                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RelayMessageIngress.RoleSendCapability, RosterExecutionIdentity.RelayCapability, RosterLaneHold.RelayCapability }
+                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, MachineHealth.HostBuildCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RoleSeatIngress.CustodyCapability, RelayMessageIngress.RoleSendCapability, RosterExecutionIdentity.RelayCapability, RosterLaneHold.RelayCapability, RosterLastTool.RelayCapability, RosterTurn.RelayCapability }
                 .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered)
-                .Where(c => c != RoleSeatIngress.RelayCapability || seatBackend.Store is not null)
+                .Where(c => c is not (RoleSeatIngress.RelayCapability or RoleSeatIngress.CustodyCapability) || seatBackend.Store is not null)
                 .Where(c => c != RelayMessageIngress.RoleSendCapability || seatBackend.Store is not null && options.Messages.Enabled) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
@@ -428,7 +428,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     continue;
                 }
                 // roleSeatsV1: answered for a pending device too, which is refused needs-device-approval before any read.
-                if (seatBackend.Store is { } seats && m.TryGetProperty("t", out var seatType) && seatType.GetString() is { } seatOp && seatOp.StartsWith("seat-", StringComparison.Ordinal))
+                if (seatBackend.Store is { } seats && m.TryGetProperty("t", out var seatType) && seatType.GetString() is { } seatOp
+                    && (seatOp.StartsWith("seat-", StringComparison.Ordinal) || seatOp.StartsWith("custody-", StringComparison.Ordinal)))
                 {
                     SeatMessage(conn, seats, m.Clone());
                     continue;
@@ -880,7 +881,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     void SeatMessage(Connection c, TableRoleSeatStore store, JsonElement message)
     {
         var id = message.TryGetProperty("id", out var ip) && ip.ValueKind == JsonValueKind.Number && ip.TryGetInt64(out var n) && n > 0 ? n : 0;
-        object Unavailable() => new { t = "seat-result", id, error = "unavailable" };
+        var type = message.TryGetProperty("t", out var tp) && tp.ValueKind == JsonValueKind.String && tp.GetString()!.StartsWith("custody-", StringComparison.Ordinal)
+            ? "custody-result" : "seat-result";
+        object Unavailable() => new { t = type, id, error = "unavailable" };
         if (Interlocked.Increment(ref c.SeatsInFlight) > MaxRosterInFlight)
         {
             Interlocked.Decrement(ref c.SeatsInFlight);

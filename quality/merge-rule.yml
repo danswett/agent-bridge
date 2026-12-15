@@ -17,6 +17,10 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 7543, head: 8d44e1afda1141dedc64d40af972753a57fe172e, reason: "Chief S54 05:23 PT Dec 15 size grant for the exact head (sensitive; u69 PR2a: long agent sends go whole as a saved file to a session on this host): 873 WHOLE, exact head only, void on growth" }
+    - { pr: 7547, head: dd929ea347b060b000da1d56c21fd72a12ed1dbb, reason: "Chief S54 02:59 PT Dec 15 size grant for the final head (sensitive; both families clean in full; P0 #7455, no split): 934 WHOLE, exact head only, void on growth" }
+    - { pr: 7587, head: 6f364d22d64c57d70b0e9640b6337c136704801c, reason: "Chief S54 06:38 PT Dec 15 size grant (re-pointed from 476 WHOLE at 4f7435d3; valid only with both families clean) for the CI fix-round head (machine names out, protocol vectors regenerated; sensitive; #7427 part 1: attribute unlaunched Copilot sessions by process ancestry): 515 WHOLE, exact head only, void on growth" }
+    - { pr: 7527, head: 0bc7b73aedc8e52dfba0c8938ac2e183cddb081a, reason: "Chief S54 01:38 PT Dec 15 size grant: the overage is deleting the retired merge-rule-sweep.ps1 and its test (719 of 1021 WHOLE); 1021 WHOLE, exact head only, void on growth" }
     - { pr: 7218, head: 801b145e30e55cdd9877c7373fd4dcdc7a206021, reason: "Owner 16:12 PT Dec 14 ruling (card): ACP pilot lands as one combined PR of ten reviewed heads plus main, Chief size grant; re-pointed after the Eng m141 F1/F2 fix round (429 lines, cap 600); 3707 WHOLE, exact head only, void on growth" }
     - { pr: 7154, head: 929d61bac8ebe2e36c75613a178c3dd0abfb406e, reason: "Owner 09:14 PT Dec 13 size ceiling <=657 WHOLE (ruling A: R1 full.yml runs beside R0 on every main push; retires the workflow_run trigger), 657 WHOLE, exact head only, void on growth" }
     - { pr: 7074, head: 31300b804cd8cd69ae4442228c7950edcc0573e7, reason: "Owner 13:06 PT Dec 12 size ceiling <=468 WHOLE (U2 coordinator adapter for the launcher image, not wired; C1), 468 WHOLE, exact head only, void on growth" }
@@ -165,6 +169,12 @@ main_green:
     - app-pack (win-arm64)
     - app (win-x64)
     - app (win-arm64)
+  # Release train (docs/design/validation-rings-and-release-train.md §3.10): while the AB_CI_RELEASE_TRAIN variable is "true",
+  # a push run may leave out these pinned legs, which the release dispatch and the daily whole ring run, when another leg of
+  # their family ran. Present, they count as before: a failed Arm64 producer still holds. Unset, every pinned name is owed.
+  train_may_omit:
+    - app-pack (win-arm64)
+    - app (win-arm64)
   # Exact job or matrix-family name -> case-sensitive step globs. Never list tests or builds, or
   # source-dependent installs (npm ci, Playwright's pin, its system-packages action), which fail
   # the same way on every attempt for a bad lockfile or pin.
@@ -196,6 +206,7 @@ main_green:
       - Run actions/checkout@*
       - Post Run actions/checkout@*
       - Run actions/setup-dotnet@*
+      - Run actions/setup-node@*
       - .NET for the native Quality command callers
 
 # The standing rule (owner decision 2026-11-08): Copilot and Codex reviews are optional extras and

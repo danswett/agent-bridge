@@ -398,4 +398,51 @@ public sealed partial class DeliveryLaneSchedulerTests
         store.Put(person.Public, TrustedPeerStore.Person, fixture.Time.GetUtcNow().AddHours(1));
         Assert.False(proof.Current(trust, "account"));
     }
+
+    // #6215: an owner reply the app queues is sized against the composer OfferAsync read, so one a short window cannot show is
+    // refused at offer by name (no mailbox covers this session), never queued to fail at its turn; a short one is queued.
+    [Fact]
+    public async Task A_queued_owner_reply_too_large_for_the_composer_read_at_offer_is_refused_by_name_and_a_short_one_is_queued()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "") { Height = 12 };
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false });
+        using var lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
+            LaneScreens.Create(source, console, fixture.Time), fixture.Root, _ => { }, fixture.Time);
+        var owner = new OwnerReplyQueue(lane, source, replier, console, () => "account", _ => true, () => null, _ => null);
+        ReplyRequest Reply(string text) => new() { Id = id, Request = Guid.NewGuid().ToString(), Text = text, IntentSource = () => ReplyIntent.Steer };
+        var big = await owner.OfferAsync(Reply(new string('w', 1000)), new("person", Local: true), () => true);
+        Assert.NotEqual(AnswerOutcome.Queued, big?.Outcome);
+        Assert.Matches(@"about \d+ characters fit now", big?.Reason ?? "");
+        Assert.False(lane.HasPending(id));
+        Assert.Equal(0, console.Submits);
+        var small = await owner.OfferAsync(Reply("short reply"), new("person", Local: true), () => true);
+        Assert.True(small?.Outcome == AnswerOutcome.Queued, small?.Reason);
+    }
+
+    // #6215: a typed offer the composer cannot show is refused at offer by name, telling the sender about how much fits now
+    // (always less than the body, never the documented limit), and a body of emoji is sized between scalars, never thrown on.
+    [Fact]
+    public void A_typed_offer_too_large_for_the_composer_names_about_how_much_fits_now()
+    {
+        using var f = new Fake(dispatch: true);
+        foreach (var sender in new[] { new DeliverySender("agent"), new DeliverySender("me", Owner: true) })
+        {
+            var refused = f.Scheduler.Offer(Guid.NewGuid(), "target", sender, new string('x', 4096), () => true, composerFit: t => t.Length <= 512);
+            Assert.Equal((DeliveryOfferState.Refused, "tooLargeToVerify"), (refused.State, refused.Code));
+            var room = int.Parse(System.Text.RegularExpressions.Regex.Match(refused.Reason ?? "", @"about (\d+) characters fit now").Groups[1].Value);
+            Assert.InRange(room, 1, 511);
+            var emoji = f.Scheduler.Offer(Guid.NewGuid(), "target", sender, string.Concat(Enumerable.Repeat("\U0001F600", 500)), () => true,
+                composerFit: t => t.Length <= 512);
+            Assert.Equal("tooLargeToVerify", emoji.Code);
+            Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Offer(Guid.NewGuid(), "target", sender, "short", () => true, composerFit: t => t.Length <= 512).State);
+        }
+    }
 }

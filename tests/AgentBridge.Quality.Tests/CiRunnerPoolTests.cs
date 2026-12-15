@@ -25,13 +25,13 @@ public class CiRunnerPoolTests
             : new[] { "self-hosted", "Windows", "X64", rotated ? "removed" : "ab-ci", pool }).Select(label => new { name = label }) };
 
     // Over about 3 CI jobs on one VM a shard takes about twice as long (Dec 14): a push admits at most the cap minus the VM's busy
-    // Windows runners (any pool) of each VM's idle ab-ci-main runners, and still keeps one back for the next plan. A busy Linux
-    // runner on the VM does not count: Linux shards have their own bound, so a PR's Linux shards cannot shut a push out of a VM.
+    // runners, Windows (any pool) and Linux alike (#7594), of each VM's idle ab-ci-main runners, and still keeps one back for the
+    // next plan.
     [Theory]
-    [InlineData(null, "[7,5,6,8,9]", "per-VM cap (3)")]
+    [InlineData(null, "[7,5,6,8]", "per-VM cap (3)")]
     [InlineData("5", "[7,5,6,8,9,3,4,1]", "per-VM cap (5)")]
-    [InlineData("0", "[7,5,6,8,9]", "per-VM cap (3)")]
-    [InlineData("x", "[7,5,6,8,9]", "per-VM cap (3)")]
+    [InlineData("0", "[7,5,6,8]", "per-VM cap (3)")]
+    [InlineData("x", "[7,5,6,8]", "per-VM cap (3)")]
     [InlineData("16", "[7,5,6,8,9,3,4,1,2]", "none")]
     public void A_push_admits_at_most_the_per_vm_cap_minus_each_vms_busy_windows_runners(string? cap, string expected, string reason)
     {
@@ -42,10 +42,27 @@ public class CiRunnerPoolTests
             .Concat([Runner("ab-ci-linux", busy: true, name: "ab-ci-linux-vm02-1"), Runner("ab-ci-main", name: "spare")]).ToArray();
         var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
         var result = RunPool("push", pages, scenario: cap is null ? null : new Dictionary<string, string> { ["PER_VM_CAP"] = cap });
-        // Default cap 3: vm01 admits 1 (3 - 2 busy), vm02 3 (its busy Linux runner is not counted), the unnamed spare 1 = 5,
+        // Default cap 3: vm01 admits 1 (3 - 2 busy), vm02 2 (3 - its busy Linux runner), the unnamed spare 1 = 4,
         // under 11 idle - 1 kept.
         Assert.Equal(expected, result.Shards);
         Assert.Equal($"Runner pool: ab-ci-main=11; ab-ci-pr=0; hosted fallback reason: {reason}", result.Summary);
+    }
+
+    // #7594: Linux shards take only what a VM has left after its busy runners (both pools) and the Windows shards just admitted
+    // there, so one VM's Linux and Windows runners can't oversubscribe it together. A Linux runner on no named VM is not capped.
+    [Theory]
+    [InlineData(0, 0, 2, "[2,3]")]
+    [InlineData(2, 0, 2, "[2]")]
+    [InlineData(0, 3, 2, "[]")]
+    [InlineData(0, 2, 2, "[2]")]
+    [InlineData(3, 0, 2, "[]")]
+    public void Linux_shards_take_only_what_the_per_vm_cap_leaves(int idleWindows, int busyWindows, int idleLinux, string expected)
+    {
+        var runners = Enumerable.Range(1, idleWindows).Select(i => Runner("ab-ci-pr", name: $"ab-ci-vm09-{i}"))
+            .Concat(Enumerable.Range(1, busyWindows).Select(i => Runner("ab-ci-pr", busy: true, name: $"ab-ci-vm09-b{i}")))
+            .Concat(Enumerable.Range(1, idleLinux).Select(i => Runner("ab-ci-linux", name: $"ab-ci-linux-vm09-{i}"))).ToArray();
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
+        Assert.Equal(expected, RunPool("pull_request", pages).UbuntuProduct);
     }
 
     // This run's plan frees its ab-ci-main runner before any shard starts. Read with the run token after the inventory, a
@@ -144,6 +161,34 @@ public class CiRunnerPoolTests
         Assert.Contains("runner-pool", ((YamlSequenceNode)((YamlMappingNode)Jobs()["product"])["needs"]).Children.Select(n => n.ToString()));
     }
 
+    // Eng ruling Dec 14: only a main push with AB_CI_MAIN_PUSH_SHARDS set skips the hosted check, and product still runs
+    // after it is skipped; a failed or cancelled check, or a failed plan, still stops product as before.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "7,5", false)]
+    [InlineData("push", "refs/heads/main", "", true)]
+    [InlineData("push", "refs/heads/other", "7", true)]
+    [InlineData("pull_request", "refs/pull/1/merge", "7", true)]
+    [InlineData("schedule", "refs/heads/main", "7", true)]
+    public void Only_a_main_push_with_static_shards_skips_the_hosted_pool_check(string eventName, string gitRef, string shards, bool runs)
+        => Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(Text(Pool(), "if"), new Dictionary<string, string?>
+        {
+            ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = shards,
+        }));
+
+    [Theory]
+    [InlineData("success", "success", "true", true)]
+    [InlineData("success", "skipped", "true", true)]
+    [InlineData("success", "failure", "true", false)]
+    [InlineData("success", "cancelled", "true", false)]
+    [InlineData("failure", "skipped", "true", false)]
+    [InlineData("success", "skipped", "false", false)]
+    public void Product_runs_after_a_skipped_pool_check_but_not_a_failed_one(string plan, string pool, string product, bool runs)
+        => Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(Text((YamlMappingNode)Jobs()["product"], "if"), new Dictionary<string, string?>
+        {
+            ["needs.plan.result"] = plan, ["needs.runner-pool.result"] = pool, ["needs.plan.outputs.product"] = product,
+            ["needs.plan.outputs.whole-ring"] = "false", ["cancelled"] = pool == "cancelled" ? "true" : "false",
+        }));
+
     // #5038 review: the token action keeps the App token in its job for the post-job revoke, so the key and token stay
     // in a job that runs no repository code, holds no GITHUB_TOKEN permission but actions: read (this run's own jobs,
     // already public) and hands on only the shard list.
@@ -177,9 +222,12 @@ public class CiRunnerPoolTests
     [InlineData("pull_request", 0, "[]")]
     [InlineData("pull_request", 1, "[7]")]
     [InlineData("pull_request", 3, "[7,5,6]")]
+    // A release dispatch of main (use_ab_ci) takes main's pool as a push does, keeping one runner back too.
+    [InlineData("workflow_dispatch", 1, "[]")]
+    [InlineData("workflow_dispatch", 4, "[7,5,6]")]
     public void Only_idle_capacity_in_the_correct_pool_is_assigned_and_the_rest_overflows(string eventName, int count, string expected)
     {
-        var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
+        var pool = eventName is "push" or "workflow_dispatch" ? "ab-ci-main" : "ab-ci-pr";
         var pages = new[] {
             new { total_count = 4 + count, runners = new[] { Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true), Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main") } },
             new { total_count = 4 + count, runners = Enumerable.Range(0, count).Select(_ => Runner(pool)).ToArray() },

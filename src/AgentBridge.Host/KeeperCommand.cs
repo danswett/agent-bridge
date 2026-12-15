@@ -11,7 +11,7 @@ using AgentBridge.Transport;
 namespace AgentBridge.Host;
 
 // L3c of headless launch (inbox-contract §6 and §7.6; Eng's L5 ruling, Dec 13): `agent-bridge-host keeper [--profile <name>] --request <id>
-// --nonce <n> --cwd <path> --permissions ask|allowAll [--model <m>]`, which only the host starts (KeeperProcesses, nothing inherited). The keeper
+// --nonce <n> --cwd <path> --permissions ask|allowAll [--model <m>] [--resume <session>]`, which only the host starts (KeeperProcesses, nothing inherited). The keeper
 // enters its own kill-on-close job, registers over the host pipe (the host knows it by the pipe's pid and start time, and its protocol
 // version), starts Copilot over ACP with the launch's permissions, names its session (keeper.session) before any prompt, then drains that
 // session's inbox (KeeperDrain) on each host wake and on its timer until the runtime exits or the host ends it. The launch's account was put
@@ -38,18 +38,29 @@ public static class KeeperCommand
 
         // Held for the life of the process, never disposed here: closing the keeper's own kill-on-close job ends the keeper itself.
         Job = KeeperRuntimeJob.Create();
-        await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
-        await channel.HelloAsync();
+        var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
+        object Registration() => new { request = launch.RequestId.ToString("D"), nonce = launch.Nonce.ToString("D"), version = KeeperRegisterOp.Version };
+        object Naming(string session) => new { request = launch.RequestId.ToString("D"), session };
+        // One link to the host, reconnected after a host restart (KeeperLink): registered again, its session named again.
+        var link = new KeeperLink(async c =>
+            {
+                var connected = await LocalClient.ConnectAsync(endpoint, ct: c);
+                try { await connected.HelloAsync(c); return connected; }
+                catch { await connected.DisposeAsync(); throw; }
+            },
+            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c)).Refused, error.WriteLine);
+        using var linked = new CancellationTokenSource();
+        await link.ConnectAsync(default);
         KeeperHostDetails? host = null;
         AcpRuntime? runtime = null;
+        Task? linking = null;
         try
         {
             return await KeeperMain.RunAsync(launch, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), Job.EnterSelf,
                 a => AcpRuntime.Copilot(host!.Copilot, a.WorkingDirectory, a.Model),
                 async (request, nonce, _, ct) =>
                 {
-                    (host, var refused) = ReadAck(await channel.CallAsync(KeeperRegisterOp.Op,
-                        new { request = request.ToString("D"), nonce = nonce.ToString("D"), version = KeeperRegisterOp.Version }, ct: ct));
+                    (host, var refused) = ReadAck(await link.Current.CallAsync(KeeperRegisterOp.Op, Registration(), ct: ct));
                     return refused;
                 },
                 async (info, ct) =>
@@ -57,20 +68,18 @@ public static class KeeperCommand
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
-                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory);
-                    var events = Channel.CreateUnbounded<string>();
-                    _ = Pump(channel, events.Writer);
-                    // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt.
-                    using var progress = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, progress.Token), events.Writer, progress.Token);
-                    try
-                    {
-                        return await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
-                            async (session, c) => Refusal(await channel.CallAsync(KeeperSessionOp.Op, new { request = launch.RequestId.ToString("D"), session }, ct: c), "committed"),
-                            session => Drain(host!, session, adapter, error), events.Reader, async () => await runtime.DisposeAsync(), ct,
-                            e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
-                    }
-                    finally { await progress.CancelAsync(); }
+                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume);
+                    linking = link.RunAsync(linked.Token);
+                    // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
+                    // events outlive any one host connection, so these wakes do too.
+                    _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
+                    var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
+                        (session, c) => link.NameAsync(async (over, c2) => Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed"), c),
+                        session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
+                        e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+                    if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
+                    error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {why}");
+                    return KeeperServe.ResumeFailed;
                 });
         }
         catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException
@@ -79,7 +88,16 @@ public static class KeeperCommand
             error.WriteLine($"keeper: {e.GetType().Name}: {e.Message}");
             return 6;
         }
-        finally { if (runtime is not null) { await runtime.DisposeAsync(); } }
+        finally
+        {
+            // Cleanup never masks the keeper's exit code: a failure here is logged, and the code (or the exception) above stands.
+            try { if (runtime is not null) { await runtime.DisposeAsync(); } }
+            catch (Exception e) { error.WriteLine($"keeper: closing the runtime failed: {e.GetType().Name}"); }
+            // The link's last connection goes with it.
+            linked.Cancel();
+            try { if (linking is not null) { await linking; } else { await link.Current.DisposeAsync(); } }
+            catch (Exception e) { error.WriteLine($"keeper: closing the host link failed: {e.GetType().Name}"); }
+        }
     }
 
     // The registration's answer: the host's details on registered, otherwise the refusal reason (null details).
@@ -112,11 +130,4 @@ public static class KeeperCommand
         return KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
     }
 
-    // The host's events on this connection, by name; the connection closing ends the pump, not the keeper.
-    static async Task Pump(LocalChannel channel, ChannelWriter<string> to)
-    {
-        try { await foreach (var e in channel.Events.ReadAllAsync()) { await to.WriteAsync(e.Name); } }
-        catch (Exception e) when (e is IOException or ObjectDisposedException or ChannelClosedException) { }
-        finally { to.TryComplete(); }
-    }
 }
