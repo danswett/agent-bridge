@@ -158,7 +158,12 @@ internal sealed class Relay(Func<CancellationToken, Task<IMcpChild>> start, Text
                 var (method, key, _) = Inspect(line);
                 if (method is null && key is not null)
                 {
-                    if (key == generation.ReplayKey) { generation.Replayed.TrySetResult(true); continue; }
+                    if (key == generation.ReplayKey)
+                    {
+                        generation.ReplayKey = null;
+                        generation.Replayed.TrySetResult(true);
+                        continue;
+                    }
                     lock (gate) { generation.InFlight.Remove(key); }
                 }
                 await SendAsync(line);

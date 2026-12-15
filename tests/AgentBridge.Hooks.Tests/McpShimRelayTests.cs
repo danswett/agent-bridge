@@ -54,6 +54,10 @@ public sealed class McpShimRelayTests
         Assert.Equal("initialize", replayed.GetProperty("method").GetString());
         Assert.Equal("2025-03-26", replayed.GetProperty("params").GetProperty("protocolVersion").GetString());
         Assert.Equal(["""{"jsonrpc":"2.0","method":"notifications/initialized"}""", """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_inbox"}}"""], servers[1].Received.Skip(1));
+
+        // A client id that happens to match the spent replay id is the client's own.
+        run.Send("""{"jsonrpc":"2.0","id":"agent-bridge-mcp-replay-1","method":"tools/list"}""");
+        Assert.Equal("""{"jsonrpc":"2.0","id":"agent-bridge-mcp-replay-1","result":{"server":2}}""", await run.NextAsync());
     }
 
     [Fact]
