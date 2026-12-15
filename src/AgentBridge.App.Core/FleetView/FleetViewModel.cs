@@ -1,0 +1,89 @@
+namespace AgentBridge.App.Core.FleetView;
+
+// The Windows Fleet page (ui.md §6.6 and §6.6.1), worked out only from the roster: the summary line, then one card per machine,
+// online first. Pure: the same roster and time give the same words; nothing here reads a host, a hello or a session snapshot.
+public sealed record FleetPage(string Summary, IReadOnlyList<FleetCard> Cards);
+
+// Header (name, state word, line 2) and Running; an offline card has its Offline line and no figures.
+public sealed record FleetCard(string Id, string Name, string State, string? Line2, string? HostVersion, bool Online,
+    FleetRunning? Running, string? OfflineLine);
+
+// Running: the collapsed line, every row in order, and the first five with "Show all N" when there are more.
+public sealed record FleetRunning(string Line, IReadOnlyList<FleetSessionRow> Rows)
+{
+    public const int Preview = 5;
+    public IReadOnlyList<FleetSessionRow> First => Rows.Count > Preview ? Rows.Take(Preview).ToList() : Rows;
+    public string? ShowAll => Rows.Count > Preview ? $"Show all {Rows.Count}" : null;
+}
+
+// A §5.1 row: title and state; line 2 "model · effort · context", only what the roster has.
+public sealed record FleetSessionRow(string Node, string Title, string State, string? Line2);
+
+public static class FleetViewModel
+{
+    public const string NotConfirmed = "Not confirmed yet";
+    public const string NoSessions = "No sessions running";
+
+    // viewing: the machine this window shows ("Viewing" in place of "Online"), when known.
+    public static FleetPage Build(FleetRoster roster, DateTimeOffset now, string? viewing = null)
+    {
+        var cards = roster.Machines
+            .GroupBy(m => m.Id, StringComparer.Ordinal).Select(g => g.First())
+            .OrderByDescending(m => m.Online)
+            .ThenBy(m => m.Name ?? m.Id, StringComparer.CurrentCultureIgnoreCase).ThenBy(m => m.Id, StringComparer.Ordinal)
+            .Select(m => Card(m, roster.Sessions.Where(s => s.Machine == m.Id && !s.Stale).ToList(), now, viewing))
+            .ToList();
+        return new(Summary(cards), cards);
+    }
+
+    // "5 machines · 4 online": a part the roster does not say (how many are tight, until it reports health) is left out.
+    static string Summary(IReadOnlyList<FleetCard> cards) => cards.Count == 0 ? ""
+        : $"{Words.Plural(cards.Count, "machine", "machines")} · {cards.Count(c => c.Online)} online";
+
+    static FleetCard Card(RosterMachine m, IReadOnlyList<RosterSession> sessions, DateTimeOffset now, string? viewing)
+    {
+        var name = m.Name ?? "Unnamed machine";
+        if (!m.Online)
+        {
+            // No figure from before it went away is shown as current: no count, no version, no sessions.
+            var ago = m.LastSeen is { } at ? Words.Ago(at, now) : null;
+            return new(m.Id, name, "Offline", ago is null ? null : $"Last seen {ago}", null, false, null, ago is null ? "Offline" : $"Offline · last seen {ago}");
+        }
+        // A count is current only from a complete snapshot (agent-operations.md `complete`); anything less is not confirmed.
+        var count = m.Complete ? Words.Plural(sessions.Count, "session", "sessions") : NotConfirmed;
+        var line2 = m.HostVersion is { } v ? $"{count} · {v}" : count;
+        return new(m.Id, name, m.Id == viewing ? "Viewing" : "Online", line2, m.HostVersion, true, Running(m, sessions), null);
+    }
+
+    static FleetRunning Running(RosterMachine m, IReadOnlyList<RosterSession> sessions)
+    {
+        if (!m.Complete) { return new(NotConfirmed, []); }
+        var rows = sessions
+            .OrderBy(s => Rank(s.State)).ThenBy(s => s.Name ?? "", StringComparer.CurrentCultureIgnoreCase).ThenBy(s => s.Node, StringComparer.Ordinal)
+            .Select(s => new FleetSessionRow(s.Node, s.Name ?? "Untitled session", StateWord(s.State), Join(s.Model, s.Effort, s.ContextTier)))
+            .ToList();
+        if (rows.Count == 0) { return new(NoSessions, rows); }
+        // Counts by state from the roster's own decision counts; without them, the count from line 2 only (§6.6.1 rule 5).
+        var line = m.SessionsByState is { } counts
+            ? Join([.. Counted.Select(c => counts.GetValueOrDefault(c.Key) is > 0 and var n ? $"{n} {c.Word}" : null)])
+            : null;
+        return new(line ?? Words.Plural(rows.Count, "session", "sessions"), rows);
+    }
+
+    static readonly (string Key, string Word)[] Counted =
+        [("working", "working"), ("idle", "idle"), ("waiting", "needs you"), ("ending", "ending"), ("errored", "errored"), ("unknown", "not confirmed")];
+
+    static int Rank(string state) => state switch { "waiting" or "awaitingAnswer" => 0, "working" => 1, "idle" => 2, "ending" => 3, "errored" => 4, _ => 5 };
+
+    static string StateWord(string state) => state switch
+    {
+        "working" => "Working",
+        "idle" => "Idle",
+        "waiting" or "awaitingAnswer" => "Needs you",
+        "ending" => "Ending",
+        "errored" => "Error",
+        _ => NotConfirmed,
+    };
+
+    static string? Join(params string?[] parts) => parts.Where(p => p is { Length: > 0 }).ToList() is { Count: > 0 } kept ? string.Join(" · ", kept) : null;
+}
