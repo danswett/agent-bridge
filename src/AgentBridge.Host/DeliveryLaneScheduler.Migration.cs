@@ -4,6 +4,9 @@ namespace AgentBridge.Host;
 // Refused while a handoff is dispatching or parked, so a reserved or handed-off item is never moved or replayed.
 internal sealed partial class DeliveryLaneScheduler
 {
+    // Owner P0: heads too large to verify in the visible composer (RefuseTooLarge), which migration files even as owner words.
+    readonly HashSet<string> oversize = new(StringComparer.Ordinal);
+
     internal bool MigrateMailbox(string session, CancellationToken cancellation)
     {
         if (Mailbox is null) { return false; }
@@ -39,7 +42,8 @@ internal sealed partial class DeliveryLaneScheduler
             var items = lanes.Urgent.Where(i => i.Sender != DeliveryClass.Agent && i.Receiver is null)
                 .OrderBy(i => (int)i.Sender).Concat(lanes.Queueable)
                 .Select(i => (Item: Guid.TryParseExact(i.Header.Id, "D", out var id) ? load(id) : null, Class: i.Sender))
-                .Where(x => x.Item is { Owner: null }).Select(x => (x.Item!, x.Class)).ToArray();
+                .Where(x => x.Item is { Owner: null } || x.Item is { } owner && oversize.Contains(owner.Request.ToString("D")))
+                .Select(x => (x.Item!, x.Class)).ToArray();
             // The offer fences are published before the move, so a reader never sees migrated mail without them;
             // any not moved (or all, if the move throws) are forgotten again.
             var ids = items.Select(i => i.Item1.Request).ToArray();

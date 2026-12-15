@@ -31,6 +31,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     readonly HashSet<Guid> unknown = []; // recovered mail whose payload cannot be loaded, so its authority is unknown
     readonly HashSet<Guid> stale = []; // recovered mail whose own authority is not current (its sender's address or account)
     Func<string, DoorbellTarget?>? bound; // the session's live incarnation; unset, no probe runs (mailbox-default PR2)
+    Func<string, bool>? fit; // the visible composer's fit for a typed handoff; unset, everything fits
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -89,7 +90,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     sealed record Rig(DeliveryJournal Journal, DeliveryLaneScheduler Lane, List<byte[]> Lines, Dictionary<Guid, DeliveryQueueItem> Blobs, DoorbellRinger Ringer, DeliveryGate Gate, MailboxStore Store, MailboxDelivery? Mail);
     sealed class Fence(Action end) : IDisposable { public void Dispose() => end(); }
 
-    Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null)
+    Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null, DeliveryQueueStore? queue = null)
     {
         var lines = from?.Lines ?? new List<byte[]>();
         var blobs = from?.Blobs ?? new Dictionary<Guid, DeliveryQueueItem>();
@@ -110,7 +111,9 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             Adapter = _ => { onAdapter?.Invoke(); return agent; },
             TargetFailure = _ => failure,
             Mailbox = mail,
+            QueueStore = queue,
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
+                if (fit is { } fits && request.LimitHandoff?.Invoke(fits) == false) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
                 var text = request.HandoffText!();
                 request.KeysGoing?.Invoke();
                 typed.Add(text); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },

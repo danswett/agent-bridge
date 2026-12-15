@@ -84,6 +84,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
     }
 
+    // Whether the session's typed backlog may move to its mailbox now (MayMigrate), as Migrate decides it.
+    internal bool Files(string session)
+    {
+        var setting = mode(); var kind = agent(session);
+        return Current?.Invoke(session) is { } target && MailboxRouting.MayMigrate(setting, kind, Fleet(session, setting, kind), Health, readers, target);
+    }
+
     // Landed: the probe was submitted, or its Enter may have landed. Left: its text may sit in the box without its Enter, so it stays
     // owed and is submitted as the composer's own text next. Unfit: a fresh read shows it cannot fit this console. `fresh` false only
     // submits such a leftover probe. Each key also needs it still the session's.
