@@ -44,6 +44,23 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal(["ls", "ls"], woken);
     }
 
+    // Attachments the host staged go as an InboxPrompt body naming them, words optional; the files must be the request's, one for one.
+    [Fact]
+    public async Task A_reply_with_staged_files_appends_them_with_its_words_and_needs_no_words()
+    {
+        var replies = Replies();
+        var file = new InboxPromptFile(Path.Combine(root, "abc-shot.png"), "shot.png", "image/png", 11);
+        var request = Request("") with { Attachments = [new() { Id = Guid.NewGuid().ToString() }] };
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "unsupported:attachments"), await replies.ReplyAsync(request, "phone", default, [file, file]));
+        Assert.Equal(AnswerOutcome.Queued, (await replies.ReplyAsync(request, "phone", default, [file])).Outcome);
+
+        var sent = store!.Load(Guid.Parse(request.Request))!;
+        Assert.Equal(InboxPrompt.ContentType, sent.Fields.ContentType);
+        var body = InboxPrompt.Decode(sent.Fields.Payload.Span)!;
+        Assert.Equal("", body.Text);
+        Assert.Equal([file], body.Files);
+    }
     [Fact]
     public async Task An_agents_mail_carries_the_sending_session_as_its_origin()
     {
