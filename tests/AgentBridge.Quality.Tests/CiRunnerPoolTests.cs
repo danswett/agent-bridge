@@ -25,13 +25,13 @@ public class CiRunnerPoolTests
             : new[] { "self-hosted", "Windows", "X64", rotated ? "removed" : "ab-ci", pool }).Select(label => new { name = label }) };
 
     // Over about 3 CI jobs on one VM a shard takes about twice as long (Dec 14): a push admits at most the cap minus the VM's busy
-    // Windows runners (any pool) of each VM's idle ab-ci-main runners, and still keeps one back for the next plan. A busy Linux
-    // runner on the VM does not count: Linux shards have their own bound, so a PR's Linux shards cannot shut a push out of a VM.
+    // runners, Windows (any pool) and Linux alike (#7594), of each VM's idle ab-ci-main runners, and still keeps one back for the
+    // next plan.
     [Theory]
-    [InlineData(null, "[7,5,6,8,9]", "per-VM cap (3)")]
+    [InlineData(null, "[7,5,6,8]", "per-VM cap (3)")]
     [InlineData("5", "[7,5,6,8,9,3,4,1]", "per-VM cap (5)")]
-    [InlineData("0", "[7,5,6,8,9]", "per-VM cap (3)")]
-    [InlineData("x", "[7,5,6,8,9]", "per-VM cap (3)")]
+    [InlineData("0", "[7,5,6,8]", "per-VM cap (3)")]
+    [InlineData("x", "[7,5,6,8]", "per-VM cap (3)")]
     [InlineData("16", "[7,5,6,8,9,3,4,1,2]", "none")]
     public void A_push_admits_at_most_the_per_vm_cap_minus_each_vms_busy_windows_runners(string? cap, string expected, string reason)
     {
@@ -42,10 +42,27 @@ public class CiRunnerPoolTests
             .Concat([Runner("ab-ci-linux", busy: true, name: "ab-ci-linux-vm02-1"), Runner("ab-ci-main", name: "spare")]).ToArray();
         var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
         var result = RunPool("push", pages, scenario: cap is null ? null : new Dictionary<string, string> { ["PER_VM_CAP"] = cap });
-        // Default cap 3: vm01 admits 1 (3 - 2 busy), vm02 3 (its busy Linux runner is not counted), the unnamed spare 1 = 5,
+        // Default cap 3: vm01 admits 1 (3 - 2 busy), vm02 2 (3 - its busy Linux runner), the unnamed spare 1 = 4,
         // under 11 idle - 1 kept.
         Assert.Equal(expected, result.Shards);
         Assert.Equal($"Runner pool: ab-ci-main=11; ab-ci-pr=0; hosted fallback reason: {reason}", result.Summary);
+    }
+
+    // #7594: Linux shards take only what a VM has left after its busy runners (both pools) and the Windows shards just admitted
+    // there, so VM7's Linux and Windows runners can't oversubscribe it together. A Linux runner on no named VM is not capped.
+    [Theory]
+    [InlineData(0, 0, 2, "[2,3]")]
+    [InlineData(2, 0, 2, "[2]")]
+    [InlineData(0, 3, 2, "[]")]
+    [InlineData(0, 2, 2, "[2]")]
+    [InlineData(3, 0, 2, "[]")]
+    public void Linux_shards_take_only_what_the_per_vm_cap_leaves(int idleWindows, int busyWindows, int idleLinux, string expected)
+    {
+        var runners = Enumerable.Range(1, idleWindows).Select(i => Runner("ab-ci-pr", name: $"ab-ci-vm07-{i}"))
+            .Concat(Enumerable.Range(1, busyWindows).Select(i => Runner("ab-ci-pr", busy: true, name: $"ab-ci-vm07-b{i}")))
+            .Concat(Enumerable.Range(1, idleLinux).Select(i => Runner("ab-ci-linux", name: $"ab-ci-linux-vm07-{i}"))).ToArray();
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
+        Assert.Equal(expected, RunPool("pull_request", pages).UbuntuProduct);
     }
 
     // This run's plan frees its ab-ci-main runner before any shard starts. Read with the run token after the inventory, a
