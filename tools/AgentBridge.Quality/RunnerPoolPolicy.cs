@@ -16,7 +16,8 @@ static class RunnerPoolPolicy
     const string Contract = """
         runs-on: ubuntu-latest
         timeout-minutes: 5
-        permissions: {}
+        permissions:
+          actions: read
         outputs:
           shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
           ubuntu-product: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}
@@ -48,6 +49,9 @@ static class RunnerPoolPolicy
               REPO: ${{ github.repository }}
               EVENT: ${{ github.event_name }}
               PER_VM_CAP: ${{ vars.AB_CI_PER_VM_CAP }}
+              RUN_TOKEN: ${{ github.token }}
+              RUN_ID: ${{ github.run_id }}
+              RUN_ATTEMPT: ${{ github.run_attempt }}
             run: |
               $shards = @()
               $ubuntu = @()
@@ -56,6 +60,17 @@ static class RunnerPoolPolicy
               try {
                 $pages = @(gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json)
                 if ($LASTEXITCODE -ne 0 -or -not $pages.Count -or @($pages | Where-Object { $null -eq $_.runners -or $_.total_count -ne $pages[0].total_count }).Count -or @($pages | ForEach-Object { $_.runners }).Count -ne $pages[0].total_count) { throw 'unreadable runner inventory' }
+                # This run's plan holds an ab-ci-main runner beside this check and frees it before any shard starts. A plan still in
+                # progress after the inventory was read held that runner then too, so the cap does not count it busy. Run data is
+                # public (actions: read); any failure counts it as before.
+                $ownPlan = ''
+                if ($env:EVENT -eq 'push') {
+                  try {
+                    $env:GH_TOKEN = $env:RUN_TOKEN
+                    $names = @(gh api "repos/$env:REPO/actions/runs/$env:RUN_ID/attempts/$env:RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "plan" and .status == "in_progress") | .runner_name')
+                    if ($LASTEXITCODE -eq 0) { $ownPlan = "$(@($names | Where-Object { "$_" -cmatch '^ab-ci-vm\d+-[A-Za-z0-9-]+$' }) | Select-Object -First 1)" }
+                  } catch { $ownPlan = '' }
+                }
                 foreach ($pool in 'ab-ci-main', 'ab-ci-pr') {
                   $other = if ($pool -eq 'ab-ci-main') { 'ab-ci-pr' } else { 'ab-ci-main' }
                   $counts[$pool] = @($pages.runners | Where-Object {
@@ -75,19 +90,20 @@ static class RunnerPoolPolicy
                 $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4, 5, 6, 7, 8, 9) } else { @(8, 9) }
                 $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
                 # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
-                # most the cap minus the VM's busy runners (any pool, Linux included) of its idle ones (ab-ci-vmN-* or ab-ci-linux-vmN-*),
-                # and route the rest hosted. A runner whose name names no VM is not capped. GitHub picks which idle runner takes a job, so
-                # the cap per VM is approximate; the total admitted is exact.
+                # most the cap minus the VM's busy Windows runners (any pool) of its idle ones (ab-ci-vmN-*), and route the rest hosted.
+                # Linux runners (ab-ci-linux-vmN-*) are bounded by their own idle count, so a PR's Linux shards cannot shut a push out
+                # of a VM. A runner whose name names no VM is not capped. GitHub picks which idle runner takes a job, so the cap per VM
+                # is approximate; the total admitted is exact.
                 $cap = if ($env:PER_VM_CAP -match '^\d{1,2}$' -and [int]$env:PER_VM_CAP -ge 1 -and [int]$env:PER_VM_CAP -le 16) { [int]$env:PER_VM_CAP } else { 3 }
                 $idle = @($pages.runners | Where-Object {
                   $labels = @($_.labels.name)
                   $_.status -eq 'online' -and $_.busy -eq $false -and
                     @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0
                 })
-                $admitted = @($idle | Where-Object { "$($_.name)" -notmatch '^ab-ci-(?:linux-)?vm\d+-' }).Count
-                foreach ($vm in @($idle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-(?:linux-)?(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
-                  $busy = @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-(?:linux-)?$vm-" }).Count
-                  $free = @($idle | Where-Object { "$($_.name)" -match "^ab-ci-(?:linux-)?$vm-" }).Count
+                $admitted = @($idle | Where-Object { "$($_.name)" -notmatch '^ab-ci-vm\d+-' }).Count
+                foreach ($vm in @($idle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
+                  $busy = @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-$vm-" -and "$($_.name)" -ne $ownPlan }).Count
+                  $free = @($idle | Where-Object { "$($_.name)" -match "^ab-ci-$vm-" }).Count
                   $admitted += [Math]::Min($free, [Math]::Max(0, $cap - $busy))
                 }
                 $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
