@@ -375,6 +375,10 @@ public sealed class FeedbackGitHubPrivateStoreTests
             ("password\r\n=\r\n\t" + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
             ("Authorization: Bearer " + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
             ("Basic\n" + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
+            ("password:" + new string(' ', 64) + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
+            ("password" + new string(' ', 65) + ":" + new string(' ', 65) + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
+            ("'password': " + new string('\n', 65) + "'correct horse battery " + new string('a', inside) + " staple' ok", ["horse", "battery", "staple"]),
+            ("Bearer" + new string('\n', 65) + Quoted("correct horse battery ", " staple", inside) + " ok", ["horse", "battery", "staple"]),
         };
         foreach (var (note, fragments) in cases)
         {

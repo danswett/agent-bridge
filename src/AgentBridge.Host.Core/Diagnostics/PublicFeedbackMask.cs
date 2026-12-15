@@ -124,7 +124,7 @@ public static partial class PublicFeedbackCheck
     [GeneratedRegex(@"""[^""\n]+(?<close>""|\z)|(?<![A-Za-z])'[^'\n]+(?<close>'|\z)")] private static partial Regex QuotedSpan();
     [GeneratedRegex(@"^[A-Za-z][A-Za-z0-9+.-]*://|^www\.", RegexOptions.IgnoreCase)] private static partial Regex UrlStart();
     // The label and its separator, or "Bearer"/"Basic", then any whitespace, line breaks included, before the quoted value.
-    [GeneratedRegex(@"(?<head>(?:[""']?[A-Za-z_-]{0,32}(token|key|secret|password|passwd|pwd|auth|authorization|sig|signature|credential|credentials)[A-Za-z_-]{0,16}[""']?\s{0,64}[:=]|\b(?:bearer|basic))\s{0,64})(""(?:\\[\s\S]|[^""\\])*(?<close>""|\z)|'(?:\\[\s\S]|[^'\\])*(?<close>'|\z))",
+    [GeneratedRegex(@"(?<head>(?:[""']?[A-Za-z_-]{0,32}(token|key|secret|password|passwd|pwd|auth|authorization|sig|signature|credential|credentials)[A-Za-z_-]{0,16}[""']?\s*[:=]|\b(?:bearer|basic))\s*)(""(?:\\[\s\S]|[^""\\])*(?<close>""|\z)|'(?:\\[\s\S]|[^'\\])*(?<close>'|\z))",
         RegexOptions.IgnoreCase, 1000)]
     private static partial Regex QuotedCredential();
     [GeneratedRegex(@"^[A-Za-z_-]{0,32}(token|key|secret|password|passwd|pwd|auth|authorization|sig|signature|credential|credentials)[A-Za-z_-]{0,16}$",
