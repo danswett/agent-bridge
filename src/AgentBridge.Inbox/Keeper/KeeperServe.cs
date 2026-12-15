@@ -120,6 +120,15 @@ public static class KeeperServe
         }
     }
 
+    // #7218 F1: the runtime's progress for an operation (ingested, its turn's end) is persisted by the drain's next pass; a wake runs that pass
+    // now rather than at the timer. Wakes stay hints: one lost, or a stream that fails, loses nothing the timer will not find.
+    public static async Task WakeOnProgressAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, ChannelWriter<string> wakes, CancellationToken ct)
+    {
+        try { await foreach (var e in events.WithCancellation(ct)) { if (e is { OperationId: not null, State: not null }) { wakes.TryWrite(Wake); } } }
+        catch (Exception) when (!ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) { }
+    }
+
     static async Task<bool> Succeeded(Task started)
     {
         try { await started; return true; }

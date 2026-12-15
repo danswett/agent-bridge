@@ -248,10 +248,13 @@ public sealed partial class LaunchViewModel : Observable
     // person may untick it, and it is ticked again after a launch starts or is unconfirmed unless the person changed it since that launch went (the
     // next launch's choice). A failed send keeps the person's choice.
     public bool MayStartAgents { get => mayStartAgents; set { if (Set(ref mayStartAgents, value)) { mayStartAgentsEdited = true; } } }
-    public bool ShowMayStartAgents => options?.AgentLaunch == true && Resumed is null && Brought is null && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex };
+    // #7218 F2: a headless session takes no agent launch scope (the host refuses one), so the tick hides while Headless is ticked; it keeps the
+    // person's choice for a console launch.
+    public bool ShowMayStartAgents => options?.AgentLaunch == true && Resumed is null && Brought is null && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex }
+        && !(ShowHeadless && headless);
     // The Headless tick (ACP pilot, session-adoption.md section 4): the session runs under a keeper, its input its inbox, never a console.
     // Shown only while the host offers it, for a new Copilot session; off again after a launch, as the May start agents tick is.
-    public bool Headless { get => headless; set => Set(ref headless, value); }
+    public bool Headless { get => headless; set { if (Set(ref headless, value)) { Raise(nameof(ShowMayStartAgents)); } } }
     public bool ShowHeadless => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot";
     public string CountText
     {

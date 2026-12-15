@@ -12,12 +12,17 @@ namespace AgentBridge.Inbox.Keeper;
 //   row allows the next attempt on the same row and ID;
 // - QueryOutcome: no row, or not-submitted, is proven no effect, since no call starts without a committed row and none commits once the claim
 //   is marked or settled. Otherwise the runtime's own declared query is asked first, then the journal: admitted is provider-admitted evidence,
-//   submitting stays unknown. Negotiation therefore qualifies DurableIngestionQuery for admission evidence only.
+//   submitting stays unknown. Negotiation therefore qualifies DurableIngestionQuery for admission evidence only;
+// - #7218 F1: an operation this journal's runtime admitted (this keeper's lifetime) is also asked of that runtime's adapter-lifetime query, and
+//   its answer counts only as evidence for the same turn the admission named. A replacement keeper's runtime never admitted it, so it asks nothing
+//   and the receipt keeps what the journal proved; no durable ingestion query is claimed for the runtime.
 public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IInboxAdapter
 {
     public const string Submitting = "keeper:submitting", NotSubmitted = "keeper:not-submitted";
     readonly Lock gate = new();
     readonly HashSet<Guid> inflight = [];
+    // Operations this runtime admitted, with the turn it named; dropped once it proves a terminal state or no longer knows the operation.
+    readonly Dictionary<Guid, string?> admitted = [];
     volatile Capabilities? declared;
 
     // Test-only crash points; internal, visible only to AgentBridge.Inbox.Tests.
@@ -31,7 +36,7 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
         {
             Capabilities = n.Capabilities with
             {
-                Declared = new Dictionary<Cap, Capability>(n.Capabilities.Declared) { [Cap.DurableIngestionQuery] = new(Support.Qualified, "keeper-journal:admission-only") },
+                Declared = new Dictionary<Cap, Capability>(n.Capabilities.Declared) { [Cap.DurableIngestionQuery] = new(Support.Qualified, "keeper-journal:admission;runtime:keeper-lifetime") },
             },
         };
     }
@@ -61,7 +66,7 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
             catch (Exception error) when (error is not OutOfMemoryException) { return new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
             Fault?.Invoke("after-call");
             // The runtime's answer is returned as is; if it cannot be recorded the row stays submitting, so a retry never resends.
-            store.EndSubmit(id, attempt, result);
+            if (store.EndSubmit(id, attempt, result) is null && result.Outcome == Outcome.Admitted) { lock (gate) { admitted[id] = result.NativeId; } }
             return result;
         }
         finally { Leave(id); }
@@ -80,7 +85,10 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
             if (q.State is not null) { return q; }
             if (q.ProvenNoEffect && row.State == KeeperState.Submitting && await Absent(operationId, row.Attempt, ct, e => failed = e)) { return none; }
         }
-        if (row is { State: KeeperState.Admitted, Result: var r }) { return new(Outcome.Evidence, r!.NativeId, State: ReceiptState.ProviderAdmitted); }
+        if (row is { State: KeeperState.Admitted, Result: var r })
+        {
+            return await Live(operationId, r!.NativeId, ct) ?? new(Outcome.Evidence, r.NativeId, State: ReceiptState.ProviderAdmitted);
+        }
         // A runtime that could not be asked has not answered: the failure goes to the caller, which asks again, rather than a lasting unknown.
         if (failed is not null) { throw new IOException("keeper: the runtime's outcome query failed", failed); }
         return new(Outcome.Unknown, Reason: Submitting);
@@ -98,6 +106,21 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
                 && store.EndSubmit(operationId, attempt, new(Outcome.Refused, Reason: "runtime:no-effect", ProvenNoEffect: true)) is null;
         }
         finally { Leave(operationId); }
+    }
+
+    // What this keeper's runtime has seen since it admitted the operation, for that same turn; null when it proves nothing more (another turn,
+    // still reconciling, a failed query, or an operation this runtime never admitted).
+    async Task<AdapterResult?> Live(Guid operationId, string? turn, CancellationToken ct)
+    {
+        lock (gate) { if (!admitted.TryGetValue(operationId, out var named) || named != turn) { return null; } }
+        if (await RuntimeQuery(operationId, ct, _ => { }) is not { } q) { return null; }
+        if (q is not { Outcome: Outcome.Evidence, State: { } state } || q.NativeId != turn)
+        {
+            if (q.Reason == "unknown-operation") { lock (gate) { admitted.Remove(operationId); } }
+            return null;
+        }
+        if (new Receipt(state).IsTerminal) { lock (gate) { admitted.Remove(operationId); } }
+        return q;
     }
 
     // A failed runtime query is no answer; the committed journal still is.

@@ -60,10 +60,17 @@ public static class KeeperCommand
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory);
                     var events = Channel.CreateUnbounded<string>();
                     _ = Pump(channel, events.Writer);
-                    return await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
-                        async (session, c) => Refusal(await channel.CallAsync(KeeperSessionOp.Op, new { request = launch.RequestId.ToString("D"), session }, ct: c), "committed"),
-                        session => Drain(host!, session, adapter, error), events.Reader, async () => await runtime.DisposeAsync(), ct,
-                        e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+                    // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt.
+                    using var progress = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, progress.Token), events.Writer, progress.Token);
+                    try
+                    {
+                        return await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
+                            async (session, c) => Refusal(await channel.CallAsync(KeeperSessionOp.Op, new { request = launch.RequestId.ToString("D"), session }, ct: c), "committed"),
+                            session => Drain(host!, session, adapter, error), events.Reader, async () => await runtime.DisposeAsync(), ct,
+                            e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+                    }
+                    finally { await progress.CancelAsync(); }
                 });
         }
         catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException

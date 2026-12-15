@@ -36,7 +36,7 @@ public sealed class InboxHost : IDisposable
     readonly string? session;
     readonly Lock gate = new();
     readonly HashSet<Guid> live = [];
-    bool started, reconciled;
+    bool started;
     HostPhase phase = HostPhase.Starting;
     DateTimeOffset phaseAt;
 
@@ -71,8 +71,7 @@ public sealed class InboxHost : IDisposable
         }
         if (await Negotiate(ct) is { } n)
         {
-            var complete = await ReconcileAll(ops, n, ct);
-            lock (gate) { reconciled = complete; }
+            await ReconcileAll(ops, n, ct);
             // A session-scoped host leaves the first dispatch to its keeper's ordered pass (KeeperDrain), whose retry barrier keeps later mail
             // from overtaking an operation that is still queued for a retry.
             if (session is null) { foreach (var id in ops) { await Dispatch(id, ct); } }
@@ -82,15 +81,15 @@ public sealed class InboxHost : IDisposable
 
     bool Live(Guid id) { lock (gate) { return live.Contains(id); } }
 
-    // §7.5 reattach retried: StartAsync runs once, so when its negotiation or a query failed, the retained claims are reconciled here instead,
-    // on the keeper's serialized pass, until one attempt negotiates and every query answers. False when the runtime could not be negotiated,
-    // so the caller hands nothing off this pass either. Live claims stay excluded and the evidence still moves receipts forward only.
+    // §7.5 reattach retried, and retained progress kept moving (#7218 F1): on every keeper pass, the retained claims and admitted operations are
+    // queried again, so a claim the start could not reconcile, and work the runtime has since ingested or finished, reach the durable receipt.
+    // False when the runtime could not be negotiated, so the caller hands nothing off this pass either. Live claims stay excluded and the
+    // evidence still moves receipts forward only; nothing is resent.
     public async Task<bool> ReconcileAsync(CancellationToken ct = default)
     {
-        lock (gate) { if (phase != HostPhase.Running || reconciled) { return true; } }
+        lock (gate) { if (phase != HostPhase.Running) { return true; } }
         if (await Negotiate(ct) is not { } n) { return false; }
-        var complete = await ReconcileAll(store.Outbox(0).Select(o => o.Op).Distinct().Where(Mine).ToList(), n, ct);
-        lock (gate) { reconciled = complete; }
+        await ReconcileAll(store.Outbox(0).Select(o => o.Op).Distinct().Where(Mine).ToList(), n, ct);
         return true;
     }
 

@@ -147,6 +147,25 @@ public sealed class KeeperServeTests
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
+    // #7218 gpt F1: the runtime's progress for an operation (ingested, its turn's end) wakes the drain, which persists it, rather than waiting
+    // for the timer; events with no operation or no state wake nothing.
+    [Fact]
+    public async Task Runtime_progress_for_an_operation_wakes_the_drain()
+    {
+        var wakes = Channel.CreateUnbounded<string>();
+        var op = Guid.NewGuid();
+        await KeeperServe.WakeOnProgressAsync(Events(
+            new(1, "negotiated", null, null, null, null),
+            new(2, "turn-start", op, "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(3, "question", op, "t1", Guid.NewGuid(), null),
+            new(4, "turn-end:end_turn", op, "t1", null, AgentBridge.Inbox.Contract.ReceiptState.Processed)), wakes.Writer, default);
+        wakes.Writer.Complete();
+        Assert.Equal([KeeperServe.Wake, KeeperServe.Wake], await wakes.Reader.ReadAllAsync().ToListAsync());
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
     [Fact]
     public async Task The_hosts_end_ends_the_runtime()
     {

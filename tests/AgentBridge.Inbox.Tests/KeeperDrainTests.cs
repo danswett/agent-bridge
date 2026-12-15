@@ -20,7 +20,8 @@ public sealed class KeeperDrainTests : IDisposable
     public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
     InboxStore Store() => OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
-    KeeperDrain? Drain(InboxStore store, string session = "ls") => KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime, () => now);
+    KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
+        KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
 
     Envelope E(string session = "ls")
     {
@@ -215,6 +216,93 @@ public sealed class KeeperDrainTests : IDisposable
         await drain.DrainAsync();
         Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State);
         Assert.Equal([id], runtime.Order);
+    }
+
+    // #7218 gpt F1: a running keeper persists what its live runtime proves for an operation it admitted (ingestion, then the turn's end) into
+    // the durable receipt, so a reply settles and its body is released. Copilot's runtime answers only for its own lifetime: no durable query
+    // is declared, nothing is resent, and admission alone is never delivered.
+    [Fact]
+    public async Task A_running_keeper_persists_its_runtimes_ingestion_and_completion_and_releases_the_body()
+    {
+        using var drain = Drain(Store(), runtime: live)!;
+        await drain.StartAsync(); // an empty store: start reconciles nothing
+        using var replies = Store();
+        var reply = new InboxReplies("acct", () => replies, _ => { }, () => now);
+        var request = new AgentBridge.Protocol.ReplyRequest { Id = "ls", Request = Guid.NewGuid().ToString(), Text = "hello" };
+        Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Queued, (await reply.ReplyAsync(request, null, default)).Outcome);
+        var id = Guid.Parse(request.Request);
+
+        await drain.DrainAsync();
+        Assert.Equal(S.ProviderAdmitted, replies.Outcome(id)!.Value.Receipt.State);
+        Assert.Equal(new AgentBridge.Protocol.ReplyResult(AgentBridge.Protocol.AnswerOutcome.Queued, "provider-admitted"), await reply.ReplyAsync(request, null, default));
+
+        live.Progress[id] = S.RuntimeIngested;
+        await drain.DrainAsync();
+        Assert.Equal(S.RuntimeIngested, replies.Outcome(id)!.Value.Receipt.State);
+        Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Delivered, (await reply.ReplyAsync(request, null, default)).Outcome);
+        Assert.NotNull(replies.Load(id));
+
+        live.Progress[id] = S.Processed;
+        await drain.DrainAsync();
+        Assert.Equal(S.Processed, replies.Outcome(id)!.Value.Receipt.State);
+        Assert.Null(replies.Load(id)); // terminal: the body is released
+        Assert.Equal(1, live.Sends);
+    }
+
+    // Evidence counts only from the runtime that admitted the operation, for that turn: a replacement runtime (another keeper incarnation) or a
+    // different turn proves nothing, and the receipt stays admitted.
+    [Theory]
+    [InlineData("other-turn")]
+    [InlineData("another-runtime")]
+    public async Task Runtime_evidence_counts_only_for_the_turn_this_runtime_admitted(string which)
+    {
+        using var host = Store();
+        var id = Admit(host, E());
+        var drain = Drain(Store(), runtime: live)!;
+        await drain.StartAsync();
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State);
+        if (which == "other-turn")
+        {
+            (live.Turn, live.Progress[id]) = ("turn-other", S.Processed);
+            await drain.DrainAsync();
+            drain.Dispose();
+        }
+        else
+        {
+            drain.Dispose();
+            var other = new LiveRuntime();
+            other.Progress[id] = S.Processed;
+            using var again = Drain(Store(), runtime: other)!;
+            await again.StartAsync();
+            await again.DrainAsync();
+        }
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State);
+    }
+
+    readonly LiveRuntime live = new();
+
+    // Like Copilot over ACP: admission on the prompt write, then the adapter-lifetime, ID-correlated progress of that turn; no durable query.
+    sealed class LiveRuntime : IInboxAdapter
+    {
+        public readonly Dictionary<Guid, S> Progress = [];
+        readonly HashSet<Guid> took = [];
+        public string Turn = "turn-1";
+        public int Sends;
+        public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>().ToDictionary(c => c,
+            c => c == Cap.DurableIngestionQuery ? new Capability(Support.Unsupported, "adapter-lifetime-only") : Capability.Supported), 256 * 1024), E1, new(null, new HashSet<Guid>())));
+        public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
+        {
+            Sends++; took.Add(e.Fields.OperationId);
+            return Task.FromResult(new AdapterResult(Outcome.Admitted, Turn, State: S.ProviderAdmitted));
+        }
+        public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => Task.FromResult(!took.Contains(id) && !Progress.ContainsKey(id)
+            ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new AdapterResult(Outcome.Evidence, Turn, State: Progress.GetValueOrDefault(id, S.ProviderAdmitted)));
+        public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
+        public Task QuiesceAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => Task.CompletedTask;
     }
 
     sealed class Runtime : IInboxAdapter
