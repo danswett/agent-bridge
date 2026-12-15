@@ -141,7 +141,10 @@ notes, screenshots and session turns are hidden. With an available sender the re
 sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
 that upload finish. Proven-unsent failures wait for a later foreground launch; uncertain
 uploads are retained without automatic replay. A clean run can offer retained pending
-custody; demo and self-test runs do not offer recovery. The existing recipient-key, upload setting and
+custody, except on the start after an update ended the app (a newer version, the app's own update
+hand-over, a run marked by the update hook or closing for another profile's update, whether the
+update then succeeded or failed): no dialog then, and a later start offers it.
+Demo and self-test runs do not offer recovery. The existing recipient-key, upload setting and
 accepting-relay checks remain: when unavailable, the notice says the report was not sent and
 why (no feedback key issued yet, upload off in Settings, or service unreachable) and offers
 Close only, without collecting other feedback sources.
