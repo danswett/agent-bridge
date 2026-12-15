@@ -472,7 +472,8 @@ jobs:
             }).Count
             $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
             $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
-            $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4, 5, 6, 7, 8, 9) } else { @(8, 9) }
+            # Lightest Windows shards first: a self-hosted runner runs a shard slower than a hosted one, so shards 1-2 stay hosted longest.
+            $eligible = if ($env:EVENT -eq 'push') { @(7, 5, 6, 8, 9, 3, 4, 1, 2) } else { @(8, 9) }
             $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
             # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
             # most the cap minus the VM's busy Windows runners (any pool) of its idle ones (ab-ci-vmN-*), and route the rest hosted.
@@ -682,8 +683,10 @@ jobs:
             dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan "$plan" --max-seconds 120 --max-remainder-share 0.4 --fail-remainder-share 0.6 "${args[@]}"
           done
         timeout-minutes: 5
+      # Hosted shard 1 writes the hosted key. Self-hosted, shard 7 does: the runner pool admits it first, and shard 1 stays
+      # hosted unless nearly every Windows shard is admitted.
       - name: Save NuGet packages to main's cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true' && matrix.shard == 1
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true' && contains(fromJSON('["github-hosted-1","self-hosted-7"]'), format('{0}-{1}', runner.environment, matrix.shard))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/nuget-packages
