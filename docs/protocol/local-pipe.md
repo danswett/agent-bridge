@@ -1116,7 +1116,8 @@ migrated}` only after a changed registration; repeated/no-op operations clear th
 Registration uses the packaged `agent-bridge-host.exe mcp`, never a repository or Node script.
 On startup/update only a previously owned registration is refreshed, subject to read-only
 and messaging/kill guards; a deleted entry requires fresh setup consent, not automatic recreation.
-Existing stdio MCP children are not serving-host update blockers.
+Existing stdio MCP children, and readable `agent-bridge-host` runs of `send`, `inbox read`, `fleet list` and `fleet end`,
+are clients, not serving-host update blockers; the app waits up to 10 s for non-MCP ones to end.
 
 The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
 is not registered yet. Run from outside the installation, it relays stdio to `agent-bridge-host mcp`, started

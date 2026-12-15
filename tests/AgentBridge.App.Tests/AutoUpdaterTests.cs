@@ -1212,7 +1212,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [Theory]
     [InlineData("mcp", false, true)]
     [InlineData("mcp", true, false)]
-    [InlineData("mcp --profile work", true, true)]
+    [InlineData("keeper --profile work", true, true)]
     [InlineData("\"mcp\"", true, true)]
     [InlineData("serve --profile work", true, true)]
     public void The_update_host_inventory_keeps_unreadable_or_noncanonical_clients(string args, bool image, bool started)

@@ -272,6 +272,9 @@ public sealed class AutoUpdater
 
     bool NowPress => installNow is not null && installRequest is not null;
 
+    public Func<TimeSpan, Task>? ClientsEnded { get; init; }
+    internal static readonly TimeSpan ClientsWait = TimeSpan.FromSeconds(10);
+
     // othersInPackage(this host's pid): another profile's app or host running from this
     // installation, which an update would stop; null when there is none. updater: the app's
     // ObservedUpdater, which Settings uses too, so what Settings does is reported as well.
@@ -2142,6 +2145,8 @@ public sealed class AutoUpdater
             installing = true;
             Changed();
             log($"auto-update: installing {to}, as {because}");
+            // CLI clients (a send, an inbox read) get a moment to finish before the package is ended under them.
+            if (ClientsEnded is { } clients) { await clients(ClientsWait); }
             var abandonProbes = manager.InstallationOwnsProbes();
             if (abandonProbes) { log("auto-update: detaching verified usage probe waits for the install"); }
             // The same budget, so the entry check reuses the clear scan just made; the last scan
