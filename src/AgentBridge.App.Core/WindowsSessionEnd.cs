@@ -16,7 +16,9 @@ public sealed class WindowsSessionEnd(Action complete, Action<string> log)
         if (message != EndSession || wParam == 0 || ended) { return false; }
         ended = true;
         log("Windows is ending the session (shutdown, restart or sign-out): the run is complete");
-        complete();
+        // Called from a native window procedure, where an exception that escapes ends the process: it is logged instead.
+        try { complete(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"the run could not be completed for the session end: {e.GetType().Name}"); }
         return true;
     }
 }

@@ -25,6 +25,17 @@ public sealed class WindowsSessionEndTests
         Assert.Contains("Windows is ending the session", Assert.Single(log));
     }
 
+    // It runs inside the window's native procedure: a run that cannot be completed (its marker already disposed by the quit) is logged,
+    // never thrown out of it.
+    [Fact]
+    public void A_completion_that_fails_is_logged_not_thrown()
+    {
+        var log = new List<string>();
+        var end = new WindowsSessionEnd(() => throw new ObjectDisposedException("marker"), log.Add);
+        Assert.True(end.Handle(WindowsSessionEnd.EndSession, 1));
+        Assert.Contains(log, l => l.Contains("could not be completed", StringComparison.Ordinal) && l.Contains(nameof(ObjectDisposedException), StringComparison.Ordinal));
+    }
+
     // The run Windows ended is not offered or reported on the next start: completing it is the app's own clean end.
     [Fact]
     public void A_run_completed_for_the_session_end_is_clean_on_the_next_start()
