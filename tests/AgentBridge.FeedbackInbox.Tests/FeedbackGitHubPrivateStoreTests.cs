@@ -352,6 +352,39 @@ public sealed class FeedbackGitHubPrivateStoreTests
     public void Each_identifying_shape_is_masked_and_the_sentence_reads(string note, string masked) =>
         Assert.Equal(masked, AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask(note, ["alice"], ["ALICEhost"]));
 
+    // A quoted value is masked whole however long it is: at the old 256-character bound, one past it and far past it, no word of a
+    // quoted path, URL or credential reaches the note, and an email in quotes is masked as the word it is.
+    [Theory]
+    [InlineData(256)]
+    [InlineData(257)]
+    [InlineData(1000)]
+    public void A_quoted_value_past_the_bound_is_masked_whole(int inside)
+    {
+        static string Quoted(string head, string tail, int length) => "\"" + head + new string('a', length - head.Length - tail.Length) + tail + "\"";
+        var cases = new (string Note, string[] Fragments)[]
+        {
+            ("I opened " + Quoted(@"C:\Users\zelda\", @"\Acme Merger Plan.docx", inside) + " today.", ["zelda", "Merger", "Plan.docx"]),
+            ("Mail " + Quoted("me at zelda.quux@contoso-private.example about ", " ok", inside) + " please.", ["zelda.quux", "contoso-private"]),
+            ("{\"password\": " + Quoted("horse battery staple ", " zzcorrect", inside) + "}", ["horse", "battery", "zzcorrect"]),
+            ("See " + Quoted("https://contoso-private.example/share/My Files/", "/Merger Plan.docx?sig=zzsig", inside) + " now.",
+                ["contoso-private", "Merger", "zzsig"]),
+        };
+        foreach (var (note, fragments) in cases)
+        {
+            var masked = AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask(note, [], []);
+            foreach (var fragment in fragments) { Assert.DoesNotContain(fragment, masked); }
+        }
+    }
+
+    [Fact]
+    public void A_quoted_path_cut_by_the_note_limit_is_masked_whole()
+    {
+        var note = new string('x', 3900) + " \"C:\\Users\\zelda\\Acme Merger Plan " + new string('a', 200) + ".docx\"";
+        var (_, header) = FeedbackIssueSummary.Of(Record(JsonSerializer.Serialize(new { createdAt = "2026-12-15T05:09:12Z", note })));
+        Assert.DoesNotContain("zelda", header);
+        Assert.DoesNotContain("Merger", header);
+    }
+
     [Fact]
     public void Sender_fields_carry_no_name_and_a_long_note_masks_quickly()
     {
