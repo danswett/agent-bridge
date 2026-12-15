@@ -22,17 +22,117 @@ public sealed class KeeperRegisterOpTests : IDisposable
         if (Directory.Exists(root)) { Directory.Delete(root, true); }
     }
 
+    HeadlessLaunch launch = null!;
+
     // A host that spawned Keeper for this request; the nonce is the one its launch row holds.
     async Task<(KeeperRegistration Registration, Guid Nonce)> Spawned()
     {
         store = InboxStore.Open(root, "acct", () => now);
         var spawner = new KeeperSpawner((_, _, _) => Task.FromResult(Keeper));
-        var launch = new HeadlessLaunch(store, spawner, () => now);
+        launch = new HeadlessLaunch(store, spawner, () => now);
         await launch.LaunchAsync(request);
         return (new KeeperRegistration(launch, spawner, store), store.Launch(request)!.Nonce);
     }
 
-    static JsonElement Body(Guid request, Guid nonce) => JsonSerializer.SerializeToElement(new { request = request.ToString("D"), nonce = nonce.ToString("D") });
+    const string Session = "6c3f8d2e-1b4a-4f5e-9a7b-2d1c0e9f8a76";
+    static JsonElement Named(Guid request, string session = Session) => JsonSerializer.SerializeToElement(new { request = request.ToString("D"), session });
+
+    // keeper.session (L3): only the registered keeper of the request, as the pipe shows it, names the session; it is then inbox-owned.
+    [Fact]
+    public async Task The_registered_keeper_names_its_session_and_any_other_process_is_refused()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+
+        var other = new KeeperSessionOp(() => true, () => launch, _ => Keeper with { Pid = 4343 }).Handle(new Chan(), Named(request));
+        var unread = new KeeperSessionOp(() => true, () => launch, _ => null).Handle(new Chan(), Named(request));
+        Assert.Equal(("refused", "wrong-keeper"), (Of(other, "result"), Of(other, "reason")));
+        Assert.Equal(("refused", KeeperRegistration.NotSpawned), (Of(unread, "result"), Of(unread, "reason")));
+        Assert.Equal(InputOwner.Legacy, store!.OwnerOf(Session));
+
+        Assert.Equal("committed", Of(new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request)), "result"));
+        Assert.Equal(InputOwner.Inbox, store.OwnerOf(Session));
+    }
+
+    [Fact]
+    public async Task Keeper_session_takes_exactly_a_request_and_a_session_and_refuses_naming_the_setting_before_it_is_composed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await Spawned();
+        var off = new KeeperSessionOp(() => false, () => null, _ => Keeper).Handle(new Chan(), Named(request));
+        var uncomposed = new KeeperSessionOp(() => true, () => null, _ => Keeper).Handle(new Chan(), Named(request));
+        var extra = new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(),
+            JsonSerializer.SerializeToElement(new { request = request.ToString("D"), session = Session, keeper = "4242:1" }));
+
+        Assert.Equal(("refused", KeeperRegisterOp.HeadlessOff), (Of(off, "result"), Of(off, "reason")));
+        Assert.Equal(("refused", "unavailable"), (Of(uncomposed, "result"), Of(uncomposed, "reason")));
+        Assert.Equal(("refused", "bad-argument"), (Of(extra, "result"), Of(extra, "reason")));
+        Assert.Equal(InputOwner.Legacy, store!.OwnerOf(Session));
+    }
+
+    static JsonElement Body(Guid request, Guid nonce, int version = KeeperRegisterOp.Version) =>
+        JsonSerializer.SerializeToElement(new { request = request.ToString("D"), nonce = nonce.ToString("D"), version });
+
+    static readonly KeeperHostDetails Details = new("acct", @"C:\store", @"C:\tools\copilot.exe");
+    static KeeperRegisterOp Op(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<AgentBridge.Transport.IProtocolChannel, KeeperProcess?> client) =>
+        new(enabled, registration, client, () => Details);
+
+    // Eng's L5 condition 3: a keeper of another protocol version is refused, and the ack tells the keeper the host's non-secret details.
+    [Fact]
+    public async Task Another_keeper_version_is_refused_and_the_ack_carries_the_hosts_details()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var old = await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce, KeeperRegisterOp.Version + 1));
+        Assert.Equal(("refused", "version"), (Of(old, "result"), Of(old, "reason")));
+        Assert.Null(store!.Launch(request)!.Keeper);
+
+        var ack = JsonSerializer.SerializeToElement(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(("registered", "acct", @"C:\store", @"C:\tools\copilot.exe"), (ack.GetProperty("result").GetString(),
+            ack.GetProperty("account").GetString(), ack.GetProperty("store").GetString(), ack.GetProperty("copilot").GetString()));
+    }
+
+    // session-adoption.md section 4: the switch admits new launches only. An admitted keeper names its session while it is off, and renames it
+    // after a host restart (the store reopened), while the session is still inbox-owned.
+    [Fact]
+    public async Task With_headless_turned_off_an_admitted_keeper_names_and_renames_its_session_after_a_restart()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => false, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal("committed", Of(new KeeperSessionOp(() => false, () => launch, _ => Keeper).Handle(new Chan(), Named(request)), "result"));
+
+        store!.Dispose();
+        store = InboxStore.Open(root, "acct", () => now);
+        var reopened = new HeadlessLaunch(store, new KeeperSpawner((_, _, _) => Task.FromResult(Keeper)), () => now);
+        Assert.Equal("committed", Of(new KeeperSessionOp(() => false, () => reopened, _ => Keeper).Handle(new Chan(), Named(request)), "result"));
+    }
+
+    // A session whose ownership was released (an end, or a move back to the console) is never re-owned by a late replay, and no other launch
+    // names it, so the reverse lookup finds its one launch.
+    [Fact]
+    public async Task A_released_session_is_neither_replayed_nor_named_by_another_launch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal("committed", Of(new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request)), "result"));
+        Assert.Null(store!.SetOwner(Session, InputOwner.Inbox, InputOwner.Legacy));
+
+        var replay = new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request));
+        Assert.Equal(("refused", "session-released"), (Of(replay, "result"), Of(replay, "reason")));
+        Assert.Equal(InputOwner.Legacy, store.OwnerOf(Session));
+
+        var second = Guid.NewGuid();
+        await launch.LaunchAsync(second);
+        var other = Keeper with { Pid = 5151 };
+        Assert.Null(store.Register(second, store.Launch(second)!.Nonce, other.Identity));
+        var taken = new KeeperSessionOp(() => true, () => launch, _ => other).Handle(new Chan(), Named(second));
+        Assert.Equal(("refused", "session-named-elsewhere"), (Of(taken, "result"), Of(taken, "reason")));
+        Assert.Equal(request, store.LaunchOf(Session));
+    }
+
 
     static string Of(object reply, string name) => JsonSerializer.SerializeToElement(reply).GetProperty(name).GetString()!;
 
@@ -41,10 +141,26 @@ public sealed class KeeperRegisterOpTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
-        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper);
+        var op = Op(() => true, () => registration, _ => Keeper);
 
         Assert.Equal("registered", Of(await op.HandleAsync(new Chan(), Body(request, nonce)), "result"));
         Assert.Equal(Keeper.Identity, store!.Launch(request)!.Keeper);
+    }
+
+    // L4: only an acked registration records the keeper's connection, so the host can end or wake that keeper on it.
+    [Fact]
+    public async Task Only_an_acked_registration_records_the_keepers_connection()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var recorded = new List<Guid>();
+        var other = new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }, () => Details, (r, _) => recorded.Add(r));
+        await other.HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Empty(recorded);
+
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, (r, _) => recorded.Add(r));
+        await op.HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal([request], recorded);
     }
 
     [Fact]
@@ -53,8 +169,8 @@ public sealed class KeeperRegisterOpTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
 
-        var other = await new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }).HandleAsync(new Chan(), Body(request, nonce));
-        var unread = await new KeeperRegisterOp(() => true, () => registration, _ => null).HandleAsync(new Chan(), Body(request, nonce));
+        var other = await Op(() => true, () => registration, _ => Keeper with { Pid = 4343 }).HandleAsync(new Chan(), Body(request, nonce));
+        var unread = await Op(() => true, () => registration, _ => null).HandleAsync(new Chan(), Body(request, nonce));
 
         Assert.Equal(("refused", KeeperRegistration.NotSpawned), (Of(other, "result"), Of(other, "reason")));
         Assert.Equal(("refused", KeeperRegistration.NotSpawned), (Of(unread, "result"), Of(unread, "reason")));
@@ -68,15 +184,15 @@ public sealed class KeeperRegisterOpTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
-        var off = await new KeeperRegisterOp(() => false, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var off = await Op(() => false, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
         Assert.Equal("registered", Of(off, "result"));
 
         store!.Dispose();
         store = InboxStore.Open(root, "acct", () => now);
         var restarted = new KeeperSpawner((_, _, _) => Task.FromResult(Keeper));
         var again = new KeeperRegistration(new HeadlessLaunch(store, restarted, () => now), restarted, store);
-        var replay = await new KeeperRegisterOp(() => false, () => again, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
-        var other = await new KeeperRegisterOp(() => false, () => again, _ => Keeper with { StartedAt = Keeper.StartedAt.AddSeconds(1) }).HandleAsync(new Chan(), Body(request, nonce));
+        var replay = await Op(() => false, () => again, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var other = await Op(() => false, () => again, _ => Keeper with { StartedAt = Keeper.StartedAt.AddSeconds(1) }).HandleAsync(new Chan(), Body(request, nonce));
         Assert.Equal("registered", Of(replay, "result"));
         Assert.Equal(("refused", KeeperRegistration.NotSpawned), (Of(other, "result"), Of(other, "reason")));
     }
@@ -84,8 +200,8 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Fact]
     public async Task Before_the_path_is_composed_the_refusal_names_the_setting_while_it_is_off()
     {
-        var off = await new KeeperRegisterOp(() => false, () => null, _ => Keeper).HandleAsync(new Chan(), Body(request, Guid.NewGuid()));
-        var uncomposed = await new KeeperRegisterOp(() => true, () => null, _ => Keeper).HandleAsync(new Chan(), Body(request, Guid.NewGuid()));
+        var off = await Op(() => false, () => null, _ => Keeper).HandleAsync(new Chan(), Body(request, Guid.NewGuid()));
+        var uncomposed = await Op(() => true, () => null, _ => Keeper).HandleAsync(new Chan(), Body(request, Guid.NewGuid()));
 
         Assert.Equal(("refused", KeeperRegisterOp.HeadlessOff), (Of(off, "result"), Of(off, "reason")));
         Assert.Contains("agents.headless.copilot", Of(off, "message"));
@@ -119,7 +235,8 @@ public sealed class KeeperRegisterOpTests : IDisposable
         "{}",
         """{"request":"not-a-guid","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90"}""",
         """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11"}""",
-        """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90","keeper":"4242:1"}""",
+        """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90","version":1,"keeper":"4242:1"}""",
+        """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90"}""",
         "[]",
     };
 
@@ -128,7 +245,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (registration, _) = await Spawned();
-        var reply = await new KeeperRegisterOp(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), JsonDocument.Parse(body).RootElement);
+        var reply = await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), JsonDocument.Parse(body).RootElement);
 
         Assert.Equal(("refused", "bad-argument"), (Of(reply, "result"), Of(reply, "reason")));
     }

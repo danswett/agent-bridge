@@ -27,7 +27,8 @@ public static class FleetLaunchCommands
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
         "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
-        "caller-ended", "workspace"];
+        "caller-ended", "workspace", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed",
+        LaunchService.BusyCode, LaunchService.StartFailedCode, LaunchService.CredentialCode];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In,
@@ -168,6 +169,7 @@ public static class FleetLaunchCommands
             if (!seen.Add(flag)) { Invalid(); }
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
             if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
+            if (flag == "--headless") { values.Add("headless", true); continue; }
             if (flag == "--wait")
             {
                 var seconds = 600;
@@ -211,6 +213,9 @@ public static class FleetLaunchCommands
             (values["model"], values["effort"], values["context"], values["displayRole"]) = (settings.Model, settings.Effort, settings.Context, settings.Kind);
             roleLaunch = settings;
         }
+        // The keeper's ACP runtime applies only the model, so an effort or context (given, or from the role) is refused, never dropped.
+        if (values.ContainsKey("headless") && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
+        { throw new ArgumentRefused("--headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them"); }
         if (promptFile is not null)
         {
             using var promptReader = promptFile == "-" ? null
@@ -327,7 +332,7 @@ public static class FleetLaunchCommands
         return (new(input.Request, input.Grant, receipt.Generation > 0 ? receipt.Generation : null,
             input.Target == "auto" ? receipt.Target ?? "auto" : input.Target ?? "local",
             outcome, session is null ? null : Guid.Parse(session).ToString("N")[..16], session, receipt.Permissions,
-            confirmed, confirmed ? null : receipt.Reason ?? "policy", uncertain, remaining, receipt.PlacementReason),
+            confirmed, confirmed ? null : receipt.Reason ?? (uncertain ? "unconfirmed" : "policy"), uncertain, remaining, receipt.PlacementReason),
             confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
     }
 

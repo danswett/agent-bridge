@@ -1294,7 +1294,7 @@ public partial class MergeRuleTests
             Assert.Contains($"repos/danswett/agent-bridge/compare/main...{Head}", github.RestPaths);
             Assert.Contains("sensitive: docs/old.md", dry.ToString(), StringComparison.Ordinal);
             Assert.Empty(github.Posted);
-            Assert.Equal([$"{Head} success merge-rule Copilot reviewed abcdef0; every check passed; independent review on file https://run"], changed.Posted);
+            Assert.Matches($"^{Head} success merge-rule Copilot reviewed abcdef0; every check passed; independent review on file https://run\\?generation=[0-9a-f]{{16}}$", Assert.Single(changed.Posted));
         }
         finally
         {
@@ -4313,7 +4313,8 @@ public partial class MergeRuleTests
             var name = step.Children.TryGetValue("name", out var value) ? value.ToString() : "";
             var expected = !failed && (name switch
             {
-                "Let a burst of events settle" or "Build main's evaluator" => off,
+                "Let a burst of events settle" or "Build main's evaluator" or "Main's whole tree, to build its evaluator"
+                    or "The .NET SDK, to build main's evaluator" => off,
                 "Restore main's built evaluator" => !off,
                 _ => true,
             });
@@ -4440,6 +4441,24 @@ public partial class MergeRuleTests
                     while (tokens[position] == ",") { position++; args.Add(Or()); }
                     Assert.Equal(")", tokens[position++]);
                     return string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args.ToArray());
+                }
+                if (token == "fromJSON")
+                {
+                    // Enough of GitHub's fromJSON for a number held in a variable.
+                    Assert.Equal("(", tokens[position++]);
+                    var json = Assert.IsType<string>(Or());
+                    Assert.Equal(")", tokens[position++]);
+                    return int.Parse(json, System.Globalization.CultureInfo.InvariantCulture);
+                }
+                if (token == "contains")
+                {
+                    // GitHub's contains on two strings: a substring, ignoring case.
+                    Assert.Equal("(", tokens[position++]);
+                    var search = Or();
+                    Assert.Equal(",", tokens[position++]);
+                    var item = Or();
+                    Assert.Equal(")", tokens[position++]);
+                    return search is string s && item is string i && s.Contains(i, StringComparison.OrdinalIgnoreCase);
                 }
                 if (token == "startsWith")
                 {
@@ -4890,6 +4909,29 @@ public partial class MergeRuleTests
         }
     }
 
+    // Design §3.10: with the release-train switch on, a push run may leave out the Arm64 app legs when their x64 siblings ran;
+    // a present one still counts, a whole missing family still holds, and with the switch off a missing producer holds.
+    [Theory]
+    [InlineData("true", "absent", "success")]
+    [InlineData("TRUE", "absent", "success")]
+    [InlineData("true", "failure", "failure")]
+    [InlineData("true", "success", "success")]
+    [InlineData("true", "family-absent", "failure")]
+    [InlineData("false", "absent", "failure")]
+    [InlineData(null, "absent", "failure")]
+    public void A_release_train_push_may_leave_out_only_the_Arm64_app_legs(string? train, string arm64, string state)
+    {
+        var jobs = ProductRun();
+        if (arm64 == "family-absent")
+            jobs = With(With(jobs, "app-pack (win-x64)", "absent"), "app-pack (win-arm64)", "absent");
+        else
+            jobs = With(With(jobs, "app-pack (win-arm64)", arm64), "app (win-arm64)", arm64);
+
+        var (posted, _) = JudgeRealMain(new() { [6] = jobs }, train: train);
+
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("green", "success")]
     [InlineData("failed", "failure")]
@@ -5029,7 +5071,7 @@ public partial class MergeRuleTests
     // Conclusion "running" is an unfinished job; "infra" a setup step that failed with a 503. Run `going` is itself still in progress.
     // Every run's plan records that it relied on none, unless `records` says otherwise ("" for no record).
     static (string Posted, string Output) JudgeRealMain(Dictionary<long, Dictionary<string, string?>> runs, long going = 0,
-        Dictionary<long, string>? records = null, Dictionary<long, string>? raw = null, string[]? pages = null, string? notes = null)
+        Dictionary<long, string>? records = null, Dictionary<long, string>? raw = null, string[]? pages = null, string? notes = null, string? train = null)
     {
         var jobs = runs.ToDictionary(run => run.Key, run => JsonSerializer.Serialize(new
         {
@@ -5054,7 +5096,7 @@ public partial class MergeRuleTests
             annotations: notes ?? """[{"annotation_level":"failure","message":"Response status code does not indicate success: 503."}]""");
         var output = new StringWriter();
         var config = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml");
-        MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, () => MainNow, _ => null);
+        MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, () => MainNow, name => name == "AB_CI_RELEASE_TRAIN" ? train : null);
         return (Assert.Single(github.Posted), output.ToString());
     }
 
@@ -6143,6 +6185,8 @@ public partial class MergeRuleTests
         public string CheckpointPoster { get; set; } = "github-actions[bot]";
         public string? OldCheckpointPoster { get; init; }
         public bool MixedCaseCheckpoints { get; init; }
+        /// <summary>The open pull requests GitHub says there are; unset: as many as are listed.</summary>
+        public int? OpenTotal { get; init; }
 
         /// <summary>What every read of main's CI fails with, while set (failMain's is HTTP 502).</summary>
         public string? MainError { get; set; } = failMain ? "gh: HTTP 502" : null;
@@ -6231,7 +6275,8 @@ public partial class MergeRuleTests
                 return pr.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest").GetRawText();
             });
             var pageInfo = listFailsAfterFirstPage ? """{"hasNextPage": true, "endCursor": "c1"}""" : """{"hasNextPage": false, "endCursor": null}""";
-            return JsonDocument.Parse("""{"data": {"repository": {"pullRequests": {"pageInfo": """ + pageInfo + """, "nodes": [""" + string.Join(",", nodes) + "]}}}}");
+            var total = OpenTotal ?? nodes.Count();
+            return JsonDocument.Parse("""{"data": {"repository": {"pullRequests": {"totalCount": """ + total + """, "pageInfo": """ + pageInfo + """, "nodes": [""" + string.Join(",", nodes) + "]}}}}");
         }
 
         public JsonDocument Rest(string path)
@@ -6343,7 +6388,7 @@ public partial class MergeRuleTests
                 var page = path.Contains("&page=", StringComparison.Ordinal)
                     ? int.Parse(path[(path.LastIndexOf('=') + 1)..], System.Globalization.CultureInfo.InvariantCulture) : 0;
                 var history = Checkpoints.Select((c, i) =>
-                    new { context = MixedCaseCheckpoints && i < 2 ? "MERGE-RULE-GENERATION" : "merge-rule-generation",
+                    new { id = 1000L + i, context = MixedCaseCheckpoints && i < 2 ? "MERGE-RULE-GENERATION" : "merge-rule-generation",
                         state = c.State, description = c.Generation,
                         creator = new { login = c.Generation == "old" ? OldCheckpointPoster ?? CheckpointPoster : CheckpointPoster } }).Reverse();
                 if (page > 0) history = history.Skip((page - 1) * 100).Take(100);

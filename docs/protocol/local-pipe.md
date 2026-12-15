@@ -782,16 +782,43 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, launch once) registers for the launch the host spawned it for:
 
 ```json
-{ "id": 1, "op": "keeper.register", "data": { "request": "<launch request id>", "nonce": "<one-shot nonce>" } }
+{ "id": 1, "op": "keeper.register", "data": { "request": "<launch request id>", "nonce": "<one-shot nonce>", "version": 1 } }
 ```
 
 No credential is asked for: the keeper's identity is the pipe client's process id and start time, read by the host from the pipe, never
 anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
-from the process the launch row already holds. The reply is `{ "result": "registered" }` or `{ "result": "refused", "reason", "message" }`.
+from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
+`version` (Engineering's L5 condition 3: refused, never half-served). The reply is
+`{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
+secret, the launch's account is put in the keeper's environment at spawn) or `{ "result": "refused", "reason", "message" }`.
 The switch `agents.headless.copilot` admits new launches only: an admitted keeper registers, and replays its ack, while it is off.
-Reasons: `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message names it),
-`unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each a UUID), `keeper-not-spawned`, and the
+Reasons: `version`, `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message
+names it), `unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each
+a UUID, and a numeric `version`), `keeper-not-spawned`, and the
 launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
+
+The keeper keeps that connection open. The host's events to it there are `keeper.wake` (its session has new work; a hint, since the keeper also
+drains on a timer and on reconnect) and `keeper.end` (end the runtime). A closed connection does not end the keeper.
+
+### `keeper.session` (headless launch, L3)
+
+After ACP `session/new`, and before any prompt, the keeper names the session it started (agreed with MESSAGING, Dec 13):
+
+```json
+{ "id": 2, "op": "keeper.session", "data": { "request": "<launch request id>", "session": "<lowercase session UUID>" } }
+```
+
+The host takes it only from the keeper registered for that request, identified by the pipe exactly as for `keeper.register`, and persists the
+session's input as inbox-owned before it acks; the first prompt is then an ordinary inbox append, never typed. The reply is
+`{ "result": "committed" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `headless-off`, `unavailable`, `bad-argument`,
+`keeper-not-spawned` (the client process could not be read), `unknown-request`, `not-registered`, `wrong-keeper`, `bad-session`,
+`session-named` (this launch already named another session), `session-owned` (the session is already inbox-owned by something else),
+`session-released` (this launch's session is no longer inbox-owned: ended or moved back to the console; a late replay never re-owns it),
+`session-named-elsewhere` (another launch named this session, so a launch is found by its session unambiguously), and the sessions gate's
+`backpressure: sessions`. The launch row records the named session in the same transaction, so the same keeper naming the same session again,
+after a lost ack or a host restart (reattach), is acked again while the session is inbox-owned. `agents.headless.copilot` admits new launches
+only: an admitted keeper names its session while it is off; `headless-off` means the path is not composed and the switch is off. On a refusal
+the keeper ends its runtime. Windows only.
 
 ### `inbox.register` (#6156)
 
@@ -889,6 +916,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `host.restart` | none | `{ "restarting": true }`, then the host stops, and once it has finished (every disposal done, the profile's lock let go, however long that takes) is replaced and exits. Started any earlier, the replacement could give up waiting for the lock and leave no host at all (#239). A host run by the logon task's launcher (`agent-bridge-hostw`) exits with code 75 and the launcher starts the replacement, which it keeps watching for crashes (#106); any other host starts its own replacement |
 | `host.stop` | `{ "abandonUsageProbes"?: bool, "plannedReplacement"?: bool }` (both default false) | `{ "stopping": true }`, then the host exits. Only an update sets `abandonUsageProbes`: after the delivery/typing stop lease is acquired, shutdown skips waiting for standalone usage probes. Ordinary Stop retains its drain. Older hosts ignore this field and can still exceed the app's 10 s exit timeout while a probe drains. `plannedReplacement` (an update whose host the app starts again) has the host hand its hook-intake cursor to the replacement ([v1-update.md](v1-update.md)); with a withdrawal pending, a handled event undeleted, an intake gap or a stale heartbeat no handover is written, so its Codex approvals stay fail-closed (answered at the machine); the stop itself goes ahead, and older hosts ignore the field |
 | `host.probes.hold` | none | `{ "busy": bool, "why"?: string }`. For the next 15 minutes, extended by each call, the host starts no usage probe whose process goes with it (Codex's standalone app-server), and `busy` says whether one is still answering or within its grace after the last answer. Ordinary Stop, Restart and unverified-owner installs wait until it is not; a failed or refused call, or a host still busy after 11 minutes, is not stopped at all. Only `unknown op` (an older host, which runs no such probe) lets that stop go on. Installs, including local Restart to update, skip this call and other profiles' probe holds only with verified installation ownership (#6482); missing, stale or mixed ownership retains the live hold. Older hosts' shutdown drain can still make an install fail and retry ([app-windows.md](../app-windows.md)). Refused to anything but the app |
+| `host.crashes` | none | `{ "records": [...] }`: the host's newest crash records (#742), at most 3 and none older than 7 days, newest first, each exactly as `JournalCodec` writes it ([v1-diagnostics.md](v1-diagnostics.md)): an `UnhandledException` the host's handler kept, or a `HostStopped` that failed. Closed fields only: no message, path or argument. The app offers the newest one it has not offered before on its next launch ([crash-reports.md](../design/crash-reports.md)). The host reads its journal for this at most once per 30 s; a call inside that answers what the last read found. An older host answers `unknown op`, and nothing is offered. Refused to anything but the app |
 | `host.relay.account` | `{ "device"?: device id }`: the app's own relay device id, so the host never accepts a management command from the app beside it (#801); an older app sends nothing | `{ "relay", "token", "accountId", "login" }`: the account this host signed in to, and the relay that issued it, so the app can reach the account's other machines through the relay as a device of its own (kind `app`, with its own key) without a second sign-in. `token` is a bearer credential for that relay only. Fails with `this host is not signed in to the relay` before a sign-in, and on a `--local-only` host |
 | `manage.*` | any | Refused to every caller, the app included: `managing a machine from another device goes through the relay; on this machine, use the app's Settings`. Managing a machine from another device ([v1-sessions.md](v1-sessions.md#managing-a-machine)) is through the relay only, so the #67 guard on `host.restart` and `host.stop` gains no way around it |
 | `host.update.report` | `{ "state": UpdateState, "taken"?: [request], "carriesUpdateNow"?: bool }`: what the app's updater is doing, the presses in `updateAsks` it has taken on, and whether it can carry out an Update now (#1159; absent from an older app, whose machine then offers none, `updateNowWhy` `old-app`) ([v1-update.md](v1-update.md)) | `{ "ok": true }`. The host serves the state to the account's other devices (`update.*`) until the app's connection closes, then says the app is not running, and drops the presses taken from `updateAsks`. `canUpdateNow`, `updateNowWhy`, `updateNowAt` and `busy` are the host's own, and dropped from what the app reports. Refused to anything but the app: `only the Slipgates app beside this host reports its updates, and takes other devices' presses of Install` |

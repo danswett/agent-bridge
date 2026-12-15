@@ -24,7 +24,8 @@ public sealed class CiMainPathTests
         Assert.False(jobs.Children.ContainsKey("light"));
         var job = (YamlMappingNode)jobs[id];
         var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToList();
-        Assert.Equal("ubuntu-latest", job["runs-on"].ToString());
+        // Hosted unless a main push takes ab-ci-linux (CiRunnerRoutingTests pins the route).
+        Assert.EndsWith("|| 'ubuntu-latest' }}", job["runs-on"].ToString(), StringComparison.Ordinal);
         Assert.Equal($"needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.{id} == 'true'", job["if"].ToString());
         var uses = steps.Where(s => s.Children.ContainsKey("uses")).Select(s => s["uses"].ToString()).ToList();
         Assert.Contains(uses, u => u.StartsWith(setup, StringComparison.Ordinal));

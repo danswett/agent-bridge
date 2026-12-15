@@ -26,15 +26,21 @@ static class RecoveryFeedback
             w.WriteString("ExceptionType", ExceptionType(run.Crash));
             if (run.CrashHResult is { } hresult) { w.WriteNumber("HResult", hresult); }
             else { w.WriteNull("HResult"); }
+            if (run.UncleanExits is >= 1 and <= UncleanExitCount.Max) { w.WriteNumber("UncleanExits", run.UncleanExits.Value); }
+            else { w.WriteNull("UncleanExits"); }
+            // #742: a host crash names its component; an app report has none, as before.
+            if (run.Component == HostComponent) { w.WriteString("Component", HostComponent); }
             w.WriteEndObject();
             w.WriteEndObject();
         }
         if (buffer.Length > FeedbackLimits.MaxBundleBytes) { return new FeedbackGatherResult.Refused(FeedbackRefusalReason.BundleTooLarge); }
-        return new FeedbackGatherResult.Ready(Restore(buffer.ToArray(), id, createdAt));
+        return new FeedbackGatherResult.Ready(Restore(buffer.ToArray(), id, createdAt, run.Component == HostComponent));
     }
 
-    internal static FeedbackBundle Restore(byte[] bytes, byte[] id, DateTimeOffset createdAt) => new(bytes, id, createdAt,
-        [new("recovery", "Previous app run", "Structured metadata only. Diagnostic text, names, machine/session identifiers, notes, images and turns are excluded.", bytes.Length, false)]);
+    public const string HostComponent = HostCrashOffer.Component;
+
+    internal static FeedbackBundle Restore(byte[] bytes, byte[] id, DateTimeOffset createdAt, bool host = false) => new(bytes, id, createdAt,
+        [new("recovery", host ? "Host crash" : "Previous app run", "Structured metadata only. Diagnostic text, names, machine/session identifiers, notes, images and turns are excluded.", bytes.Length, false)]);
 
     public static bool IsAllowed(JsonElement root)
     {
@@ -43,7 +49,15 @@ static class RecoveryFeedback
             || root.GetProperty("schema").GetString() != FeedbackLimits.Schema
             || !Date(root.GetProperty("createdAt"), false)) { return false; }
         var r = root.GetProperty("recovery");
-        if (!Fields(r, "Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult")) { return false; }
+        // UncleanExits (#6741) is optional, so a report stored before it existed stays valid.
+        var exits = r.TryGetProperty("UncleanExits", out var count);
+        // Component (#742) is optional too, and only ever the host.
+        var component = r.TryGetProperty("Component", out var named);
+        if (!Fields(r, ["Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult",
+                .. exits ? ["UncleanExits"] : Array.Empty<string>(), .. component ? ["Component"] : Array.Empty<string>()])
+            || exits && count.ValueKind != JsonValueKind.Null
+                && !(count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var n) && n is >= 1 and <= UncleanExitCount.Max)
+            || component && !(named.ValueKind == JsonValueKind.String && named.GetString() == HostComponent)) { return false; }
         var duration = r.GetProperty("SecondsStalled");
         var hresult = r.GetProperty("HResult");
         return Text(r.GetProperty("Version"), VersionOf) && Text(r.GetProperty("ExceptionType"), ExceptionType)
@@ -64,7 +78,7 @@ static class RecoveryFeedback
         || e.ValueKind == JsonValueKind.String && e.TryGetDateTimeOffset(out _);
     static bool Text(JsonElement e, Func<string?, string?> normalize) => e.ValueKind == JsonValueKind.Null
         || e.ValueKind == JsonValueKind.String && normalize(e.GetString()) is { } known && known == e.GetString();
-    static string? VersionOf(string? value)
+    internal static string? VersionOf(string? value)
     {
         if (value is null || value.Length > 256) { return null; }
         var end = value.IndexOfAny(['-', '+']);
@@ -91,7 +105,7 @@ static class RecoveryFeedback
                 or "System.ObjectDisposedException" or "System.TimeoutException" or "System.OutOfMemoryException"
                 or "System.StackOverflowException" or "System.AccessViolationException" or "System.IO.IOException"
                 or "System.OperationCanceledException" or "System.Threading.Tasks.TaskCanceledException"
-                or "System.Runtime.InteropServices.COMException" => type,
+                or "System.Runtime.InteropServices.COMException" or "Microsoft.UI.Xaml.LayoutCycleException" => type,
             _ => null,
         };
     }

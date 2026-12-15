@@ -43,13 +43,13 @@ public sealed partial class SettingsView : UserControl
         if (e.PropertyName is "" or nameof(SettingsViewModel.AgentOffers)) { AnnounceOffers(); }
         if (e.PropertyName == nameof(SettingsViewModel.WorkspaceApprovalStatus))
         {
-            DispatcherQueue.TryEnqueue(() => FrameworkElementAutomationPeer.CreatePeerForElement(WorkspaceApprovalStatusLine)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged));
+            DispatcherQueue.TryEnqueueGuarded(() => FrameworkElementAutomationPeer.CreatePeerForElement(WorkspaceApprovalStatusLine)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged));
         }
     }
 
     // After the binding has put the new words in.
     void AnnounceUpdate() =>
-        DispatcherQueue.TryEnqueue(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(UpdateStatusText)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
+        DispatcherQueue.TryEnqueueGuarded(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(UpdateStatusText)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
 
     // The page came into view: the log is read then, not on every host event.
     public void Opened()

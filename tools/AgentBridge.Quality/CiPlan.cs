@@ -93,20 +93,23 @@ static partial class CiPlan
     // App and installer use their own plan outputs, on main too (#1910); manual whole-ring
     // plans still select both. Other jobs keep the selector-independent whole-ring bypass.
     // A job whose every leg the catalog makes post-merge skips pull requests (#3209).
-    static string GatedJobIf(string id, bool postMerge, bool usesPack)
+    static string GatedJobIf(string id, bool postMerge, bool usesPack, bool usesPool = false)
     {
         var selected = id is "app-pack" or "app" or "app-installer"
             ? $"needs.plan.outputs.{id} == 'true'"
             : $"needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.{id} == 'true'";
         // Consumers fail on unavailable input rather than inheriting the producer's implicit skip.
-        var guards = (id == "app-installer" || id == "app" && usesPack ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "");
+        var guards = (id == "app-installer" || id == "app" && usesPack ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "")
+            // A main push with AB_CI_MAIN_PUSH_SHARDS skips runner-pool on purpose (docs/design/ci-runners.md); a failed one still stops product.
+            + (usesPool ? "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped') && " : "");
         return guards.Length == 0 ? selected : $"{guards}({selected})";
     }
 
     // Tiers (quality/README.md §4.9, #3209): a pull request runs only blocking legs, main both. A
     // job with some post-merge legs lists them in its matrix include only off pull requests.
     const string NotPullRequest = "github.event_name != 'pull_request'";
-    [GeneratedRegex(@"^\$\{\{ fromJSON\(format\('\[\{0\}\{1\}\]', '(?<blocking>[^']*)', github\.event_name != 'pull_request' && ',(?<post>[^']*)' \|\| ''\)\) \}\}$")]
+    // A push on the release train may also leave the post-merge legs to the release dispatch (docs/design/validation-rings-and-release-train.md §3.10).
+    [GeneratedRegex(@"^\$\{\{ fromJSON\(format\('\[\{0\}\{1\}\]', '(?<blocking>[^']*)', github\.event_name != 'pull_request'(?: && !\(github\.event_name == 'push' && vars\.AB_CI_RELEASE_TRAIN == 'true' && needs\.plan\.outputs\.app-installer != 'true'\))? && ',(?<post>[^']*)' \|\| ''\)\) \}\}$")]
     private static partial Regex TierInclude();
     [GeneratedRegex(@"\$\{\{ matrix\.([A-Za-z0-9_-]+) \}\}")]
     private static partial Regex MatrixName();
@@ -198,7 +201,7 @@ static partial class CiPlan
             if (!ReadsPlan().IsMatch(condition))
                 continue;
             gated.Add(id);
-            var expected = GatedJobIf(id, pullRequestOff.Contains(id), Needs(job).Contains("app-pack"));
+            var expected = GatedJobIf(id, pullRequestOff.Contains(id), Needs(job).Contains("app-pack"), Needs(job).Contains("runner-pool"));
             if (condition != expected)
                 Add($"ci.yml job {id} is gated on the plan, but its if: isn't exactly: {expected}");
         }

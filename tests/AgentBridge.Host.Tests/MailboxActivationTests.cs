@@ -59,7 +59,7 @@ public sealed partial class MailboxActivationTests : IDisposable
             if (plan.Final?.Invoke() is not null) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "stopped")); }
             Sent.Add(send);
             if (send.Enter && Next.Enter is { } status) { return Task.FromResult(new InjectionResult(status, "lost")); }
-            Rows = send.Enter ? Box() : Box(send.Text, Next.Width, Next.Width + 3);
+            Rows = send.Enter || send.Text.EndsWith('\u0015') ? Box() : Box(send.Text, Next.Width, Next.Width + 3); // Ctrl+U: a clear
             if (!send.Enter) { AfterPaste?.Invoke(); }
             if (!send.Enter && PasteResult is { } pasted) { return Task.FromResult(pasted); }
             return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "ok") { TextWritten = send.Text.Length, TextFingerprint = InjectionResult.Fingerprint(send.Text) });

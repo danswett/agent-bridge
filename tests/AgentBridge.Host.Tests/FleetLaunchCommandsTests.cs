@@ -592,6 +592,7 @@ public sealed class FleetLaunchCommandsTests
     [InlineData(new[] { "--effort", "high" }, 2, "role builder launches with effort medium, not high")]
     [InlineData(new[] { "--role", "tester" }, 2, "role tester is not in the role catalog (fleet.roles)")]
     [InlineData(new[] { "--role", "broken" }, 2, "role catalog unavailable: fleet.roles")]
+    [InlineData(new[] { "--headless" }, 2, "--headless takes no effort or context yet")]
     [InlineData(new[] { "--json", "-" }, 2, "stage=arguments reason=bad-argument")]
     public async Task Role_takes_the_catalogs_launch_settings_or_refuses_before_any_host_call(string[] extra, int exit, string expected)
     {
@@ -712,6 +713,49 @@ public sealed class FleetLaunchCommandsTests
         var result = await Run([.. Flags, "--end-when-idle", .. extra.Split(' ')], (_, _) => throw new Exception("must not connect"));
         Assert.Equal(2, result.Exit);
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+    }
+
+    static string[] HeadlessFlags => ["fleet", "launch", "--request", Request.ToString(), "--name", Input.Name,
+        "--workspace", "repo", "--agent", "copilot", "--headless"];
+
+    [Fact]
+    public async Task The_headless_switch_is_sent_as_true_in_an_ungranted_copilot_launch()
+    {
+        FleetLaunchInput? sent = null;
+        var result = await Run(HeadlessFlags, (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty }) : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(Input with { Grant = Guid.Empty, Agent = "copilot", Headless = true }, sent);
+        Assert.Contains("\"headless\":true", JsonSerializer.Serialize(sent, ProtocolJson.Options));
+        Assert.DoesNotContain("headless", JsonSerializer.Serialize(Input, ProtocolJson.Options));
+    }
+
+    [Theory]
+    [InlineData("--headless")]
+    [InlineData("--isolated")]
+    [InlineData("--grant b7e5a0de-4f3c-4a52-8e1f-2d9c6a1b7c33")]
+    [InlineData("--effort high")] // its ACP runtime applies only the model: refused, never dropped
+    [InlineData("--context long_context")]
+    public async Task Headless_given_twice_isolated_granted_or_with_effort_or_context_refuses_without_contacting_the_host(string extra)
+    {
+        var result = await Run([.. HeadlessFlags, .. extra.Split(' ')], (_, _) => throw new Exception("must not connect"));
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+    }
+
+    [Theory]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"claude","headless":true}""")]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","headless":false}""")]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","effort":"high","headless":true}""")]
+    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","context":"long_context","headless":true}""")]
+    public void Headless_input_for_another_agent_set_false_or_with_effort_or_context_is_a_bad_argument(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal("bad-argument", Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(document.RootElement)).Message);
     }
 
     [Theory]
@@ -976,6 +1020,32 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal("refused", result.Json.GetProperty("outcome").GetString());
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
         Assert.False(result.Json.TryGetProperty("remaining", out _));
+    }
+
+    [Theory]
+    [InlineData(null, "unconfirmed")]
+    [InlineData("target-not-ready", "target-not-ready")]
+    [InlineData("target-not-registered", "target-not-registered")]
+    public async Task An_unconfirmed_receipt_shows_its_own_code_never_policy(string? reason, string shown)
+    {
+        var receipt = new FleetLaunchReceipt(Request, Grant, 0, new(LaunchOutcome.Unconfirmed), null, false, null, null, reason);
+        var result = await Run(Flags, (op, _) => Task.FromResult(JsonSerializer.SerializeToElement(
+            op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(7, result.Exit);
+        Assert.Equal(("unconfirmed", shown), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+    }
+
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("start-failed")]
+    [InlineData("credential")]
+    public async Task A_refused_receipt_with_a_launch_service_code_shows_that_code(string reason)
+    {
+        var receipt = new FleetLaunchReceipt(Request, Grant, 0, new(LaunchOutcome.Refused), null, false, null, null, reason);
+        var result = await Run(Flags, (op, _) => Task.FromResult(JsonSerializer.SerializeToElement(
+            op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(5, result.Exit);
+        Assert.Equal(("refused", reason), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
     }
 
     [Fact]

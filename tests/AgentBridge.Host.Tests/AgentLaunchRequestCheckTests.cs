@@ -17,6 +17,11 @@ public sealed class AgentLaunchRequestCheckTests
     public void A_plain_ask_only_request_is_allowed() =>
         Assert.Null(AgentLaunchRequestCheck.Check(Request(), []));
 
+    [Theory, InlineData(true), InlineData(false)]
+    public void Only_a_fleet_launch_may_ask_for_a_headless_copilot_session(bool fleet) =>
+        Assert.Equal(fleet ? null : "An agent launch cannot set headless; an ungranted fleet launch can.",
+            AgentLaunchRequestCheck.Check(Request("\"agent\":\"copilot\",\"headless\":true"), [], fleet));
+
     [Theory, InlineData("[]"), InlineData("""["fleet-kusto","fleet-ado"]""")]
     public void An_agent_session_launch_may_carry_ordered_task_profile_opt_ins(string value) =>
         Assert.Null(AgentLaunchRequestCheck.Check(Request("\"agent\":\"agency\",\"mcpProfiles\":" + value), []));

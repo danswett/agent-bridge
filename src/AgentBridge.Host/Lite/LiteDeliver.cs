@@ -56,7 +56,7 @@ public sealed class LiteDeliver(
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
     // r-l staging (console-input-retirement.md): the shared sessions.inputOwner gate and where an inbox-owned session's mail goes
-    // (InboxReplies.ReplyAsync once r-t wires it). Such mail never enters the typed lane, its doorbell or a screen read. Unset changes nothing.
+    // (the host binds HostInboxDelivery.ReplyAsync, over InboxReplies). Such mail never enters the typed lane, its doorbell or a screen read. Unset changes nothing.
     internal IInputOwnership? InputOwnership { get; init; }
     internal Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? InboxReply { get; init; }
 
