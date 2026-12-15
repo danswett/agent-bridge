@@ -88,6 +88,18 @@ public sealed partial class AgentCredentialsTests
     }
 
     [Fact]
+    public void A_wrapper_holding_a_lock_in_another_sessions_folder_never_attributes_the_caller_to_that_session()
+    {
+        // VM4: ROSTER's chain was its CLI (42120) under a self-relaunch wrapper (7100) that discovery tied to another session.
+        var store = Store();
+        var chain = new ProcessAncestry([new PeerProcess(300, Started.AddMinutes(5), "agent-bridge-host.exe"), new PeerProcess(42120, Started.AddSeconds(30), "copilot.exe"),
+            new PeerProcess(7100, Started, "copilot.exe"), new PeerProcess(29692, Started.AddSeconds(-5), "copilot.exe")], true);
+        Assert.NotNull(store.Attribute(chain, Live(("sess-other", 7100, Started)), true).RetryAfterMs);
+        Assert.Equal("ancestry-ambiguous", store.Attribute(chain, Live(("sess-other", 7100, Started), (Sess, 42120, Started.AddSeconds(30))), true).Refusal);
+        Assert.Equal(0, store.Count);
+    }
+
+    [Fact]
     public void A_revocation_that_cannot_be_saved_still_ends_the_credential_and_blocks_this_run_but_says_so()
     {
         Directory.CreateDirectory(Path.Combine(root, AgentCredentials.RevokedFileName));

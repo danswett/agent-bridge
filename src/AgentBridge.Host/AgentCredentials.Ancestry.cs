@@ -38,14 +38,17 @@ public sealed partial class AgentCredentials
         { return AncestryRefused("ancestry-unreadable", "the caller's ancestry could not be read in full", ancestry); }
         var matches = sessions.Where(s => s.Process.Id > 0 && chain.Any(p => p.Id == s.Process.Id && (p.StartedAt!.Value - s.Process.StartedAt!.Value).Duration() <= StartSlack)).ToArray();
         if (matches.Length > 1) { return AncestryRefused("ancestry-ambiguous", "more than one session's process is among the caller's ancestors", ancestry); }
+        static bool Copilot(PeerProcess p) => Path.GetFileNameWithoutExtension(AgentAncestry.FileName(p.Image)) is { } n && n.Equals("copilot", StringComparison.OrdinalIgnoreCase);
         if (matches.Length == 0)
         {
             // A Copilot CLI the host has not discovered yet (it registers its session a moment after it starts): ask again shortly.
-            if (chain.Any(p => Path.GetFileNameWithoutExtension(AgentAncestry.FileName(p.Image)) is { } n && n.Equals("copilot", StringComparison.OrdinalIgnoreCase)))
-            { return new AgentAncestryDecision(null, false, PendingRetryMs, null); }
+            if (chain.Any(Copilot)) { return new AgentAncestryDecision(null, false, PendingRetryMs, null); }
             return AncestryRefused("outside-session", "no discovered Copilot session's process is among the caller's ancestors", ancestry);
         }
         var (session, process) = matches[0];
+        // A Copilot CLI nearer the caller than the match is not discovered yet: the match may be a wrapper that holds a lock in another
+        // session's folder (#7427, ROSTER on VM4), so never attribute through it. Once the nearer one is discovered both match: ambiguous.
+        if (chain.TakeWhile(p => p.Id != process.Id).Any(Copilot)) { return new AgentAncestryDecision(null, false, PendingRetryMs, null); }
         var started = process.StartedAt!.Value;
         if (!ValidSession(session) || !rootAlive(process.Id, started)) { return AncestryRefused("outside-session", "the session's process is not running", ancestry); }
         string hash;
