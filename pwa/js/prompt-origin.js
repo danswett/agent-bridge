@@ -58,6 +58,16 @@ export function relayEnvelope(text, machineName = null) {
   return { label: promptFact(`${session || 'an agent'} on ${machine}`), body: m[3], named: !!known, own: `${m[2] ? cleanLabel(m[2]).trim() : 'an agent'} on ` };
 }
 
+const ENVELOPE_MACHINE = new RegExp(`^\\[${BRAND.name} \\u00b7 from an agent on ([^\\]\\u00b7]+)`, 'u');
+
+// The name relayEnvelope would draw for the machine in text's header, or '': only the header is
+// read, so a view can tell cheaply whether a drawn sender's name has become known or changed.
+export function envelopeMachineName(text, machineName) {
+  const m = typeof text === 'string' && typeof machineName === 'function' ? ENVELOPE_MACHINE.exec(text) : null;
+  const id = m ? m[1].trim() : '';
+  return MACHINE_ID.test(id) ? promptFact(machineName(id) ?? '', MACHINE_MAX_BYTES) : '';
+}
+
 // A schedule's label as drawn: "#4" for a number, and anything else in quotes, so no label of an
 // agent's reads as words of the line's own ("Scheduled · “Main agent”"), whatever letters
 // it draws them with.

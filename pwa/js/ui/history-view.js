@@ -3,7 +3,7 @@
 import { h } from './dom.js';
 import { designIcon, drivenBadge, glyph } from './glyph.js';
 import { setFacts } from './meta.js';
-import { disclosureName, historyPromptOrigin } from '../prompt-origin.js';
+import { disclosureName, envelopeMachineName, historyPromptOrigin } from '../prompt-origin.js';
 import { renderMarkdown } from '../markdown.js';
 import { timeButton, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage } from './sent-message.js';
@@ -181,9 +181,9 @@ const SLICE_MS = 6;
 
 const nextFrame = (fn) => (globalThis.requestAnimationFrame ? globalThis.requestAnimationFrame(fn) : setTimeout(fn, 16));
 
-// Who a turn's prompt reads as from: a drawn turn is redrawn when this changes, as when its
-// sender's machine name becomes known after it was drawn.
-const senderOf = (t, machineName) => (t.prompt && !t.unreadable ? historyPromptOrigin(t.prompt, t.kind, machineName)?.spoken ?? '' : '');
+// The name drawn for a turn's sender machine: a drawn turn is redrawn when this changes, as when
+// that name becomes known after it was drawn. Only the prompt's header is read, every render.
+const senderOf = (t, machineName) => (t.prompt && !t.unreadable ? envelopeMachineName(t.prompt.text, machineName) : '');
 
 function syncChildren(parent, nodes) {
   const wanted = new Set(nodes);
