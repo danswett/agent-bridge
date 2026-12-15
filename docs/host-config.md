@@ -831,10 +831,10 @@ earlier output may be partial. An incomplete final JSON prefix is ignored with a
 `agent-bridge-host doctor [--json]` (#1528) reads this machine's scheduled tasks, without changing anything, and
 reports every Slipgates, Fleet or agent-bridge task (named `Slipgates*`, `Fleet-*`, `SG-*` or `AgentBridge*`) that can
 open a console window. That is an enabled task with any action that starts a program other than a windowless launcher:
-`wscript.exe`, `pythonw.exe`, `agent-bridge-hostw.exe`, or `conhost.exe --headless`. A program it does not know counts,
+`wscript.exe`, `pythonw.exe`, `agent-bridge-hostw.exe`, or `conhost.exe` with `--headless` among its own options. A program it does not know counts,
 since Windows Terminal opens a window for a console program even when the task asks for a hidden one. It also reports
 the old agent-ha-bridge tasks (`AgentBridgeDaemon*`, `AgentBridgeDevBoxKeepAwake*`), enabled or not, and an owned task
-whose definition cannot be read. Folders other than Windows' own `\Microsoft` are read, hidden tasks included. Each
+whose definition cannot be read (one such task never stops the rest being checked). Folders other than Windows' own `\Microsoft` are read, hidden tasks included. Each
 finding is one line (`visible`, `leftover` or `unreadable`, with the task's path and program), then a summary;
 `--json` gives `{ "checked", "findings": [{ "kind", "task", "program" }] }`. It exits 0 when clean, 1 on any finding,
 and 2 when the tasks cannot be read or off Windows.

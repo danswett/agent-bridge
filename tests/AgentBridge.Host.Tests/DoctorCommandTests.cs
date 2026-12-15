@@ -55,6 +55,9 @@ public sealed class DoctorCommandTests
             Task(@"\SlipgatesNew", "SomeTool"),
             new(@"\Fleet\SlipgatesTwo", true, Xml(("wscript.exe", "//B a.vbs"), ("python.exe", "b.py"))),
             new(@"\SlipgatesBroken", true, "<Task"),
+            new(@"\SlipgatesDenied", false, null), // its definition could not be read at all
+            Task(@"\SG-Child", "conhost.exe", "cmd.exe /k echo --headless"), // --headless is the child's argument, not conhost's
+            Task(@"\SG-Wide", "conhost.exe", "--width 80 --headless pwsh x.ps1"), // a valued option ends the scan: fails closed
         ]);
 
         Assert.Equal(
@@ -62,6 +65,9 @@ public sealed class DoctorCommandTests
             ("visible", @"\SlipgatesNew", "SomeTool.exe"),
             ("visible", @"\Fleet\SlipgatesTwo", "python.exe"),
             ("unreadable", @"\SlipgatesBroken", null),
+            ("unreadable", @"\SlipgatesDenied", null),
+            ("visible", @"\SG-Child", "conhost.exe"),
+            ("visible", @"\SG-Wide", "conhost.exe"),
         ], findings.Select(f => (f.Kind, f.Task, f.Program)));
     }
 

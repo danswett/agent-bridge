@@ -14,7 +14,8 @@ namespace AgentBridge.Host;
 // finding, 2 when the tasks cannot be read. It changes nothing.
 public static class DoctorCommand
 {
-    public sealed record ScheduledTaskEntry(string Path, bool Enabled, string Xml);
+    // Xml null: the task's definition could not be read (an owned one is then a finding, never skipped).
+    public sealed record ScheduledTaskEntry(string Path, bool Enabled, string? Xml);
     public sealed record Finding(string Kind, string Task, string? Program);
 
     public const string Visible = "visible";
@@ -72,6 +73,7 @@ public static class DoctorCommand
             if (!Owned.Any(o => name.StartsWith(o, StringComparison.OrdinalIgnoreCase))) { continue; }
             count++;
             if (Leftovers.Any(l => name.StartsWith(l, StringComparison.OrdinalIgnoreCase))) { findings.Add(new(Leftover, task.Path, null)); continue; }
+            if (task.Xml is null) { findings.Add(new(Unreadable, task.Path, null)); continue; }
             if (!task.Enabled) { continue; }
             if (Actions(task.Xml) is not { } actions) { findings.Add(new(Unreadable, task.Path, null)); continue; }
             foreach (var (command, arguments) in actions)
@@ -104,8 +106,17 @@ public static class DoctorCommand
         return file.Length == 0 ? "(none)" : Path.HasExtension(file) ? file : file + ".exe";
     }
 
-    static bool HasHeadless(string arguments) =>
-        arguments.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Any(a => a.Equals("--headless", StringComparison.OrdinalIgnoreCase));
+    // conhost's own options come before the program it starts: --headless counts only among them, never in that program's arguments. An
+    // option that takes a value ends the scan (its value is not an option), so such a conhost is a finding: failing closed.
+    static bool HasHeadless(string arguments)
+    {
+        foreach (var token in arguments.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (token.Equals("--headless", StringComparison.OrdinalIgnoreCase)) { return true; }
+            if (!token.StartsWith('-')) { return false; }
+        }
+        return false;
+    }
 
     static string Json(int count, List<Finding> findings)
     {
@@ -156,11 +167,7 @@ public static class DoctorCommand
             {
                 foreach (var task in (System.Collections.IEnumerable)tasks)
                 {
-                    try
-                    {
-                        found.Add(new((string)Get(task, "Path")!, Convert.ToBoolean(Get(task, "Enabled"), System.Globalization.CultureInfo.InvariantCulture),
-                            (string?)Get(task, "Xml") ?? ""));
-                    }
+                    try { found.Add(Entry(task)); }
                     finally { Release(task); }
                 }
             }
@@ -177,6 +184,15 @@ public static class DoctorCommand
             finally { Release(folders); }
         }
         finally { Release(folder); }
+    }
+
+    // One task's path, whether it is enabled and its definition. A definition (or the enabled flag) that cannot be read is kept as unreadable,
+    // taken as enabled: it never aborts the scan nor passes as clean. A task whose path cannot be read cannot be told apart and is left out.
+    static ScheduledTaskEntry Entry(object task)
+    {
+        var path = (string?)Get(task, "Path") ?? "";
+        try { return new(path, Convert.ToBoolean(Get(task, "Enabled"), System.Globalization.CultureInfo.InvariantCulture), (string?)Get(task, "Xml") ?? ""); }
+        catch (Exception e) when (e is COMException or UnauthorizedAccessException or InvalidCastException or FormatException) { return new(path, true, null); }
     }
 
     static object? Get(object target, string name) => Invoke(target, name, System.Reflection.BindingFlags.GetProperty, []);
