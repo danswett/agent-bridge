@@ -79,6 +79,34 @@ public sealed class CopilotMcpSetupTests : IDisposable
     }
 
     [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
+    public async Task Mcp_shim_false_moves_the_owned_registration_back_to_the_host_and_keeps_the_pointer()
+    {
+        Assert.True((await Install()).Completed);
+        var (installed, install) = Installed();
+        installed.RefreshMcpPointer();
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+        AssertShimEntry(install);
+        var pointer = Path.Combine(Profile, "runtime", "mcp", "host.json");
+        File.Delete(pointer);
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":false}}""");
+        (installed, _) = Installed();
+
+        installed.RefreshMcpPointer();
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+
+        var entry = JsonNode.Parse(File.ReadAllText(Config))!["mcpServers"]!["slipgates"]!;
+        Assert.Equal(Path.Combine(install, "current", "agent-bridge-host.exe"), (string?)entry["command"]);
+        Assert.Equal(["mcp"], entry["args"]!.AsArray().Select(a => (string?)a));
+        Assert.StartsWith("[mcp-shim-direct] ", installed.McpShimProblem);
+        Assert.True(File.Exists(pointer));
+
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":true}}""");
+        Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
+        AssertShimEntry(install);
+        Assert.Null(installed.McpShimProblem);
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
     public void Installed_setup_adopts_an_unowned_direct_registration_as_it_did_before_the_shim()
     {
         var (installed, install) = Installed();
