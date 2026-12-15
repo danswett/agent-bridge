@@ -62,7 +62,17 @@ only, and bounds downloads to the relay's 8 MiB limit. `FeedbackBlobSource` filt
 completed blob names through `IFeedbackProcessedReceipts` instead of deleting blobs.
 Receipts must be durable and idempotent, private, and scoped to the container; write one
 only after private and public work succeeds. Replays before the receipt must remain safe
-through the private and public stores' idempotent upserts. No receipt store is wired yet.
+through the private and public stores' idempotent upserts.
+
+`FileFeedbackProcessedReceipts` (#6309) is that store: one file per bundle, named by a hash of the
+bundle name (it holds no name or content), flushed to disk and renamed into place, under a folder
+of the worker's own scoped to the container URI. Recording one that exists is success, and any I/O
+failure is `FeedbackInboxTransientException`, so the bundle stays pending for the next poll. The
+same folder holds the single-writer lock (`IFeedbackInboxWriterLock`): `FeedbackInboxWorker`, given
+it, sweeps only while it alone holds the lock, and a sweep that finds another worker writing is
+skipped and retried on the next poll; a disabled worker touches neither. The container's folder is created private to the
+worker's identity (owner-only on Unix; a protected, owner-only ACL on Windows), and one that already
+exists is checked to be just as private before any receipt in it is trusted: otherwise the sweep stops, transiently.
 
 This slice is tested with fakes only. It does not configure a real private repository,
 key provider, storage identity or schedule deployment. Those adapters must be wired with
@@ -100,4 +110,5 @@ when its receipt has not yet been saved.
 Unclassified bundles use a separate issue keyed by a hash of the bundle name. This design
 requires exactly one writer at a time; the deployment must enforce that invariant. Duplicate
 group issues stop processing for manual reconciliation. The adapter does not implement a
-receipt store, credential provider or scheduled worker and is tested only against fakes.
+credential provider and is tested only against fakes; the receipt store and the scheduled worker's
+writer lock are `FileFeedbackProcessedReceipts` and `FeedbackInboxWorker` above.
