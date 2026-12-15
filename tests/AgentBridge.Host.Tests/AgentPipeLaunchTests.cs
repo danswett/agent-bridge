@@ -703,6 +703,56 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Contains(grantLog, l => l.Contains($"check={failed}") && l.Contains("audit pending") && l.Contains(receipt.Result.Session!));
     }
 
+    // #7524: a session that registers after the launch answered unconfirmed, and whose terminal audit row cannot then be written, still
+    // settles its request as launched, so a repeat (or a wait) says started with its audit pending, not unconfirmed.
+    [Fact]
+    public async Task A_late_ungranted_start_whose_terminal_row_fails_says_started()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        launcher.LateRegistration = true;
+        launcher.TerminalFailure = () => new BlockedAuditFile(
+            Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl").Single());
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await GrantedLaunch(pipe, body)).Result.Outcome);
+        launcher.RegisterPending!();
+        var retry = await GrantedLaunch(pipe, body);
+        Assert.Equal((LaunchOutcome.Started, launcher.RegisteredSession, true, FleetGrantLaunch.AuditPending),
+            (retry.Result.Outcome, retry.Result.Session, retry.Registered, retry.Reason));
+        Assert.Equal(1, launcher.Launches);
+    }
+
+    // #7524: a repeat that finds only the audit's intent row (its request record lost) is told the launcher's remembered start as started.
+    [Fact]
+    public async Task An_ungranted_repeat_replayed_from_the_audit_without_a_terminal_row_says_started()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var caller = Guid.NewGuid().ToString();
+        var pipe = Open(session: caller, depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.SkipTerminal = true;
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        var first = await GrantedLaunch(pipe, body);
+        launcher.Remembered = first.Result;
+        var empty = Directory.CreateTempSubdirectory("ab-pipe-launch-store-").FullName;
+        try
+        {
+            var again = Open(session: caller, depth: 1, grantKey: key, source: source, credentials: pipe.Credentials,
+                store: LaunchRequestStore.Open(empty, TimeProvider.System));
+            var replayed = await GrantedLaunch(again, body);
+            Assert.Equal((LaunchOutcome.Started, first.Result.Session, true, FleetGrantLaunch.AuditPending),
+                (replayed.Result.Outcome, replayed.Result.Session, replayed.Registered, replayed.Reason));
+            Assert.Equal(1, launcher.Launches);
+        }
+        finally { Directory.Delete(empty, true); }
+    }
+
     // #7524: before anything starts, an ungranted launch whose audit intent cannot be written is still refused, and starts nothing.
     [Fact]
     public async Task A_launch_with_no_grant_and_unwritable_audit_intent_is_refused_before_start()
@@ -2616,6 +2666,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         }
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException("only the audited path launches");
+        public LaunchResult? Remembered;
+        public Task<LaunchResult>? ReplayAuditedAsync(LaunchRequest request, string peer) => Remembered is { } r ? Task.FromResult(r) : null;
 
         public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
             CancellationToken cancellationToken = default)
