@@ -151,7 +151,7 @@ static class PublishPendingCommand
         return $"re-ran run {number}'s publish job for v{version}";
     }
 
-    // With AB_CI_RELEASE_TRAIN on, the release dispatch of main's head (release=train) once the newest release is TrainInterval
+    // With AB_CI_RELEASE_TRAIN on, the release dispatch of main's head (release=train, use_ab_ci: on the release pool) once the newest release is TrainInterval
     // old, when that head would pass the plan job's guard: its R0 (the workflow's push run) and R1 (Full <sha>) green, the latest
     // finished daily ring not red, the head not the latest release, and no release run going. The guard checks all of it again,
     // so this only spares a refused run. One train per head: one whose plan passed the guard and then failed waits for main's next
@@ -221,7 +221,7 @@ static class PublishPendingCommand
             var released = Call(["api", $"{root}/commits/{latest}", "--jq", ".sha"], $"couldn't read {latest}'s commit").Trim();
             if (released == head) return $"{head} is released already as {latest}";
         }
-        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train"],
+        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true"],
             "dispatching the release train failed");
         return $"dispatched the release train for main's head {head} (R0 and R1 green; newest release {newest?.Tag ?? "none"})";
     }
