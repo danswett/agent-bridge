@@ -101,6 +101,10 @@ public sealed class PublicFeedbackCheckTests
         string[] longer = ["731942"];
         Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(body: Body.Replace("Count: 3", "Count: 731\nCount: 942")), longer, []));
         Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(repro: ["Wait 731 seconds.", "Wait 942 seconds."]), longer, []));
+        Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(body: Body.Replace("Count: 3", "Count: 07\nCount: 31")), ["0731"], []));
+        Assert.Equal("name", PublicFeedbackCheck.Refusal(Text(body: Body.Replace("Count: 3", "Count: 00\nCount: 00")), ["0000"], []));
+        // The earlier codes keep their order: quoted text in the title is named before a listed number in the body.
+        Assert.Equal("quoted-text", PublicFeedbackCheck.Refusal(Text("The app said \"no\"", Body.Replace("Count: 3", "Count: 7319")), denied, []));
     }
 
     // A listed name is denied inside our identifiers too, where its parts run together (self-review of the rebased head).

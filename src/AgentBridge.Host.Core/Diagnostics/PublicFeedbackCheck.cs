@@ -41,15 +41,15 @@ public static partial class PublicFeedbackCheck
         if (new[] { title, body, reportId }.Concat(labels).Concat(repro).Any(s => s.Any(c => c > 0x7E || c < 0x20 && c != '\n'))) { return "non-ascii"; }
         if (!ReportId().IsMatch(reportId)) { return "report-id"; }
         if (labels.Any(l => !Label().IsMatch(l))) { return "label"; }
-        // A listed number of four or more digits never rides in the digits of the public text, padded or split across fields.
-        var digits = string.Concat(new[] { title, body }.Concat(repro).Concat(labels).SelectMany(s => s.Where(char.IsAsciiDigit)));
-        if (denied.Select(d => d.Trim().TrimStart('0')).Any(d => d.Length >= 4 && d.All(char.IsAsciiDigit) && digits.Contains(d, StringComparison.Ordinal)))
-        {
-            return "name";
-        }
         foreach (var text in repro.Prepend(title).Concat(labels))
         {
             if (Words(text, denied, knownIds) is { } why) { return why; }
+        }
+        // A listed number of four or more digits never rides in the digits of the public text, padded or split across fields.
+        var digits = string.Concat(new[] { title, body }.Concat(repro).Concat(labels).SelectMany(s => s.Where(char.IsAsciiDigit)));
+        if (denied.Select(d => d.Trim()).Any(d => d.Length >= 4 && d.All(char.IsAsciiDigit) && digits.Contains(d, StringComparison.Ordinal)))
+        {
+            return "name";
         }
         return Body(body, reportId, denied, knownIds);
     }
