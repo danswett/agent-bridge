@@ -362,7 +362,11 @@ itself asks once by request id, reconnecting if the pipe closed: the grantless `
 `launch.watch`, which never launch. It reports the recorded outcome (`started`, a recorded refusal or failure); a
 request the host does not keep, or a read that fails too, stays exit 7 with reason `unconfirmed` or `unavailable`.
 A lost `--target auto` answer is not resolved this way (the chosen machine came only in that answer) and stays
-exit 7 `unavailable`.
+exit 7 `unavailable`. An ungranted launch without `--wait` that the host answers `unconfirmed`, or whose answer is lost, is
+followed the same way for up to 90 seconds (Chief, Dec 15): a late registration, such as a host that has just restarted or a
+headless keeper warming up, reports `started` (exit 0), and one still unknown stays exit 7 `unconfirmed`. MCP
+`launch_agent_session` does the same, local or pinned to a machine: it holds for the host's answer as long as the CLI does,
+then follows an `unconfirmed` result by its request id.
 The reservation stays held and consumes hour and
 day capacity. Rules:
 
