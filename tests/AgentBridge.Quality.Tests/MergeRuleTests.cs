@@ -4313,7 +4313,8 @@ public partial class MergeRuleTests
             var name = step.Children.TryGetValue("name", out var value) ? value.ToString() : "";
             var expected = !failed && (name switch
             {
-                "Let a burst of events settle" or "Build main's evaluator" => off,
+                "Let a burst of events settle" or "Build main's evaluator" or "Main's whole tree, to build its evaluator"
+                    or "The .NET SDK, to build main's evaluator" => off,
                 "Restore main's built evaluator" => !off,
                 _ => true,
             });

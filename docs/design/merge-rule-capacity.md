@@ -143,6 +143,19 @@ than `true`; off-mode skips cache restoration and builds regardless of cache sta
 judge time depends on how many pull requests and checks are open, so I do not set them against 205e98bd's profile;
 neither the mode nor independent cache-hit evidence is established here, so neither run proves a cache miss.
 
+**Shipped Dec 14, 2026 (the interim (C), Chief and Engineering ruling), global lock kept.** Measured that day on
+12 runs: a locked job took 24 to 39 s (checkout 3 to 7, `setup-dotnet` 4 to 13, cache 0 to 2, mint 0 to 1, judge 8
+to 13) while runs waited 36 to 75 minutes. The evaluate job now checks out only `quality/` from main
+(sparse), and on a cache hit runs a self-contained evaluator with no .NET install; a miss checks out main's whole
+tree, installs .NET and publishes it. Engineering's condition overrides the key argument above: the key is main's
+exact sha plus the rules' hash, so a pull request can never change how it is judged; the cost is one build (about
+20 s) per main commit. A head lock stays off until the publication barrier (A) lands
+([publication barrier](merge-rule-publication-barrier.md)).
+
+Thirty-two runs created Dec 7 have stayed `queued` since. The API refuses to cancel them (HTTP 409 "Cannot cancel a
+workflow run that has not been queued yet", force-cancel too) or delete them (HTTP 403); removing them needs a
+GitHub support ticket (SRE, Dec 14).
+
 What this option can reach depends on the profile: the judge's GitHub reads are the part to cut (fewer or batched
 reads, skipping heads whose inputs have not changed). A verdict cache keyed by main's sha, the newest CI run's
 state and the head would touch ordering 1 too (a cached verdict is an old read of main), so it must be validated
