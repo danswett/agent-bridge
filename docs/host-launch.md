@@ -175,6 +175,12 @@ before dispatch, then binds it to the discovered session and exact process/start
 Ordinary launches and older unattributed records never acquire that grant. Origin
 proof survives reopening the store, but conflicting person/process records, unfinished
 launches and corrupt storage fail closed. Names and caller-supplied fields are not proof.
+One exception keeps headless launches from blocking every end on the host: a headless launch whose keeper
+has not yet named its session (up to the 10-minute follow, or for as long as a running keeper stays unnamed)
+does not refuse a session whose exact process another record already binds. A headless record binds only a
+session whose process runs under its own keeper, so it cannot be that process. It still refuses every
+process no record holds, so the keeper's own registered but unbound Copilot is never adopted or ended as a
+worker. Reads by session alone (fleet launch, role, scope, `--chief-override`) still refuse in that window.
 This reconciles the predecessor provenance work for
 [agent stopping](https://github.com/danswett/agent-bridge/issues/2741) with the current
 host-owned fleet grant; it does not itself enable fleet launch admission.

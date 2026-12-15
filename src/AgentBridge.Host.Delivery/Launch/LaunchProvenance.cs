@@ -198,9 +198,14 @@ internal sealed class LaunchProvenance
         lock (gate)
         {
             Check();
-            if (origins.Values.Any(o => o.Process is null && (o.Session.Length == 0 || string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))))
+            var bound = process is not null && origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process == process);
+            // An unfinished headless launch binds only a session whose process runs under its own keeper (IHeadlessLauncher.Owns), so it
+            // can never be, or re-bind, a process another launch's record already holds: it refuses only the rest. While a keeper is yet to
+            // name its session (followed indefinitely while it runs, #7579), every fleet worker's end and idle end is still told.
+            if (origins.Values.Any(o => o.Process is null && (o.Session.Length == 0 && !(o.Headless && bound)
+                || string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))))
             { throw new InvalidOperationException("refused: an unfinished launch has no durable process binding"); }
-            return process is not null && origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process == process);
+            return bound;
         }
     }
 

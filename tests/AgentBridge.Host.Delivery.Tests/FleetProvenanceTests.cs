@@ -191,6 +191,28 @@ public sealed class FleetProvenanceTests : IDisposable
     }
 
     [Fact]
+    public void A_headless_launch_yet_to_name_its_session_blocks_only_processes_no_record_holds()
+    {
+        var store = Open();
+        var fleet = Guid.NewGuid();
+        store.Preparing(fleet, Session, "fleet");
+        store.Bound(fleet, Session, Process);
+        var headless = Guid.NewGuid();
+        store.Preparing(headless, "", "fleet", headless: true);
+        var reopened = Open();
+        Assert.True(reopened.IsFleetWorker(Session, Process));
+        Assert.True(reopened.IsAgentLaunched(Session, Process));
+        Assert.True(reopened.LaunchedBy(fleet, Session, Process));
+        // A process no record holds may be the keeper's own Copilot, registered but not yet bound: never adoptable, never a worker.
+        const string named = "88888888-8888-4888-8888-888888888888";
+        var keepers = Process with { Id = 703 };
+        Assert.Throws<InvalidOperationException>(() => reopened.Contains(named, keepers));
+        Assert.Throws<InvalidOperationException>(() => reopened.IsFleetWorker(Session, Process with { Id = 701 }));
+        Assert.True(store.BindUnfinished(headless, named, keepers));
+        Assert.True(Open().LaunchedBy(headless, named, keepers));
+    }
+
+    [Fact]
     public void Missing_or_corrupt_launch_records_never_grant_fleet_authority()
     {
         Assert.False(Open().IsFleetWorker(Session, Process));
