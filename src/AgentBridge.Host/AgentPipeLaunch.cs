@@ -247,13 +247,15 @@ public sealed class AgentPipeLaunch
         else if (result.Outcome is LaunchOutcome.Busy or LaunchOutcome.Refused)
         {
             if (Take(id) is not null) { gate.LaunchFinished(principal, request.Request); }
-            Save(() => store.Refuse(key, result.Outcome == LaunchOutcome.Busy ? "busy" : result.Code == "queue-full" ? "queue-full" : "refused"));
+            Save(() => store.Refuse(key, result.Outcome == LaunchOutcome.Busy ? "busy" : result.Code is { } code
+                && (code == "queue-full" || KeptCodes.Contains(code, StringComparer.Ordinal)) ? code : "refused"));
             try { LocalApi.AuditRefusal(principal, caller.Chain, LaunchProtocol.Launch, data, audit, result.Reason ?? "the launch service refused", refusals); }
             catch (InvalidOperationException) { }
         }
         // Nothing started for a launch whose start turn never came (#5551): settled failed with its code, its slot let go.
         else if (result is { Outcome: LaunchOutcome.Failed, Code: "queue-timeout" }) { Finish(id, "queue-timeout", result); }
-        else if (result.Outcome == LaunchOutcome.Failed) { Failed(id); }
+        // The grant's counter is completed with this same result, as the fleet receipt's own completion will be, so both agree.
+        else if (result.Outcome == LaunchOutcome.Failed) { Finish(id, "failed", result); }
         // Unconfirmed holds its slot only while followed. Registration, failure, or the end of following settles it.
         return result;
     }
@@ -299,7 +301,7 @@ public sealed class AgentPipeLaunch
         if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Started) { Session = session }); }
     }
 
-    public void Failed(Guid id) => Finish(id, "failed", new(LaunchOutcome.Failed, "policy"));
+    public void Failed(Guid id) => Finish(id, "failed", new(LaunchOutcome.Failed) { Code = LaunchService.StartFailedCode });
     internal void FollowingEnded(Guid id, string? observed) => Finish(id, "unconfirmed", new(LaunchOutcome.Unconfirmed), observed);
 
     void Finish(Guid id, string code, LaunchResult result, string? observed = null)
@@ -331,10 +333,15 @@ public sealed class AgentPipeLaunch
         }
     }
 
+    // A launch service refusal's fixed code, kept on the request's record so a repeat of it is told the same code.
+    static readonly string[] KeptCodes = [LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode,
+        LaunchService.WorkspaceCode, LaunchService.BadArgumentCode];
     static LaunchResult Told(LaunchRequestRecord r) => r.State switch
     {
         LaunchRequestState.Launched => new(LaunchOutcome.Started) { Session = r.Session },
         LaunchRequestState.Refused when r.Code == "queue-full" => new(LaunchOutcome.Refused, "queue-full") { Code = "queue-full" },
+        LaunchRequestState.Refused when r.Code is { } kept && KeptCodes.Contains(kept, StringComparer.Ordinal)
+            => new(LaunchOutcome.Refused, kept) { Code = kept },
         LaunchRequestState.Refused => new(r.Code == "busy" ? LaunchOutcome.Busy : LaunchOutcome.Refused, "this request was refused already; it is not launched again"),
         // Its start turn never came, so nothing started: not unconfirmed (#5551).
         LaunchRequestState.Failed when r.Code == "queue-timeout" => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" },

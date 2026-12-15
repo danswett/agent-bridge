@@ -133,6 +133,23 @@ stored on the host's request record; nothing ends a session yet (S13 in
 `lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
 also exits 2.
 
+`--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
+Copilot session: it runs under a keeper over ACP and its input is inbox-owned
+([session-adoption.md section 4](session-adoption.md)). It needs the all-zero grant,
+`--agent copilot` and no `--isolated`; otherwise, or as `"headless": false` or given
+twice, it refuses `bad-argument` (exit 2) before contacting the host. The host still
+refuses it unless `agents.headless.copilot` is on and its headless path is composed,
+the workspace is a plain approved one, and no worker `role` (launch.workerMcp) or
+agent scope is asked for. A remote (`--target`) headless launch runs its source's
+signed slot proof once before anything is prepared or started, as a console launch does,
+and asks it again just before the keeper is spawned: refused or stale, nothing starts.
+The first prompt of an agent's headless launch keeps the launching agent's origin. `--role` picks
+model, effort, context and brief from the
+role catalog, but the keeper's ACP runtime applies only the model: an effort or
+context, given or from the role's entry, refuses (exit 2 from the CLI, `bad-argument`
+from the host), never silently dropped. Without the flag nothing
+changes: the field is omitted and the request binds as before.
+
 ```json
 {
   "version": 1,
@@ -312,10 +329,16 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `standing` | `fleet end` by the host's launch record (all-zero grant) of a worker not launched with `--end-when-idle` (or whose launch record has expired), by an agent that neither launched that process nor is the Chief; a person ending it from the app, its own launcher or the Chief ends a standing worker |
 | `audit-unavailable` | Audit intent could not be written; no action taken |
 | `warming-up` | The target host started in the last 2.5 minutes and its restart replay warm-up refuses every verified launch envelope ([fleet-grants.md](fleet-grants.md), "Restart replay"); nothing was started. The sending host retries it automatically with fresh envelopes and the same request id for up to 180 s, so a caller sees it only if the target was still warming up when that budget ran out. Retry with the same request id after the window. A host older than this change reports it as `policy` |
+| `busy` | The target held the launch: its session discovery is waiting, it is waiting on another launch's question, or it is preparing a departure; nothing was started; try again in a minute or two |
+| `start-failed` | The target's launch service could not start the session (its console runtime is unavailable, its process could not be started, or the session closed before it started); nothing is running |
+| `credential` | The target could not issue the worker credential the session needs; nothing was started |
+| `workspace` | The workspace is not approved, or no longer matches, at the target, or its isolation or worktree could not be made |
 | `policy` | Another receiving-host launch safety gate refused |
 | `target-not-ready` | Exit 7, not a refusal: the session started and registered, but its window was not seen ready within the target's ready wait (20 s), so whether a question is waiting there is not known; check its window |
 | `target-not-registered` | Exit 7, not a refusal: the agent's process started, but no session appeared within the target's registration wait; it may still be starting |
 | `unconfirmed` | Exit 7, not a refusal: any other unconfirmed result, including a remote reply that was lost. `policy` is only ever a refusal |
+
+The target's launch service sets the fixed code on its own refusal, so a receipt carries it in place of the free text: `start-failed` and `credential` as above, `busy` for any busy result, `kill-switch` when `launch.enabled` or `agents.launch.enabled` is off at the start, `workspace` when the isolation or worktree fails or the agent worktree check refuses (an unrecorded refusal stays `audit-unavailable`), and `bad-argument` (exit 2) for a prompt too long to start the agent with on that machine. A host older than these reports them as `policy`, and a CLI older than `busy`, `start-failed` and `credential` rejects one from its own host as an invalid receipt. A repeat of a refused request is told the same code from the request's record.
 
 A host older than the three exit-7 codes reports them as `policy`. A CLI older than them rejects one from its own host as an invalid receipt, as it does `diskLow`. A remote sender passes any code it does not know on as `unconfirmed` for an unconfirmed result, and as `policy` for anything else.
 
@@ -326,7 +349,9 @@ never fall back to another route.
 ## Uncertain outcomes: never auto-retry
 
 Exit 7 (`accepted`, `unconfirmed`, or a lost response on a remote call) means the
-launch or stop may have happened. The reservation stays held and consumes hour and
+launch or stop may have happened. `fleet launch` without `--wait` waits up to 12 minutes
+for the host's own answer on every target, this host and `auto` included (not the
+pipe's 15-second default), so a slow start or a late refusal is reported as itself. The reservation stays held and consumes hour and
 day capacity. Rules:
 
 1. **Never retry automatically** and never retry with a fresh request id: a fresh id

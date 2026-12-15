@@ -39,7 +39,7 @@ public static class Program
         // as the hook exited (1.2.161's run_hook force-stops the package after every hook), and the
         // hook, waiting up to 10 s for that host, took 4-15 s in Velopack's log on one machine (11
         // of 49 killed at its 15 s limit). The restarted app starts the host, once (App.StartHostAsync).
-        VelopackApp.Build()
+        Lifecycle.SlotLocated(VelopackApp.Build())
             .SetAutoApplyOnStartup(false)
             .OnAfterInstallFastCallback(_ => Lifecycle.RegisterHostPath())
             .OnAfterUpdateFastCallback(_ => Lifecycle.RegisterHostPath())
@@ -261,4 +261,8 @@ static class Lifecycle
         try { ToastActivator.Unregister(); } catch (Exception e) { AppLog.Write($"uninstall: the toast registration stays: {e.Message}"); }
         try { AgentBridge.Host.Core.Restore.VolatileLogonMarker.RemoveAll(); } catch (Exception e) { AppLog.Write($"uninstall: the host's logon marker stays: {e.Message}"); }
     }
+
+    // D3c: started from a slot, the app's installed identity is the slot's own (SlotVelopackLocator); anywhere else Velopack's.
+    internal static VelopackApp SlotLocated(VelopackApp app) =>
+        OperatingSystem.IsWindows() && SlotInstall.RunsFromSlot(Environment.ProcessPath) ? app.SetLocator(AgentBridge.Host.SlotVelopackLocator.Create()) : app;
 }

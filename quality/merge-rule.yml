@@ -165,6 +165,12 @@ main_green:
     - app-pack (win-arm64)
     - app (win-x64)
     - app (win-arm64)
+  # Release train (docs/design/validation-rings-and-release-train.md §3.10): while the AB_CI_RELEASE_TRAIN variable is "true",
+  # a push run may leave out these pinned legs, which the release dispatch and the daily whole ring run, when another leg of
+  # their family ran. Present, they count as before: a failed Arm64 producer still holds. Unset, every pinned name is owed.
+  train_may_omit:
+    - app-pack (win-arm64)
+    - app (win-arm64)
   # Exact job or matrix-family name -> case-sensitive step globs. Never list tests or builds, or
   # source-dependent installs (npm ci, Playwright's pin, its system-packages action), which fail
   # the same way on every attempt for a bad lockfile or pin.

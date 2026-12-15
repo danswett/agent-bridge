@@ -53,6 +53,18 @@ public sealed class RingDriftCommandTests
             Assert.Equal(release ? "windows-latest" : "ubuntu-latest", Value(jobs["sign"]["runs-on"], eventName));
         }
 
+        // The release train (vars.AB_CI_RELEASE_TRAIN, design §3.10): a push builds no Arm64 app leg unless the installers run, whose
+        // Arm64 leg installs it, and publishes nothing; the schedule and a critical release are unchanged.
+        var include = jobs["app-pack"]["strategy"]["matrix"]["include"].ToString().Trim()[3..^2].Trim()["fromJSON(".Length..^1];
+        foreach (var (eventName, installer, arm64, publishes) in new[]
+                 { ("push", "true", true, false), ("push", "false", false, false), ("schedule", "false", true, false), ("workflow_dispatch", "false", true, true) })
+        {
+            var train = new Dictionary<string, string?>(Context(eventName))
+                { ["vars.AB_CI_RELEASE_TRAIN"] = "true", ["needs.plan.outputs.app-installer"] = installer, ["inputs.critical-release"] = "true" };
+            Assert.Equal(arm64, Assert.IsType<string>(MergeRuleTests.IfExpression.Value(include, train)).Contains("\"runtime\":\"win-arm64\"", StringComparison.Ordinal));
+            Assert.Equal(publishes, MergeRuleTests.IfExpression.Value(jobs["publish-gate"]["if"].ToString().Trim(), train));
+        }
+
         var drift = (YamlMappingNode)jobs["ring-drift"];
         Assert.Equal(true, Value(drift["if"], "schedule"));
         Assert.All(new[] { "push", "pull_request", "workflow_dispatch" }, eventName => Assert.Equal(false, Value(drift["if"], eventName)));

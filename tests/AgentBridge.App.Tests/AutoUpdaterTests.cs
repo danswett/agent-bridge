@@ -123,6 +123,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         }
         public string? AppliedVersion;
         // As VelopackUpdater: only the release named, while it is the one ready.
+        // The mode the install was prepared in, as AutoUpdater passes it (D3c); null when not passed.
+        public bool? ApplyKeep;
+        public void ApplyAndRestart(string version, Action? handedOver, bool keepsHostRunning) { ApplyKeep = keepsHostRunning; if (keepsHostRunning != KeepsHostRunning) { throw new InvalidOperationException("mode changed"); } ApplyAndRestart(version, handedOver); }
         public void ApplyAndRestart(string version, Action? handedOver = null)
         {
             OnApply?.Invoke();
@@ -5642,6 +5645,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await NowAsync(accept: OneTurn);
 
         Assert.True(updater.Applied);
+        // Still a slot install, its host stopped: the mode is the attempt's, not whether the host stays.
+        Assert.Equal(true, updater.ApplyKeep);
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
@@ -5663,6 +5668,32 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(Departed());
     }
 
+    // IUpdater's own check, for an updater that does not pin the mode itself: a mode that changed refuses, nothing applied.
+    [Fact]
+    public void An_updater_refuses_an_install_prepared_in_another_mode()
+    {
+        IUpdater shared = new SharedList();
+        Assert.Throws<InvalidOperationException>(() => shared.ApplyAndRestart("0.2.0", null, keepsHostRunning: true));
+        shared.ApplyAndRestart("0.2.0", null, keepsHostRunning: false);
+    }
+
+    // The setting switched off between the host's answer and the apply: the install's mode no longer holds, so nothing is
+    // installed (no slot install falls back to the legacy hand-over with its host left running).
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_slot_install_whose_mode_changes_before_the_apply_installs_nothing()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = true;
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.UpdateDepart, _ => { updater.KeepsHostRunning = false; return new UpdateDepartResult(UpdateDepartOutcome.Cleared); });
+
+        await NowAsync(accept: OneTurn);
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
     List<bool> KeptRunning() => [.. host.Sent(HostOps.UpdateDepart).Select(d => d.Deserialize<UpdateDepartRequest>(ProtocolJson.Options)!.KeepRunning)];
 
     // D3c (#7234): a slot install asks the host for the departure's checks without leaving, and installs on Cleared without
@@ -5681,6 +5712,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await NowAsync(accept: OneTurn);
 
         Assert.Equal(slot, updater.Applied);
+        Assert.Equal(slot ? true : null, updater.ApplyKeep);
         Assert.Equal([Press], Departed());
         Assert.Equal([slot], KeptRunning());
         Assert.Empty(host.Sent(HostOps.Stop));

@@ -49,7 +49,11 @@ public partial class App : Application
         {
             CrashLog.Write(e.Exception);
             // A layout cycle is raised by the XAML layout pass with no managed frames, so record where the UI was instead.
-            if (LayoutReset.IsLayoutCycle(e.Exception)) { LogLayoutCycleState(); }
+            if (LayoutReset.IsLayoutCycle(e.Exception))
+            {
+                LogLayoutCycleState();
+                if (options.SelfTest is null) { window?.LayoutCycled(); }
+            }
             if (options.SelfTest is not null) { ExitCode = 2; }
             else if (uiGuard.Allow())
             {
@@ -231,6 +235,7 @@ public partial class App : Application
         var launch = this.launch = new LaunchViewModel(main, ui);
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
+        if (options.SelfTest is null) { UiCallbacks.LayoutCycled = () => window?.LayoutCycled(); }
         var feedbackMain = main;
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
         // #742: marks the host crash offered once its dialog has opened (whether or not it can send), never while its
@@ -268,6 +273,15 @@ public partial class App : Application
         window.CreateFeedbackDialog = () => CreateFeedbackDialog();
         if (options.SelfTest is null && !options.Demo)
         {
+            // #2756: an installed copy of the other architecture's build says so once a version (only from this
+            // interactive app; the host, updates and headless starts never see it).
+            var noticeFile = Path.Combine(appData, "architecture-notice.txt");
+            if (Lifecycle.Installed && MachineArchitecture.Read() is { } machine
+                && ArchitectureCheck.Check(System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture, machine, version) is { } wrong
+                && !ArchitectureCheck.Remembered(noticeFile, version))
+            {
+                window.OfferArchitectureNotice(wrong, () => ArchitectureCheck.Remember(noticeFile, version));
+            }
             var previous = Program.Marker?.Previous;
             if (previous is not { Unclean: true } && Program.Marker?.Reports.HasReports == true
                 && feedbackFactory.Availability is not (FeedbackAvailability.UploadOff or FeedbackAvailability.NoRecipientKey)) { previous = new(true); }
@@ -328,7 +342,7 @@ public partial class App : Application
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        timer.Tick += (_, _) =>
+        timer.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
             main.Tick();
             window.TryShowRecovery();
@@ -337,16 +351,17 @@ public partial class App : Application
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
             }
             tray?.SetTip(MainViewModel.TrayTip(main.Waiting));
-        };
+        });
         timer.Start();
 
         // A toast click: open its session, or answer it without opening anything.
-        ToastActivator.Attach((arguments, inputs) => queue.TryEnqueue(() => _ = responder.HandleAsync(arguments, inputs)));
-        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueue(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
+        ToastActivator.Attach((arguments, inputs) => queue.TryEnqueueGuarded(() => _ = responder.HandleAsync(arguments, inputs)));
+        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
         // Another same-account profile's update asks this app to quit (#7004): answered on the UI thread.
         if (manager.ProfileApps is not null)
         {
             updateQuit = new EventWaitHandle(false, EventResetMode.AutoReset, ProfileApps.QuitEventName(options.Profile));
+            // Unguarded on purpose, as the quit's close: a quit for an update that fails midway must end the process, never strand it.
             updateQuitWait = ThreadPool.RegisterWaitForSingleObject(updateQuit, (_, _) => queue.TryEnqueue(AnswerUpdateQuit), null, Timeout.Infinite, executeOnlyOnce: false);
         }
 
@@ -391,7 +406,7 @@ public partial class App : Application
             var updates = autoUpdater;
             settings.PreferencesChanged += () => _ = updates.TickAsync();
             updateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-            updateTimer.Tick += (_, _) => _ = autoUpdater.TickAsync();
+            updateTimer.Tick += UiCallbacks.TimerTicks((_, _) => _ = autoUpdater.TickAsync());
             updateTimer.Start();
             _ = autoUpdater.TickAsync();
         }
@@ -611,6 +626,7 @@ public partial class App : Application
         // left waiting to be delivered mid-close.
         var closing = window;
         closing.AppWindow.Hide();
+        // Unguarded on purpose: a Close that throws while quitting must still end the process, never leave it running unseen.
         if (!closing.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { closing.Close(); CompleteRun(); Exit(); }))
         {
             closing.Close();

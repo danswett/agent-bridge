@@ -117,11 +117,13 @@ public sealed class FeedbackDialogTests
                 bool feedbackDialogOpen, feedbackWhenLoaded;
                 readonly RootView Root = new();
                 Func<FeedbackDialog>? CreateFeedbackDialog;
+                readonly NoNotice architectureNotices = new();
                 public bool Deferred => feedbackWhenLoaded;
                 public Task<bool> Show(bool recovery) => ShowFeedbackAsync(recovery ? () => new FeedbackDialog() : null);
             """ + method + """
             }
             class RootView { public object? XamlRoot { get; set; } }
+            class NoNotice { public bool Defer(Action later) => false; }
             class FeedbackDialog {
                 public object? XamlRoot { get; set; }
                 public event Action<object, object>? Opened;
@@ -236,6 +238,7 @@ public sealed class FeedbackDialogTests
             public class RoutedEventArgs : EventArgs { }
             public class DispatcherTimer { public TimeSpan Interval { get; set; } public event Action<object, object>? Tick; public void Start() { _ = Tick; } public void Stop() { } }
         }
+        namespace AgentBridge.App { static class UiCallbacks { public static Action<object, object> TimerTicks(Action<object, object> tick) => tick; } }
         namespace Microsoft.UI.Xaml.Controls {
             public class Control { public Microsoft.UI.Xaml.Visibility Visibility { get; set; } public bool IsEnabled { get; set; } public object? Content { get; set; } public object? DataContext { get; set; } public bool Focus(Microsoft.UI.Xaml.FocusState state) => true; }
             public class ContentDialog : Control { public object? Title { get; set; } public object DispatcherQueue => this; public event Action<object, object>? Opened, Closed; protected object GetTemplateChild(string name) => new Button(); public void Open() => Opened?.Invoke(this, this); public void Hide() => Closed?.Invoke(this, this); }

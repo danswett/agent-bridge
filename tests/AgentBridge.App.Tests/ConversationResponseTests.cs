@@ -51,6 +51,7 @@ public sealed class ConversationResponseTests
             public sealed class Queue {
                 readonly Queue<Action> pending = new();
                 public bool TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority priority, Action action) { pending.Enqueue(action); return true; }
+                public bool TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority priority, Action action) => TryEnqueue(priority, action);
                 public void Drain() { while (pending.TryDequeue(out var action)) action(); }
             }
             public sealed class Follow { public bool AtEnd; public bool Held; public bool Gripped; }

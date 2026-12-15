@@ -27,7 +27,8 @@ public static class FleetLaunchCommands
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
         "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
-        "caller-ended", "workspace", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed"];
+        "caller-ended", "workspace", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed",
+        LaunchService.BusyCode, LaunchService.StartFailedCode, LaunchService.CredentialCode];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In,
@@ -55,20 +56,13 @@ public static class FleetLaunchCommands
                 await using var channel = exchange is not null ? null : connect is not null
                     ? await connect(LocalEndpoint.For(Path.Combine(root, profile)))
                     : await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
-                // The connected host's device id (hello's machine id): a target naming this host is local and keeps the ordinary call timeout.
-                var self = "";
-                exchange ??= async (op, data) =>
-                {
-                    if (op == Ops.Hello)
-                    {
-                        var hello = await channel!.HelloAsync();
-                        self = hello.Machine?.Id ?? "";
-                        return JsonSerializer.SerializeToElement(hello, ProtocolJson.Options);
-                    }
-                    return await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp ? Timeout.InfiniteTimeSpan
-                        : op == LaunchProtocol.Launch && launch.Target is not "auto" && AgentBridge.Host.Lite.FleetRemoteLaunchSender.IsRemote(self, launch.Target)
-                        ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait : null);
-                };
+                // A launch without --wait holds out for the host's real answer, local, auto or remote alike (launch P0, Chief m62): the host
+                // answers within its own queue, ready and registration waits, all well inside CallerWait, while the 15-second pipe default
+                // reported a slow start or even a refusal as unconfirmed and left the host's reply nowhere to go.
+                exchange ??= async (op, data) => op == Ops.Hello
+                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
+                    : await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp ? Timeout.InfiniteTimeSpan
+                        : op == LaunchProtocol.Launch ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait : null);
                 stage = Ops.Hello;
                 await exchange(Ops.Hello, null);
                 stage = AgentProtocol.Hello;
@@ -139,6 +133,7 @@ public static class FleetLaunchCommands
             if (!seen.Add(flag)) { Invalid(); }
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
             if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
+            if (flag == "--headless") { values.Add("headless", true); continue; }
             if (flag == "--wait")
             {
                 var seconds = 600;
@@ -182,6 +177,9 @@ public static class FleetLaunchCommands
             (values["model"], values["effort"], values["context"], values["displayRole"]) = (settings.Model, settings.Effort, settings.Context, settings.Kind);
             roleLaunch = settings;
         }
+        // The keeper's ACP runtime applies only the model, so an effort or context (given, or from the role) is refused, never dropped.
+        if (values.ContainsKey("headless") && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
+        { throw new ArgumentRefused("--headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them"); }
         if (promptFile is not null)
         {
             using var promptReader = promptFile == "-" ? null
