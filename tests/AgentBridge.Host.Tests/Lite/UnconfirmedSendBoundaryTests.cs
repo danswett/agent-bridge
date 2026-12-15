@@ -91,10 +91,16 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         var answering = link.Reply;
         link.Reply = (_, _) => { link.Probes++; return Task.FromResult(new LiteAck("refused", "off", "", 0)); };
         Assert.Equal(("unknown", "lookup:off"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        // A channel that times out is a timeout; one that faults after messaging went off is off.
+        link.Reply = (_, _) => { link.Probes++; throw new TimeoutException("channel open timed out"); };
+        Assert.Equal(("unknown", "lookup:timeout"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        link.Reply = (_, _) => { link.Probes++; mode.On = false; throw new IOException("closed"); };
+        Assert.Equal(("unknown", "lookup:off"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        mode.On = true;
         link.Reply = answering;
         mode.On = false;
         Assert.Equal(("unknown", "lookup:off"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
-        AssertSingleDelivery(probes: 6);
+        AssertSingleDelivery(probes: 8);
 
         static (string, string?) Shape(LiteReceiptReply reply) => (reply.Outcome, reply.Code);
     }

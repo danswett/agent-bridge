@@ -292,7 +292,8 @@ public sealed class AgentLiteSender(
             { ["envelope"] = Codec.Base64Url(probe), ["text"] = "", ["killEpoch"] = mode.KillEpoch, ["signPoint"] = Codec.Base64Url(key.Point) }, linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return (null, Open() ? "timeout" : "off"); }
-        catch (Exception e) when (e is not OperationCanceledException) { return (null, "channel"); }
+        catch (TimeoutException) { return (null, Open() ? "timeout" : "off"); }
+        catch (Exception e) when (e is not OperationCanceledException) { return (null, Open() ? "channel" : "off"); }
         finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
         if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
         return Open() ? (ack, null) : (null, "off");
