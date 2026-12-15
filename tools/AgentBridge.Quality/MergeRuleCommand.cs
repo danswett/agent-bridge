@@ -1734,7 +1734,7 @@ static partial class MergeRuleCommand
     // A success judged against another main generation (its target_url's tag) is not the same success: post it again.
     static bool Unchanged(MergeRuleConfig config, PullRequestFacts pr, MergeVerdict verdict, string? postUrl = null) =>
         Previous(config, pr) is { } current && current.State == verdict.State && current.Description == verdict.Description
-        && !(verdict.State == "success" && postUrl is not null && GenerationTag(current.TargetUrl) != GenerationTag(postUrl));
+        && !(verdict.State == "success" && GenerationTag(current.TargetUrl) != GenerationTag(postUrl));
 
     // The head's latest merge-rule status, if the workflow's own poster posted it.
     static StatusFact? Previous(MergeRuleConfig config, PullRequestFacts pr) =>
