@@ -28,7 +28,8 @@ static partial class RunnerRouting
     // A main push also takes the static lists in AB_CI_MAIN_PUSH_SHARDS and AB_CI_MAIN_PUSH_LINUX_SHARDS ("7,5,6"); unset admits none.
     // A main push that plan spilled (main-spill: ab-ci-main backed up) takes no self-hosted Windows slot: not the static list,
     // not runner-pool's admission and, without AB_CI_RUNNER_POOLS, not every shard; its Windows shards run hosted.
-    internal const string ProductCapacity = "(needs.plan.outputs.main-spill != 'true' && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || " + MainPushShards + "))";
+    // A release dispatch (use_ab_ci) takes only runner-pool's admission, even without AB_CI_RUNNER_POOLS.
+    internal const string ProductCapacity = "(needs.plan.outputs.main-spill != 'true' && ((vars.AB_CI_RUNNER_POOLS != 'true' && github.event_name != 'workflow_dispatch') || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || " + MainPushShards + "))";
     internal const string MainPushShards = "contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard))";
     internal const string MainPushLinuxShards = "contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard))";
     internal const string ProductHybrid = "${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || " + MainPushLinuxShards + ")) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && "
