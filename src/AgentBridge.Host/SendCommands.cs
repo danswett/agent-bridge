@@ -164,14 +164,16 @@ public static class SendCommands
         }
         // The host reads the file while it sends (put in its store, or sealed and fetched by the target host), so it can go once the send returns.
         // A retry of the same request writes the same bytes, so the host names the same attachment again.
-        var folder = Path.Combine(Path.GetTempPath(), "agent-bridge-send", Guid.NewGuid().ToString("N"));
+        // Its own folder straight under temp, owner-only off Windows where temp may be a shared /tmp.
+        var folder = Path.Combine(Path.GetTempPath(), "agent-bridge-send-" + Guid.NewGuid().ToString("N"));
         try
         {
             var path = Path.Combine(folder, LongMessage.Name);
             var bytes = new UTF8Encoding(false).GetBytes(whole);
             try
             {
-                Directory.CreateDirectory(folder);
+                if (OperatingSystem.IsWindows()) { Directory.CreateDirectory(folder); }
+                else { Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
                 await File.WriteAllBytesAsync(path, bytes, ct);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)

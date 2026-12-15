@@ -370,10 +370,12 @@ public sealed class McpServerTests
         var file = (string)body["attachments"]!.AsArray().Single()!;
         Assert.Equal(SendCommands.LongMessage.Name, Path.GetFileName(file));
         Assert.False(File.Exists(file));
+        Assert.Equal(SendCommands.AttachTimeout, conn.Timeouts.Single());
         var at = await RunAsync(With(conn), Send(2, 4096));
         Assert.Null(at[0]["result"]!["isError"]);
         Assert.Equal(new string('x', 4096), (string?)conn.Data.Last()!["text"]);
         Assert.Null(conn.Data.Last()!["attachments"]);
+        Assert.Equal(TimeSpan.FromSeconds(45), conn.Timeouts.Last());
     }
 
     // The CLI caps an urgent reason at 256 characters, not bytes; 256 CJK characters are 768 UTF-8 bytes and must reach the host.
