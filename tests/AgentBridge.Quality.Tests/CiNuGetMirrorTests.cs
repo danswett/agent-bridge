@@ -53,14 +53,14 @@ public class CiNuGetMirrorTests
     }
 
     [Fact]
-    public void Only_a_self_hosted_plan_product_or_app_step_reads_the_runners_mirror_and_it_writes_the_tested_config()
+    public void Only_a_self_hosted_plan_product_app_or_light_dotnet_step_reads_the_runners_mirror_and_it_writes_the_tested_config()
     {
         var readers = Jobs().Children
             .SelectMany(job => Steps((YamlMappingNode)job.Value).Select(step => (Job: ((YamlScalarNode)job.Key).Value, Step: step)))
             .Where(s => (Scalar(s.Step, "run") ?? "").Contains("AGENT_BRIDGE_NUGET_SOURCE", StringComparison.Ordinal))
             .ToList();
 
-        Assert.Equal(["app", "app-pack", "plan", "product", "product-complete"], readers.Select(r => r.Job).Order(StringComparer.Ordinal));
+        Assert.Equal(["app", "app-pack", "light-dotnet", "plan", "product", "product-complete"], readers.Select(r => r.Job).Order(StringComparer.Ordinal));
         foreach (var (_, step) in readers)
         {
             Assert.Equal("runner.environment == 'self-hosted'", Scalar(step, "if"));

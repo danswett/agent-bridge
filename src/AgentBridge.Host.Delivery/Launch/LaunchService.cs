@@ -116,7 +116,7 @@ public sealed class LaunchServiceOptions
     // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
     // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
     public Func<bool>? AgentLaunchOn { get; init; }
-    // The headless path (L3); without it a headless request is refused, never started as a console.
+    // The headless path (L3); without it, or until it is Composed, a headless request is refused, never started as a console.
     public IHeadlessLauncher? Headless { get; init; }
     // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
     public Func<bool>? HeadlessOn { get; init; }
@@ -1066,7 +1066,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             if (!options.PlatformSupported) { return Refused("launching sessions is not supported on this platform yet; start it at the machine"); }
             if (probe.Active() is { } active) { return Refused(active); }
-            if (!Config.Enabled) { return Refused("launching is turned off on this machine (launch.enabled in the host's config)"); }
+            if (!Config.Enabled) { return Refused("launching is turned off on this machine (launch.enabled in the host's config)", KillSwitchCode); }
             if (starter.Unavailable() is { } unavailable) { return Refused(unavailable); }
             if (options.HomeAssistantEnabled && options.HomeAssistantBaseUrl is null)
             {
@@ -1078,14 +1078,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 return Refused("Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo");
             }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
-            if (request.Headless == true && options.Headless is null) { return Refused("headless launch is not available on this host"); }
+            if (request.Headless == true && options.Headless is not { Composed: true }) { return Refused("headless launch is not available on this host"); }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
             if (request.CoordinatorRole is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))
             { return Refused("a coordinator role is for a person's launch, not an agent's or a script's"); }
             if (request.AgentScope is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))
             { return Refused("an agent scope is for a person's launch, not an agent's or a script's"); }
             if (request.AgentScope is not null && options.AgentLaunchOn?.Invoke() != true)
-            { return Refused("agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope"); }
+            { return Refused("agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope", KillSwitchCode); }
             if (request.CoordinatorRole is { } named && options.CoordinatorRoles?.Invoke() is { Count: > 0 } listed && !listed.Contains(named, StringComparer.Ordinal))
             { return Refused($"'{named}' is not a coordinator role this machine lists in agents.resume.roles; use one of: {string.Join(", ", listed)}"); }
             var settings = string.Join(", ", new[] { ("agent", request.Agent), ("workspace", request.Workspace), ("resume", request.Resume), ("profile", request.Profile), ("model", request.Model), ("effort", request.Effort), ("context", request.Context), ("permissions", request.Permissions) }
@@ -1165,12 +1165,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (SessionConsoleUnavailableException e)
         {
             log($"launch {Short(key)}: {e.Message}");
-            return Refused("the session console runtime is unavailable; repair the host installation before retrying");
+            return Refused("the session console runtime is unavailable; repair the host installation before retrying", StartFailedCode);
         }
         catch (Exception e)
         {
             log($"launch {Short(key)}: failed before the agent was started: {e.Message}");
-            return Refused("the machine couldn't start the session");
+            return Refused("the machine couldn't start the session", StartFailedCode);
         }
     }
 
@@ -1184,7 +1184,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {
-        if (options.Headless is not { } headless) { return Refused("headless launch is not available on this host"); }
+        // #7338 follow-up: a remote launch's slot proof is taken now, so every refusal below still drops it; it is run once checks pass.
+        slotProofs.TryRemove(key, out var proof);
+        if (options.Headless is not { Composed: true } headless) { return Refused("headless launch is not available on this host"); }
         if (plan.Launcher.Id != "copilot" || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
         { return Refused("a headless launch is a new Copilot session in a plain approved workspace"); }
         var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
@@ -1217,6 +1219,22 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
         var account = await CheckAccount(key, ct);
         if (account.Refusal is { } why) { return Refused(why); }
+        // A remote launch's slot proof (#7338 follow-up), as StartAsync runs it: once, after every awaited check above and before anything is
+        // prepared or started; a refusal or a throw starts nothing, and an agent's is audited. Its freshness is asked again at the keeper's
+        // spawn (HeadlessStart.StillFresh). This path takes no queue turn, so the proof is bounded only by the caller's cancellation.
+        Func<string?>? proofFresh = null;
+        if (proof is not null)
+        {
+            SlotProof proved;
+            try { proved = await proof(ct); }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                log($"launch {Short(key)}: the slot proof failed: {e.GetType().Name}");
+                proved = new("unavailable");
+            }
+            if (proved.Refusal is { } unproven) { return agentPrincipal is null ? Refused(unproven) : RefuseAudited(key, agentPrincipal, unproven, "the slot proof refusal"); }
+            proofFresh = proved.StillFresh ?? (() => null);
+        }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
         environment[Launchers.SessionVariable] = "launched";
@@ -1252,7 +1270,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
-                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true) }, ct);
+                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), StillFresh = proofFresh }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
@@ -1499,16 +1517,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     LaunchResult RefuseAgentWorktree(Guid key, string principal, string reason)
     {
         log($"launch {Short(key)}: agent worktree refused: {reason}");
-        return RefuseAudited(key, principal, reason, "the agent worktree refusal");
+        return RefuseAudited(key, principal, reason, "the agent worktree refusal", WorkspaceCode);
     }
 
     // Recorded through the agent refusal audit before the start turn is let go; a refusal that cannot be recorded says so.
-    LaunchResult RefuseAudited(Guid key, string principal, string reason, string what)
+    // A recorded refusal carries the given fixed code; an unrecorded one never does, so it stays audit-unavailable.
+    LaunchResult RefuseAudited(Guid key, string principal, string reason, string what, string? code = null)
     {
         bool recorded = false;
         try { recorded = options.AgentWorktreeRefusalAudit?.Invoke(key, principal, reason) == true; }
         catch (Exception e) { log($"launch {Short(key)}: refusal audit failed: {e.GetType().Name}"); }
-        return Refused(recorded ? reason : $"{reason} auditUnwritable: {what} could not be recorded.");
+        return !recorded ? Refused($"{reason} auditUnwritable: {what} could not be recorded.") : code is null ? Refused(reason) : Refused(reason, code);
     }
 
     async Task<string?> DiscardWorktreeAsync(WorktreeResult made, Guid key)
@@ -1558,7 +1577,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e)
             {
                 log($"launch {Short(key)}: the dispatch check failed while waiting to start: {e.GetType().Name}");
-                return Refused("the machine couldn't start the session");
+                return Refused("the machine couldn't start the session", StartFailedCode);
             }
             if (denied is null) { return null; }
             log($"launch {Short(key)}: refused while waiting to start: {denied}");
@@ -1748,7 +1767,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     }
                 }
                 if (made.Detail.Length > 0) { log($"launch {Short(key)}: worktree: {made.Detail}"); }
-                if (made.Path is null) { return Refused($"Launch refused: requested isolation failed. {made.Problem}"); }
+                if (made.Path is null) { return Refused($"Launch refused: requested isolation failed. {made.Problem}", WorkspaceCode); }
                 directory = made.Path;
                 worktree = made.Worktree;
             }
@@ -1765,7 +1784,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (worktree is not null)
             {
                 var (token, problem) = await Task.Run(() => Worktrees.Reserve(worktree));
-                if (problem is not null) { return Refused($"Launch refused: {problem}"); }
+                if (problem is not null) { return Refused($"Launch refused: {problem}", WorkspaceCode); }
                 if (token is not null) { (reservation, reserved) = (token, worktree); }
             }
 
@@ -1819,7 +1838,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {
-                return Refused($"the prompt is too long to start {plan.Launcher.Label} with on this machine: {tooLong}; shorten it, or send the rest as a reply once it has started");
+                return Refused($"the prompt is too long to start {plan.Launcher.Label} with on this machine: {tooLong}; shorten it, or send the rest as a reply once it has started", BadArgumentCode);
             }
 
             // It becomes one of this machine's sessions, working in the folder settled on here;
@@ -1917,7 +1936,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;
             if (plan.AgentScope is not null && options.AgentLaunchOn?.Invoke() != true)
-            { provenance.Abandon(key); return Refused("agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope"); }
+            { provenance.Abandon(key); return Refused("agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope", KillSwitchCode); }
             if (credentials is not null && sessionId.Length > 0)
             {
                 try { environment[Launchers.TokenVariable] = fleet ? credentials.PrepareFleet(sessionId, launchId) : plan.AgentScope is { } wider ? credentials.PrepareScoped(sessionId, launchId, wider) : credentials.Prepare(sessionId, launchId, depth); credentialIssued = environment[Launchers.TokenVariable] is not null; }
@@ -1926,12 +1945,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     log($"launch {Short(key)}: no agent credential was issued: {e.GetType().Name}");
                 }
             }
-            if (plan.AgentScope is not null && !credentialIssued) { provenance.Abandon(key); return Refused("the agent launch scope could not be given: no credential was issued for this session"); }
-            if (fleet && !credentialIssued) { provenance.Abandon(key); return Refused("a read+reply fleet worker credential could not be issued"); }
+            if (plan.AgentScope is not null && !credentialIssued) { provenance.Abandon(key); return Refused("the agent launch scope could not be given: no credential was issued for this session", CredentialCode); }
+            if (fleet && !credentialIssued) { provenance.Abandon(key); return Refused("a read+reply fleet worker credential could not be issued", CredentialCode); }
             // #3644: the worktree check passes Codex, and a grant's launch or an agent's has no fleet flag. None may start a Codex
             // with no worker credential, whatever permissions it asks.
             if (agentPrincipal is not null && plan.Launcher.Kind == AgentKind.Codex && !credentialIssued)
-            { provenance.Abandon(key); return Refused("a Codex worker credential could not be issued"); }
+            { provenance.Abandon(key); return Refused("a Codex worker credential could not be issued", CredentialCode); }
             // S3 row 3: the slot proof's evidence and then the queue deadline, once more, under the same lock as the last step before
             // the process starts, so nothing that can wait sits between this look and the starter. The deadline, read last, wins.
             // The starter asks again (StartSpec.StillFresh) after its own waits, with the agent created but not yet resumed.
@@ -2981,11 +3000,20 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     static string Short(string id) => id.Length > 8 ? id[..8] : id;
 
     static LaunchResult Refused(string reason) => new(LaunchOutcome.Refused, reason);
+    static LaunchResult Refused(string reason, string code) => new(LaunchOutcome.Refused, reason) { Code = code };
     static LaunchResult QueueTimedOut => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
     // The fixed codes of an unconfirmed launch that did start: its session registered but its window was not seen
     // ready, or its process started but no session appeared in time. A receipt carries them in place of the free text.
     public const string NotReadyCode = "target-not-ready";
     public const string NotRegisteredCode = "target-not-registered";
+    // The fixed codes of a refusal whose text a fleet receipt cannot carry: the machine could not start the session, no worker
+    // credential was issued, launching is off, the workspace or its worktree failed, or the prompt is too long. A busy result is "busy".
+    public const string BusyCode = "busy";
+    public const string StartFailedCode = "start-failed";
+    public const string CredentialCode = "credential";
+    public const string KillSwitchCode = "kill-switch";
+    public const string WorkspaceCode = "workspace";
+    public const string BadArgumentCode = "bad-argument";
 
     // Needs-you text: Set up registers the hook; Codex then asks once for its hooks to be trusted, which
     // the host cannot read, so that is only a hint here and never a refusal.

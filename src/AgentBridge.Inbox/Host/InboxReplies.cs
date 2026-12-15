@@ -16,7 +16,8 @@ namespace AgentBridge.Inbox.Host;
 // - the destination is the logical session, successor allowed, so a relaunched or adopted incarnation still receives it;
 // - ACP has no steer, so every reply is a next-turn append; a console box clear and attachments are unsupported here;
 // - delivered means the runtime ingested it (runtime-ingested or later, inbox-contract §1); provider admission (the runtime API took the
-//   write) is still queued, "provider-admitted"; custody not yet admitted is queued; reconciling is unconfirmed.
+//   write) is still queued, "provider-admitted"; custody not yet admitted is queued; reconciling is unconfirmed. A queued reason starts
+//   with ReplyResult.InboxQueued, so the app and PWA say it is in the session's inbox rather than waiting to be typed.
 public sealed class InboxReplies(string account, Func<InboxStore?> store, Action<string> wake, Func<DateTimeOffset> clock)
 {
     public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct) => Task.FromResult(Reply(request, peer));
@@ -55,8 +56,8 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     {
         { Reconciling: true } r => new(AnswerOutcome.Unconfirmed, r.Reason),
         { State: RuntimeIngested or Applied or Processed } => new(AnswerOutcome.Delivered),
-        { State: ProviderAdmitted } => new(AnswerOutcome.Queued, "provider-admitted"),
-        { State: Queued } r => new(AnswerOutcome.Queued, r.Reason),
+        { State: ProviderAdmitted } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "provider-admitted"),
+        { State: Queued } r => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + (r.Reason ?? "queued")),
         { State: TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
         var r => Refused(r.Reason ?? r.State.ToString()),
     };

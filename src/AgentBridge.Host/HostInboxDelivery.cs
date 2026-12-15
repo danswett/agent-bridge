@@ -53,6 +53,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    const string AgentPeer = "agent:";
+
     // Before the keeper is spawned, for a non-empty prompt. A request already held keeps its first prompt.
     public void Hold(Guid launch, string prompt, string peer)
     {
@@ -86,7 +88,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     async Task<ReplyResult?> DeliverHeldAsync(Guid launch, string session, CancellationToken ct)
     {
         if (!held.TryGetValue(launch, out var first)) { return null; }
-        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt };
+        // An agent's launch keeps its authenticated agent origin on the first prompt (the #7218 verdict's follow-up), as its later mail does.
+        var request = new ReplyRequest { Id = session, Request = launch.ToString("D"), Text = first.Prompt,
+            Sender = first.Peer.StartsWith(AgentPeer, StringComparison.Ordinal) ? new DeliverySender(first.Peer[AgentPeer.Length..]) : null };
         var result = await AppendAsync(first.Account, request, first.Peer, ct, first: true);
         if (result.Outcome == AnswerOutcome.Busy) { return result; }
         held.TryRemove(new(launch, first));

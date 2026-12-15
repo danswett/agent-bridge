@@ -56,7 +56,7 @@ public sealed class PublicFeedbackCheckTests
     [InlineData("The dialog said \"Something went wrong\"", "quoted-text")]
     [InlineData("> Something went wrong", "quoted-text")]
     [InlineData("Crash reported by dswett", "name")]
-    [InlineData("Crash on dev-vm1 after an update", "machine-name")]
+    [InlineData("Crash on dev-box1 after an update", "machine-name")]
     [InlineData("Crash on HOME-PC after an update", "machine-name")]
     [InlineData("Crash with ticket a8f3k29dk3m4n5p6q7", "opaque-token")]
     [InlineData("Crash in issue #42", "character")]
@@ -156,7 +156,7 @@ public sealed class PublicFeedbackCheckTests
 
     [Theory]
     [InlineData("fb-1234", "Report: fb-9999")]
-    [InlineData("dswett-1234", "Report: dswett-1234")]
+    [InlineData("dana-1234", "Report: dana-1234")]
     [InlineData("fb-0001", "Report: fb-0001")]
     [InlineData("fb-1234", "")]
     public void The_report_id_must_be_opaque_and_named_once(string reportId, string line) =>

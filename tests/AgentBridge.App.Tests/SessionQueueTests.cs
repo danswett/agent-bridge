@@ -107,6 +107,41 @@ public sealed class SessionQueueTests
     }
 
     [Fact]
+    public async Task A_visible_row_of_an_away_host_raises_once_however_many_layout_passes_ask()
+    {
+        // SessionsPage.SyncQueueRows marks each drawn row visible at every list layout pass; a raise each time
+        // re-bound the inspector's queue list and asked for another pass: a layout cycle while a host was away.
+        var current = true;
+        long connection = 1;
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(Snapshot(2)), () => current, () => connection);
+        await queue.EnsureLoadedAsync();
+        Assert.True(queue.ShowBadge);
+        var raised = 0;
+        queue.PropertyChanged += (_, _) => raised++;
+        current = false;
+        // The card says the host has gone (one raise); then every pass marks its row visible again.
+        queue.RefreshAvailability();
+        var row = new object();
+        for (var pass = 0; pass < 300; pass++) { queue.SetRailVisible(row, true); }
+        Assert.Equal(1, raised);
+        var messages = queue.Messages;
+        Assert.Empty(messages);
+        queue.RefreshAvailability();
+        Assert.Same(messages, queue.Messages);
+        Assert.Equal(1, raised);
+        // Back, then away on a new connection: said again, once.
+        current = true;
+        connection++;
+        await queue.EnsureLoadedAsync();
+        Assert.True(queue.ShowBadge);
+        raised = 0;
+        current = false;
+        queue.RefreshAvailability();
+        for (var pass = 0; pass < 300; pass++) { queue.SetRailVisible(row, true); }
+        Assert.Equal(1, raised);
+    }
+
+    [Fact]
     public async Task A_visible_rail_row_loads_when_confirmed_and_once_after_reconnect_but_not_while_hidden()
     {
         var calls = 0;

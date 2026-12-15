@@ -1160,7 +1160,10 @@ in the existing typed lane for a verified-empty safe point and survives a host r
 the same UUID returns its current queue outcome without a second send.
 This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
 The app and PWA show `queued, will type when the session is ready`, without a
-delivered check or an error. They remove only the accepted draft, preserving later
+delivered check or an error. A reply to an inbox-owned (headless) session is never
+typed: the host appends it to the session's inbox and answers `queued` with a
+`reason` starting `inbox:` (`inbox:queued`, `inbox:provider-admitted`), and the app
+and PWA show `queued, delivered to its inbox` instead. They remove only the accepted draft, preserving later
 edits; queued acceptance is not permission to resend it. Older clients read this
 outcome as `unconfirmed`. Attachments and signed clears keep their existing direct path.
 Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `asking`,

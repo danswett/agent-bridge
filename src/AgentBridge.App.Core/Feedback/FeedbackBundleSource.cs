@@ -64,7 +64,9 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
 
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         limit.CancelAfter(timeout);
-        try { return await BuildAsync(request, note, progress, limit.Token); }
+        // Never on the caller's thread: the dialog gathers from the UI thread, and reading, redacting and encoding the
+        // journal, crash records, a screenshot and a long session's turns must not freeze typing (#6312 owner hang).
+        try { return await Task.Run(() => BuildAsync(request, note, progress, limit.Token), limit.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             throw new TimeoutException("Gathering feedback took too long.");
@@ -79,25 +81,25 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
 
         progress?.Report(FeedbackGatherStage.Versions);
         FeedbackEnvironment env;
-        try { env = await Task.Run(sources.Environment, ct).WaitAsync(ct); }
+        try { env = await Task.Run(sources.Environment, ct).WaitAsync(ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception) { env = new FeedbackEnvironment("unavailable", "unavailable", "unavailable", "unavailable", 0, []); }
         env = env with { HostVersions = env.HostVersions ?? [] };
         progress?.Report(FeedbackGatherStage.Agents);
-        var agents = await Safe(sources.DetectAgentsAsync, ct);
+        var agents = await Safe(sources.DetectAgentsAsync, ct).ConfigureAwait(false);
         progress?.Report(FeedbackGatherStage.Config);
-        var config = await Safe(sources.ConfigAsync, ct);
+        var config = await Safe(sources.ConfigAsync, ct).ConfigureAwait(false);
         progress?.Report(FeedbackGatherStage.Journal);
-        var journal = await Safe(c => sources.JournalTailAsync(FeedbackLimits.MaxJournalLines, c), ct);
+        var journal = await Safe(c => sources.JournalTailAsync(FeedbackLimits.MaxJournalLines, c), ct).ConfigureAwait(false);
         progress?.Report(FeedbackGatherStage.Crashes);
-        var crashes = await Safe(c => sources.CrashRecordsAsync(FeedbackLimits.MaxCrashRecords, c), ct);
-        var diagnostics = await Safe(c => sources.DiagnosticsAsync(FeedbackLimits.MaxDiagnosticsEntries, c), ct);
+        var crashes = await Safe(c => sources.CrashRecordsAsync(FeedbackLimits.MaxCrashRecords, c), ct).ConfigureAwait(false);
+        var diagnostics = await Safe(c => sources.DiagnosticsAsync(FeedbackLimits.MaxDiagnosticsEntries, c), ct).ConfigureAwait(false);
 
         IReadOnlyList<FeedbackSessionTurn>? turns = null;
         if (request.SessionTurnsFor is { } session)
         {
             progress?.Report(FeedbackGatherStage.SessionTurns);
-            try { turns = await sources.SessionTurnsAsync(session, FeedbackLimits.MaxSessionTurns, ct).WaitAsync(ct); }
+            try { turns = await sources.SessionTurnsAsync(session, FeedbackLimits.MaxSessionTurns, ct).WaitAsync(ct).ConfigureAwait(false); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception) { turns = [new FeedbackSessionTurn("user", TurnsOmitted, DateTimeOffset.UnixEpoch)]; }
             if (turns is null) { return new FeedbackGatherResult.Refused(FeedbackRefusalReason.SessionNotFound); }
@@ -317,7 +319,7 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
     // A source that fails leaves its item out; the reason is not recorded since it could carry content.
     static async Task<T?> Safe<T>(Func<CancellationToken, Task<T>> read, CancellationToken ct, T? fallback = default)
     {
-        try { return await read(ct).WaitAsync(ct); }
+        try { return await read(ct).WaitAsync(ct).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception) { return fallback; }
     }
