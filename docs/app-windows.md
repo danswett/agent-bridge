@@ -828,6 +828,14 @@ controls consume that same contract; this extraction does not disable or remove 
   the app nor the host does: an x64 copy is never offered an Arm64 package, nor the reverse,
   whichever is newer (`HostUpdatesTests`). Moving x64 to another channel name would strand every
   installed copy on its last version, so it stays `win`.
+* **The wrong architecture's build** (#2756, `ArchitectureCheck`). An installed x64 copy on an Arm PC (Windows
+  runs it emulated, slower) says so once a version as the interactive app starts, when its window is in front and
+  before the recovery offer: "This is the Intel/AMD (x64) build of Slipgates, but this PC is Arm", with **Get the
+  Arm installer** (this version's `Slipgates-win-arm64-Setup.exe` from our own release; the releases page for a
+  version that is not a release) and **Continue anyway**, the default. Either answer is remembered for that version
+  (`architecture-notice.txt`); nothing is stopped or blocked, and the host, updates and headless starts never show it.
+  The PC's architecture is read with `IsWow64Process2`; when Windows cannot say, nothing is shown. An Arm copy on
+  an Intel/AMD PC never starts (Windows refuses it), so that direction is only in the check's tests.
   The additive offline `agent-bridge-quality app-package-machine --pe FILE` probe reads
   PE/COFF machine metadata; `--package FILE` reads exactly `lib/app/AgentBridge.exe`.
   It reports x64, arm64, x86 or `machine 0xXXXX`, with uppercase hex; exit 1 means
