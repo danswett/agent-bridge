@@ -125,3 +125,18 @@ there is no public issue store and no receipt store, so each run reads every sto
 files each one once. The workflow's concurrency group keeps one writer. It prints one fixed line and exits 0 (done),
 1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public) or 4 (unavailable for now:
 pending bundles retry at the next run). It never prints decrypted content, a key or an exception message.
+
+## Dispatch
+
+GitHub drops sub-hourly scheduled runs, so a small Azure Function, `feedback-dispatch` (`src/AgentBridge.FeedbackDispatch`,
+slipgates-feedback#10), starts the workflows itself as the `slipgates-dispatch` GitHub App (Actions write, installed on
+agent-bridge and slipgates-feedback only). A bundle arriving in the `feedback` container (Event Grid `BlobCreated`, filtered
+to that container) starts slipgates-feedback `inbox.yml`. A timer starts agent-bridge `publish-pending.yml` every 15
+minutes, and the inbox again hourly as a backstop. `GitHubWorkflowDispatch` holds the logic:
+- It signs the App's JWT through Key Vault. The key is a non-exportable Key Vault key the Function's identity may only sign with.
+- It takes an installation token for the one repository and Actions write, and refuses any wider grant.
+- It calls `workflow_dispatch` for that one fixed workflow on `main` with no inputs, then revokes the token.
+Nothing from the event reaches GitHub. A failed dispatch throws, so Event Grid retries it (capped, then dead-lettered). The
+inbox is idempotent and single-writer, so a repeat does nothing. Settings: `DISPATCH_APP_ID`, `DISPATCH_INSTALLATION_ID`,
+`DISPATCH_KEY_ID` (the Key Vault key URI) and `AZURE_CLIENT_ID`, none secret. The infrastructure (S2) and its deploy
+workflow (S3) follow.
