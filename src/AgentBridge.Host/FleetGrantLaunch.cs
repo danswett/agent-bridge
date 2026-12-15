@@ -304,7 +304,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     // "busy", a failed one (nothing is running) "start-failed", and an unconfirmed result with no fixed code is "unconfirmed".
     internal static string Reason(LaunchResult result) => result.Code is { } code && ServiceCodes.Contains(code, StringComparer.Ordinal) ? code
         : result.Reason is "scope" or "policy" or "kill-switch" or "diskLow" or "queue-full" or "queue-timeout"
-        or "caller-ended" or "unavailable" or "workspace" ? result.Reason
+        or "caller-ended" or "unavailable" or "workspace" or "name-gate" ? result.Reason
         : result.Reason is { } reason && reason.StartsWith("grant-", StringComparison.Ordinal) ? reason
         // A failure's or busy result's text can name a folder or label, so it is never searched for "audit" or "fleetName".
         : result.Outcome == LaunchOutcome.Failed ? LaunchService.StartFailedCode
