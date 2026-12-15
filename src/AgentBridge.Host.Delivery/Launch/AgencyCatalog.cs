@@ -14,12 +14,23 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     // A resume scan must not hold launch.options' profile lookup behind its 20 s wait.
     readonly SemaphoreSlim profilesGate = new(1, 1), sessionsGate = new(1, 1);
     static readonly TimeSpan ScanTimeout = TimeSpan.FromSeconds(20);
+    // Agency rebuilds its whole catalog on every list, so a host with thousands of old session folders spent each
+    // scan near or past the 20 s cap (#7471). Only the newest are asked for, as many as Copilot's own store keeps,
+    // and a background scan starts no sooner than RescanGap after the last one ended, so a burst of sessions
+    // registering and ending cannot keep Agency rebuilding back to back.
+    internal const int SessionLimit = ResumableStore.ScanLimit;
+    internal static readonly TimeSpan RescanGap = TimeSpan.FromSeconds(30);
+    static readonly string[] Limited = ["hub", "list-local-sessions", "--json", "--limit", SessionLimit.ToString(CultureInfo.InvariantCulture)];
+    static readonly string[] Full = ["hub", "list-local-sessions", "--json"];
     readonly Action<string> log = log ?? (_ => { });
     // The newest-started scan that worked, and whether a background scan must run again.
     readonly object scanLock = new();
     (string Exe, IReadOnlyList<ResumeEntry> Entries)? scanned;
     long nextScan, publishedScan;
     bool scanning, again;
+    long? backgroundEnded;
+    // An Agency from before --limit, which is then listed in full.
+    string? unlimited;
     (string Exe, DateTimeOffset At, IReadOnlyList<string>? Names)? profiles;
     // When a scan was last waited for with a list to answer with after it.
     (string Exe, DateTimeOffset At)? asked;
@@ -102,11 +113,15 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             {
                 try
                 {
+                    long? ended;
+                    lock (scanLock) { ended = backgroundEnded; }
+                    if (ended is { } at && RescanGap - time.GetElapsedTime(at) is var left && left > TimeSpan.Zero) { await Task.Delay(left, time); }
                     await ScanAsync(agency, CancellationToken.None);
                 }
                 catch (Exception e) { log($"launch.options: sessions scan failed: {e.GetType().Name}"); }
                 lock (scanLock)
                 {
+                    backgroundEnded = time.GetTimestamp();
                     if (again) { again = false; continue; }
                     scanning = false;
                     return;
@@ -121,7 +136,15 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     {
         var scan = Interlocked.Increment(ref nextScan);
         var started = time.GetTimestamp();
-        var r = await runner.RunAsync(agency, ["hub", "list-local-sessions", "--json"], ScanTimeout, ct);
+        bool limited;
+        lock (scanLock) { limited = unlimited != agency; }
+        var r = await runner.RunAsync(agency, limited ? Limited : Full, ScanTimeout, ct);
+        // A usage error (exit 2) is how an Agency that has no --limit refuses it.
+        if (limited && r.Ran && !r.TimedOut && r.ExitCode == 2)
+        {
+            r = await runner.RunAsync(agency, Full, ScanTimeout, ct);
+            if (r.Ran && !r.TimedOut && r.ExitCode == 0) { lock (scanLock) { unlimited = agency; } }
+        }
         var ms = (long)time.GetElapsedTime(started).TotalMilliseconds;
         IReadOnlyList<ResumeEntry>? entries = null;
         var failure = r.TimedOut ? "timed out" : "failed";

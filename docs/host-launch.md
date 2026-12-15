@@ -248,7 +248,13 @@ lookup. Agency is still asked for profiles when the copy is old; this change doe
 separate lookup or the resume folder checks. The scan runs in the background when
 the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
 and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one
-background scan at a time, and an event during one asks for one more after it. A scan that times
+background scan at a time, and an event during one asks for one more after it. Agency rebuilds its
+whole catalog on every list, which with thousands of old session folders ran past the 20 s cap
+(#7471), so a scan asks only for the newest 200 (`--limit 200`, as many as Copilot's own store keeps;
+an Agency that refuses `--limit` as a usage error is listed in full from then on), and a background
+scan starts no sooner than 30 s after the previous one ended: a burst of sessions registering and
+ending waits for that gap instead of keeping Agency rebuilding back to back. A session older than
+the newest 200 is still found by its id. A scan that times
 out or fails keeps the last good list. A resume, a restore and handing a session to another machine
 wait for a scan (its cap is 20 s), unless one was waited for within the last minute, and are
 validated against the list held then, the one `launch.options` answers with (#4104).

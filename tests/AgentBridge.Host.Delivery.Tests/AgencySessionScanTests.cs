@@ -26,11 +26,29 @@ public sealed class AgencySessionScanTests
     {
         readonly Queue<string> outputs = new(outputs);
         public int Calls { get; private set; }
+        public readonly List<string> Asked = [];
+        // An Agency from before --limit: refuses it as clap does, exit 2 and nothing on stdout.
+        public bool NoLimit;
 
         public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
         {
             Calls++;
+            Asked.Add(string.Join(' ', arguments));
+            if (NoLimit && arguments.Contains("--limit")) { return Task.FromResult(new CommandResult(true, false, 2, "")); }
             return Task.FromResult(new CommandResult(true, false, 0, outputs.Dequeue()));
+        }
+    }
+
+    sealed class GatedRunner : ICommandRunner
+    {
+        public int Scans;
+        public readonly SemaphoreSlim Started = new(0);
+
+        public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref Scans);
+            Started.Release();
+            return Task.FromResult(new CommandResult(true, false, 0, Valid));
         }
     }
 
@@ -179,6 +197,59 @@ public sealed class AgencySessionScanTests
         Assert.StartsWith("launch.options: sessions scan found 0 in ", logs[^1]);
     }
 
+    // #7471: Agency rebuilds its catalog on every list, so only the newest the host could offer are asked for.
+    [Fact]
+    public async Task A_scan_asks_Agency_only_for_its_newest_sessions()
+    {
+        var runner = new Runner(Valid);
+        var catalog = new AgencyCatalog(runner, new FakeTimeProvider());
+
+        Assert.Single(await catalog.SessionsAsync("agency"));
+        Assert.Equal([$"hub list-local-sessions --json --limit {ResumableStore.ScanLimit}"], runner.Asked);
+    }
+
+    [Fact]
+    public async Task An_Agency_without_limit_is_listed_in_full_and_not_asked_with_it_again()
+    {
+        var runner = new Runner(Valid, Valid) { NoLimit = true };
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(runner, time);
+
+        Assert.Single(await catalog.SessionsAsync("agency"));
+        time.Advance(TimeSpan.FromSeconds(61));
+        Assert.Single(await catalog.SessionsAsync("agency"));
+
+        Assert.Equal([$"hub list-local-sessions --json --limit {ResumableStore.ScanLimit}", "hub list-local-sessions --json", "hub list-local-sessions --json"], runner.Asked);
+    }
+
+    // #7471: a burst of sessions registering and ending asks for scan after scan; the next waits out the gap.
+    [Fact]
+    public async Task Background_scans_are_spaced_by_the_rescan_gap()
+    {
+        var runner = new GatedRunner();
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(runner, time);
+        catalog.Refresh("agency");
+        Assert.True(await runner.Started.WaitAsync(TimeSpan.FromSeconds(10)));
+        await WaitUntilAsync(() => catalog.CachedSessions("agency").Ready);
+        // The first scan has published; let its loop finish before the next event.
+        await Task.Delay(100);
+
+        catalog.Refresh("agency");
+        Assert.False(await runner.Started.WaitAsync(TimeSpan.FromMilliseconds(300)));
+        time.Advance(AgencyCatalog.RescanGap - TimeSpan.FromSeconds(1));
+        Assert.False(await runner.Started.WaitAsync(TimeSpan.FromMilliseconds(300)));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(await runner.Started.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(2, runner.Scans);
+    }
+
+    static async Task WaitUntilAsync(Func<bool> done)
+    {
+        for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(20); }
+        Assert.True(done());
+    }
+
     [Fact]
     public async Task An_invalid_background_refresh_keeps_the_last_good_list()
     {
@@ -186,7 +257,8 @@ public sealed class AgencySessionScanTests
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var scans = 0;
         AgencyCatalog? catalog = null;
-        catalog = new AgencyCatalog(runner, new FakeTimeProvider(), _ =>
+        var time = new FakeTimeProvider();
+        catalog = new AgencyCatalog(runner, time, _ =>
         {
             var scan = Interlocked.Increment(ref scans);
             // The next runner entry proves the previous refresh finished publishing.
@@ -197,6 +269,8 @@ public sealed class AgencySessionScanTests
         catalog.Refresh("agency");
         try
         {
+            // The refresh asked for during the second scan waits out the rescan gap.
+            for (var i = 0; i < 500 && !runner.NextScan.Task.IsCompleted; i++) { time.Advance(AgencyCatalog.RescanGap); await Task.Delay(20); }
             await runner.NextScan.Task.WaitAsync(TimeSpan.FromSeconds(10));
             var cached = catalog.CachedSessions("agency");
             Assert.True(cached.Ready);

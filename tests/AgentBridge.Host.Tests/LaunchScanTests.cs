@@ -154,7 +154,8 @@ public sealed class LaunchScanTests : LaunchFlowFixture
     {
         var agency = new Scans();
         agency.Lists((First, app));
-        var catalog = new AgencyCatalog(agency, new FakeTimeProvider());
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(agency, time);
         var service = Service(catalog);
         await HoldAsync(catalog);
         // The scan a resume waits for starts the minute, whether it fails or works.
@@ -163,7 +164,8 @@ public sealed class LaunchScanTests : LaunchFlowFixture
 
         agency.Lists((Second, app));
         catalog.Refresh(AgencyExe);
-        await WaitAsync(() => Task.FromResult(catalog.CachedSessions(AgencyExe).Entries is [{ Id: Second }]));
+        // A background scan waits out the gap after the last one; a second at a time keeps the resumes below inside the minute.
+        await WaitAsync(() => { time.Advance(TimeSpan.FromSeconds(1)); return Task.FromResult(catalog.CachedSessions(AgencyExe).Entries is [{ Id: Second }]); });
 
         Assert.Equal([Second], (await service.OptionsAsync()).Resumable.Select(r => r.Id));
         Assert.StartsWith("No resumable session", (await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience)).Reason);
