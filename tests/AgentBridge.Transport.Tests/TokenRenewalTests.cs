@@ -7,7 +7,7 @@ using Xunit;
 
 namespace AgentBridge.Transport.Tests;
 
-// Relay token renewal (owner decision Dec 15, Eng m196/m197; #7608, VM6's lapsed sign-in): a host past its token and key proof whose
+// Relay token renewal (owner decision Dec 15, Eng m196/m197; #7608, one VM's lapsed sign-in): a host past its token and key proof whose
 // still-valid token ends within the window gets a fresh one, only on a device its account already knew, once per day per device, never
 // logged, and saved by the host so that a failed save keeps the token before it.
 public sealed class TokenRenewalTests
