@@ -1990,7 +1990,16 @@ collection whose `totalCount` isn't what it returned, or a receipt context whose
 isn't an allowed poster's (it may hide a failed receipt) refuses (`incomplete`).
 It refuses unless the pull request is open, ready, same-repository and into main with every
 ruleset check green on the exact head from its integration (`merge-rule` as the `status_poster`'s
-status, any other as a check run of the `integration_id`'s suite); with a closing reference
+status, any other as a check run of the `integration_id`'s suite); unless that `merge-rule` success is current:
+its target_url's `generation=` tag must be main's current generation, the `merge-rule-generation` checkpoint on main's
+head (the snapshot's `repository.main`, so FILE is the whole `data.repository` response) from the `status_poster`,
+pending or success (publication barrier slice 3, Engineering ruling A, Dec 14). A missing, foreign, failed or malformed
+checkpoint refuses too, so nothing arms between a main push and the sweep that judges it, and an armed pull request is
+disarmed until a success tagged with the new generation lands. On a main commit whose checkpoint status budget is spent
+(merge-rule warns `status budget`), the retained checkpoint no longer names the current generation, so merge-rule posts
+its verdicts untagged and never as success, and nothing arms there until main moves. merge-rule posts success only on
+a generation the checkpoint on main's commit names (Chief ruling, Dec 14: an armer that reads only success must be safe
+too); otherwise pending, until a sweep records and judges it; with a closing reference
 but no `auto_arm.last_slice_label` (`last-slice`); when either receipt present (`independent-review`,
 `independent-review-2`) isn't clean, or an unresolved review thread's first comment
 contains `P1`; for a new, copied or renamed-in `.ps1`, or a `.ps1` edit that adds lines; over 460
