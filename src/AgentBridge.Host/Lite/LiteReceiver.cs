@@ -306,13 +306,11 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         string note;
         try { note = LongMessages.Note(LongMessages.Stage(LongMessagesFolder!, body.Target.Machine + "/" + body.Target.Session, text, time.GetUtcNow()), text.Length); }
         catch (Exception x) { await ForgetAsync(blob); Fail("refused", BlobFailed, x.GetType().Name); return; }
-        // Unmarked, a restart would fetch and type it again: without the mark it goes now, at most once.
-        // Not typed unless a restart is sure not to type it again: no mark and no job left to resume means it is not delivered.
+        // Not typed unless a restart is sure not to type it again: with neither the mark nor the job's removal confirmed, it is not delivered.
         try { WriteJob(job, attempt with { Delivering = true }); }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException)
         {
-            DeleteJob(job);
-            if (File.Exists(job)) { await ForgetAsync(blob); Fail("refused", DeliveryFailed, "its job could not be marked delivering"); return; }
+            if (!DeleteJob(job)) { await ForgetAsync(blob); Fail("refused", DeliveryFailed, "its job could not be marked delivering"); return; }
         }
         await ForgetAsync(blob);
         LiteDelivery result;
@@ -494,13 +492,14 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         catch (Exception x) when (x is IOException or UnauthorizedAccessException) { return null; }
     }
 
-    void DeleteJob(string path)
+    bool DeleteJob(string path)
     {
-        try { File.Delete(path); lock (running) { finished.Remove(path); } }
+        try { File.Delete(path); lock (running) { finished.Remove(path); } return true; }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException)
         {
             lock (running) { finished.Add(path); }
             log?.Invoke($"lite: a saved long send could not be removed ({x.GetType().Name})");
+            return false;
         }
     }
 

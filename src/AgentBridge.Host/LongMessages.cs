@@ -46,8 +46,8 @@ public static class LongMessages
             }
             File.Move(part, path, overwrite: true);
         }
-        // Named by its text's hash, a file already there holds this same text: another send of it moved in first.
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException && File.Exists(path))
+        // Another send of the same text moved in first and holds the file open: it is used only if it holds exactly these bytes.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException && Holds(path, header + text))
         {
             try { File.Delete(part); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { }
         }
@@ -57,6 +57,20 @@ public static class LongMessages
             throw;
         }
         return path;
+    }
+
+    static bool Holds(string path, string content)
+    {
+        try
+        {
+            var want = new UTF8Encoding(false).GetBytes(content);
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (file.Length != want.Length) { return false; }
+            var have = new byte[want.Length];
+            file.ReadExactly(have);
+            return have.AsSpan().SequenceEqual(want);
+        }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { return false; }
     }
 
     public static string Header(string target) =>

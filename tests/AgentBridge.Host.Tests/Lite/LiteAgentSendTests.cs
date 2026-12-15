@@ -766,6 +766,14 @@ public sealed class LiteAgentSendTests : IDisposable
         }
         Assert.Equal(LongMessages.Header(Device + "/" + Sess) + text, File.ReadAllText(first));
         Assert.Empty(Directory.GetFiles(LongFolder, "*.part"));
+        // A held file whose bytes were changed is never named for this text.
+        File.WriteAllText(first, "changed");
+        using (new FileStream(first, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var x = Record.Exception(() => LongMessages.Stage(LongFolder, Device + "/" + Sess, text, DateTimeOffset.UtcNow));
+            Assert.True(x is IOException or UnauthorizedAccessException, x?.ToString());
+        }
+        Assert.Empty(Directory.GetFiles(LongFolder, "*.part"));
     }
 
     [Theory]
