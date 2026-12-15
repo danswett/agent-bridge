@@ -184,7 +184,8 @@ worker. Reads by session alone (fleet launch, role, scope, `--chief-override`) s
 Any other unfinished launch with no session yet is treated the same way once no follow can bind it: one an earlier
 host run prepared (nothing resumes it after a restart) or one older than the 40-minute longest follow window.
 Such a row stays, so the process it may have started is never adopted, but it no longer refuses every worker on
-the host (a row left by a launch interrupted on Nov 22 had silently stopped every `--end-when-idle` end).
+the host, nor any session's read by session alone, since it can never name one (a row left by a launch
+interrupted on Nov 22 had silently stopped every `--end-when-idle` and reviewer idle end, and every resume).
 This reconciles the predecessor provenance work for
 [agent stopping](https://github.com/danswett/agent-bridge/issues/2741) with the current
 host-owned fleet grant; it does not itself enable fleet launch admission.

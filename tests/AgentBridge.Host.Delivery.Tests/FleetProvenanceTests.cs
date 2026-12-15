@@ -90,8 +90,11 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.False(Open().WasFleetLaunched(Session));
         Assert.True(Open().HasFleetLaunchProvenance(Session));
         store.Preparing(Guid.NewGuid(), "");
-        Assert.Throws<InvalidOperationException>(() => Open().WasFleetLaunched(Session));
-        Assert.Throws<InvalidOperationException>(() => Open().HasFleetLaunchProvenance(Session));
+        Assert.Throws<InvalidOperationException>(() => store.WasFleetLaunched(Session));
+        Assert.Throws<InvalidOperationException>(() => store.HasFleetLaunchProvenance(Session));
+        // Left by an earlier host run, it can never name a session: reads by session read through it.
+        Assert.False(Open().WasFleetLaunched(Session));
+        Assert.True(Open().HasFleetLaunchProvenance(Session));
         File.WriteAllText(Path, "{ not json");
         Assert.Throws<InvalidOperationException>(() => Open().WasFleetLaunched(Session));
         Assert.Throws<InvalidOperationException>(() => Open().HasFleetLaunchProvenance(Session));
@@ -206,11 +209,17 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => store.IsFleetWorker(Session, Process));
         time.Advance(LaunchProvenance.FleetReservationLifetime - TimeSpan.FromSeconds(1));
         Assert.Throws<InvalidOperationException>(() => store.LaunchedBy(fleet, Session, Process));
+        Assert.Throws<InvalidOperationException>(() => store.WasFleetLaunched(Session));
         time.Advance(TimeSpan.FromSeconds(1));
         Assert.True(store.LaunchedBy(fleet, Session, Process));
+        Assert.True(store.WasFleetLaunched(Session));
+        Assert.True(store.HasFleetLaunchProvenance(Session));
+        Assert.Null(store.RoleOf(Session));
+        Assert.Null(store.ScopeOf(Session));
         var reopened = Open();
         Assert.True(reopened.IsFleetWorker(Session, Process));
         Assert.True(reopened.LaunchedBy(fleet, Session, Process));
+        Assert.True(reopened.WasFleetLaunched(Session));
         Assert.Throws<InvalidOperationException>(() => reopened.Contains("88888888-8888-4888-8888-888888888888", Process with { Id = 703 }));
         Assert.Throws<InvalidOperationException>(() => reopened.IsFleetWorker(Session, Process with { Id = 701 }));
     }
@@ -228,6 +237,7 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.True(reopened.IsFleetWorker(Session, Process));
         Assert.True(reopened.IsAgentLaunched(Session, Process));
         Assert.True(reopened.LaunchedBy(fleet, Session, Process));
+        Assert.Throws<InvalidOperationException>(() => reopened.WasFleetLaunched(Session));
         // A process no record holds may be the keeper's own Copilot, registered but not yet bound: never adoptable, never a worker.
         const string named = "88888888-8888-4888-8888-888888888888";
         var keepers = Process with { Id = 703 };

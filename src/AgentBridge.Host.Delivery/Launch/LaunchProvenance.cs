@@ -400,9 +400,13 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // A read by session alone refuses while any unbound launch could still name this session. One no follow can bind (Contains: not
+    // headless, and not followed by this host run) never will, so it no longer refuses every session's role, scope or fleet history.
     void Unfinished(string session)
     {
-        if (origins.Values.Any(o => o.Process is null && (o.Session.Length == 0 || string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))))
+        var now = time.GetTimestamp();
+        if (origins.Any(e => e.Value.Process is null && (e.Value.Session.Length == 0 && (e.Value.Headless || Following(e.Key, now))
+            || string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase))))
         { throw new InvalidOperationException("refused: an unfinished launch has no durable process binding"); }
     }
 
