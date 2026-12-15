@@ -109,6 +109,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Seen.Add(start);
             if (KeeperEnds) { start.Ended?.Invoke(); }
             if (Answer != LaunchOutcome.Started) { return Task.FromResult(new LaunchResult(Answer, "the headless launch was refused (test)")); }
+            start.Spawned?.Invoke(7000, DateTimeOffset.UtcNow);
             f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
             f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
             if (!NoCommit) { start.Committed?.Invoke(Session); }
@@ -156,6 +157,38 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var reread = new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
         Assert.Empty(reread.UnfinishedHeadless());
         Assert.True(reread.Unfinished(console));
+    }
+
+    // H2 (Eng ruling, Dec 14): the session's agent credential is issued before the keeper starts (one per launch under the launch's
+    // provisional session), bound to the keeper at spawn, named on the keeper's commit, or given up with the launch. DARK (Eng's hold
+    // condition 3): nothing reads it yet, so it is not put in the keeper's environment; delivering it is a later PR, when the pilot needs it.
+    sealed class Issued : ILaunchCredentials
+    {
+        public readonly List<string> Calls = [];
+        public string? Prepare(string session, string launchId, int depth = 1) { Calls.Add("prepare (console)"); return "console-token"; }
+        public string? PrepareHeadless(string provisional, string launchId, int depth) { Calls.Add($"prepare {provisional} {launchId} {depth}"); return "issued-token"; }
+        public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {launchId} {processId}");
+        public void Abandon(string launchId) => Calls.Add("abandon");
+        public bool NameLaunched(string provisional, string session) { Calls.Add($"name {provisional} {session}"); return true; }
+        public void AbandonUnnamed(string provisional) => Calls.Add($"unnamed {provisional}");
+    }
+
+    [Theory]
+    [InlineData("started")]
+    [InlineData("refused")]
+    public async Task A_headless_launchs_credential_is_issued_bound_to_the_keeper_then_named_or_given_up(string how)
+    {
+        var playing = how == "started" ? new Playing(f) : new Playing(f) { Answer = LaunchOutcome.Refused };
+        var issued = new Issued();
+        var request = Request();
+        var key = LaunchService.Provisional(Guid.Parse(request.Request));
+        await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+        var start = Assert.Single(playing.Seen);
+        Assert.Null(start.Environment.GetValueOrDefault(Launchers.TokenVariable)); // null: cleared for the keeper, never an inherited token
+        Assert.Equal(how == "started" ? [$"prepare {key} {key} 1", $"bind {key} 7000", $"name {key} {Session}"] : [$"prepare {key} {key} 1", $"unnamed {key}"], issued.Calls);
+        // Eng's (5): the token never reaches the request, its arguments or the host's log.
+        Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(start.Request));
+        Assert.DoesNotContain(logged, l => l.Contains("issued-token"));
     }
 
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher
