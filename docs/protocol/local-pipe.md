@@ -1118,6 +1118,14 @@ On startup/update only a previously owned registration is refreshed, subject to 
 and messaging/kill guards; a deleted entry requires fresh setup consent, not automatic recreation.
 Existing stdio MCP children are not serving-host update blockers.
 
+The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
+is not registered yet. Run from outside the installation, it relays stdio to `agent-bridge-host mcp`, started
+only from the host its pointer names inside `--install`, with every recorded SHA-256 matching and the files held
+open until the start. When an update ends that server, its unanswered calls get an error saying they may have
+taken effect; the next call starts it again, replaying the client's `initialize` first. The token reaches the
+server only through inherited environment. A host whose parent is the shim and that has no agent above it is
+classed Other, never the host's command line.
+
 ## The host without the relay
 
 `serve` always opens the pipe. It goes to the relay only when the profile is signed in,
