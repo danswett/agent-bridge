@@ -221,7 +221,8 @@ The receiver and sender preserve `pending`, `queued` and `unconfirmed` separatel
 Only this lane `queued` adds the optional `durable: true` (#6809), which lets the sending host
 release its sender custody; busy Claude's memory-only `queued` and older receivers omit it.
 A durable `queued` acknowledgement's `code` is `accepted; typing at next safe point`
-(messaging audit item 6): admission, not a stall. Once the item is more than 30 s old,
+(messaging audit item 6): admission, not a stall. When a draft has held the unparked lane's input box for 2 min
+(a `composerNotEmpty` verdict seen in the last 10 s), the code is `held: input box not empty` instead. Once the item is more than 30 s old,
 an authenticated same-ID reoffer's acknowledgement adds `; deferred: <reason> since <UTC time>`
 (`yyyy-MM-ddTHH:mm:ssZ`) when the lane knows why it waits: `busy`, `composerNotEmpty` or
 `screenUnreadable` (a readiness verdict seen in the last 10 s), `lane-parked` (since the lane or a doorbell ahead of it parked;
