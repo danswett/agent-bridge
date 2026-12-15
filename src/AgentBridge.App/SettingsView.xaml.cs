@@ -72,24 +72,43 @@ public sealed partial class SettingsView : UserControl
     void AnnounceOffers()
     {
         if (viewModel is null) { return; }
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() => AfterLayout(OfferList,
+            () => viewModel is not { } v || Descendants(OfferList).OfType<AgentOfferGroup>().Count() == v.AgentOffers.Count, SayOffers)));
+    }
+
+    void SayOffers()
+    {
+        var cards = Descendants(OfferList).OfType<AgentOfferGroup>().Select(g => (Group: g, Name: AutomationProperties.GetName(g))).ToList();
+        // A card that is gone is forgotten, so one that returns at the same version (after a failed
+        // setup, say) is said again.
+        offersSaid.IntersectWith(cards.Select(c => c.Name));
+        if (Visibility != Visibility.Visible) { return; }
+        foreach (var (group, name) in cards)
         {
-            OfferList.UpdateLayout();
-            var cards = Descendants(OfferList).OfType<AgentOfferGroup>().Select(g => (Group: g, Name: AutomationProperties.GetName(g))).ToList();
-            // A card that is gone is forgotten, so one that returns at the same version (after a failed
-            // setup, say) is said again.
-            offersSaid.IntersectWith(cards.Select(c => c.Name));
-            if (Visibility != Visibility.Visible) { return; }
-            foreach (var (group, name) in cards)
+            if (name.Length == 0 || !offersSaid.Add(name)) { continue; }
+            if ((FrameworkElementAutomationPeer.FromElement(group) ?? FrameworkElementAutomationPeer.CreatePeerForElement(group)) is { } peer)
             {
-                if (name.Length == 0 || !offersSaid.Add(name)) { continue; }
-                if ((FrameworkElementAutomationPeer.FromElement(group) ?? FrameworkElementAutomationPeer.CreatePeerForElement(group)) is { } peer)
-                {
-                    peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-                    OffersAnnounced.Add(peer.GetName());
-                }
+                peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+                OffersAnnounced.Add(peer.GetName());
             }
-        }));
+        }
+    }
+
+    // #7605: run once the list has drawn what run needs, by the list's own layout pass, never by forcing one. An UpdateLayout from a
+    // queued callback that lands inside a layout pass raised a layout cycle (0x88000FA8, 7 crash reports); a few in a row end the app.
+    // ready: what run needs is drawn. Otherwise after the list's next pass, or a few, then with what is there: a missed announcement is
+    // not a crash.
+    void AfterLayout(FrameworkElement list, Func<bool> ready, Action run)
+    {
+        if (ready()) { run(); return; }
+        var tries = 0;
+        void Once(object? sender, object e)
+        {
+            if (!ready() && ++tries < 3) { return; }
+            list.LayoutUpdated -= Once;
+            UiCallbacks.Guard.Run(run);
+        }
+        list.LayoutUpdated += Once;
     }
 
     internal ItemsControl Offers => OfferList;
@@ -231,15 +250,17 @@ public sealed partial class SettingsView : UserControl
     // on it once it is drawn, for "Setting up…" and again for the result, unless the row has moved
     // on from what it said when the raise was queued (AgentAnnouncements).
     internal void Announce(string id, string expected) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
+        AfterLayout(AgentList, () => AgentStatusOf(id)?.Text == expected, () => Say(id, expected))));
+
+    void Say(string id, string expected)
     {
-        AgentList.UpdateLayout();
         if (AgentStatusOf(id) is { } status && announcements.Take(id, expected, status.Text)
             && (FrameworkElementAutomationPeer.FromElement(status) ?? FrameworkElementAutomationPeer.CreatePeerForElement(status)) is { } peer)
         {
             peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             Announced.Add((id, peer.GetName()));
         }
-    }));
+    }
 
     // What was raised for Narrator, by agent, as Narrator names it, for the self-test to see.
     internal List<(string Id, string Text)> Announced { get; } = [];
