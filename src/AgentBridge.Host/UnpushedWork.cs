@@ -54,9 +54,18 @@ internal static class UnpushedWork
     // True only when no .git file or folder is in the folder or above it, each confirmed absent; then git's "no repository" is believed. A path
     // that cannot be inspected counts as a .git (fail closed), and the walk is held to what is left of the check's one deadline on its own
     // thread (a stalled share never holds the caller): past it the answer is pending.
+    // A walk stalled on a share cannot be interrupted; at most this many are left blocked, and past that the answer is pending at once.
+    internal const int MaxWalks = 4;
+    static int walks;
+
     static bool NoGitEntryAbove(string folder, TimeSpan bound, Func<TimeSpan> elapsed, Action? deadlineExpired)
     {
-        var walk = Task.Factory.StartNew(() => NoGitEntry(folder), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        if (Interlocked.Increment(ref walks) > MaxWalks) { Interlocked.Decrement(ref walks); return false; }
+        var walk = Task.Factory.StartNew(() =>
+        {
+            try { return NoGitEntry(folder); }
+            finally { Interlocked.Decrement(ref walks); }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         if (WaitForGit(walk, bound, elapsed())) { return walk.Result; }
         deadlineExpired?.Invoke();
         return false;
