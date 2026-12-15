@@ -351,7 +351,8 @@ switch (command)
             var identity = LoadIdentity();
             var relay = RelayUri(identity) ?? throw new ArgumentException("--relay is required");
             using var http = new HttpClient();
-            var result = await SignIn.DeviceFlowAsync(http, relay, (code, uri) => Console.WriteLine($"Open {uri} and enter the code {code}"));
+            // Bound to this machine's key (A3): only it can use the token.
+            var result = await SignIn.DeviceFlowAsync(http, relay, (code, uri) => Console.WriteLine($"Open {uri} and enter the code {code}"), device: Wire.DeviceId(identity.Key.Public));
             identity.Save(result);
             File.WriteAllText(Path.Combine(identity.Folder, "relay.txt"), relay.ToString());
             Console.WriteLine($"signed in as {result.Login}; device {Wire.DeviceId(identity.Key.Public)}, key in {identity.Storage}");
@@ -945,6 +946,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder);
     var hostRoster = new HostRosterReader(HostRosterPinWriter.PinPath(identity.Folder), HostRoster.Now);
     RelayClient? pinRelay = null;
+    var appTokens = new HostAppTokens(() => Volatile.Read(ref pinRelay), TimeProvider.System);
     var samePcPin = new SamePcPinHandoff(identity.Folder, () => identity.Account?.AccountId,
         ct => Volatile.Read(ref pinRelay) is { } r ? r.GetRosterAsync(ct) : throw new InvalidOperationException("not connected"), hostRoster, HostRoster.Now, mode: () => settings.Security.Roster);
     var rosterGate = HostRosterGate.For(hostRoster, () => identity.Account?.AccountId);
@@ -1175,6 +1177,7 @@ async Task<int> ServeAsync(HostHandover handover)
         AgentInstall = agentInstall,
         Lifecycle = lifecycle,
         LocalAppDevice = manage.NoteLocalApp,
+        AppCredential = appTokens.ForAsync,
         // Only while this host runs sign-in from devices: a switch changed since applies at the next start.
         SignInDevices = signIn is null ? null : self => PersonDevices.View(personRoster, rosterAccount(), self),
         AgentVerification = agentVerification,
@@ -1188,7 +1191,7 @@ async Task<int> ServeAsync(HostHandover handover)
         SignIn = async (relay, show, ct) =>
         {
             using var http = new HttpClient();
-            return await SignIn.DeviceFlowAsync(http, relay, show, ct);
+            return await SignIn.DeviceFlowAsync(http, relay, show, ct, device: Wire.DeviceId(identity.Key.Public));
         },
         SignedIn = (result, relay) => samePcPin.AccountChanged(() =>
         {
@@ -1406,7 +1409,8 @@ async Task<int> ServeAsync(HostHandover handover)
             control.SetRelay(RelayState.Connecting, reconnects > 0 ? $"reconnecting (attempt {reconnects})" : null);
             attempt.Restart();
             // Roster cut 6 (#6121): this host assembles shard pages (RelayFleetRoster.Shards), so it says so; publishing stays a separate flag.
-            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true);
+            // boundTokens (A3): this host gives its app a token of the app's own (HostAppTokens), so its renewals are bound to its key.
+            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true, boundTokens: true);
             diagnosticsJournal.Record(JournalEvents.RelayConnected(attempt.Elapsed, HostVersion()));
             var remote = trustedPeers.Handler(service, agentAudit);
             var hub = new ChannelHub(relay, identity.Key, name, "host", trustedPeers.Allows)

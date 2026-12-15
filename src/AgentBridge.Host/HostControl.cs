@@ -23,6 +23,9 @@ public sealed class HostControlOptions
     // The account's token with the relay that issued it, for host.relay.account: one snapshot,
     // so a sign-in to another relay never pairs the new token with the old relay's address.
     public Func<RelayAccount?> Credential { get; init; } = () => null;
+    // What the app beside this host connects with, given the host's credential and the app's device id: the host's own, or, once the
+    // host's token is bound to it, a token of the app's own (HostAppTokens; A3).
+    public Func<RelayAccount, string?, CancellationToken, Task<RelayAccount>> AppCredential { get; init; } = (account, _, _) => Task.FromResult(account);
     // The device id the app beside this host gives when it reads the relay account (#801).
     public Action<string?>? LocalAppDevice { get; init; }
     // host.crashes (#742): the host's newest crash records, closed fields only (HostCrashes). Null where there is no journal.
@@ -321,7 +324,7 @@ public sealed class HostControl
                 options.LocalAppDevice?.Invoke(device);
                 // Its own row in Who can sign Copilot in says so from then on.
                 if (device is not null && TransferProtocol.IsDeviceId(device) && Interlocked.Exchange(ref appDevice, device) != device) { Changed(); }
-                return RelayAccount();
+                return await RelayAccountAsync(device);
             case HostOps.Stop:
                 log("stopping: asked by the app");
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
@@ -503,12 +506,12 @@ public sealed class HostControl
 
     // Only ever with the relay that issued the account, so the app never sends the token
     // anywhere else.
-    RelayAccount RelayAccount()
+    async Task<RelayAccount> RelayAccountAsync(string? device)
     {
         if (options.LocalOnly) { throw new InvalidOperationException("this host was started with --local-only and does not use the relay"); }
         if (options.Credential() is not { } account) { throw new InvalidOperationException("this host is not signed in to the relay"); }
         log("relay account read by the app");
-        return account;
+        return await options.AppCredential(account, device, CancellationToken.None);
     }
 
     async Task<SignInStatus> SignInAsync(SignInRequest request)

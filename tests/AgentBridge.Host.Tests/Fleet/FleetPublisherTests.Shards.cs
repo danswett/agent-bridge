@@ -139,7 +139,7 @@ public sealed partial class FleetPublisherTests
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
-        Assert.Contains("\"host\", current.Token, streamRegistry: true, registryShards: true);", program);
+        Assert.Contains("\"host\", current.Token, streamRegistry: true, registryShards: true, boundTokens: true);", program);
     }
 
     // A relay that holds a connection's shard revision refuses its legacy records as stale until it reconnects, so a host that

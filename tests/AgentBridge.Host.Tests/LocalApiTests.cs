@@ -50,6 +50,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     string? haRefused;
     Func<Uri, Action<string, string>, CancellationToken, Task<SignInResult>> signIn = (_, _, _) => Task.FromException<SignInResult>(new InvalidOperationException("no relay in these tests"));
     (SignInResult Account, Uri Relay)? saved;
+    Func<RelayAccount, string?, CancellationToken, Task<RelayAccount>> appCredential = (account, _, _) => Task.FromResult(account);
     RelayAccount? credential;
     string? probesFinishing;
     IReadOnlyList<JsonElement> crashes = [];
@@ -108,6 +109,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             HomeAssistant = () => Volatile.Read(ref haRefused),
             Relay = () => new Uri("https://relay.example/"),
             Credential = () => credential,
+            AppCredential = (account, device, ct) => appCredential(account, device, ct),
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
             Stop = () => Interlocked.Increment(ref stops),
@@ -1109,6 +1111,11 @@ public sealed class LocalApiTests : IAsyncLifetime
         var account = await ch.CallAsync<RelayAccount>(HostOps.RelayAccount);
 
         Assert.Equal(new RelayAccount("https://relay.example/", "token-1", "acct-1", "octo"), account);
+
+        // A3: what the app connects with is the host's choice for that app's device (HostAppTokens).
+        appCredential = (a, device, _) => Task.FromResult(a with { Token = $"app-token-for-{device}" });
+        var device = new string('a', 32);
+        Assert.Equal($"app-token-for-{device}", (await ch.CallAsync<RelayAccount>(HostOps.RelayAccount, new RelayAccountRequest(device))).Token);
     }
 
     [Theory]
