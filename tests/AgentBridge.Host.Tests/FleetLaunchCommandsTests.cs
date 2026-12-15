@@ -377,25 +377,27 @@ public sealed class FleetLaunchCommandsTests
     [InlineData(true)]
     public async Task Wait_is_bounded_even_when_submission_or_status_never_answers(bool submission)
     {
-        var time = new FakeTimeProvider();
+        var time = new CountingTime();
         var start = time.GetUtcNow();
         var watches = 0;
         var launches = 0;
         var never = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timersAtWatch = int.MaxValue;
         var running = Run([.. Flags, "--wait", "1"], (op, _) =>
         {
             if (op == LaunchProtocol.Launch) { launches++; if (submission) { return never.Task; } }
-            if (op == LaunchWatch.Op) { Interlocked.Increment(ref watches); return never.Task; }
+            if (op == LaunchWatch.Op) { timersAtWatch = Volatile.Read(ref time.Timers); Interlocked.Increment(ref watches); return never.Task; }
             return Task.FromResult(JsonSerializer.SerializeToElement(
                 op == LaunchProtocol.Launch ? (object)Receipt(false) : new { }, ProtocolJson.Options));
         }, time: time);
         time.Advance(TimeSpan.FromSeconds(1) + (submission ? TimeSpan.Zero : LaunchWatch.ReplyMargin));
         // A submission with no answer by the deadline is resolved by one watch of its request id, held to the reply margin. Both deadlines
-        // are absolute, so the clock is moved once, to the margin's end, after the watch is asked: never ahead of the code (#7424, a main
-        // flake: a free-running clock overshot the bound under load). The wall clock only bounds the wait for the watch to be asked.
+        // are absolute, so the clock is moved once, to the margin's end, once the watch is asked and its wait has its timer: never ahead of
+        // the code (#7424, a main flake: a free-running clock overshot the bound under load). The wall clock only bounds that wait.
         if (submission)
         {
-            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref watches) == 1 || running.IsCompleted, TimeSpan.FromSeconds(10)));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref watches) == 1 && Volatile.Read(ref time.Timers) > Volatile.Read(ref timersAtWatch)
+                || running.IsCompleted, TimeSpan.FromSeconds(10)));
             time.Advance(LaunchWatch.ReplyMargin);
         }
         try
@@ -409,6 +411,19 @@ public sealed class FleetLaunchCommandsTests
             Assert.True(time.GetUtcNow() - start <= TimeSpan.FromSeconds(1) + LaunchWatch.ReplyMargin + TimeSpan.FromSeconds(1));
         }
         finally { never.TrySetResult(JsonSerializer.SerializeToElement(new { })); }
+    }
+
+    // A fake clock that counts the timers made on it, so a test moves it only once the code is waiting.
+    sealed class CountingTime : FakeTimeProvider
+    {
+        public int Timers;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            Interlocked.Increment(ref Timers);
+            return timer;
+        }
     }
 
     [Theory]
