@@ -31,7 +31,7 @@ public static class FleetViewModel
             .GroupBy(m => m.Id, StringComparer.Ordinal).Select(g => g.First())
             .OrderByDescending(m => m.Online)
             .ThenBy(m => m.Name ?? m.Id, StringComparer.CurrentCultureIgnoreCase).ThenBy(m => m.Id, StringComparer.Ordinal)
-            .Select(m => Card(m, roster.Sessions.Where(s => s.Machine == m.Id && !s.Stale).ToList(), now, viewing))
+            .Select(m => Card(m, roster.Sessions.Where(s => s.Machine == m.Id).ToList(), now, viewing))
             .ToList();
         return new(Summary(cards), cards);
     }
@@ -49,15 +49,18 @@ public static class FleetViewModel
             var ago = m.LastSeen is { } at ? Words.Ago(at, now) : null;
             return new(m.Id, name, "Offline", ago is null ? null : $"Last seen {ago}", null, false, null, ago is null ? "Offline" : $"Offline · last seen {ago}");
         }
-        // A count is current only from a complete snapshot (agent-operations.md `complete`); anything less is not confirmed.
-        var count = m.Complete ? Words.Plural(sessions.Count, "session", "sessions") : NotConfirmed;
-        var line2 = m.HostVersion is { } v ? $"{count} · {v}" : count;
-        return new(m.Id, name, m.Id == viewing ? "Viewing" : "Online", line2, m.HostVersion, true, Running(m, sessions), null);
+        // A count is current only from a complete snapshot (agent-operations.md `complete`) with no stale row: a stale row is a
+        // session not known to have ended, so leaving it out must not prove fewer. Unconfirmed, the version is not shown either (§6.6).
+        var confirmed = m.Complete && !sessions.Any(s => s.Stale);
+        var live = sessions.Where(s => !s.Stale).ToList();
+        var count = confirmed ? Words.Plural(live.Count, "session", "sessions") : NotConfirmed;
+        var version = confirmed ? m.HostVersion : null;
+        var line2 = version is { } v ? $"{count} · {v}" : count;
+        return new(m.Id, name, m.Id == viewing ? "Viewing" : "Online", line2, version, true, confirmed ? Running(m, live) : new(NotConfirmed, []), null);
     }
 
     static FleetRunning Running(RosterMachine m, IReadOnlyList<RosterSession> sessions)
     {
-        if (!m.Complete) { return new(NotConfirmed, []); }
         var rows = sessions
             .OrderBy(s => Rank(s.State)).ThenBy(s => s.Name ?? "", StringComparer.CurrentCultureIgnoreCase).ThenBy(s => s.Node, StringComparer.Ordinal)
             .Select(s => new FleetSessionRow(s.Node, s.Name ?? "Untitled session", StateWord(s.State), Join(s.Model, s.Effort, s.ContextTier)))

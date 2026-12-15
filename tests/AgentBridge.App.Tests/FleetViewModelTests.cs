@@ -72,13 +72,17 @@ public sealed class FleetViewModelTests
     [Fact]
     public void A_complete_machine_says_its_count_and_version_and_an_incomplete_one_is_not_confirmed()
     {
-        var page = FleetViewModel.Build(new([new(A, true, "Studio", Complete: true, HostVersion: "0.1.14156"), new(B, true, "Lab"), new(C, true, "Den", Complete: true)],
-            [S(A, "n1"), S(A, "n2"), S(B, "n3")]), Now);
+        var page = FleetViewModel.Build(new([new(A, true, "Studio", Complete: true, HostVersion: "0.1.14156"), new(B, true, "Lab", HostVersion: "0.1.14156"),
+            new(C, true, "Den", Complete: true)], [S(A, "n1"), S(A, "n2"), S(B, "n3")]), Now);
         var (den, lab, studio) = (page.Cards[0], page.Cards[1], page.Cards[2]);
         Assert.Equal(("2 sessions · 0.1.14156", "0.1.14156"), (studio.Line2, studio.HostVersion));
-        Assert.Equal((FleetViewModel.NotConfirmed, FleetViewModel.NotConfirmed), (lab.Line2, lab.Running!.Line));
+        // Unconfirmed: neither the count nor the version, though the roster sent one.
+        Assert.Equal((FleetViewModel.NotConfirmed, FleetViewModel.NotConfirmed, (string?)null), (lab.Line2, lab.Running!.Line, lab.HostVersion));
         Assert.Empty(lab.Running.Rows); // a row from an incomplete snapshot is not shown as a current session
         Assert.Equal(("0 sessions", FleetViewModel.NoSessions, (string?)null), (den.Line2, den.Running!.Line, den.HostVersion));
+        // A stale row on a complete machine is a session not known to have ended: never a confirmed zero.
+        var held = FleetViewModel.Build(new([new(A, true, Complete: true, HostVersion: "0.1.14156")], [S(A, "n1", stale: true)]), Now).Cards[0];
+        Assert.Equal((FleetViewModel.NotConfirmed, FleetViewModel.NotConfirmed, (string?)null), (held.Line2, held.Running!.Line, held.HostVersion));
     }
 
     [Fact]
@@ -100,7 +104,7 @@ public sealed class FleetViewModelTests
             S(A, "n2", "waiting", "Review", "gpt-6.1-sol", "high", "long_context"),
             S(A, "n3", "working", null),
             S(A, "n4", "idle", "E"), S(A, "n5", "idle", "F"), S(A, "n6", "idle", "G"), S(A, "n7", "idle", "H"),
-            S(A, "n8", "working", "Old", stale: true),
+            S(B, "n8", "working", "Elsewhere"),
         ];
         var running = FleetViewModel.Build(new([new(A, true, Complete: true)], sessions), Now).Cards[0].Running!;
         Assert.Equal(7, running.Rows.Count);
