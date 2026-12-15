@@ -154,6 +154,22 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         Assert.Equal((1, 1), (link.Opened, relay.Puts.Count));
     }
 
+    // Each credential keeps its own record: another credential sending under the same request id does not take this one's away.
+    [WindowsFact(WindowsOnly)]
+    public async Task Two_credentials_with_one_request_id_each_keep_their_own_receipt()
+    {
+        using var outbox = Outbox();
+        relay.Answer = _ => throw new IOException("socket lost after the put left");
+        var sender = Sender(outbox);
+        var other = Caller with { Id = "cred-2" };
+        var request = Guid.NewGuid().ToString("D");
+        await sender.SendAsync(Caller, Input(request: request), default);
+        await sender.SendAsync(other, Input(request: request), default);
+
+        Assert.NotNull(await sender.ReceiptAsync(Caller, request, default));
+        Assert.NotNull(await sender.ReceiptAsync(other, request, default));
+    }
+
     // An expects-reply send the receiver refused is reported unconfirmed (keys may have gone), so it is kept for agent.receipt too;
     // the same refusal without expects-reply is final and is not.
     [WindowsTheory(WindowsOnly)]

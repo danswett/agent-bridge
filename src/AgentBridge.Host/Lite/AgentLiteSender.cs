@@ -302,7 +302,7 @@ public sealed class AgentLiteSender(
     // at most 64 per credential and 256 in all, oldest out first, kept a day (the receiver's durable record outlives its 150 s memory);
     // lost on restart.
     sealed record Retained(string Credential, LiteSender From, string Peer, string Session, string Account, DateTimeOffset At);
-    readonly Dictionary<string, Retained> retained = new(StringComparer.Ordinal);
+    readonly Dictionary<(string Credential, string Request), Retained> retained = [];
     readonly Lock retainedGate = new();
     internal static readonly TimeSpan ReceiptKept = TimeSpan.FromDays(1);
 
@@ -315,7 +315,7 @@ public sealed class AgentLiteSender(
         lock (retainedGate)
         {
             Prune();
-            retained[request] = sent;
+            retained[(sent.Credential, request)] = sent;
             foreach (var (key, _) in retained.Where(r => r.Value.Credential == sent.Credential).OrderBy(r => r.Value.At).SkipLast(64).ToArray()) { retained.Remove(key); }
             foreach (var (key, _) in retained.OrderBy(r => r.Value.At).SkipLast(256).ToArray()) { retained.Remove(key); }
         }
@@ -332,7 +332,7 @@ public sealed class AgentLiteSender(
     public async Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct)
     {
         Retained? sent;
-        lock (retainedGate) { Prune(); sent = retained.GetValueOrDefault(request) is { } held && held.Credential == caller.Id ? held : null; }
+        lock (retainedGate) { Prune(); sent = retained.GetValueOrDefault((caller.Id, request)); }
         if (sent is null) { return null; }
         bool Open() => sent.Peer != link.Self && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
         if (!Open()) { return new("unknown", "lookup:off", request); }
