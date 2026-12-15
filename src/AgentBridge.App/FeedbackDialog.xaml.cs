@@ -67,7 +67,7 @@ public sealed partial class FeedbackDialog : ContentDialog
     void Draw()
     {
         Unavailable.Text = review is null && !recovery ? FeedbackSenderFactory.UnavailableText : "";
-        if (recovery) { RecoveryNotice.Text = RecoveryOffer.Notice(send is { Failed: false }, availability, component, autoSend); }
+        if (recovery) { RecoveryNotice.Text = RecoveryOffer.Notice(send is { Failed: false }, availability, component, autoSend, send is { State: FeedbackSendState.Sending or FeedbackSendState.Sent }); }
         ReviewControls.Visibility = Ui.Show(review is not null);
         var editable = !recovery && send is { IsSending: false, State: not FeedbackSendState.Sent };
         Note.Visibility = Screenshot.Visibility = Turns.Visibility = Ui.Show(!recovery);

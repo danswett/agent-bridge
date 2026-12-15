@@ -92,6 +92,15 @@ public sealed class FeedbackDialogTests
         Act(view, "CloseReport");
         Assert.Same(source.Bundle, Assert.Single(declined));
         Assert.Empty(sender.Bundles);
+
+        var pressed = Make(new Source(), sender, new PreviousRun(true, "1.2.3"), autoSend: false, declined: declined.Add);
+        Act(pressed, "Open");
+        Act(pressed, "SendReport");
+        Assert.Single(sender.Bundles);
+        Assert.Contains("You chose to send a short report", (string)Read(pressed, "RecoveryText")!);
+        Assert.False((bool)Read(pressed, "SendVisible")!);
+        Act(pressed, "CloseReport");
+        Assert.Single(declined);
     }
 
     [Theory]

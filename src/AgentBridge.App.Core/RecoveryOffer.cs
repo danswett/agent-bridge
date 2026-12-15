@@ -23,14 +23,14 @@ public sealed class RecoveryOffer(PreviousRun? previous, Func<FeedbackAvailabili
 
     // The recovery dialog's first line: the report is being sent (or, with automatic crash reports off, waits for Send),
     // or the plain reason it was not.
-    public static string Notice(bool sending, FeedbackAvailability availability, string? component = null, bool autoSend = true) =>
+    public static string Notice(bool sending, FeedbackAvailability availability, string? component = null, bool autoSend = true, bool pressed = false) =>
         (component switch
         {
             HostCrashOffer.Component => $"The {Product.Name} host stopped unexpectedly. ",
             HostCrashOffer.HookComponent => $"The {Product.Name} agent hook failed. ",
             _ => "The app did not close cleanly. ",
         }) + (sending
-        ? (autoSend ? "A short report about it is being sent automatically" : "A short report about it is ready to send if you choose Send")
+        ? (autoSend ? "A short report about it is being sent automatically" : pressed ? "You chose to send a short report about it" : "A short report about it is ready to send if you choose Send")
             + ": the app version, the error type and when it happened. Messages, names, paths and logs are not included."
         : "The report was not sent" + availability switch
         {
