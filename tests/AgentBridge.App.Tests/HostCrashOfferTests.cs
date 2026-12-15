@@ -21,7 +21,7 @@ public sealed class HostCrashOfferTests
     {
         var crashes = new HostCrashesResult([JsonSerializer.Deserialize<JsonElement>("""{"schema":1}"""), Record(3, T0), Record(2, T0.AddHours(-1))]);
 
-        var (run, id) = HostCrashOffer.Newest(crashes, new HashSet<string>())!.Value;
+        var (run, id, _) = HostCrashOffer.Newest(crashes, new HashSet<string>())!.Value;
 
         Assert.Equal((true, "0.1.42", "System.InvalidOperationException", RecoveryFeedback.HostComponent, HostCrashOffer.Id(3, T0)),
             (run.Unclean, run.Version, run.Crash, run.Component, id));
@@ -42,6 +42,21 @@ public sealed class HostCrashOfferTests
         Assert.Equal([HostCrashOffer.Id(3, T0), HostCrashOffer.Id(2, T0.AddHours(-1)), HostCrashOffer.Id(1, T0.AddHours(-1))], seen);
     }
 
+    // One failure the host journals twice (its serve loop's failed HostStopped, then the unhandled exception) is one offer:
+    // offering it marks both, so the next launch does not report the same failure again.
+    [Fact]
+    public void Records_seconds_apart_are_one_incident_and_offered_once()
+    {
+        var crashes = new HostCrashesResult([Record(9, T0.AddSeconds(1)), Record(8, T0, kind: JournalKind.HostStopped), Record(5, T0.AddHours(-1))]);
+        var offered = new HashSet<string>();
+
+        var first = HostCrashOffer.Newest(crashes, offered)!.Value;
+        Assert.Equal([HostCrashOffer.Id(9, T0.AddSeconds(1)), HostCrashOffer.Id(8, T0)], first.Incident);
+        offered.UnionWith(first.Incident);
+
+        Assert.Equal(HostCrashOffer.Id(5, T0.AddHours(-1)), HostCrashOffer.Newest(crashes, offered)!.Value.Id);
+    }
+
     [Fact]
     public void The_offered_ids_are_remembered_capped_and_a_lost_store_offers_again()
     {
@@ -50,9 +65,9 @@ public sealed class HostCrashOfferTests
         try
         {
             Assert.Empty(HostCrashOffer.OfferedIds(file));
-            HostCrashOffer.Offered(file, HostCrashOffer.Id(3, T0));
+            HostCrashOffer.Offered(file, [HostCrashOffer.Id(3, T0)]);
             Assert.Equal([HostCrashOffer.Id(3, T0)], HostCrashOffer.OfferedIds(file));
-            for (var i = 0; i < HostCrashOffer.MaxRemembered + 5; i++) { HostCrashOffer.Offered(file, HostCrashOffer.Id(100 + i, T0)); }
+            for (var i = 0; i < HostCrashOffer.MaxRemembered + 5; i++) { HostCrashOffer.Offered(file, [HostCrashOffer.Id(100 + i, T0)]); }
             var kept = HostCrashOffer.OfferedIds(file);
             Assert.Equal(HostCrashOffer.MaxRemembered, kept.Count);
             Assert.Contains(HostCrashOffer.Id(100 + HostCrashOffer.MaxRemembered + 4, T0), kept);

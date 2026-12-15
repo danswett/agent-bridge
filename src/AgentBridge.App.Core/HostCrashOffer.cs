@@ -17,21 +17,30 @@ public static class HostCrashOffer
     public static string Id(long seq, DateTimeOffset atUtc) =>
         $"{seq}@{atUtc.ToUniversalTime().ToString("O", System.Globalization.CultureInfo.InvariantCulture)}";
 
-    public static (PreviousRun Run, string Id)? Newest(HostCrashesResult crashes, IReadOnlySet<string> offered)
+    public static (PreviousRun Run, string Id, IReadOnlyList<string> Incident)? Newest(HostCrashesResult crashes, IReadOnlySet<string> offered)
     {
+        var failures = new List<JournalEntry>();
         foreach (var record in crashes.Records)
         {
-            if (!JournalCodec.TryReadFromAnotherProcess(Encoding.UTF8.GetBytes(record.GetRawText()), out var entry)
-                || entry.Kind is not (JournalKind.UnhandledException or JournalKind.HostStopped) || entry.Outcome != JournalOutcome.Failed) { continue; }
+            if (JournalCodec.TryReadFromAnotherProcess(Encoding.UTF8.GetBytes(record.GetRawText()), out var entry)
+                && entry.Kind is JournalKind.UnhandledException or JournalKind.HostStopped && entry.Outcome == JournalOutcome.Failed) { failures.Add(entry); }
+        }
+        foreach (var entry in failures)
+        {
             var id = Id(entry.Seq, entry.AtUtc);
             if (offered.Contains(id)) { continue; }
+            // One failure can be journaled twice (the serve loop's failed HostStopped, then the unhandled exception):
+            // records this close are one incident, all marked offered together.
+            var incident = failures.Where(f => (f.AtUtc - entry.AtUtc).Duration() <= SameIncident).Select(f => Id(f.Seq, f.AtUtc)).ToList();
             return (new PreviousRun(true, entry.Version, Crash: entry.Exception?.Type ?? JournalContract.Unrecognized)
             {
                 Component = Component,
-            }, id);
+            }, id, incident);
         }
         return null;
     }
+
+    public static readonly TimeSpan SameIncident = TimeSpan.FromSeconds(10);
 
     public static IReadOnlySet<string> OfferedIds(string file)
     {
@@ -39,12 +48,13 @@ public static class HostCrashOffer
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return new HashSet<string>(); }
     }
 
-    public static void Offered(string file, string id)
+    public static void Offered(string file, IEnumerable<string> incident)
     {
         try
         {
+            var add = incident.ToList();
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-            var ids = (File.Exists(file) ? File.ReadAllLines(file) : []).Select(l => l.Trim()).Where(l => l.Length > 0 && l != id).Append(id);
+            var ids = (File.Exists(file) ? File.ReadAllLines(file) : []).Select(l => l.Trim()).Where(l => l.Length > 0 && !add.Contains(l)).Concat(add);
             File.WriteAllLines(file, ids.TakeLast(MaxRemembered));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }

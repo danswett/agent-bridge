@@ -172,7 +172,7 @@ refused to anything but the app beside the host by the local pipe's existing `ho
 only the host's own journal: no file path, no other profile. The host's journal keeps an `UnhandledException` its
 handler saw, as type and frames only (written on the thread pool and waited for at most 2 s, so a stuck journal never
 holds the dying host), beside a failed `HostStopped`. On its next launch the app reads the newest crash it has not
-offered before (remembered by its record id, the journal seq and time, in the profile's `runs\<profile>\host-crash-offered.txt`, written only once
+offered before (remembered by its record id, the journal seq and time, with any record within 10 s of it as the same failure, in the profile's `runs\<profile>\host-crash-offered.txt`, written only once
 its dialog has opened, sending or not, so an offer that waited and was never seen comes again) and offers it through the
 same recovery dialog and send path as its own run: "The Slipgates host stopped unexpectedly", a report with the
 host's release, the allowlisted exception type and `Component: "host"`, nothing else. The app's own unclean run is

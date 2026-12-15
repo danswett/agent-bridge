@@ -287,7 +287,7 @@ public partial class App : Application
                         var crashes = await connection.CallAsync<HostCrashesResult>(HostOps.Crashes, timeout: TimeSpan.FromSeconds(10));
                         if (HostCrashOffer.Newest(crashes, HostCrashOffer.OfferedIds(offeredFile)) is { } newest)
                         {
-                            hostCrashOffered = () => HostCrashOffer.Offered(offeredFile, newest.Id);
+                            hostCrashOffered = () => HostCrashOffer.Offered(offeredFile, newest.Incident);
                             window.OfferRecovery(newest.Run, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability);
                         }
                     }
