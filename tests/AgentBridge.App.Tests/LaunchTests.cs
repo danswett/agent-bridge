@@ -260,6 +260,25 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(Sent().Last().TryGetProperty("coordinatorRole", out _));
     }
 
+    // The Fleet name box: a typed name goes with a new session, trimmed, and clears once it started; blank sends nothing; one the host
+    // would refuse is not sent.
+    [Fact]
+    public async Task A_typed_fleet_name_is_sent_with_a_new_session_and_blank_or_invalid_is_not()
+    {
+        ui.Post(() => { launch.FleetName = "SG (bad) name!"; launch.Prompt = "go"; launch.Launch(); });
+        Assert.Contains("fleet name", TestUi.Read(() => launch.Problem));
+        Assert.Empty(Sent());
+        ui.Post(() => { launch.FleetName = " SG Headless 1 "; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.Equal("SG Headless 1", Assert.Single(Sent()).GetProperty("fleetName").GetString());
+        await Wait.UntilAsync(() => launch.FleetName == "", "the name cleared, so a second launch is not refused as a duplicate");
+        ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Count() == 2, "second launch");
+        Assert.False(Sent().Last().TryGetProperty("fleetName", out _));
+        ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
+        Assert.False(TestUi.Read(() => launch.ShowFleetName));
+    }
+
     [Fact]
     public async Task The_role_box_is_hidden_and_not_sent_when_resuming()
     {
