@@ -73,6 +73,10 @@ var blobsOn = deployBlobStore && !empty(blobStorageName)
 var rosterStorageName = app.?rosterStorageName ?? ''
 var rosterOn = deployRosterStore && !empty(rosterStorageName)
 var seatsOn = rosterOn && (app.?roleSeats ?? false)
+// Review records need the seats (the account kill is the seat fence); the webhook needs review records to write to.
+var reviewsOn = seatsOn && (app.?reviewRecords ?? false)
+var webhookOn = reviewsOn && (app.?githubWebhook ?? false)
+var webhookInstallations = app.?githubWebhookInstallations ?? ''
 var domainOn = !empty(customDomain) && domainState != 'none'
 var environmentName = last(split(environmentId, '/'))
 var certificateName = 'mc-${replace(customDomain, '.', '-')}'
@@ -215,6 +219,9 @@ var secretRefs = concat(
   ],
   app.?githubClientSecret == true
     ? [{ name: 'github-client-secret', keyVaultUrl: '${vault.properties.vaultUri}secrets/github-client-secret', identity: identity.id }]
+    : [],
+  webhookOn
+    ? [{ name: 'github-webhook-secret', keyVaultUrl: '${vault.properties.vaultUri}secrets/github-webhook-secret', identity: identity.id }]
     : []
 )
 
@@ -255,6 +262,7 @@ module rosterStore 'roster-store.bicep' = if (rosterOn) {
     name: rosterStorageName
     relayPrincipalId: identity.properties.principalId
     roleSeats: seatsOn
+    reviewRecords: reviewsOn
     tags: tags
   }
 }
@@ -278,6 +286,20 @@ var seatEnv = seatsOn
       { name: 'Relay__RoleSeats__ManagedIdentityClientId', value: identity.properties.clientId }
     ]
   : []
+
+// Review records and the GitHub webhook (docs/relay-deploy.md "Review records"): ids, a URL and a Key Vault reference, never a value.
+var reviewEnv = concat(
+  reviewsOn
+    ? [
+        { name: 'Relay__ReviewRecords__Enabled', value: 'true' }
+        { name: 'Relay__ReviewRecords__TableEndpoint', value: rosterStore!.outputs.tableEndpoint }
+        { name: 'Relay__ReviewRecords__TableName', value: rosterStore!.outputs.reviewTable }
+        { name: 'Relay__ReviewRecords__ManagedIdentityClientId', value: identity.properties.clientId }
+      ]
+    : [],
+  webhookOn ? [{ name: 'Relay__GitHubWebhook__Secret', secretRef: 'github-webhook-secret' }] : [],
+  webhookOn && !empty(webhookInstallations) ? [{ name: 'Relay__GitHubWebhook__Installations', value: webhookInstallations }] : []
+)
 
 resource relay 'Microsoft.App/containerApps@2025-01-01' = if (deployApp) {
   name: app.name
@@ -341,7 +363,8 @@ resource relay 'Microsoft.App/containerApps@2025-01-01' = if (deployApp) {
             originEnv,
             blobEnv,
             rosterEnv,
-            seatEnv
+            seatEnv,
+            reviewEnv
           )
           probes: [
             {

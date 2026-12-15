@@ -1,9 +1,10 @@
 namespace AgentBridge.Host.Core.Parsing;
 
 // Copilot's workspace.yaml: flat `key: value` lines (id, cwd, git_root, repository,
-// branch, name, created_at, updated_at). Only top-level scalars are read, which is all
-// the CLI writes; anything nested or unrecognised is ignored rather than failing.
-internal sealed record Workspace(string? Name, string? Cwd, string? Repository, string? Branch, DateTimeOffset? CreatedAt, DateTimeOffset? UpdatedAt)
+// branch, name, user_named, created_at, updated_at). Only top-level scalars are read, which is all
+// the CLI writes; anything nested or unrecognised is ignored rather than failing. UserNamed: the name is one a person
+// gave the session (`user_named: true`), not one the CLI made up from the conversation.
+internal sealed record Workspace(string? Name, string? Cwd, string? Repository, string? Branch, DateTimeOffset? CreatedAt, DateTimeOffset? UpdatedAt, bool UserNamed = false)
 {
     public static Workspace? Read(string path)
     {
@@ -22,6 +23,7 @@ internal sealed record Workspace(string? Name, string? Cwd, string? Repository, 
     public static Workspace Parse(string text)
     {
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        var userNamed = false;
         foreach (var raw in text.Split('\n'))
         {
             var line = raw.TrimEnd('\r');
@@ -29,9 +31,12 @@ internal sealed record Workspace(string? Name, string? Cwd, string? Repository, 
             var colon = line.IndexOf(": ", StringComparison.Ordinal);
             if (colon <= 0) { continue; }
             values[line[..colon]] = Scalar(line[(colon + 2)..]);
+            // Only the YAML boolean, unquoted: a quoted "true" is a string, not a person's naming.
+            if (line[..colon] == "user_named") { var flag = line[(colon + 2)..]; var hash = flag.IndexOf(" #", StringComparison.Ordinal); userNamed = (hash >= 0 ? flag[..hash] : flag).Trim() == "true"; }
         }
         string? Get(string key) => values.TryGetValue(key, out var v) && v.Length > 0 ? v : null;
-        return new Workspace(Get("name"), Get("cwd"), Get("repository"), Get("branch"), Json.ParseTime(Get("created_at")), Json.ParseTime(Get("updated_at")));
+        return new Workspace(Get("name"), Get("cwd"), Get("repository"), Get("branch"), Json.ParseTime(Get("created_at")), Json.ParseTime(Get("updated_at")),
+            userNamed);
     }
 
     static string Scalar(string value)

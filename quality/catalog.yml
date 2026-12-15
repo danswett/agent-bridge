@@ -1230,6 +1230,20 @@ suites:
     where: ab-ci-smoke.yml smoke
     status: exists
 
+  - id: ab-ci-linux-smoke
+    validation_plan: native
+    kind: e2e
+    ring: 4
+    select: always
+    # By hand on main with use_ab_ci and pool linux: proves an ab-ci-linux runner (#6147) before AB_CI_LINUX_PRODUCT is
+    # set. No Windows mount, interop or PATH reachable from the job; dotnet, git, node, pwsh, gh and jq resolve; ci.yml
+    # product's own self-hosted steps pass (they failed at pwsh on #6703), and a test class builds and runs.
+    platforms: [linux-x64]
+    runner: lab
+    command: see ab-ci-smoke.yml smoke-linux
+    where: ab-ci-smoke.yml smoke-linux
+    status: exists
+
   - id: release-feed-worker
     validation_plan: native
     kind: unit

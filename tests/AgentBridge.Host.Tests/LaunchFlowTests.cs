@@ -115,7 +115,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
-        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null)
+        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IInputOwnership? inputOwnership = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -156,6 +156,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             InboxReadAtLaunch = inboxRead,
             HostProfile = hostProfile ?? "default",
             RecordOwner = recordOwner,
+            InputOwnership = inputOwnership,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
     }
 
@@ -438,21 +439,26 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.DoesNotContain("COPILOT_GITHUB_TOKEN", Assert.Single(starter.Specs).Environment!.Keys);
     }
 
-    // Owner P0, Dec 13: Agency runs under the selected profile's own sign-in, so the user-level token's account (and its quota)
-    // is never checked for it, and an inherited COPILOT_GITHUB_TOKEN is cleared rather than overriding the profile.
+    // Owner P0, Dec 13 19:33: a profile is not an account. Agency wraps the Copilot CLI, so it is checked against and handed the
+    // same configured account as copilot, whatever profile is chosen, and a wrong account refuses it too.
     [Fact]
-    public async Task An_Agency_launch_is_not_checked_against_the_user_level_token_and_never_inherits_it()
+    public async Task An_Agency_launch_gets_the_configured_Copilot_account_whatever_its_profile()
     {
         locator.Installed["agency"] = @"C:\fake\agency.exe";
-        var account = new FakeAccount(LaunchAccount.Refuse("danswett has no premium interactions left this month"));
+        agency.Profiles = "Profiles:\n  fleet-base\n    MCPs: none\n";
+        var account = new FakeAccount(LaunchAccount.Allowed("fake-pat-1518"));
 
-        var result = await Launcher(Config(), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "agency", Workspace = "App" }, "phone");
+        var result = await Launcher(Config(c => c with { CopilotAccount = "octo-pat" }), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "agency", Workspace = "App", Profile = "fleet-base" }, "phone");
 
         Assert.NotEqual(LaunchOutcome.Refused, result.Outcome);
-        Assert.Empty(account.Asked);
-        var environment = Assert.Single(starter.Specs).Environment!;
-        Assert.True(environment.TryGetValue("COPILOT_GITHUB_TOKEN", out var token));
-        Assert.Null(token);
+
+        Assert.Equal(["octo-pat"], account.Asked);
+        Assert.Equal("fake-pat-1518", Assert.Single(starter.Specs).Environment!["COPILOT_GITHUB_TOKEN"]);
+
+        var wrong = new FakeAccount(LaunchAccount.Refuse("COPILOT_GITHUB_TOKEN belongs to someone-else"));
+        var refused = await Launcher(Config(), account: wrong).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "agency", Workspace = "App" }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        Assert.Single(starter.Specs);
     }
 
     [Fact]
@@ -1530,6 +1536,25 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     }
 
     [Fact]
+    public async Task An_inbox_owned_session_is_not_resumed_into_a_console()
+    {
+        // inbox-contract §9: its keeper may still hold it; a console agent on the same transcript would be a second writer.
+        const string Id = "56565656-5656-4565-8565-565656565656";
+        Resumable(Id, app, "Ship the release");
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id))).HandleAsync;
+        var ch = await OpenAsync();
+
+        Assert.Equal(("refused", IInputOwnership.ConsoleRetired), Pair(await LaunchAsync(ch, new { resume = Id, prompt = "carry on" })));
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class OwnedByInbox(string id) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => sessionId == id;
+    }
+
+    [Fact]
     [Trait("Category", "Process")]
     public async Task An_isolated_workspace_starts_each_session_in_a_worktree_of_its_own_and_unlocks_it_once_it_registers()
     {
@@ -2103,7 +2128,7 @@ public abstract partial class LaunchFlowFixture
         {
             Connecting?.Invoke(spec);
             creation?.Wait();
-            try { var started = Start(spec); register(started); return Task.FromResult(started); }
+            try { if (spec.StillFresh?.Invoke() is { } lapsed) { throw new StartLapsedException(lapsed); } var started = Start(spec); register(started); return Task.FromResult(started); }
             finally { creation?.Release(); }
         }
 

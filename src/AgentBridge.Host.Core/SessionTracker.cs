@@ -478,6 +478,12 @@ internal sealed class SessionTracker
             Finished = _hostId is null ? null : new(),
             Agent = d.Agent,
             Title = Text.Title(title),
+            NamedTitle = d.Agent switch
+            {
+                AgentKind.Copilot => ws is { UserNamed: true } ? ws.Name : null,
+                AgentKind.Claude => _state.CustomTitle,
+                _ => null,
+            },
             Cwd = ws?.Cwd ?? _state.Cwd ?? reg?.WorkingDirectory,
             Repository = ws?.Repository ?? _state.Repository,
             Branch = ws?.Branch ?? _state.Branch,

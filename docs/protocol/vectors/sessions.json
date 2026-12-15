@@ -1521,6 +1521,57 @@
       ],
       "refused": []
     },
+    "MailboxStuck": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "reader-unproven",
+          "json": {
+            "reason": "reader-unproven",
+            "held": 2,
+            "since": "2026-10-28T04:10:43.182Z"
+          }
+        },
+        {
+          "name": "probe-unfit",
+          "json": {
+            "reason": "probe-unfit",
+            "held": 1,
+            "since": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "mailbox-unfiled",
+          "json": {
+            "reason": "mailbox-unfiled",
+            "held": 2147483647,
+            "since": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "unknown-reason-from-a-newer-host",
+          "json": {
+            "reason": "future-reason",
+            "held": 1,
+            "since": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "reason": 42,
+            "held": 2,
+            "since": "2026-10-28T04:10:43.182Z"
+          },
+          "reads": {
+            "reason": "",
+            "held": 2,
+            "since": "2026-10-28T04:10:43.182Z"
+          }
+        }
+      ],
+      "refused": []
+    },
     "MachineInfo": {
       "direction": "host",
       "valid": [
@@ -4196,6 +4247,22 @@
               "oldestPendingAt": "2026-10-28T04:22:13.182Z",
               "oldestAgeSeconds": 150,
               "draftBlocked": true
+            }
+          }
+        },
+        {
+          "name": "mail-stuck",
+          "json": {
+            "id": "b7e1c2d3-0000-4000-8000-000000000001",
+            "agent": "claude",
+            "status": "idle",
+            "statusSince": "2026-10-28T04:22:43.182Z",
+            "updatedAt": "2026-10-28T04:22:43.182Z",
+            "activity": {},
+            "mailboxStuck": {
+              "reason": "reader-unproven",
+              "held": 2,
+              "since": "2026-10-28T04:10:43.182Z"
             }
           }
         },

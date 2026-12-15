@@ -107,6 +107,51 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         Assert.Equal((StopOutcome.Ended, true, 0, 1, 0), (result.Outcome, result.Forced, injector.Writes, control.Terminations, voids));
     }
 
+    // r-s staging: an inbox-owned session's stop never reads its screen or types /exit; its keeper ends it, and the held process is still
+    // waited for and terminated past the grace, as after /exit.
+    [Theory]
+    [InlineData("exits")]
+    [InlineData("hangs")]
+    [InlineData("no-keeper")]
+    public async Task An_inbox_owned_session_is_ended_by_its_keeper_never_by_keys(string keeper)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var (injector, control, asked) = (new Untouchable(), new Control(f), new List<string>());
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), injector, control, new StopOptions
+        {
+            CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, InputOwnership = new InboxOwned(Id),
+            InboxEnd = keeper == "no-keeper" ? null : (id, _) =>
+            {
+                asked.Add(id);
+                if (keeper == "exits") { control.Exited = true; f.Processes.Exit(AgentKind.Copilot, Pid); }
+                return Task.FromResult(true);
+            },
+        });
+
+        var result = await stopper.StopAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") });
+
+        Assert.Equal((StopOutcome.Ended, keeper != "exits"), (result.Outcome, result.Forced == true));
+        Assert.Equal((0, 0), (injector.Reads, injector.Writes));
+        Assert.Equal(keeper == "exits" ? 0 : 1, control.Terminations);
+        Assert.Equal(keeper == "no-keeper" ? [] : [Id], asked);
+    }
+
+    sealed class InboxOwned(string id) : IInputOwnership { public bool InboxOwns(string sessionId) => sessionId == id; }
+
+    sealed class Untouchable : IConsoleInjector
+    {
+        public int Reads, Writes;
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
+        { Reads++; throw new InvalidOperationException("an inbox-owned session's screen must never be read"); }
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
+        { Writes++; throw new InvalidOperationException("an inbox-owned session must never be typed into"); }
+    }
+
     async Task CheckDeadlineAsync(bool agentError, bool? faultedProof = null, bool typingBusy = false, string? otherWorker = null,
         bool unknownException = false, bool departureBlocked = false, bool committed = false, bool queued = false)
     {

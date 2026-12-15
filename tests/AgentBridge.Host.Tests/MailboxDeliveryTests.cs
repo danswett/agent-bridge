@@ -318,7 +318,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         composer.RefuseEnter = true;
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         (composer.RefuseEnter, composer.Holding) = (false, false); // the person cleared the box
-        Offer(rig, "owner words", owner: true);
+        Offer(rig, "owner words", owner: true, keep: false); // typed at the lane's head
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Contains("owner words", Assert.Single(typed)); Assert.Single(composer.Typed);
     }
@@ -342,6 +342,56 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // the held head does not block it
         Assert.NotNull(Doorbell.Parse(Assert.Single(composer.Typed)));
         Assert.Empty(typed);
+    }
+
+    // #7243 review (P1): the last reader closing at any point of the pass that holds a full mailbox's mail never types it.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public async Task A_reader_closing_while_a_full_mailbox_holds_its_mail_never_types_it(int read)
+    {
+        DeliveryQueueItem Sample(string words) => new(Guid.NewGuid(), S, S, new DeliverySender("peer"), words, "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        doors.Close(target); bound = _ => target;
+        var rig = Open(caps: new MailboxCaps(MailboxStore.Charge(Sample("private words")) + 8, 0, 0));
+        Offer(rig);
+        doors.Advertise(target);
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, "other words").State);
+        var reads = 0;
+        onMode = () => { if (++reads == read) { doors.Close(target); } };
+        await rig.Lane.DeliverNextAsync(S);
+        onMode = null;
+        for (var pass = 0; pass < 3; pass++) { time.Advance(DeliveryLaneScheduler.Refile); await rig.Lane.DeliverNextAsync(S); }
+        Assert.Empty(typed);
+        Assert.DoesNotContain(composer.Typed, t => t.Contains("private words", StringComparison.Ordinal));
+    }
+
+    // #7243 review (P2): owner words typed ahead of a full mailbox's held mail do not restart its hold's stuck clock.
+    [Fact]
+    public async Task Owner_words_ahead_of_a_full_mailboxs_held_mail_keep_its_stuck_clock()
+    {
+        DeliveryQueueItem Sample(string words) => new(Guid.NewGuid(), S, S, new DeliverySender("peer"), words, "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        doors.Close(target); bound = _ => target;
+        var rig = Open(caps: new MailboxCaps(MailboxStore.Charge(Sample("private words")) + 8, 0, 0));
+        Offer(rig);
+        doors.Advertise(target);
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, "other words").State);
+        var since = time.GetUtcNow();
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // the filed mail's doorbell
+        time.Advance(TimeSpan.FromMinutes(9));
+        Assert.True(rig.Ringer.Sighted(target, Assert.Single(composer.Typed), position + 1)); // the reader took the doorbell
+        Offer(rig, "owner words", owner: true, keep: false); // typed at the lane's head
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Contains("owner words", Assert.Single(typed));
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(logged, l => l.StartsWith($"mailbox hold: session={S} reason=mailbox-unfiled", StringComparison.Ordinal));
+        Assert.EndsWith($"since={since:O}", Assert.Single(logged, l => l.StartsWith($"mailbox stuck: session={S} reason=mailbox-unfiled", StringComparison.Ordinal)));
+        Assert.Single(typed);
     }
 
     // Owner HOLD: a probe that does not fit this console keeps the mail held and is tried again at the next Reprobe.

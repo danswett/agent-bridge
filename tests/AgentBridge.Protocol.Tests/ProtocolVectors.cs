@@ -368,6 +368,12 @@ public static class ProtocolVectors
             .Valid("draft-blocked", draftDeferral)
             .Valid("busy", new("busy", T0, T0, 0, false))
             .Valid("other", new("other", T0, T0, 0, false));
+        var stuck = new MailboxStuck("reader-unproven", 2, T0.AddMinutes(-12));
+        f.Record<MailboxStuck>(Host)
+            .Valid("reader-unproven", stuck)
+            .Valid("probe-unfit", new("probe-unfit", 1, T0))
+            .Valid("mailbox-unfiled", new("mailbox-unfiled", int.MaxValue, T0))
+            .Valid("unknown-reason-from-a-newer-host", new("future-reason", 1, T0));
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
@@ -494,6 +500,7 @@ public static class ProtocolVectors
             .Valid("minimal", MinimalSession)
             .Reads("invalid-display-title", Broken(MinimalSession, j => j["displayTitle"] = "bad\u200btitle"))
             .Valid("draft-blocked-queue", MinimalSession with { QueueDeferral = draftDeferral })
+            .Valid("mail-stuck", MinimalSession with { MailboxStuck = stuck })
             .Valid("host-roster-with-unknown-outcomes", MinimalSession with { Machine = MachineId, Owner = new(), Pr = new(), Finished = new(), StartedAt = null })
             .Valid("transcript-file-size", MinimalSession with { TranscriptBytes = 52_428_801, TranscriptObservation = transcriptObservation })
             .Valid("transcript-unavailable", MinimalSession with { TranscriptBytesUnavailable = "not-found", TranscriptObservation = transcriptObservation })
