@@ -111,9 +111,9 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     // #2777: the "May start agents" tick: shown only when the host says its agent launch switch is on, sends the scope only when ticked on a new
-    // session, and is off again after a launch.
+    // session. Owner ruling (Dec 14): ticked by default, and ticked again after each launch; the person may untick it for one launch.
     [Fact]
-    public async Task The_may_start_agents_tick_follows_the_machine_switch_and_sends_the_scope_only_when_ticked_and_resets()
+    public async Task The_may_start_agents_tick_follows_the_machine_switch_is_ticked_by_default_and_sends_the_scope_only_when_ticked()
     {
         async Task LaunchAndRefreshAsync(string prompt)
         {
@@ -137,14 +137,15 @@ public sealed class LaunchTests : IAsyncLifetime
         options = options with { AgentLaunch = true };
         await launch.RefreshAsync();
         Assert.True(launch.ShowMayStartAgents);
-        ui.Post(() => launch.MayStartAgents = true);
+        Assert.True(launch.MayStartAgents);
         await LaunchAndRefreshAsync("go");
         Assert.Equal("read+reply+launch", Assert.Single(Sent()).GetProperty("agentScope").GetString());
-        Assert.False(launch.MayStartAgents);
+        Assert.True(launch.MayStartAgents);
+        ui.Post(() => launch.MayStartAgents = false);
         await LaunchAndRefreshAsync("again");
         Assert.False(Sent().Last().TryGetProperty("agentScope", out _));
+        Assert.True(launch.MayStartAgents);   // ticked again for the next new launch
         options = options with { AgentLaunch = null };
-        ui.Post(() => launch.MayStartAgents = true);
         await launch.RefreshAsync();
         Assert.False(launch.ShowMayStartAgents);
         await LaunchAndRefreshAsync("third");
@@ -154,7 +155,7 @@ public sealed class LaunchTests : IAsyncLifetime
     [Theory]
     [InlineData(LaunchOutcome.Started)]
     [InlineData(LaunchOutcome.Unconfirmed)]
-    public async Task A_Codex_launch_clears_the_previous_Copilot_tick_without_sending_scope(LaunchOutcome result)
+    public async Task A_Codex_launch_sends_no_scope_and_the_next_Copilot_launch_is_ticked_by_default(LaunchOutcome result)
     {
         options = options with { AgentLaunch = true };
         ui.Post(launch.Opened);
@@ -168,29 +169,29 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(Assert.Single(Sent()).TryGetProperty("agentScope", out _));
         ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
         Assert.True(launch.ShowMayStartAgents);
-        Assert.False(launch.MayStartAgents);
-        Assert.Null(launch.Settings().AgentScope);
+        Assert.True(launch.MayStartAgents);
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, launch.Settings().AgentScope);
         ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
         await Wait.UntilAsync(() => Sent().Length == 2, "next Copilot launch");
-        Assert.False(Sent()[1].TryGetProperty("agentScope", out _));
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, Sent()[1].GetProperty("agentScope").GetString());
     }
 
     [Fact]
-    public async Task An_unconfirmed_scoped_launch_clears_the_tick_without_changing_its_saved_payload_or_next_prompt()
+    public async Task An_unconfirmed_unticked_launch_ticks_again_without_changing_its_saved_payload_or_next_prompt()
     {
         options = options with { AgentLaunch = true };
         ui.Post(launch.Opened);
         await Wait.UntilAsync(() => launch.ShowMayStartAgents, "the tick");
         outcome = _ => new LaunchResult(LaunchOutcome.Unconfirmed) { Session = "new-1" };
-        ui.Post(() => { launch.MayStartAgents = true; launch.Prompt = "first"; launch.Launch(); launch.Prompt = "next"; });
+        ui.Post(() => { launch.MayStartAgents = false; launch.Prompt = "first"; launch.Launch(); launch.Prompt = "next"; });
         await Wait.UntilAsync(() => launch.State == "unconfirmed", "unconfirmed");
-        Assert.False(launch.MayStartAgents);
+        Assert.True(launch.MayStartAgents);
         Assert.Equal("next", launch.Prompt);
         var saved = Assert.IsType<LaunchRequest>(main.AllMachines.Single().Deliveries.Get("launch")!.Payload);
-        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, saved.AgentScope);
+        Assert.Null(saved.AgentScope);
         ui.Post(launch.Launch);
         await Wait.UntilAsync(() => Sent().Length == 2, "next launch");
-        Assert.False(Sent()[1].TryGetProperty("agentScope", out _));
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, Sent()[1].GetProperty("agentScope").GetString());
     }
 
     // #4318: the Role box. A coordinator role a person types goes with a NEW session only; blank is not sent.
@@ -450,7 +451,7 @@ public sealed class LaunchTests : IAsyncLifetime
         outcome = _ => fail ? throw new InvalidOperationException("the launcher could not be found") : new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
         ui.Post(launch.Launch);
         await Wait.UntilAsync(() => launch.ShowResend, "the failure");
-        Assert.False(launch.MayStartAgents);
+        Assert.True(launch.MayStartAgents);
         var original = Assert.Single(Sent());
         Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, original.GetProperty("agentScope").GetString());
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Prompt = ""; launch.Launch(); });
@@ -466,7 +467,40 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(original.GetRawText(), Sent()[1].GetRawText());
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Prompt = "next"; launch.Launch(); });
         await Wait.UntilAsync(() => Sent().Length == 3, "next launch");
-        Assert.False(Sent()[2].TryGetProperty("agentScope", out _));
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, Sent()[2].GetProperty("agentScope").GetString());
+    }
+
+    // gpt-6.1-sol review: an earlier launch's late outcome does not tick again a box the person unticked for the next launch.
+    [Fact]
+    public async Task A_late_outcome_keeps_an_untick_made_after_its_launch_went()
+    {
+        options = options with { AgentLaunch = true };
+        ui.Post(launch.Opened);
+        await Wait.UntilAsync(() => launch.ShowMayStartAgents, "the tick");
+        ui.Hold();
+        launch.Prompt = "first";
+        launch.Launch();
+        await Wait.UntilAsync(() => Sent().Length == 1, "the first launch");
+        launch.MayStartAgents = false;
+        ui.Release();
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.False(launch.MayStartAgents);
+        ui.Post(() => { launch.Prompt = "next"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 2, "the next launch");
+        Assert.False(Sent()[1].TryGetProperty("agentScope", out _));
+    }
+
+    [Fact]
+    public async Task A_failed_send_keeps_the_persons_untick()
+    {
+        options = options with { AgentLaunch = true };
+        ui.Post(launch.Opened);
+        await Wait.UntilAsync(() => launch.ShowMayStartAgents, "the tick");
+        outcome = _ => throw new InvalidOperationException("the launcher could not be found");
+        ui.Post(() => { launch.MayStartAgents = false; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.ShowResend, "the failure");
+        Assert.False(launch.MayStartAgents);
+        Assert.False(Assert.Single(Sent()).TryGetProperty("agentScope", out _));
     }
 
     [Fact]
