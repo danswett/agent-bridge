@@ -65,4 +65,21 @@ public sealed class HostCrashesTests
         Assert.Empty(HostCrashes.From([At(1, Now - HostCrashes.Within - TimeSpan.FromSeconds(1), JournalKind.UnhandledException, JournalOutcome.Failed)], Now));
         Assert.Single(HostCrashes.From([At(1, Now - HostCrashes.Within, JournalKind.UnhandledException, JournalOutcome.Failed)], Now));
     }
+
+    // Eng m92: host.crashes reads the journal at most once per Every; a call inside that answers what the last read found.
+    [Fact]
+    public void The_journal_is_read_at_most_once_per_interval()
+    {
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Now);
+        var reads = 0;
+        var answer = HostCrashes.Throttled(() => { reads++; return [System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>($"{reads}")]; }, clock);
+
+        Assert.Equal(1, answer()[0].GetInt32());
+        clock.Advance(HostCrashes.Every - TimeSpan.FromSeconds(1));
+        Assert.Equal(1, answer()[0].GetInt32());
+        Assert.Equal(1, reads);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(2, answer()[0].GetInt32());
+        Assert.Equal(2, reads);
+    }
 }

@@ -7,38 +7,45 @@ namespace AgentBridge.App.Core;
 
 // #742: a host crash the app has not offered before, as a previous run for the same recovery path as the app's own: its
 // release, its exception type (the report's allowlist decides what is kept) and Component "host", nothing else.
-// The newest offered is remembered by its time, so each is offered once.
+// Each record is offered once, remembered by its id (journal seq and time, Eng m92), never by a time watermark.
 public static class HostCrashOffer
 {
     public const string Component = "host";
+    // The host keeps at most HostCrashes.Max records; this many ids is ample, and keeps the file small.
+    public const int MaxRemembered = 16;
 
-    public static (PreviousRun Run, DateTimeOffset At)? Newest(HostCrashesResult crashes, DateTimeOffset? offeredUpTo)
+    public static string Id(long seq, DateTimeOffset atUtc) =>
+        $"{seq}@{atUtc.ToUniversalTime().ToString("O", System.Globalization.CultureInfo.InvariantCulture)}";
+
+    public static (PreviousRun Run, string Id)? Newest(HostCrashesResult crashes, IReadOnlySet<string> offered)
     {
         foreach (var record in crashes.Records)
         {
             if (!JournalCodec.TryReadFromAnotherProcess(Encoding.UTF8.GetBytes(record.GetRawText()), out var entry)
                 || entry.Kind is not (JournalKind.UnhandledException or JournalKind.HostStopped) || entry.Outcome != JournalOutcome.Failed) { continue; }
-            if (entry.AtUtc <= offeredUpTo) { return null; }
+            var id = Id(entry.Seq, entry.AtUtc);
+            if (offered.Contains(id)) { continue; }
             return (new PreviousRun(true, entry.Version, Crash: entry.Exception?.Type ?? JournalContract.Unrecognized)
             {
                 Component = Component,
-            }, entry.AtUtc);
+            }, id);
         }
         return null;
     }
 
-    public static DateTimeOffset? OfferedUpTo(string file)
+    public static IReadOnlySet<string> OfferedIds(string file)
     {
-        try { return DateTimeOffset.TryParse(File.ReadAllText(file).Trim(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var at) ? at : null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        try { return File.ReadAllLines(file).Select(l => l.Trim()).Where(l => l.Length > 0).ToHashSet(StringComparer.Ordinal); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return new HashSet<string>(); }
     }
 
-    public static void Offered(string file, DateTimeOffset at)
+    public static void Offered(string file, string id)
     {
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-            File.WriteAllText(file, at.ToUniversalTime().ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+            var ids = (File.Exists(file) ? File.ReadAllLines(file) : []).Select(l => l.Trim()).Where(l => l.Length > 0 && l != id).Append(id);
+            File.WriteAllLines(file, ids.TakeLast(MaxRemembered));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }

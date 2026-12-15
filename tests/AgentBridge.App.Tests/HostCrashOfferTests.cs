@@ -21,25 +21,43 @@ public sealed class HostCrashOfferTests
     {
         var crashes = new HostCrashesResult([JsonSerializer.Deserialize<JsonElement>("""{"schema":1}"""), Record(3, T0), Record(2, T0.AddHours(-1))]);
 
-        var (run, at) = HostCrashOffer.Newest(crashes, T0.AddHours(-1))!.Value;
+        var (run, id) = HostCrashOffer.Newest(crashes, new HashSet<string>())!.Value;
 
-        Assert.Equal((true, "0.1.42", "System.InvalidOperationException", RecoveryFeedback.HostComponent, T0), (run.Unclean, run.Version, run.Crash, run.Component, at));
-        Assert.Null(HostCrashOffer.Newest(crashes, T0));
-        Assert.Null(HostCrashOffer.Newest(new([]), null));
+        Assert.Equal((true, "0.1.42", "System.InvalidOperationException", RecoveryFeedback.HostComponent, HostCrashOffer.Id(3, T0)),
+            (run.Unclean, run.Version, run.Crash, run.Component, id));
+        Assert.Null(HostCrashOffer.Newest(new([]), new HashSet<string>()));
+    }
+
+    // Eng m92: each record is offered once, by its id (journal seq and time), not by a time watermark: an older crash not
+    // offered yet still comes, and one with the same time but another seq is a different record.
+    [Fact]
+    public void Each_crash_is_offered_once_by_its_record_id()
+    {
+        var crashes = new HostCrashesResult([Record(3, T0), Record(2, T0.AddHours(-1)), Record(1, T0.AddHours(-1))]);
+        var offered = new HashSet<string>();
+
+        var seen = new List<string>();
+        while (HostCrashOffer.Newest(crashes, offered) is { } next) { seen.Add(next.Id); offered.Add(next.Id); }
+
+        Assert.Equal([HostCrashOffer.Id(3, T0), HostCrashOffer.Id(2, T0.AddHours(-1)), HostCrashOffer.Id(1, T0.AddHours(-1))], seen);
     }
 
     [Fact]
-    public void The_offer_is_remembered_by_time_and_a_lost_store_offers_again()
+    public void The_offered_ids_are_remembered_capped_and_a_lost_store_offers_again()
     {
         var dir = Path.Combine(Path.GetTempPath(), "ab-hostcrash-" + Guid.NewGuid().ToString("N"));
         var file = Path.Combine(dir, "runs", "default", "host-crash-offered.txt");
         try
         {
-            Assert.Null(HostCrashOffer.OfferedUpTo(file));
-            HostCrashOffer.Offered(file, T0);
-            Assert.Equal(T0, HostCrashOffer.OfferedUpTo(file));
-            File.WriteAllText(file, "garbage");
-            Assert.Null(HostCrashOffer.OfferedUpTo(file));
+            Assert.Empty(HostCrashOffer.OfferedIds(file));
+            HostCrashOffer.Offered(file, HostCrashOffer.Id(3, T0));
+            Assert.Equal([HostCrashOffer.Id(3, T0)], HostCrashOffer.OfferedIds(file));
+            for (var i = 0; i < HostCrashOffer.MaxRemembered + 5; i++) { HostCrashOffer.Offered(file, HostCrashOffer.Id(100 + i, T0)); }
+            var kept = HostCrashOffer.OfferedIds(file);
+            Assert.Equal(HostCrashOffer.MaxRemembered, kept.Count);
+            Assert.Contains(HostCrashOffer.Id(100 + HostCrashOffer.MaxRemembered + 4, T0), kept);
+            File.Delete(file);
+            Assert.Empty(HostCrashOffer.OfferedIds(file));
         }
         finally { Directory.Delete(dir, recursive: true); }
     }
@@ -47,7 +65,7 @@ public sealed class HostCrashOfferTests
     [Fact]
     public async Task The_host_report_names_its_component_and_carries_only_the_allowlisted_fields()
     {
-        var run = HostCrashOffer.Newest(new([Record(1, T0)]), null)!.Value.Run;
+        var run = HostCrashOffer.Newest(new([Record(1, T0)]), new HashSet<string>())!.Value.Run;
 
         var bundle = Assert.IsType<FeedbackGatherResult.Ready>(await new RunRecoverySource(run).GatherAsync(new(), null, default)).Bundle;
 
@@ -57,7 +75,7 @@ public sealed class HostCrashOfferTests
             recovery.GetProperty("ExceptionType").GetString(), recovery.GetProperty("Component").GetString()));
         Assert.True(RecoveryFeedback.IsAllowed(doc.RootElement));
         Assert.Equal("Host crash", Assert.Single(bundle.Items).Label);
-        Assert.StartsWith("The Slipgates host stopped unexpectedly. ", RecoveryOffer.Notice(true, FeedbackAvailability.Available, host: true));
+        Assert.StartsWith($"The {Product.Name} host stopped unexpectedly. ", RecoveryOffer.Notice(true, FeedbackAvailability.Available, host: true));
     }
 
     [Theory]

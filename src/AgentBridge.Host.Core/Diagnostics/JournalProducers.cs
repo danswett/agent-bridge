@@ -148,4 +148,25 @@ public static class HostCrashes
                 && e.AtUtc <= now && now - e.AtUtc <= Within)
             .Take(Max)
             .Select(e => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(JournalCodec.Write(e)))];
+
+    // Eng m92: host.crashes reads the journal at most once per Every, however often it is asked; a call inside that
+    // answers what the last read found.
+    public static readonly TimeSpan Every = TimeSpan.FromSeconds(30);
+
+    public static Func<IReadOnlyList<System.Text.Json.JsonElement>> Throttled(Func<IReadOnlyList<System.Text.Json.JsonElement>> read, TimeProvider clock)
+    {
+        var gate = new object();
+        (DateTimeOffset At, IReadOnlyList<System.Text.Json.JsonElement> Records)? last = null;
+        return () =>
+        {
+            lock (gate)
+            {
+                var now = clock.GetUtcNow();
+                if (last is { } l && now - l.At < Every && now >= l.At) { return l.Records; }
+                var records = read();
+                last = (now, records);
+                return records;
+            }
+        };
+    }
 }
