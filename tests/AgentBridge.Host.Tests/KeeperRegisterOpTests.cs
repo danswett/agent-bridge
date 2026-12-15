@@ -292,14 +292,31 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [Theory]
     [InlineData("""{"agents":{"headless":{"copilot":true}}}""", true)]
     [InlineData("""{"agents":{"headless":{"copilot":false}}}""", false)]
-    [InlineData("""{"agents":{}}""", false)]
-    public void The_setting_is_off_unless_stated_true(string config, bool on)
+    [InlineData("""{"agents":{}}""", true)]
+    [InlineData("""{"agents":{"restrictions":"on"}}""", true)]
+    [InlineData("""{"version":1}""", true)]
+    [InlineData("""{"agents":null}""", false)]
+    public void The_setting_is_on_unless_stated_false(string config, bool on)
     {
         Directory.CreateDirectory(root);
         File.WriteAllText(Path.Combine(root, HostSettings.FileName), config);
         var (policy, problem) = HostSettings.CurrentAgents(root);
         Assert.Null(problem);
         Assert.Equal(on, policy.HeadlessCopilot);
+    }
+
+    [Fact]
+    public void A_person_turns_headless_off_and_on_with_config_set_and_it_applies_with_no_restart()
+    {
+        Directory.CreateDirectory(root);
+        var output = new StringWriter();
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "false"], root, output, TextWriter.Null));
+        Assert.Contains("no restart is needed", output.ToString());
+        Assert.False(HostSettings.CurrentAgents(root).Policy.HeadlessCopilot);
+        Assert.True(HostSettings.CurrentAgents(root).Policy.Enabled);
+        Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.copilot"], root, TextWriter.Null, TextWriter.Null));
+        Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.HeadlessCopilot: true });
+        Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "yes"], root, TextWriter.Null, TextWriter.Null));
     }
 
     // A malformed headless section is a problem, so the host's gate (Problem: null and true) keeps headless off.
