@@ -7,7 +7,7 @@ namespace AgentBridge.Relay;
 // Relay token renewal (owner decision Dec 15, 2026: "Tokens should auto renew"; Eng m196/m197 conditions, with the owner's override
 // that there is no absolute cap: renewal goes on while the device keeps proving its key and neither it nor the account is removed).
 // A token lasts TokenLifetime and was checked only as a connection opened, so a host connected past its end was refused at its next
-// reconnect and stayed off its fleet until a person signed it in again (VM6 at the 14021 update). Here a host that has just passed
+// reconnect and stayed off its fleet until a person signed it in again (one VM at the 14021 update). Here a host that has just passed
 // BOTH the token and its device-key proof, whose token is still valid with less than Window left, and whose device the account's
 // roster has not removed, is given a fresh token for the same account with a new TokenLifetime, at most once per MinInterval per
 // device. An expired token is never renewed (it was refused before this), nor is one presented without the key proof (the
