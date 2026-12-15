@@ -125,6 +125,33 @@ public sealed class PromptOriginTests
         Assert.Equal((o.Label, o.Text, o.Spoken, o.From), (stored?.Label, stored?.Text, stored?.Spoken, stored?.From));
     }
 
+    // The host's label names the sender's machine by relay device id, cut to 64 bytes after a fleet session id.
+    const string ById = "a92902d6-a52b-4a20-9322-20df7b5089ea on 47e5a5f148eb7849b136525e";
+
+    [Fact]
+    public async Task An_agents_message_names_its_senders_machine_as_the_app_shows_it_not_by_device_id()
+    {
+        static string? Names(string id) => "47e5a5f148eb7849b136525e02af6318".StartsWith(id, StringComparison.Ordinal) ? "VM4" : null;
+        Assert.Equal("From: a92902d6-a52b-4a20-9322-20df7b5089ea on VM4", PromptOrigin.Of(Prompt(UserMessageFrom.Agent, ById), machineNameOf: Names)!.Label);
+        Assert.Equal("From: a92902d6-a52b-4a20-9322-20df7b5089ea on VM4", Assert.Single(HistoryDraw.Rows([new HistoryTurn { Id = "t", At = Since,
+            Prompt = new() { Text = Envelope + "hi", From = UserMessageFrom.Agent, Label = ById } }], null, machineNameOf: Names)).Disclosure!.Origin.Label);
+        Assert.Equal(Sender, PromptOrigin.Of(Prompt(UserMessageFrom.Agent, Sender["From: ".Length..]), machineNameOf: Names)!.Label);
+        Assert.Equal("From: " + ById, PromptOrigin.Of(Prompt(UserMessageFrom.Agent, ById))!.Label);
+        Assert.Equal(["Scheduled prompt", "“x on 47e5a5f148eb”"], PromptOrigin.Of(Prompt(UserMessageFrom.Schedule, "x on 47e5a5f148eb"), machineNameOf: Names)!.Facts);
+
+        await using var connection = HostConnection.ForProfile("not-connected", new LockedDispatcher());
+        CardContext Context() => new() { Deliveries = new Deliveries(connection, new LockedDispatcher()), Folds = new FoldStore(null), Capabilities = () => [] };
+        var main = new MainViewModel(connection, Context(), new UsageViewModel());
+        main.Add(new Machine("47e5a5f148eb7849b136525e02af6318", connection, Context()) { PresenceName = "VM4" });
+        main.Add(new Machine("47e5a5f1ffff0000aaaabbbbccccdddd", connection, Context()) { PresenceName = "VM5" });
+        Assert.Equal("VM4", main.MachineNameOf("47e5a5f148eb7849b136525e02af6318"));
+        Assert.Equal("VM4", main.MachineNameOf("47e5a5f148eb7849b136525e"));
+        Assert.Equal("VM5", main.MachineNameOf("47E5A5F1FFFF"));
+        Assert.Null(main.MachineNameOf("47e5a5f1"));
+        Assert.Null(main.MachineNameOf("47e5a5f"));
+        Assert.Null(main.MachineNameOf("0123456789abcdef"));
+    }
+
     [Fact]
     public void A_relay_envelope_without_a_session_names_the_machine_and_a_host_label_for_the_sender_wins()
     {

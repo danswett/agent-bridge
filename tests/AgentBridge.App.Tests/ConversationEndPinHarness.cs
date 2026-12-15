@@ -289,6 +289,7 @@ namespace AgentBridge.App
             public Protocol.Session Session { get; set; } = Make.Session(Id);
             public string? LiveTurn => Session.Activity.Turn;
             public bool ResponseTruncated => Session.Activity.ResponseTruncated == true;
+            public string? MachineNameOf(string id) => null;
         }
         sealed record ProbeRow(string Key);
         sealed class ProbeList : Microsoft.UI.Xaml.FrameworkElement
