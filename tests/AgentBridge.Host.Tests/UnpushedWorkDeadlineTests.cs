@@ -135,10 +135,13 @@ public sealed class UnpushedWorkDeadlineTests
     [InlineData(128, "fatal: not a git repository (or any of the parent directories): .git", false)]
     [InlineData(128, "fatal: detected dubious ownership in repository at 'C:/x'", true)]
     [InlineData(1, "fatal: not a git repository (or any of the parent directories): .git", true)]
+    [InlineData(128, "fatal: not a git repository: C:/gone/.git/worktrees/x", true)]
     public void Only_a_folder_git_says_is_not_a_repository_is_clean(int exit, string error, bool pending)
     {
         var calls = 0;
-        Assert.Equal(pending, UnpushedWork.Pending("fixture", null, deadlineExpired: () => throw new Xunit.Sdk.XunitException("not a deadline"),
+        // A folder outside this repository's checkout: with a .git above it, a failure is never "no repository".
+        var outside = Path.Combine(Path.GetTempPath(), "unpushed-none-" + Guid.NewGuid().ToString("N")[..8]);
+        Assert.Equal(pending, UnpushedWork.Pending(outside, null, deadlineExpired: () => throw new Xunit.Sdk.XunitException("not a deadline"),
             startGit: _ => { calls++; return new GitProcess { ExitCode = exit, Error = Task.FromResult(error) }; }, elapsed: () => TimeSpan.Zero));
         Assert.Equal(1, calls);
     }

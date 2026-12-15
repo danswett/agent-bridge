@@ -29,7 +29,7 @@ internal static class UnpushedWork
             var notRepository = false;
             var status = Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, (exit, error) => notRepository = NotRepository(exit, error),
                 "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none");
-            if (notRepository) { return false; }
+            if (notRepository && !GitEntryAbove(folder)) { return false; }
             if (status is not { Length: 0 }) { return true; }
             if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "stash", "list") is not { Length: 0 }) { return true; }
             if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "for-each-ref", "--format=%(upstream)%00%(upstream:track)%00", "refs/heads") is not { } branches) { return true; }
@@ -46,8 +46,26 @@ internal static class UnpushedWork
         catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return true; }
     }
 
-    // git's own answer for a folder in no repository (exit 128, its message in the C locale); any other failure is not this.
-    internal static bool NotRepository(int exit, string error) => exit == 128 && error.Contains("not a git repository", StringComparison.Ordinal);
+    // git's own answer for a folder in no repository: its discovery found none up the tree (exit 128, its message in the C locale). A broken
+    // pointer ("not a git repository: <gitdir>", a worktree whose gitdir is gone) is not this, and neither is any other failure.
+    internal static bool NotRepository(int exit, string error) =>
+        exit == 128 && error.Contains("not a git repository (or any of the parent directories)", StringComparison.Ordinal);
+
+    // Any .git file or folder in the folder or above it: then a failure is a repository git cannot read, never "no repository". A folder that
+    // cannot be inspected counts as having one (fail closed).
+    static bool GitEntryAbove(string folder)
+    {
+        try
+        {
+            for (var dir = new DirectoryInfo(Path.GetFullPath(folder)); dir is not null; dir = dir.Parent)
+            {
+                if (Path.Exists(Path.Combine(dir.FullName, ".git"))) { return true; }
+            }
+            return false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        { return true; }
+    }
 
     // null for any failure or for the deadline, so a failed or slow read is never taken for "nothing pending".
     static string? Run(string folder, Func<TimeSpan> elapsed, Func<ProcessStartInfo, IGitProcess> startGit, TimeSpan bound,

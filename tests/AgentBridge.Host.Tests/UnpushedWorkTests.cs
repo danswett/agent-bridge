@@ -173,4 +173,17 @@ public sealed class UnpushedWorkTests : IDisposable
         Assert.True(UnpushedWork.Pending(Path.Combine(root, "missing")));
     }
 
+    // Self-review: a worktree whose .git file points at a gitdir that is gone also fails with exit 128 "not a git repository", but its files
+    // are real work: any .git entry in the folder or above it keeps the check fail-closed.
+    [Fact]
+    public void A_worktree_whose_gitdir_is_gone_is_still_pending()
+    {
+        var orphan = Path.Combine(root, "orphan");
+        Directory.CreateDirectory(Path.Combine(orphan, "inner"));
+        File.WriteAllText(Path.Combine(orphan, ".git"), "gitdir: " + Path.Combine(root, "gone", ".git", "worktrees", "x"));
+        File.WriteAllText(Path.Combine(orphan, "work.txt"), "unsaved work");
+        Assert.True(UnpushedWork.Pending(orphan, null, Timeout.InfiniteTimeSpan));
+        Assert.True(UnpushedWork.Pending(Path.Combine(orphan, "inner"), null, Timeout.InfiniteTimeSpan));
+    }
+
 }
