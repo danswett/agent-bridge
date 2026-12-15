@@ -863,7 +863,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      code scanning's `CodeQL` check not failed; every other check run and status on the head
      passed (success, skipped or neutral), since `apple.yml`, `codeql.yml`, `relay.yml`,
      `dependencies.yml`, `workflow-lint.yml` and `perf.yml` sit outside `quality-gate`, each
-     workflow counting by its latest run on the head; and, when a changed path is in
+     workflow counting by its latest run on the head (a run that finished cancelled never hides an older run of it that
+     didn't, Dec 15; with every run cancelled, the newest counts); and, when a changed path is in
      `sensitive_paths` (or is one GitHub couldn't decode, or holds a control character), or the
      title starts with `Security` or the `security` label is on, an `independent-review` status
      on the head whose latest from a listed poster is success. The files are those of the exact

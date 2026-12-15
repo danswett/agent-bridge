@@ -1652,6 +1652,43 @@ public partial class MergeRuleTests
             facts.Checks.Select(c => $"{c.Name} {c.State}").Order(StringComparer.Ordinal));
     }
 
+    // Dec 15 (#7337 and armed others held on failure): a newer CI run, cancelled, never hides an older run of the same
+    // workflow that finished otherwise (here its green re-run); a newer run still going does, and with every run cancelled
+    // the newest counts.
+    [Theory]
+    [InlineData("COMPLETED", "CANCELLED", "COMPLETED", "SUCCESS", "product success")]
+    [InlineData("COMPLETED", "CANCELLED", "COMPLETED", "FAILURE", "CI failure, product failure")]
+    [InlineData("IN_PROGRESS", null, "COMPLETED", "SUCCESS", "CI pending, product pending")]
+    [InlineData("COMPLETED", "CANCELLED", "COMPLETED", "CANCELLED", "CI failure, product failure")]
+    [InlineData("COMPLETED", "FAILURE", "COMPLETED", "SUCCESS", "CI failure, product failure")]
+    public void A_newer_cancelled_run_never_hides_an_older_runs_result(string newerStatus, string? newerConclusion, string olderStatus, string olderConclusion, string expected)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head,
+            extraSuites:
+            [
+                Suite("github-actions", Workflow(30, "CI"), olderStatus, olderConclusion, Job(300, "product", olderStatus, olderConclusion)),
+                Suite("github-actions", Workflow(31, "CI"), newerStatus, newerConclusion, Job(310, "product", newerStatus, newerConclusion)),
+            ]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(expected, string.Join(", ", facts.Checks.Where(c => c.Name is "CI" or "product").Select(c => $"{c.Name} {c.State}").Order(StringComparer.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("CANCELLED", "SUCCESS")]
+    [InlineData("SUCCESS", "SUCCESS")]
+    [InlineData("FAILURE", "FAILURE")]
+    public void A_newer_cancelled_codeql_run_never_hides_an_older_runs_result(string newer, string judged)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, extraSuites:
+            [Suite("github-actions", Workflow(9000, "CodeQL"), "COMPLETED", "SUCCESS"), Suite("github-actions", Workflow(9001, "CodeQL"), "COMPLETED", newer)]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(judged, facts.CodeQlRun!.Conclusion);
+    }
+
     [Fact]
     public void The_second_review_receipt_is_judged_as_a_receipt_not_counted_as_a_check()
     {
