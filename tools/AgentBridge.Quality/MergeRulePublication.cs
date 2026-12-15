@@ -63,7 +63,16 @@ internal static partial class MergeRuleCommand
                     // Every open pull request now on this head, not only those judged: one opened since (a draft) counts too.
                     var (onHead, cut) = FetchOnHead(session, sha, null);
                     var after = Judged(onHead.Select(pr => Reread(session, pr)).ToList(), sha, cut ?? listCut);
-                    if (after.Count > 0 && MergeRule.Combine(after) is { State: not "success" } newer)
+                    // A re-read cut short that found nothing proves nothing: the success can't stand on it.
+                    if (after.Count == 0 && cut is not null)
+                    {
+                        var unproved = MergeRule.ListCut(sha, cut);
+                        session.GitHub.PostStatus(session.Slug, sha, unproved.State, MergeRule.StatusContext, unproved.Description, targetUrl);
+                        combined = unproved;
+                        drained = false;
+                        action = "posted, then revoked: the re-read was cut short";
+                    }
+                    else if (after.Count > 0 && MergeRule.Combine(after) is { State: not "success" } newer)
                     {
                         session.GitHub.PostStatus(session.Slug, sha, newer.State, MergeRule.StatusContext, newer.Description, targetUrl);
                         (judged, combined) = (after, newer);

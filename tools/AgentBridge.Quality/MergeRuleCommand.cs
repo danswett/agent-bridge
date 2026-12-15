@@ -669,17 +669,20 @@ static partial class MergeRuleCommand
             }
             var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, options.GetValueOrDefault("target-url"), recheck: coalesce);
             dirty = publication.MainChanged;
-            // Without the global lock a sweep may have posted a newer verdict here after this run's last read of main:
-            // read main again after a success, and if it changed, judge this head again with it. Main moving before the
-            // post (MainChanged) counts toward the same limit.
-            if (headLock && post && (dirty || publication.Action == "posted" && publication.Combined.State == "success" && EvidenceChanged()))
+            // Writers of one head may now run beside each other, so a newer verdict may have landed after this run's last
+            // read of main: a scoped writer (head-locked or not) reads main again after a success, and if it changed,
+            // judges again with it. A sweep has its own end-of-drain probe.
+            if (!dirty && coalesce && !sweep && post && publication.Action == "posted" && publication.Combined.State == "success" && EvidenceChanged())
+            {
+                output.WriteLine($"Main changed while {MergeRule.Short(sha)} was posted; judging it again.");
+                dirty = true;
+            }
+            // A head-locked writer judges at most 3 times, main moving before or after a post alike; then it holds the head.
+            if (headLock && post && dirty)
             {
                 dirty = false;
                 if (!lastPass)
-                {
-                    output.WriteLine($"Main changed while {MergeRule.Short(sha)} was posted; judging it again.");
                     dirty = true;
-                }
                 else
                 {
                     // Never leave a success judged against a main generation that has moved on: hold the head until a sweep,
