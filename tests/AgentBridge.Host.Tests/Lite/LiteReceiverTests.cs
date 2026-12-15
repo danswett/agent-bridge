@@ -37,15 +37,16 @@ public class LiteReceiverTests
     {
         public readonly ECDsa Key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         public readonly Mode Mode = new();
-        public readonly FakeTimeProvider Time = new(Start);
+        public readonly FakeTimeProvider Time;
         public readonly Deliver Deliver;
         public readonly LiteReceiver Receiver;
         public readonly List<string> Log = [];
         public LiteChannel Channel = new(Peer, "host", PeerStatic, Self, Account, true);
-        public Rig(LiteDelivery? delivery = null, ILiteDeliver? custom = null, Func<VerifiedEnvelope, Guid, bool, string?>? claimReply = null, AgentBridge.Host.Delivery.Staging.IBlobSource? blobs = null, string? longMessages = null)
+        public Rig(LiteDelivery? delivery = null, ILiteDeliver? custom = null, Func<VerifiedEnvelope, Guid, bool, string?>? claimReply = null, AgentBridge.Host.Delivery.Staging.IBlobSource? blobs = null, string? longMessages = null, DateTimeOffset? start = null)
         {
+            Time = new(start ?? Start);
             Deliver = new(delivery ?? new LiteDelivery(true, null));
-            Receiver = new(Mode, custom ?? Deliver, Time, Log.Add) { ClaimReply = claimReply, Blobs = blobs, LongMessagesFolder = longMessages };
+            Receiver = new(Mode, custom ?? Deliver, Time, l => { lock (Log) { Log.Add(l); } }) { ClaimReply = claimReply, Blobs = blobs, LongMessagesFolder = longMessages };
         }
 
         public byte[] Point { get { var q = Key.ExportParameters(false).Q; return [0x04, .. q.X!, .. q.Y!]; } }
@@ -1148,9 +1149,10 @@ public class LiteReceiverTests
     {
         public long MaxBytes => LongMessages.MaxBytes;
         public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public int Forgotten;
+        public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Forgotten, Starts;
         public async Task FetchAsync(AgentBridge.Protocol.BlobRef blob, long size, Stream output, Action<long> progress, CancellationToken ct)
-        { await Release.Task.WaitAsync(ct); await output.WriteAsync(bytes, ct); }
+        { Interlocked.Increment(ref Starts); Started.TrySetResult(); await Release.Task.WaitAsync(ct); await output.WriteAsync(bytes, ct); }
         public Task ForgetAsync(AgentBridge.Protocol.BlobRef blob) { Interlocked.Increment(ref Forgotten); return Task.CompletedTask; }
     }
 
@@ -1163,7 +1165,8 @@ public class LiteReceiverTests
             var signed = Encoding.UTF8.GetBytes(new string('x', 5000));
             var blobs = new HeldBlobs(signed);
             var claims = 0;
-            using var r = new Rig(blobs: blobs, longMessages: folder, claimReply: (_, _, _) => { claims++; return null; });
+            // On the real clock: staging sweeps by the host's clock, and a fixed future one would sweep a concurrent fetch's part file.
+            using var r = new Rig(blobs: blobs, longMessages: folder, claimReply: (_, _, _) => { claims++; return null; }, start: DateTimeOffset.UtcNow);
             for (var i = 1; i <= LiteReceiver.MaxBlobFetches; i++)
             { Assert.Equal("queued", (await r.Send(r.LongRequest(signed, id: Id(i.ToString())))).Status); }
             // Over the cap, a reply's marker is not spent.
@@ -1184,19 +1187,21 @@ public class LiteReceiverTests
     }
 
     // #7568: an accepted long send is saved before it is answered queued, so a host restarted mid-fetch resumes it, checked again.
-    static string[] Jobs(string folder) { var d = Path.Combine(folder, LiteReceiver.JobsFolderName); return Directory.Exists(d) ? Directory.GetFiles(d) : []; }
+    static string[] Jobs(string folder) { var d = Path.Combine(folder, LiteReceiver.JobsFolderName); return Directory.Exists(d) ? Directory.GetFiles(d, "*.json") : []; }
 
     [Fact]
     public async Task A_long_send_is_saved_before_it_is_queued_and_a_restarted_host_resumes_and_delivers_it_once()
     {
         var folder = LongFolder();
+        HeldBlobs? held = null;
         try
         {
             var text = new string('x', 5000);
             var signed = Encoding.UTF8.GetBytes(text);
-            var held = new HeldBlobs(signed);
+            held = new HeldBlobs(signed);
             using var before = new Rig(blobs: held, longMessages: folder);
             Assert.Equal("queued", (await before.Send(before.LongRequest(signed))).Status);
+            await held.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.Single(Jobs(folder));
             // The host stops mid-fetch; a new one, long after the envelope's own lifetime, resumes the saved send.
             var blobs = new Blobs(signed);
@@ -1213,16 +1218,96 @@ public class LiteReceiverTests
             await before.Receiver.LastBlobWork;
             Assert.Equal(0, before.Deliver.Calls);
         }
-        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+        finally
+        {
+            held?.Release.TrySetException(new IOException("the old host is gone"));
+            await Task.Delay(200);
+            if (Directory.Exists(folder)) { Directory.Delete(folder, true); }
+        }
     }
 
-    sealed class FlakyBlobs(byte[] bytes, int failures) : AgentBridge.Host.Delivery.Staging.IBlobSource
+    sealed class FlakyBlobs(byte[] bytes, int failures, Func<Exception>? failure = null) : AgentBridge.Host.Delivery.Staging.IBlobSource
     {
         public long MaxBytes => LongMessages.MaxBytes;
         public int Fetches, Forgotten;
         public async Task FetchAsync(AgentBridge.Protocol.BlobRef blob, long size, Stream output, Action<long> progress, CancellationToken ct)
-        { if (++Fetches <= failures) { throw new IOException("the host is not connected to the relay"); } await output.WriteAsync(bytes, ct); }
+        { if (++Fetches <= failures) { throw failure?.Invoke() ?? new IOException("the host is not connected to the relay"); } await output.WriteAsync(bytes, ct); }
         public Task ForgetAsync(AgentBridge.Protocol.BlobRef blob) { Forgotten++; return Task.CompletedTask; }
+    }
+
+    static async Task Until(Func<bool> done)
+    {
+        for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(20); }
+        Assert.True(done());
+    }
+
+    // #7568 review: an interrupted fetch is tried again on a timer, not only on a new relay connection; the relay's "unavailable" is
+    // worth trying again, its other refusals are not.
+    [Fact]
+    public async Task An_interrupted_fetch_is_tried_again_after_its_delay_and_a_relay_unavailable_is_worth_trying_again()
+    {
+        var folder = LongFolder();
+        try
+        {
+            var signed = Encoding.UTF8.GetBytes(new string('x', 5000));
+            var flaky = new FlakyBlobs(signed, 1, () => new BlobRefusedException("unavailable"));
+            using var r = new Rig(blobs: flaky, longMessages: folder);
+            Assert.Equal("queued", (await r.Send(r.LongRequest(signed))).Status);
+            await r.Receiver.LastBlobWork;
+            Assert.Equal((1, 0, 0), (flaky.Fetches, flaky.Forgotten, r.Deliver.Calls));
+            r.Time.Advance(LiteReceiver.RetryDelay(1));
+            await Until(() => Volatile.Read(ref r.Deliver.Calls) == 1);
+            await r.Receiver.LastBlobWork;
+            Assert.Equal((2, 1), (flaky.Fetches, flaky.Forgotten));
+            Assert.Empty(Jobs(folder));
+
+            var gone = new FlakyBlobs(signed, 1, () => new BlobRefusedException("not-found"));
+            using var g = new Rig(blobs: gone, longMessages: folder);
+            Assert.Equal("queued", (await g.Send(g.LongRequest(signed))).Status);
+            await g.Receiver.LastBlobWork;
+            Assert.Equal((1, 1, 0), (gone.Fetches, gone.Forgotten, g.Deliver.Calls));
+            Assert.Empty(Jobs(folder));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    sealed class CountingDeliver : ILiteDeliver
+    {
+        public int Calls;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) { Interlocked.Increment(ref Calls); return Task.FromResult(new LiteDelivery(true, null)); }
+    }
+
+    [Fact]
+    public async Task Resumed_long_sends_share_the_fetch_slots_and_the_rest_wait_saved_for_one()
+    {
+        var folder = LongFolder();
+        HeldBlobs? first = null, second = null;
+        try
+        {
+            var signed = Encoding.UTF8.GetBytes(new string('x', 5000));
+            first = new HeldBlobs(signed);
+            second = new HeldBlobs(signed);
+            // On the real clock, as in the cap test above.
+            var now = DateTimeOffset.UtcNow;
+            using var a = new Rig(blobs: first, longMessages: folder, start: now);
+            using var b = new Rig(blobs: second, longMessages: folder, start: now);
+            foreach (var (rig, id) in new[] { (a, "1"), (a, "2"), (b, "3"), (b, "4") }) { Assert.Equal("queued", (await rig.Send(rig.LongRequest(signed, id: Id(id)))).Status); }
+            await Until(() => Volatile.Read(ref first.Starts) == 2 && Volatile.Read(ref second.Starts) == 2);
+            Assert.Equal(4, Jobs(folder).Length);
+            var held = new HeldBlobs(signed);
+            var typed = new CountingDeliver();
+            using var after = new Rig(custom: typed, blobs: held, longMessages: folder, start: now);
+            Assert.Equal(LiteReceiver.MaxBlobFetches, after.Receiver.ResumeLongSends());
+            held.Release.SetResult();
+            await Until(() => Volatile.Read(ref typed.Calls) == 4 && Jobs(folder).Length == 0);
+        }
+        finally
+        {
+            first?.Release.TrySetException(new IOException("the old host is gone"));
+            second?.Release.TrySetException(new IOException("the old host is gone"));
+            await Task.Delay(200);
+            if (Directory.Exists(folder)) { Directory.Delete(folder, true); }
+        }
     }
 
     [Fact]

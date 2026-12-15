@@ -46,6 +46,11 @@ public static class LongMessages
             }
             File.Move(part, path, overwrite: true);
         }
+        // Named by its text's hash, a file already there holds this same text: another send of it moved in first.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException && File.Exists(path))
+        {
+            try { File.Delete(part); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { }
+        }
         catch
         {
             try { File.Delete(part); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }

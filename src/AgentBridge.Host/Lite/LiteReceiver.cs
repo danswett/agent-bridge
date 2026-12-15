@@ -72,7 +72,11 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     public const int MaxJobAttempts = 3;
     public const string JobsFolderName = "receiving";
     static readonly JsonSerializerOptions JobJson = new(JsonSerializerDefaults.Web);
+    // Saved jobs this host is running (registered before the file is written, so a resume never starts one twice), and when an
+    // interrupted one may be tried again without a new relay connection: 1 minute after its first failure, 5 after its second.
     readonly HashSet<string> running = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, DateTimeOffset> retryAt = new(StringComparer.OrdinalIgnoreCase);
+    internal static TimeSpan RetryDelay(int attempts) => TimeSpan.FromMinutes(attempts <= 1 ? 1 : 5);
 
     public async Task<object?> ServeAsync(SecureChannel channel, JsonElement data, CancellationToken ct)
     {
@@ -194,6 +198,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             catch (Exception x) when (x is IOException or UnauthorizedAccessException)
             {
                 Interlocked.Decrement(ref blobFetches);
+                _ = Task.Run(Drain);
                 Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken);
                 log?.Invoke($"lite: long send {body.Request} not saved, so refused ({x.GetType().Name})");
                 return Stopped(Done(key, generation, Refuse(BlobUnavailable, body.Request)));
@@ -208,7 +213,6 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             {
                 var queued = Done(key, generation, new LiteAck("queued", BlobFetching, body.Request, mode.KillEpoch, ReplyTo: replyTo));
                 slot = false;
-                lock (running) { running.Add(job!); }
                 LastBlobWork = RunJob(verified, fetch, key, generation, job!, saved!);
                 return Stopped(queued);
             }
@@ -217,7 +221,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
         catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Stopped(Refuse(DeliveryFailed, body.Request)); }
-        finally { if (slot) { Interlocked.Decrement(ref blobFetches); if (job is not null) { DeleteJob(job); } } }
+        finally { if (slot) { Interlocked.Decrement(ref blobFetches); if (job is not null) { DeleteJob(job); lock (running) { running.Remove(job); } } _ = Task.Run(Drain); } }
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
         if (!replay && !result.Typed && !result.MayHaveTyped && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
@@ -260,6 +264,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             DeleteJob(job);
             log?.Invoke($"lite: long send {body.Request} {state}: {code} ({why})");
         }
+        // With no relay connection there is nothing to try: the next connection resumes it, without spending an attempt.
+        if (Blobs!.MaxBytes <= 0) { log?.Invoke($"lite: long send {body.Request} waits for the relay"); return; }
         var attempt = saved with { Attempts = saved.Attempts + 1 };
         try { WriteJob(job, attempt); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { }
         string? part = null;
@@ -277,7 +283,10 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         }
         catch (Exception x) when (Retryable(x) && attempt.Attempts < MaxJobAttempts)
         {
-            log?.Invoke($"lite: long send {body.Request} fetch interrupted ({x.GetType().Name}); kept for the next relay connection");
+            var delay = RetryDelay(attempt.Attempts);
+            lock (running) { retryAt[job] = time.GetUtcNow() + delay; }
+            _ = RetryLaterAsync(delay);
+            log?.Invoke($"lite: long send {body.Request} fetch interrupted ({x.GetType().Name}); tried again in {delay.TotalMinutes:0} min or on the next relay connection");
             return;
         }
         catch (Exception x) { await ForgetAsync(blob); Fail("refused", BlobFailed, x.GetType().Name); return; }
@@ -307,9 +316,22 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         log?.Invoke($"lite: long send {body.Request} {done.State}{(done.Code is null ? "" : ": " + done.Code)}");
     }
 
-    // The relay's answer, the bytes or the local file said no: trying again cannot help. Anything else (no relay now, a dropped
-    // connection, a stalled transfer) may.
-    static bool Retryable(Exception x) => x is not (InvalidDataException or BlobRefusedException or BlobIntegrityException or DecoderFallbackException or UnauthorizedAccessException);
+    // The relay's answer, the bytes or the local file said no: trying again cannot help, except the relay's "unavailable" (its blob
+    // store failing for now). Anything else (no relay now, a dropped connection, a stalled transfer) may.
+    static bool Retryable(Exception x) => x is BlobRefusedException { Reason: "unavailable" }
+        || x is not (InvalidDataException or BlobRefusedException or BlobIntegrityException or DecoderFallbackException or UnauthorizedAccessException);
+
+    async Task RetryLaterAsync(TimeSpan delay)
+    {
+        try { await Task.Delay(delay, time); Drain(); }
+        catch (Exception x) { log?.Invoke($"lite: saved long sends could not be resumed ({x.GetType().Name})"); }
+    }
+
+    void Drain()
+    {
+        try { ResumeSaved(early: false); }
+        catch (Exception x) { log?.Invoke($"lite: saved long sends could not be resumed ({x.GetType().Name})"); }
+    }
 
     async Task ForgetAsync(LongBlob blob) { try { await Blobs!.ForgetAsync(blob.Ref); } catch (Exception) { } }
 
@@ -317,27 +339,51 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     {
         try { await FetchAndDeliverAsync(verified, blob, key, generation, job, saved); }
         catch (Exception x) { log?.Invoke($"lite: long send {verified.Body.Request} failed: {x.GetType().Name}"); }
-        finally { Interlocked.Decrement(ref blobFetches); lock (running) { running.Remove(job); } }
+        finally
+        {
+            Interlocked.Decrement(ref blobFetches);
+            lock (running) { running.Remove(job); }
+            // Its slot may be what a saved job was waiting for.
+            Drain();
+        }
     });
 
     // u69 PR2b (#7568): resumes every saved long send not already running; the host calls it on each relay connection. Each is checked
     // again as it was accepted (its signature, at the time it was accepted, and the channel that brought it). One saved while delivering
-    // may have typed, so it is never delivered again; one past the blob's lifetime or its attempts is dropped. Returns how many resumed.
-    public int ResumeLongSends()
+    // may have typed, so it is never delivered again; one past the blob's lifetime or its attempts is dropped. One that finds both fetch
+    // slots taken stays saved until a slot frees. Returns how many resumed. A new relay connection tries interrupted ones at once.
+    public int ResumeLongSends() => ResumeSaved(early: true);
+
+    // One pass at a time: a pass that held a job only to find no slot has let it go before the next pass, started by the job that frees
+    // a slot, looks for it.
+    readonly object passes = new();
+    int ResumeSaved(bool early)
+    {
+        lock (passes) { return ResumeSavedOnce(early); }
+    }
+
+    int ResumeSavedOnce(bool early)
     {
         if (Blobs is null || LongMessagesFolder is null) { return 0; }
+        // Without a relay connection a fetch cannot start; the next connection resumes them.
+        if (!early && Blobs.MaxBytes <= 0) { return 0; }
         var folder = Path.Combine(LongMessagesFolder, JobsFolderName);
         if (!Directory.Exists(folder)) { return 0; }
         var resumed = 0;
         foreach (var path in Directory.EnumerateFiles(folder, "*.json"))
         {
-            lock (running) { if (!running.Add(path)) { continue; } }
+            lock (running)
+            {
+                if (!early && retryAt.TryGetValue(path, out var at) && at > time.GetUtcNow()) { continue; }
+                if (!running.Add(path)) { continue; }
+            }
             var started = false;
             try { started = Resume(path); }
             catch (Exception x) { log?.Invoke($"lite: a saved long send could not be resumed ({x.GetType().Name})"); }
-            finally { if (!started) { lock (running) { running.Remove(path); } } }
+            finally { lock (running) { if (started) { retryAt.Remove(path); } else { running.Remove(path); } } }
             if (started) { resumed++; }
         }
+        lock (running) { foreach (var gone in retryAt.Keys.Where(p => !File.Exists(p)).ToList()) { retryAt.Remove(gone); } }
         return resumed;
     }
 
@@ -350,7 +396,9 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             job = JsonSerializer.Deserialize<LongJob>(File.ReadAllBytes(path), JobJson);
             if (job is not null) { using var d = JsonDocument.Parse(job.Blob); blob = LongBlob.Read(d.RootElement); }
         }
-        catch (Exception x) when (x is JsonException or IOException or UnauthorizedAccessException) { }
+        // Not readable now (in use, gone) is not out of shape: it stays for the next pass.
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { log?.Invoke($"lite: a saved long send could not be read now ({x.GetType().Name})"); return false; }
+        catch (JsonException) { }
         if (job is null || blob is null) { DeleteJob(path); log?.Invoke("lite: a saved long send was unreadable and is dropped"); return false; }
         bool Drop(string why)
         {
@@ -375,22 +423,27 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             { return Drop("it no longer verifies"); }
         }
         catch (EnvelopeException) { return Drop("it no longer verifies"); }
+        // Resumed sends share the fetch slots with new ones; one left over waits, saved, for a slot to free.
+        if (Interlocked.Increment(ref blobFetches) > MaxBlobFetches) { Interlocked.Decrement(ref blobFetches); return false; }
         var body = verified.Body;
         var key = body.Account + "/" + job.PeerId + "/" + body.Request;
         Replays.Add(key, out var generation, body.Principal.SenderId + ">" + body.Target.Session, body.DataSha256);
         Replays.Record(key, generation, "queued", BlobFetching);
-        Interlocked.Increment(ref blobFetches);
         LastBlobWork = RunJob(verified, blob, key, generation, path, job);
         log?.Invoke($"lite: long send {body.Request} resumed");
         return true;
     }
 
-    // Written whole to a new file, then moved over the old: a job is never half written.
+    // Written whole to a new file, then moved over the old: a job is never half written. It is this host's running job before its file
+    // appears, so a resume on another thread never starts it too.
     string SaveJob(LongJob job)
     {
-        var folder = PrivateFolder.Ensure(Path.Combine(LongMessagesFolder!, JobsFolderName), "the long-messages folder", "no long send is accepted");
+        var folder = PrivateFolder.Ensure(Path.Combine(PrivateFolder.Ensure(LongMessagesFolder!, "the long-messages folder", "no long send is accepted"), JobsFolderName),
+            "the long-messages folder", "no long send is accepted");
         var path = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".json");
-        WriteJob(path, job);
+        lock (running) { running.Add(path); }
+        try { WriteJob(path, job); }
+        catch { lock (running) { running.Remove(path); } throw; }
         return path;
     }
 

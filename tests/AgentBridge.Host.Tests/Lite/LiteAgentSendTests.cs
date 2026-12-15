@@ -754,6 +754,20 @@ public sealed class LiteAgentSendTests : IDisposable
         if (vouched) { Assert.False(JsonSerializer.SerializeToElement(await Send(hello, Body), ProtocolJson.Options).TryGetProperty("nothingSent", out _)); }
     }
 
+    // #7568 review: two sends of the same text at once stage one file; the one whose move loses still names it.
+    [Fact]
+    public void Staging_text_whose_file_is_held_open_by_another_send_of_it_still_names_that_file()
+    {
+        var text = new string('y', 5000);
+        var first = LongMessages.Stage(LongFolder, Device + "/" + Sess, text, DateTimeOffset.UtcNow);
+        using (new FileStream(first, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.Equal(first, LongMessages.Stage(LongFolder, Device + "/" + Sess, text, DateTimeOffset.UtcNow));
+        }
+        Assert.Equal(LongMessages.Header(Device + "/" + Sess) + text, File.ReadAllText(first));
+        Assert.Empty(Directory.GetFiles(LongFolder, "*.part"));
+    }
+
     [Theory]
     [InlineData("name")]
     [InlineData("chars")]

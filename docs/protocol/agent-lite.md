@@ -94,7 +94,7 @@ sends the blob's ticket, key, size and hash instead of text. The receiver answer
 fetches and checks the blob, saves it with the header above in its own `long-messages` folder and delivers a note naming
 that file ([v1-sessions](v1-sessions.md#agentlitesend-own-agents-messaging-1351)). The receiver saves the accepted
 request before it answers `queued` and resumes it after a restart or a lost relay connection (at most 3 fetch
-attempts within 24 hours; never typed twice). The sender deletes the blob on
+attempts within 24 hours, retried after 1 then 5 minutes or on reconnect, within the same 2 fetch slots; never typed twice). The sender deletes the blob on
 every outcome except the receiver's `queued`, `pending` or `delivered` for this request, after which the receiver
 deletes it once fetched or when it gives up; the relay's lifecycle removes any left within a day. An older receiver is
 reported as `upgradeRequired` (nothing typed), and an older host as `textTooLong` with "this host must be upgraded"
