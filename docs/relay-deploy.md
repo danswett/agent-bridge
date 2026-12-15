@@ -593,6 +593,12 @@ Azure Storage on URLs the relay signs; no blob byte passes through a relay node.
 
   Until then the accepted risk is account-owner tampering; record the lock on #731.
 
+  Once locked, ARM refuses even an identical PUT of the policy (`ContainerImmutabilityPolicyFailure`), so
+  that app's config sets `feedbackRetentionLocked: true` and the deploy leaves the policy alone; production
+  does (#7446). Production's create-only feedback assignment also predates the template's name for it, and ARM
+  refuses a second one (`RoleAssignmentExists`): its config sets `feedbackAccessName` to the existing
+  assignment's name, so the deploy updates that one rather than adding another.
+
 Staging has its account (`abblobstgwus2`, applied with `./infra/deploy.ps1` on 2026-10-29,
 which also registered `Microsoft.Storage` in the subscription). Production gets
 `abblobprodwus2` the first time infra is applied with `-Production` after this change, as
@@ -676,6 +682,27 @@ one role assignment and the four variables), then production with a person's app
 role assignment can take a few minutes; until then seat messages answer `unavailable`.
 `roleSendV1` also needs `Relay__Messages__*`, which stays off until hosts take delivery of
 queued messages.
+
+### Review records and the GitHub webhook (reviewRecordsV1, dark)
+
+Off until an app sets `reviewRecords: true` (it needs `roleSeats: true`: the account kill is the
+seat fence; [design/review-records.md](design/review-records.md)). Then `roster-store.bicep` adds
+the `reviewrecords` table beside `roleseats`, with **Storage Table Data Contributor on that table
+only** for the app's identity, and the app gets `Relay__ReviewRecords__Enabled=true`,
+`__TableEndpoint`, `__TableName` and `__ManagedIdentityClientId`. No key or secret. Staging sets it
+(`westus2.bicepparam`); production waits for its `roleSeats` (#7306).
+
+`githubWebhook: true` (needs `reviewRecords`) wires the vault secret `github-webhook-secret` to
+`Relay__GitHubWebhook__Secret` by Key Vault reference, so `POST /v1/github/webhook` verifies
+deliveries. The SRE generates `github-webhook-secret` in the app's vault with its existing
+provisioning tools, the value never printed, logged, written to a file or put on a command line.
+Set the flag only after the secret exists (it stays unset until then, as a missing reference
+stops the revision from starting). The owner enters the same value in the GitHub App's webhook
+secret once, when admitting the App; nobody else handles it.
+`githubWebhookInstallations` sets `Relay__GitHubWebhook__Installations`
+(`installationId:owner/name=accountId` entries separated by `;`, ids only); unset, every delivery
+is acknowledged and dropped. Staging first, then production with a person's approval, as for the
+seats; rollback is unsetting the flags and redeploying (the table can stay).
 
 ### Host-gone state (#970, proposed; not built)
 

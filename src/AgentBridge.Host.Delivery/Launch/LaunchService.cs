@@ -116,8 +116,10 @@ public sealed class LaunchServiceOptions
     // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
     // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
     public Func<bool>? AgentLaunchOn { get; init; }
-    // The headless path (L3); without it a headless request is refused, never started as a console.
+    // The headless path (L3); without it, or until it is Composed, a headless request is refused, never started as a console.
     public IHeadlessLauncher? Headless { get; init; }
+    // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
+    public Func<bool>? HeadlessOn { get; init; }
     // L5 (inbox-contract §6): whether a session's input is its inbox. Such a session is never resumed into a console: that process would be
     // typed into (folder trust, sizing) and would run beside its keeper. Null: no session is inbox-owned.
     public IInputOwnership? InputOwnership { get; init; }
@@ -524,6 +526,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
+            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true ? true : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumablePending = pending ? true : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
@@ -1075,7 +1078,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 return Refused("Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo");
             }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
-            if (request.Headless == true && options.Headless is null) { return Refused("headless launch is not available on this host"); }
+            if (request.Headless == true && options.Headless is not { Composed: true }) { return Refused("headless launch is not available on this host"); }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
             if (request.CoordinatorRole is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))
             { return Refused("a coordinator role is for a person's launch, not an agent's or a script's"); }
@@ -1184,7 +1187,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // #7338 P1: this path does not run a remote launch's required slot proof (StartAsync does), so such a launch is refused and its
         // proof dropped before anything starts. Lifted once HeadlessAsync runs and honors the proof.
         if (slotProofs.TryRemove(key, out _)) { return Refused("unavailable: a remote headless launch cannot run its source's slot proof yet; nothing was started"); }
-        if (options.Headless is not { } headless) { return Refused("headless launch is not available on this host"); }
+        if (options.Headless is not { Composed: true } headless) { return Refused("headless launch is not available on this host"); }
         if (plan.Launcher.Id != "copilot" || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
         { return Refused("a headless launch is a new Copilot session in a plain approved workspace"); }
         var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
@@ -1214,8 +1217,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             return provenance.Unfinished(key) ? await Registered(FollowHeadless(key, named, peer, launched, null), named) : new(LaunchOutcome.Started) { Session = named };
         }
-        // A new launch needs the whole path bound (its first prompt held and delivered): refused before anything is dispatched, checked or audited.
-        if (!headless.Composed) { return Refused("headless launch is not available on this host"); }
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
         var account = await CheckAccount(key, ct);
         if (account.Refusal is { } why) { return Refused(why); }
@@ -2029,6 +2030,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Session = follow.SessionId.Length > 0 ? follow.SessionId : null,
             Launched = launched,
+            Code = follow.RegisteredAt is not null ? NotReadyCode : NotRegisteredCode,
         };
         follow.Decided.TrySetResult(unconfirmed);
         return await follow.Decided.Task;
@@ -2094,7 +2096,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         log(FormattableString.Invariant($"launch unconfirmed: reads={p.Reads} unreadable={p.UnreadableReads} lastReadAgeMs={lastReadAgeMs:0} everReady={p.EverReady} footer={p.FooterSeen} inputBox={p.InputBoxSeen}"));
                         p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed,
                             $"{label} started in {p.Where}, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window")
-                        { Session = id, Launched = p.Launched });
+                        { Session = id, Launched = p.Launched, Code = NotReadyCode });
                     }
                 }
                 if (!p.HandedOn && !starter.Running(p.Started))
@@ -2983,6 +2985,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     static LaunchResult Refused(string reason) => new(LaunchOutcome.Refused, reason);
     static LaunchResult QueueTimedOut => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
+    // The fixed codes of an unconfirmed launch that did start: its session registered but its window was not seen
+    // ready, or its process started but no session appeared in time. A receipt carries them in place of the free text.
+    public const string NotReadyCode = "target-not-ready";
+    public const string NotRegisteredCode = "target-not-registered";
 
     // Needs-you text: Set up registers the hook; Codex then asks once for its hooks to be trusted, which
     // the host cannot read, so that is only a hint here and never a refusal.

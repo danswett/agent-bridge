@@ -155,6 +155,11 @@
                         AutomationProperties.AutomationId="LaunchMayStartAgents"
                         Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMayStartAgents), Mode=OneWay}"
                         IsChecked="{x:Bind ViewModel.MayStartAgents, Mode=TwoWay}" />
+                    <CheckBox
+                        Content="Headless (no console: messages go to its inbox)"
+                        AutomationProperties.AutomationId="LaunchHeadless"
+                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
+                        IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
                     <TextBox
                         Header="Role (coordinators only)"
                         AutomationProperties.AutomationId="LaunchCoordinatorRole"

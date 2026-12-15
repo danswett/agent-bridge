@@ -1,0 +1,143 @@
+namespace AgentBridge.Quality.Tests;
+
+// --head-lock: a scoped writer that holds only its own head's lock (merge-rule.yml), beside the global sweeps.
+public partial class MergeRuleTests
+{
+    // Main went red after this run last read it, and a sweep may already have posted failure here: after posting a success,
+    // the run reads main again and judges the head again, so the older read never outlasts the newer verdict.
+    [Fact]
+    public void A_head_locked_success_is_judged_again_when_main_changed_while_it_was_posted()
+    {
+        FakeGitHub? github = null;
+        var red = MainRuns((5, "completed", "failure", 1));
+        github = new FakeGitHub(GraphQLPullRequest(Head), onPost: sha =>
+        {
+            if (sha == Head && github!.CurrentRuns != red) github.CurrentRuns = red;
+        });
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--sha", Head, "--coalesce", "--head-lock", "--post", "--config", config], output, github, OnMain);
+            Assert.Equal(2, github.Posted.Count);
+            Assert.StartsWith($"{Head} success merge-rule ", github.Posted[0], StringComparison.Ordinal);
+            Assert.StartsWith($"{Head} failure merge-rule ", github.Posted[1], StringComparison.Ordinal);
+            Assert.Contains("judging it again", output.ToString(), StringComparison.Ordinal);
+            Assert.Empty(github.Checkpoints);
+        }
+        finally { File.Delete(config); }
+    }
+
+    // While main is red, a head-locked run judges only its own head: the drain of every other head is the sweeps' job, under
+    // the global lock, so it never checkpoints a generation or posts on a head it doesn't hold.
+    [Theory]
+    [InlineData("--sha")]
+    [InlineData("--pr")]
+    public void A_head_locked_run_never_drains_or_checkpoints(string scope)
+    {
+        const string Success = "Copilot reviewed abcdef0; every check passed; independent review on file";
+        var a = GraphQLPullRequest(Head, number: 42);
+        var b = GraphQLPullRequest(Older, mergeRule: ("success", Success), number: 7);
+        var github = new FakeGitHub(a, listed: [a, b], byNumber: new Dictionary<int, string> { [42] = a, [7] = b },
+            mainRuns: MainRuns((5, "completed", "failure", 1)));
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run([scope, scope == "--pr" ? "42" : Head, "--coalesce", "--head-lock", "--post", "--config", config], output, github, OnMain);
+            Assert.StartsWith($"{Head} failure merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
+            Assert.Empty(github.Checkpoints);
+            Assert.DoesNotContain("judging every open pull request", output.ToString(), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
+    // Engineering's fallback: main moving under every one of the 3 judgements never leaves a success judged against a
+    // generation it won't merge onto; the head is held (pending) for a sweep under the global lock.
+    [Fact]
+    public void A_head_whose_main_keeps_moving_is_held_for_a_sweep_after_three_judgements()
+    {
+        FakeGitHub? github = null;
+        var greens = new[] { MainRuns((2, "completed", "success", 1)), MainRuns((3, "completed", "success", 1)) };
+        var flips = 0;
+        github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: greens[0], onPost: sha =>
+        {
+            if (sha == Head) github!.CurrentRuns = greens[++flips % 2];
+        });
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            Assert.Equal(1, MergeRuleCommand.Run(["--sha", Head, "--coalesce", "--head-lock", "--post", "--config", config], output, github, OnMain));
+            Assert.Equal(MergeRuleCommand.HeadLockPasses, github.Posted.Count(p => p.StartsWith($"{Head} success ", StringComparison.Ordinal)));
+            Assert.StartsWith($"{Head} pending merge-rule Main changed while this head was judged", github.Posted.Last(), StringComparison.Ordinal);
+            Assert.Empty(github.Checkpoints);
+        }
+        finally { File.Delete(config); }
+    }
+
+    // Writers of one head can now run beside each other: a sweep's success read before a hold landed is replaced by
+    // the hold as soon as the sweep has posted it, not left until the next event.
+    [Fact]
+    public void A_sweeps_success_is_read_again_after_posting_and_a_newer_hold_replaces_it()
+    {
+        var current = new Dictionary<int, string> { [42] = GraphQLPullRequest(Head) };
+        FakeGitHub? github = null;
+        github = new FakeGitHub(current[42], byNumber: current, onPost: sha =>
+        {
+            if (sha != Head || current[42].Contains("\"hold\"", StringComparison.Ordinal)) return;
+            current[42] = GraphQLPullRequest(Head, labels: ["hold"]);
+            github!.CurrentListed = [current[42]];
+        });
+        var config = WriteConfig();
+        try
+        {
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--config", config], output, github, OnMain);
+            Assert.StartsWith($"{Head} success merge-rule ", github.Posted[0], StringComparison.Ordinal);
+            Assert.StartsWith($"{Head} failure merge-rule Held", github.Posted.Last(), StringComparison.Ordinal);
+            Assert.Contains("posted again after a re-read", output.ToString(), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
+    // The re-read after a success rediscovers the head's pull requests: one opened on it meanwhile (here held) counts.
+    [Fact]
+    public void A_pull_request_opened_on_the_head_meanwhile_replaces_a_sweeps_success()
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var held = GraphQLPullRequest(Head, number: 7, labels: ["hold"]);
+        var byNumber = new Dictionary<int, string> { [42] = a };
+        FakeGitHub? github = null;
+        github = new FakeGitHub(a, listed: [a], byNumber: byNumber, onPost: sha =>
+        {
+            if (sha != Head || byNumber.ContainsKey(7)) return;
+            byNumber[7] = held;
+            github!.CurrentListed = [a, held];
+        });
+        var config = WriteConfig();
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--config", config], new StringWriter(), github, OnMain);
+            Assert.StartsWith($"{Head} success merge-rule ", github.Posted[0], StringComparison.Ordinal);
+            Assert.StartsWith($"{Head} failure merge-rule #7: Held by the label 'hold'", github.Posted.Last(), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
+    [InlineData("--sha", "--post")]
+    [InlineData("--all", "--coalesce")]
+    [InlineData("--sha", "--coalesce", "--force-sweep")]
+    public void Head_lock_is_only_for_a_coalesced_scoped_writer(params string[] flags)
+    {
+        var config = WriteConfig();
+        try
+        {
+            string[] args = [flags[0], .. flags[0] == "--all" ? Array.Empty<string>() : [Head], .. flags[1..], "--post", "--head-lock", "--config", config];
+            Assert.Contains("--head-lock requires", Assert.Throws<ArgumentException>(() =>
+                MergeRuleCommand.Run(args.Distinct().ToArray(), new StringWriter(), new FakeGitHub(GraphQLPullRequest(Head)), OnMain)).Message, StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+}

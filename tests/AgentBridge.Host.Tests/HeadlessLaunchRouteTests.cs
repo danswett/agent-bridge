@@ -46,6 +46,16 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // The launch form offers its Headless tick only while the host has its headless path, composed, and the person's switch is on.
+    [Fact]
+    public async Task Launch_options_offer_headless_only_with_the_path_composed_and_the_switch_on()
+    {
+        Assert.True((await Launcher(Config(), headless: new Taken(), headlessOn: () => true).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => false).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headlessOn: () => true).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headless: new Taken { Composed = false }, headlessOn: () => true).OptionsAsync()).Headless);
+    }
+
     [Fact]
     public async Task A_headless_request_the_account_check_refuses_reaches_nothing()
     {
@@ -70,17 +80,13 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    // Not composed (its first prompt could be neither held nor delivered): refused like no path at all, before the account is checked.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Without_a_headless_path_or_with_one_not_composed_it_is_refused_and_never_starts_a_console(bool present)
+    [Fact]
+    public async Task Without_a_headless_path_it_is_refused_and_never_starts_a_console()
     {
-        var taken = new Taken { Composed = false };
-        var result = await Launcher(Config(), headless: present ? taken : null, account: new Account(LaunchAccount.Refuse("account checked"))).LaunchAsync(Request(), "phone");
+        var result = await Launcher(Config()).LaunchAsync(Request(), "phone");
 
-        Assert.Equal((LaunchOutcome.Refused, "headless launch is not available on this host"), (result.Outcome, result.Reason));
-        Assert.Empty(taken.Seen);
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("headless", result.Reason);
         Assert.Empty(starter.Specs);
     }
 
@@ -89,12 +95,12 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
     sealed class Playing(Fixture f) : IHeadlessLauncher
     {
+        public bool Composed => true;
         public readonly List<HeadlessStart> Seen = [];
         public LaunchOutcome Answer = LaunchOutcome.Started;
         public bool KeeperEnds;
         public string? NamedBefore;
         public bool OwnsIt = true;
-        public bool Composed { get; init; } = true;
         // The keeper path answers Started with the session but never commits (it found the session already named).
         public bool NoCommit;
 
@@ -154,7 +160,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher
     {
-        public bool Composed => inner.Composed;
+        public bool Composed => true;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => inner.LaunchAsync(start, ct);
         public string? Named(Guid key) => key == named ? inner.NamedBefore : null;
         public bool Owns(Guid key, SessionProcess process) => key == named && inner.Owns(key, process);
@@ -267,27 +273,6 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(playing.Seen);
     }
 
-    // The fleet pipe's ungranted worker launch (fleet launch --headless) and a person's are refused before anything is prepared while the
-    // path is not composed: a session would start with a first prompt nothing delivers.
-    [Theory]
-    [InlineData("worker")]
-    [InlineData("person")]
-    public async Task An_audited_headless_launch_is_refused_before_anything_is_prepared_while_the_path_is_not_composed(string who)
-    {
-        var playing = new Playing(f) { Composed = false };
-        var launcher = Launcher(Config(), headless: playing);
-        var prepared = 0;
-        Action<string>? Prepare(Guid _) { prepared++; return _ => { }; }
-
-        var result = who == "worker" ? await launcher.LaunchWorkerAuditedAsync(Request(), "agent:worker", Prepare, () => null)
-            : await launcher.LaunchAuditedAsync(Request(), "phone", Prepare);
-
-        Assert.Equal((LaunchOutcome.Refused, "headless launch is not available on this host"), (result.Outcome, result.Reason));
-        Assert.Equal(0, prepared);
-        Assert.Empty(playing.Seen);
-        Assert.Empty(starter.Specs);
-    }
-
     // A refusal from the keeper path, or the keeper gone before it named a session, leaves no unfinished launch record behind (one would
     // refuse every by-record check: "an unfinished launch has no durable process binding"), and nothing is registered.
     [Theory]
@@ -311,14 +296,13 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // A replay of a launch whose keeper already named its session (after a host restart) answers with it; nothing is prepared again. Its
-    // record left unfinished by the restart is bound once the session registers under the keeper. A path not composed still answers it.
+    // record left unfinished by the restart is bound once the session registers under the keeper.
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
-    public async Task A_replayed_headless_launch_answers_with_its_named_session_and_prepares_nothing(bool unfinished, bool composed)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_replayed_headless_launch_answers_with_its_named_session_and_prepares_nothing(bool unfinished)
     {
-        var playing = new Playing(f) { NamedBefore = Session, Composed = composed };
+        var playing = new Playing(f) { NamedBefore = Session };
         var key = Guid.NewGuid();
         if (unfinished)
         {

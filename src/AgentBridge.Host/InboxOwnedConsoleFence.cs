@@ -2,14 +2,10 @@ using AgentBridge.Host.Delivery;
 
 namespace AgentBridge.Host;
 
-// L5 activation (session-adoption.md section 9, inbox-contract §6): the one place every typing route meets, the console injector, refuses
-// an inbox-owned session's process. Replies, answers, clear-and-send, the doorbell, the deaf watch, /exit and launch sizing all type or
-// read through an IConsoleInjector, so none of them can act on a session whose persisted inputOwner is inbox, whether or not that route
-// checks ownership itself. Nothing is typed, read or resized there: a key plan is NothingTyped, a screen read and a resize have a problem.
-// - The process is matched to its sessions by discovery (`sessionsOf`); a process any inbox-owned session holds is refused, so a stale or
-//   doubled binding refuses rather than types. A headless runtime discovery has not bound yet has no console to attach to.
-// - Ownership that cannot be read is inbox (InboxInputOwnership), so an unreadable gate refuses too. Refusals are logged once per
-//   process, not per read: the lane's screen reads repeat.
+// L5 activation (session-adoption.md section 9, inbox-contract §6): the console injector, where every typing route meets (replies, answers,
+// clear-and-send, the doorbell, the deaf watch, /exit, launch sizing), refuses an inbox-owned session's process: nothing is typed, read or resized.
+// A process any inbox-owned session holds (by discovery, `sessionsOf`) is refused, so a stale or doubled binding refuses rather than types.
+// Ownership that cannot be read is inbox, so an unreadable gate refuses too. Refusals are logged once per process: screen reads repeat.
 internal sealed class InboxOwnedConsoleFence(IConsoleInjector inner, Func<int, IEnumerable<string>> sessionsOf, IInputOwnership owners,
     Action<string> log) : IConsoleInjector
 {

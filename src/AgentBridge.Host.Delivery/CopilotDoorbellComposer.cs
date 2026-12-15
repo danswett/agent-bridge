@@ -17,6 +17,8 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
     static readonly TimeSpan Redraw = TimeSpan.FromSeconds(2);
     // #6191: text written whole into an incarnation's box with no Enter, owned on write evidence; recovery submits nothing else.
     readonly ConcurrentDictionary<string, (SessionProcess Process, string Text)> owned = new(StringComparer.Ordinal);
+    // Owner P0 (Dec 14): text written whole whose Enter was sent; only ReenterOwn uses it, and only on a fresh exact read of it.
+    readonly ConcurrentDictionary<string, (SessionProcess Process, string Text)> entered = new(StringComparer.Ordinal);
 
     // #6191: the session's bound process with a known start; every key holds it up to the key.
     (Session, SessionProcess)? Bound(string session) => target(session) is { ProcessId: { } id } now && process(session) is { StartedAt: not null } p && p.Id == id ? (now, p) : null;
@@ -39,7 +41,7 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
     {
         if (AgentBound(session) is not null) { return AgentType(session, text, paste, enter); }
-        owned.TryRemove(session, out _);
+        owned.TryRemove(session, out _); entered.TryRemove(session, out _);
         if (Ready(session, text) is not ({ } p, { Box: { } box, State: { } state }))
         { return DoorbellKeys.NotTyped; }
         var footer = box.Rows[^1].Row + 1;
@@ -51,6 +53,7 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
             return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
         }
         var sent = Submit(session, p, text, enter, recovery: false);
+        if (sent?.Status == InjectionStatus.Typed && typed.TextWritten == text.Length && typed.TextFingerprint == InjectionResult.Fingerprint(text)) { entered[session] = (p, text); }
         if (sent is { Status: not InjectionStatus.Typed } && !ReferenceEquals(sent, Lost) && (sent.Status == InjectionStatus.NothingTyped || (sent.SubmitWritten ?? sent.EnterWritten) == false)
             && typed.TextWritten == text.Length && typed.TextFingerprint == InjectionResult.Fingerprint(text)) { owned[session] = (p, text); }
         return sent?.Status switch { InjectionStatus.Typed => DoorbellKeys.Submitted, InjectionStatus.NothingTyped => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
@@ -63,6 +66,16 @@ internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> tar
         if (Bound(session) is not (_, { } p) || !owned.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
         var sent = Submit(session, p, text, enter, recovery: true);
         if (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)) { owned.TryRemove(session, out _); }
+        if (sent?.Status == InjectionStatus.Typed) { entered[session] = (p, text); }
+        return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
+    }
+
+    // The same exact one-row read and Enter as recovery, for text whose Enter already went; a box without it exactly spends the evidence.
+    public bool? ReenterOwn(string session, string text, Func<bool> enter)
+    {
+        if (AgentBound(session) is not null || Bound(session) is not (_, { } p) || !entered.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
+        var sent = Submit(session, p, text, enter, recovery: true);
+        if (sent?.Status != InjectionStatus.Typed && (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost))) { entered.TryRemove(session, out _); }
         return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
     }
 

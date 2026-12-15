@@ -328,6 +328,12 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `audit-unavailable` | Audit intent could not be written; no action taken |
 | `warming-up` | The target host started in the last 2.5 minutes and its restart replay warm-up refuses every verified launch envelope ([fleet-grants.md](fleet-grants.md), "Restart replay"); nothing was started. The sending host retries it automatically with fresh envelopes and the same request id for up to 180 s, so a caller sees it only if the target was still warming up when that budget ran out. Retry with the same request id after the window. A host older than this change reports it as `policy` |
 | `policy` | Another receiving-host launch safety gate refused |
+| `target-not-ready` | Exit 7, not a refusal: the session started and registered, but its window was not seen ready within the target's ready wait (20 s), so whether a question is waiting there is not known; check its window |
+| `target-not-registered` | Exit 7, not a refusal: the agent's process started, but no session appeared within the target's registration wait; it may still be starting |
+| `unconfirmed` | Exit 7, not a refusal: any other unconfirmed result, including a remote reply that was lost. `policy` is only ever a refusal |
+
+A host older than the three exit-7 codes reports them as `policy`. A CLI older than them rejects one from its own host as an invalid receipt, as it does `diskLow`. A remote sender passes any code it does not know on as `unconfirmed` for an unconfirmed result, and as `policy` for anything else.
+
 `target-offline` is returned only when delivery provably did not happen; if the
 envelope may have arrived, the result is exit 7. `kill-switch` and `peer-not-trusted`
 never fall back to another route.

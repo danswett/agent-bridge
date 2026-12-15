@@ -2424,14 +2424,17 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Null(receipt.Reason);
     }
 
-    [Fact]
-    public async Task A_peer_reply_with_a_reason_outside_the_fixed_codes_is_a_refusal_with_one_generic_code()
+    [Theory]
+    [InlineData(LaunchOutcome.Refused, "made-up-code", "policy")]
+    [InlineData(LaunchOutcome.Unconfirmed, "made-up-code", "unconfirmed")]
+    [InlineData(LaunchOutcome.Unconfirmed, "target-not-ready", "target-not-ready")]
+    public async Task A_peer_reply_with_a_reason_outside_the_fixed_codes_gets_the_generic_code_of_its_outcome(LaunchOutcome outcome, string code, string shown)
     {
         using var key = P256KeyPair.Generate();
         var s = OpenSender(key, serve: data => Task.FromResult(JsonSerializer.SerializeToElement(
-            FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), data.GetProperty("launch").Deserialize<FleetLaunchInput>(ProtocolJson.Options), "made-up-code"), ProtocolJson.Options)));
+            FleetGrantLaunch.Receipt(null, new(outcome), data.GetProperty("launch").Deserialize<FleetLaunchInput>(ProtocolJson.Options), code), ProtocolJson.Options)));
         var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
-        Assert.Equal((LaunchOutcome.Refused, "policy", 1), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
+        Assert.Equal((outcome, shown, 1), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
     }
 
     // G9c2: a present host that is not a trusted own-account peer is peer-not-trusted (CLI doc refusal table), not target-offline.

@@ -115,7 +115,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
-        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null)
+        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -157,6 +157,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             HostProfile = hostProfile ?? "default",
             RecordOwner = recordOwner,
             Headless = headless,
+            HeadlessOn = headlessOn,
             InputOwnership = inputOwnership,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
     }
@@ -179,7 +180,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         return response.GetProperty("result");
     }
 
-    private protected sealed record Outcome(string Outcome_, string? Reason, string? Session, JsonElement Launched);
+    private protected sealed record Outcome(string Outcome_, string? Reason, string? Session, JsonElement Launched, string? Code = null);
 
     private protected static async Task<Outcome> LaunchAsync(SecureChannel ch, object? settings = null, string? request = null)
     {
@@ -187,7 +188,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         data["request"] = request ?? Guid.NewGuid().ToString();
         var r = await RequestAsync(ch, LaunchProtocol.Launch, data);
         string? S(string name) => r.TryGetProperty(name, out var v) ? v.GetString() : null;
-        return new Outcome(S("outcome")!, S("reason"), S("session"), r.TryGetProperty("launched", out var l) ? l.Clone() : default);
+        return new Outcome(S("outcome")!, S("reason"), S("session"), r.TryGetProperty("launched", out var l) ? l.Clone() : default, S("code"));
     }
 
     private protected static async Task<string[]> CapabilitiesAsync(SecureChannel ch) =>
@@ -1316,6 +1317,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         finally { release.TrySetResult(); }
 
         Assert.Equal(("unconfirmed", "Copilot started in App, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window"), Pair(o));
+        Assert.Equal("target-not-ready", o.Code);
         Assert.Equal(starter.Specs[0].Arguments[1], o.Session);
         Assert.Empty(screens.Typed);
     }
@@ -1444,6 +1446,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var o = await LaunchAsync(ch, new { workspace = "App" });
 
         Assert.Equal(("unconfirmed", "Copilot started in App, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window"), Pair(o));
+        Assert.Equal("target-not-ready", o.Code);
     }
 
     [Fact]
@@ -1514,6 +1517,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var o = await LaunchAsync(ch, new { prompt = "go" });
         Assert.Equal("unconfirmed", o.Outcome_);
         Assert.Contains("had not appeared after 0 s", o.Reason);
+        Assert.Equal("target-not-registered", o.Code);
         Assert.Equal(starter.Specs[0].Arguments[1], o.Session);
     }
 

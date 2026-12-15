@@ -71,7 +71,7 @@ public sealed class InboxHost : IDisposable
         }
         if (await Negotiate(ct) is { } n)
         {
-            if (n.Capabilities.Allows(Cap.DurableIngestionQuery)) { foreach (var id in ops) { await ReconcileAsync(id, ct); } }
+            await ReconcileAll(ops, n, ct);
             // A session-scoped host leaves the first dispatch to its keeper's ordered pass (KeeperDrain), whose retry barrier keeps later mail
             // from overtaking an operation that is still queued for a retry.
             if (session is null) { foreach (var id in ops) { await Dispatch(id, ct); } }
@@ -80,6 +80,27 @@ public sealed class InboxHost : IDisposable
     }
 
     bool Live(Guid id) { lock (gate) { return live.Contains(id); } }
+
+    // §7.5 reattach retried, and retained progress kept moving (#7218 F1): on every keeper pass, the retained claims and admitted operations are
+    // queried again, so a claim the start could not reconcile, and work the runtime has since ingested or finished, reach the durable receipt.
+    // False when the runtime could not be negotiated, so the caller hands nothing off this pass either. Live claims stay excluded and the
+    // evidence still moves receipts forward only; nothing is resent.
+    public async Task<bool> ReconcileAsync(CancellationToken ct = default)
+    {
+        lock (gate) { if (phase != HostPhase.Running) { return true; } }
+        if (await Negotiate(ct) is not { } n) { return false; }
+        await ReconcileAll(store.Outbox(0).Select(o => o.Op).Distinct().Where(Mine).ToList(), n, ct);
+        return true;
+    }
+
+    // Without a declared query nothing more can be learned, so that counts as complete; a query that threw is retried on a later attempt.
+    async Task<bool> ReconcileAll(List<Guid> ops, Negotiation n, CancellationToken ct)
+    {
+        if (!n.Capabilities.Allows(Cap.DurableIngestionQuery)) { return true; }
+        var complete = true;
+        foreach (var id in ops) { complete &= await ReconcileAsync(id, ct); }
+        return complete;
+    }
 
     // §7.3: no new custody outside Running; an existing ID still gets its retained evidence (§2.4), with the truthful pending status.
     // The phase check and the custody commit share the gate, so no new operation is taken in after Quiesce returns.
@@ -158,16 +179,34 @@ public sealed class InboxHost : IDisposable
     }
 
     // §7.5: queried evidence moves reconciling claims and retained admitted progress forward only; a live claim of this incarnation is skipped.
-    async Task ReconcileAsync(Guid id, CancellationToken ct)
+    // False only when the query threw, so a retrying caller asks again. #7218 F1: a keeper may reconcile while a pass dispatches, so the
+    // reconciliation owns the operation as a dispatch does (the same set, under the gate) from its read through its settlement.
+    async Task<bool> ReconcileAsync(Guid id, CancellationToken ct)
     {
-        if (Live(id) || store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision }
-            || !r.Reconciling && r.State is not (ProviderAdmitted or RuntimeIngested or Applied)) { return; }
+        if (!Reconcilable(id)) { return true; }
+        lock (gate) { if (!live.Add(id)) { return true; } }
+        try
+        {
+            Fault?.Invoke("reconcile-owned");
+            return await ReconcileOwned(id, ct);
+        }
+        finally { lock (gate) { live.Remove(id); } }
+    }
+
+    bool Reconcilable(Guid id) => !Live(id) && store.Outcome(id) is { Receipt: { IsTerminal: false } r }
+        && (r.Reconciling || r.State is ProviderAdmitted or RuntimeIngested or Applied);
+
+    async Task<bool> ReconcileOwned(Guid id, CancellationToken ct)
+    {
+        if (store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision }
+            || !r.Reconciling && r.State is not (ProviderAdmitted or RuntimeIngested or Applied)) { return true; }
         AdapterResult q;
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
-        catch (Exception error) when (error is not OutOfMemoryException) { return; }
+        catch (Exception error) when (error is not OutOfMemoryException) { return false; }
         var next = q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
             : q.ProvenNoEffect && r.State == Queued ? new Receipt(Queued) : null;
         if (next is not null) { store.Transition(id, revision, next, q.ProvenNoEffect); }
+        return true;
     }
 
     static Receipt? Forward(Receipt r, ReceiptState state)
