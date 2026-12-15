@@ -1287,7 +1287,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             if (session is not null) { NameCredential(key, session); _ = FollowHeadless(key, session, null, null, null); continue; }
             log($"launch {Short(key)}: a headless launch left unfinished by a restart named no session; its launch record is given up");
-            try { if (provenance.AbandonUnbound(key)) { DropCredential(key, "its headless launch named no session before a host restart"); } }
+            // Unnamed only: a null Named can be an account store this host cannot read now (signed out), not proof the keeper named nothing, so
+            // a named credential is left to its keeper's life. (An unnamed one is already gone: the credential store drops them at load.)
+            try { if (provenance.AbandonUnbound(key)) { credentials?.AbandonUnnamed(Provisional(key)); } }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
         }
     }
