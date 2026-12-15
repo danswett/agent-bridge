@@ -797,6 +797,10 @@ names it), `unavailable` (the path is not composed and the switch is on), `bad-a
 a UUID, and a numeric `version`), `keeper-not-spawned`, and the
 launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
 
+A keeper reconnecting after a host restart (its connection closed) registers again and, once its session is named, names it again
+(`keeper.session`). It retries no connection, and `unavailable` from a host whose headless path is not composed yet, with backoff (1 s
+doubling to 30 s) for as long as it runs, draining on its timer meanwhile; any other refusal ends it.
+
 The keeper keeps that connection open. The host's events to it there are `keeper.wake` (its session has new work; a hint, since the keeper also
 drains on a timer and on reconnect) and `keeper.end` (end the runtime). A closed connection does not end the keeper.
 

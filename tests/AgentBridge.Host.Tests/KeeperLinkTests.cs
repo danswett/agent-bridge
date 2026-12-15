@@ -153,9 +153,12 @@ public sealed class KeeperLinkTests
     }
 
     // #7424 (#7353 P3): the host refusing the naming call itself (LocalRefusedException, an IOException) is a refusal, not a lost connection:
-    // waiting for the next connection would wait forever on one that is still there.
-    [Fact]
-    public async Task A_naming_the_host_refuses_at_the_pipe_is_a_refusal_not_a_lost_connection()
+    // waiting for the next connection would wait forever on one that is still there. #7424 (round 16/17 P3): production's naming call
+    // (LocalClient.CallAsync) reports a host's refusal as HostErrorException, never LocalRefusedException; both are refusals.
+    [Theory]
+    [InlineData("pipe")]
+    [InlineData("host")]
+    public async Task A_naming_the_host_refuses_at_the_pipe_is_a_refusal_not_a_lost_connection(string how)
     {
         var first = new Conn();
         connections.Enqueue(() => first);
@@ -164,7 +167,8 @@ public sealed class KeeperLinkTests
         using var stop = new CancellationTokenSource();
         var running = link.RunAsync(stop.Token);
 
-        var refused = await link.NameAsync((_, _) => throw new AgentBridge.Local.LocalRefusedException("not-allowed"), default).WaitAsync(TimeSpan.FromSeconds(10));
+        var refused = await link.NameAsync((_, _) => how == "pipe" ? throw new AgentBridge.Local.LocalRefusedException("not-allowed")
+            : throw new AgentBridge.Local.HostErrorException("not-allowed"), default).WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal("not-allowed", refused);
         stop.Cancel();
