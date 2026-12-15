@@ -1378,6 +1378,11 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain(marked, markedNote);
         Assert.Equal(markedNote, DeliveryEnvelope.NormalizeBody(markedNote));
         Assert.Equal(marked, new Uri(markedNote.Split(" in ")[1].Split(". Read")[0]).LocalPath);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Throws<IOException>(() => LongMessages.Note(@"\\ｓｅｒｖｅｒ\share\long-messages\a.md", 5000));
+            Assert.Throws<IOException>(() => LongMessages.Note(@"\\?\C:\Users\Jane  Doe\long-messages\a.md", 5000));
+        }
     }
     [Fact]
     public async Task Reading_long_input_stops_one_character_past_the_cap()

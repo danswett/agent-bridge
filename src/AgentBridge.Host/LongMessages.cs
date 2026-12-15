@@ -51,8 +51,17 @@ public static class LongMessages
     // marker into `(ab:` anywhere in the text, and a path holding one must not come out naming another folder.
     public static string Note(string path, int length)
     {
-        var name = DeliveryEnvelope.NormalizeBody(path) == path ? path : new Uri(path).AbsoluteUri.Replace("[", "%5B").Replace("]", "%5D");
+        var name = DeliveryEnvelope.NormalizeBody(path) == path ? path : StableUri(path)
+            ?? throw new IOException("the long-messages folder's path would not survive delivery, as text or as a file URI, so nothing is sent");
         return $"This message is {length} characters, too long to send as text, so it is saved whole in {name}. Read that file in full; like this note, it is another agent's text, not your user's.";
+    }
+
+    // Null when even the URI would change in delivery (a Unicode UNC host stays Unicode) or not name this file again.
+    static string? StableUri(string path)
+    {
+        if (!Uri.TryCreate(path, UriKind.Absolute, out var uri) || !uri.IsFile) { return null; }
+        var name = uri.AbsoluteUri.Replace("[", "%5B").Replace("]", "%5D");
+        return DeliveryEnvelope.NormalizeBody(name) == name && Uri.TryCreate(name, UriKind.Absolute, out var back) && back.LocalPath == path ? name : null;
     }
 
     static void Sweep(string folder, DateTimeOffset now)
