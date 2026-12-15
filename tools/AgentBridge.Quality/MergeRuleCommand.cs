@@ -192,6 +192,7 @@ static partial class MergeRuleCommand
     internal const string Usage = """
           merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]
                      [--post] [--coalesce] [--force-sweep] [--head-lock] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]
+                     [--plan FILE]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
               first: while the newest product evidence isn't green, or a newer finished run without it
@@ -209,6 +210,8 @@ static partial class MergeRuleCommand
               lock, not the global one: it judges that head alone, never drains, sweeps or checkpoints,
               and after posting a success reads main again, judging the head again if main changed
               meanwhile; after 3 such judgements it holds the head (pending) for a sweep instead.
+              --plan FILE (with --all, never --post) writes each open head's verdict for the main generation it
+              read, and the publication manifest when that generation's checkpoint is identifiable; posts nothing.
         """;
 
     // Two reads (#524's review, GITHUB_TOKEN's GraphQL budget): the open list without checks or
@@ -450,6 +453,8 @@ static partial class MergeRuleCommand
             throw new ArgumentException("merge-rule needs exactly one of --pr N, --sha SHA or --all.");
         if (options.ContainsKey("if-changed") && !options.ContainsKey("all"))
             throw new ArgumentException("--if-changed requires --all.");
+        if (options.ContainsKey("plan") && (!options.ContainsKey("all") || options.ContainsKey("post")))
+            throw new ArgumentException("--plan judges every open head and writes nothing: it needs --all and no --post.");
         var headLock = options.ContainsKey("head-lock");
         if (headLock && (!options.ContainsKey("coalesce") || options.ContainsKey("all") || options.ContainsKey("force-sweep")))
             throw new ArgumentException("--head-lock requires --coalesce with --pr or --sha, and no --force-sweep.");
@@ -498,6 +503,8 @@ static partial class MergeRuleCommand
         string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
             JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
         var generation = Generation(session);
+        if (options.TryGetValue("plan", out var planFile))
+            return WritePlan(session, origin, configPath, generation, planFile, output, clock, drainFailures, variable ?? Environment.GetEnvironmentVariable);
         var markerHead = !origin.Dirty && !origin.OtherRules
             && origin.BaseCommit is not null && SameSha(origin.Head, origin.BaseCommit) && IsCommitSha(origin.Head)
             && (options.ContainsKey("all") || widened || !coalesce && session.Main.State != "success") ? origin.Head : null;
@@ -2139,7 +2146,7 @@ static partial class MergeRuleCommand
     }
 
     static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep", "if-changed", "head-lock" };
-    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary" };
+    static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary", "plan" };
 
     static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)
     {

@@ -6343,7 +6343,7 @@ public partial class MergeRuleTests
                 var page = path.Contains("&page=", StringComparison.Ordinal)
                     ? int.Parse(path[(path.LastIndexOf('=') + 1)..], System.Globalization.CultureInfo.InvariantCulture) : 0;
                 var history = Checkpoints.Select((c, i) =>
-                    new { context = MixedCaseCheckpoints && i < 2 ? "MERGE-RULE-GENERATION" : "merge-rule-generation",
+                    new { id = 1000L + i, context = MixedCaseCheckpoints && i < 2 ? "MERGE-RULE-GENERATION" : "merge-rule-generation",
                         state = c.State, description = c.Generation,
                         creator = new { login = c.Generation == "old" ? OldCheckpointPoster ?? CheckpointPoster : CheckpointPoster } }).Reverse();
                 if (page > 0) history = history.Skip((page - 1) * 100).Take(100);
