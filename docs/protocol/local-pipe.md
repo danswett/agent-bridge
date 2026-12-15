@@ -833,7 +833,7 @@ Reasons: `version` (also for a keeper that sends no `version`), `headless-off` (
 names it), `unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each
 a UUID, and a numeric `version`), `keeper-not-spawned` (not the process this host spawned, or the client process could not be read; checked
 before `unavailable` from a composed path), and the launch row's own `unknown-request`, `given-up` (the row was still starting when the host
-restarted and was given up; see [inbox-contract.md](inbox-contract.md) §7.6), `stale-nonce`, `wrong-keeper` or `invalid-keeper` (an identity
+restarted and was given up; see [inbox-contract.md](inbox-contract.md) §7.6), `suspended` or `resume-failed` (an app update's suspended launch; same section), `stale-nonce`, `wrong-keeper` or `invalid-keeper` (an identity
 the row cannot hold). Windows only.
 
 The keeper keeps that connection open. The host's events to it there are `keeper.wake` (its session has new work; a hint, since the keeper also
