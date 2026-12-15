@@ -37,7 +37,7 @@ public static class ConfigCommands
         "homeAssistant.baseUrl", "homeAssistant.dashboardUrlPath", "homeAssistant.detailedActivity",
         "homeAssistant.machineName", "homeAssistant.disposable", "homeAssistant.agentUserIds",
         "usage.publish", "usage.intervalSeconds", "usage.idleIntervalSeconds", "usage.copilotAccounts",
-        "devBox.keepAwake", "devBox.intervalMinutes",
+        "devBox.keepAwake", "devBox.intervalMinutes", "mcp.shim",
         "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "agentMessaging.copilotBusyQueue", "security.roster", "messageDelivery.mailbox", "messageDelivery.ttlMinutes",
     ];
 
