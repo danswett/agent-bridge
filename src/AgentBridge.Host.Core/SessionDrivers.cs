@@ -123,6 +123,12 @@ public sealed partial class SessionDriver
     bool openingResumed;
     string? openingSeen;
     long generation;
+    // Inbox mail the host took custody of for an inbox-owned (headless) session, by its exact framed words, each with its sender's label:
+    // the keeper delivers it later, in order, and nothing is typed for an arm to watch. A new prompt that is one of these words is the agent's;
+    // each is spent once. Bounded, oldest out, and forgotten after ExpectedFor.
+    readonly List<(string Words, string? Label, DateTimeOffset At)> expectedMail = [];
+    internal const int MaxExpectedMail = 64;
+    internal static readonly TimeSpan ExpectedFor = TimeSpan.FromHours(6);
 
     internal SessionDriver(SessionDrivers owner, string id)
     {
@@ -177,6 +183,19 @@ public sealed partial class SessionDriver
     // what any prompt must be to be the launch's, the opening turn or the next.
     public void ArmLaunch(DateTimeOffset at, string? prompt, bool resumed, string? agentPrincipal = null) =>
         Apply(SessionDrivers.Agent, at, agentPrincipal, prompt is { Length: > 0 } ? Collapse(prompt) : null, resumed, prompt, false, null);
+
+    // An agent's mail the inbox took custody of (LiteDeliver's inbox path): its prompt, when the keeper delivers it, is the agent's. The driver
+    // shown is not changed: no keys go, and the person may type at the machine meanwhile.
+    public void ExpectAgentPrompt(DateTimeOffset now, string words, string? agentPrincipal, string? label)
+    {
+        if (Collapse(words) is not { Length: > 0 } said) { return; }
+        lock (gate)
+        {
+            expectedMail.RemoveAll(e => e.Words == said || now - e.At >= ExpectedFor);
+            expectedMail.Add((said, Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel), now));
+            if (expectedMail.Count > MaxExpectedMail) { expectedMail.RemoveAt(0); }
+        }
+    }
 
     // An answer continues the turn it was asked in: that turn is the answerer's from now on, and
     // nothing is left armed, so the next prompt is whoever's it is. An arm left for the next prompt
@@ -335,6 +354,14 @@ public sealed partial class SessionDriver
             if (awaitingAgentPrompt && said is not null && said != lastMessage && Sent(full))
             {
                 (agentPrompt, agentPromptLabel, awaitingAgentPrompt) = (said, awaitingLabel, false);
+            }
+            // A new prompt that is expected inbox mail, word for word: the agent's, with its sender; spent.
+            else if (said is not null && said != lastMessage && expectedMail.Count > 0 && full.Activity.UserMessage is { } shown)
+            {
+                expectedMail.RemoveAll(e => now - e.At >= ExpectedFor);
+                var words = Collapse(shown);
+                var i = expectedMail.FindIndex(e => e.Words == words);
+                if (i >= 0) { (agentPrompt, agentPromptLabel) = (said, expectedMail[i].Label); expectedMail.RemoveAt(i); }
             }
             if (prompts is not null) { lastPrompts = prompts; }
             lastMessage = said;

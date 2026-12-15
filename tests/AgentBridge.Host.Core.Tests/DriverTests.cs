@@ -28,6 +28,33 @@ public class DriverTests
         Activity = new Activity { TurnCount = turns, UserMessage = message },
     };
 
+    // Pilot (Dec 14, "Unverified sender"): an inbox-owned (headless) session's agent mail is queued, then delivered by its keeper later and in
+    // order, with no typing for an arm to watch. Each piece of mail the host took custody of is expected by its exact words: a prompt that is
+    // those words is the agent's, with its sender; the person's own prompt, or one only beginning like it, stays the person's.
+    [Fact]
+    public void Expected_inbox_mail_is_the_agents_prompt_by_its_exact_words_in_any_order_and_only_once()
+    {
+        var drivers = new SessionDrivers();
+        var d = drivers.For(Id);
+        d.Observe(At(1, SessionStatus.Idle, "first"), Fixture.T0, drivers.Arm);
+        d.ExpectAgentPrompt(Fixture.T0, "[Slipgates · from an agent on A] one", "agent:a/s1", "s1 on A");
+        d.ExpectAgentPrompt(Fixture.T0, "[Slipgates · from an agent on B] two", "agent:b/s2", "s2 on B");
+
+        d.Observe(At(2, SessionStatus.Working, "[Slipgates · from an agent on A] one"), Fixture.T0.AddMinutes(20), drivers.Arm);
+        Assert.Equal((true, "s1 on A"), d.PromptSender);
+        d.Observe(At(3, SessionStatus.Working, "mine, typed at the machine"), Fixture.T0.AddMinutes(21), drivers.Arm);
+        Assert.False(d.PromptIsAgents);
+        d.Observe(At(4, SessionStatus.Working, "[Slipgates · from an agent on B] two"), Fixture.T0.AddMinutes(22), drivers.Arm);
+        Assert.Equal((true, "s2 on B"), d.PromptSender);
+        // Spent: the same words again are not the agent's a second time; and words only beginning like an expected one never are.
+        d.ExpectAgentPrompt(Fixture.T0, "[Slipgates · from an agent on A] three", "agent:a/s1", "s1 on A");
+        // (Another prompt in the same words: the source tells them apart by the prompt's record, its key here.)
+        d.Observe(At(5, SessionStatus.Working, "[Slipgates · from an agent on B] two"), Fixture.T0.AddMinutes(23), drivers.Arm, prompt: "record-5");
+        Assert.False(d.PromptIsAgents);
+        d.Observe(At(6, SessionStatus.Working, "[Slipgates · from an agent on A] three and more"), Fixture.T0.AddMinutes(24), drivers.Arm);
+        Assert.False(d.PromptIsAgents);
+    }
+
     [Fact]
     public void A_prompt_whose_text_is_read_after_its_count_is_one_turn_not_two()
     {

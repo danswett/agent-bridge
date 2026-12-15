@@ -397,7 +397,11 @@ public sealed class LiteDeliver(
         if (targetFence is not null && stillAllowed?.Invoke() != true || !owners.InboxOwns(id) || !Addressed())
         { return Refused(LiteCodes.NotReplyTarget); }
         var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender };
-        return FromInbox(await inbox(mail, Principal(body.Principal), ct));
+        var result = await inbox(mail, Principal(body.Principal), ct);
+        // In custody: when the keeper delivers it, the prompt is this agent's (no keys go, so no arm can watch for it).
+        if (result.Outcome is AnswerOutcome.Queued or AnswerOutcome.Delivered)
+        { Drivers?.For(id).ExpectAgentPrompt(time.GetUtcNow(), mail.Text, Limits.KeepStart(Principal(body.Principal), Limits.DriverPrincipal), SenderLabel(body.Principal)); }
+        return FromInbox(result);
     }
 
     // An inbox outcome as the sender hears it: custody is queued (durable), no custody yet is pending, and only the runtime taking it is delivered.
