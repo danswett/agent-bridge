@@ -1,7 +1,7 @@
 using AgentBridge.Host;
 using Xunit;
 
-// #7608 and VM6's 4001 bad-token after the 14021 update: a stored token goes only to the relay that issued it, and a refused
+// #7608 and one VM's 4001 bad-token after the 14021 update: a stored token goes only to the relay that issued it, and a refused
 // one is tried again now and then rather than waiting for a restart.
 public sealed class HostRelayChoiceTests
 {
