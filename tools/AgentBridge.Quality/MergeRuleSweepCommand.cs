@@ -11,10 +11,13 @@ static class MergeRuleSweepCommand
 {
     const string Usage = """
           merge-rule-sweep [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15]
-                           [--ghost-file FILE] [--dry-run]
+                           [--ghost-file FILE] [--holder-file FILE] [--holder-max-minutes 10] [--dry-run]
               Cancel Merge rule runs stuck past a limit, or whose pull request merged, closed or moved on, as
               quality/merge-rule-sweep.ps1 does, re-reading each run just before cancelling it; dry run makes
-              no writes. Also accepts -Repository/-WaitingMaxMinutes/-RunningMaxMinutes/-GhostFile/-DryRun.
+              no writes. With --holder-file (Dec 15): a judge holding the lock while it waits for a runner,
+              seen so on sweeps at least --holder-max-minutes apart, is force-cancelled; queued runs are read
+              first; and a run that hasn't started is force-cancelled, never plainly cancelled.
+              Also accepts -Repository/-WaitingMaxMinutes/-RunningMaxMinutes/-GhostFile/-DryRun.
         """;
     internal const string Workflow = ".github/workflows/merge-rule.yml";
     internal static readonly Regex Judge = new(@"^merge-rule-(scoped|sweep)-v\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -46,7 +49,8 @@ static class MergeRuleSweepCommand
                     "-repository" => "--repository", "-waitingmaxminutes" => "--waiting-max-minutes",
                     "-runningmaxminutes" => "--running-max-minutes", "-ghostfile" => "--ghost-file", "-dryrun" => "--dry-run", _ => args[i],
                 };
-                if (name is not ("--repository" or "--waiting-max-minutes" or "--running-max-minutes" or "--ghost-file" or "--dry-run") ||
+                if (name is not ("--repository" or "--waiting-max-minutes" or "--running-max-minutes" or "--ghost-file" or "--dry-run"
+                        or "--holder-file" or "--holder-max-minutes") ||
                     !options.TryAdd(name, name == "--dry-run" ? "" : ++i < args.Count ? args[i] : throw new ArgumentException("Missing option value.")))
                     throw new ArgumentException("Invalid or duplicate merge-rule-sweep option.");
             }
@@ -56,7 +60,9 @@ static class MergeRuleSweepCommand
             var waiting = Minutes("--waiting-max-minutes", 30, 15);
             var running = Minutes("--running-max-minutes", 15, 11);
             var repository = options.GetValueOrDefault("--repository") ?? Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") ?? "";
-            var result = Sweep(repository, waiting, running, now, options.ContainsKey("--dry-run"), gh, options.GetValueOrDefault("--ghost-file") ?? "");
+            var holderMax = Minutes("--holder-max-minutes", 10, 5);
+            var result = Sweep(repository, waiting, running, now, options.ContainsKey("--dry-run"), gh, options.GetValueOrDefault("--ghost-file") ?? "",
+                holderFile: options.GetValueOrDefault("--holder-file") ?? "", holderMax: holderMax);
             var summary = new List<string> { $"### Merge rule sweep (waiting over {waiting} min, judging over {running} min)" };
             summary.AddRange(result.Lines.Count > 0 ? result.Lines.Select(l => "- " + l) : ["- nothing stuck"]);
             foreach (var line in summary) output.WriteLine(line);
@@ -102,7 +108,8 @@ static class MergeRuleSweepCommand
     // The script's sweep. The listing only nominates runs; each is re-read (run, then its attempt's jobs) and judged on
     // that fresh data alone, just before its write; a dry run makes the same reads and no write.
     internal static Result Sweep(string repository, int waitingMax, int runningMax, DateTimeOffset now, bool dryRun,
-        Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, string ghostFile = "", int maxPages = 5)
+        Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, string ghostFile = "", int maxPages = 5,
+        string holderFile = "", int holderMax = 10)
     {
         if (!Regex.IsMatch(repository, @"^[\w.-]+/[\w.-]+$")) throw new ArgumentException("Give owner/repository.");
         int acted = 0, failed = 0, deferred = 0, reads = 0, old = 0, known = 0;
@@ -117,6 +124,20 @@ static class MergeRuleSweepCommand
             foreach (var l in File.ReadLines(ghostFile))
                 if (Regex.Match(l, @"^\s*(\d{1,19})\s*$") is { Success: true } m) ghosts.Add(long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture));
         var newGhosts = new List<long>();
+        // Lock holders (Dec 15: one judge held the global lock 2.7 h waiting for a hosted runner that never came). GitHub
+        // records no time a job took the lock, so each sweep remembers when it first saw a judge queued for a runner:
+        // "job id, first seen" lines. Its runner wait never times out, so past holderMax between sightings it is forced.
+        var holders = new Dictionary<long, DateTimeOffset>();
+        if (holderFile.Length > 0 && !dryRun) using (new FileStream(holderFile, FileMode.OpenOrCreate, FileAccess.Write)) { }
+        if (holderFile.Length > 0 && File.Exists(holderFile))
+            foreach (var l in File.ReadLines(holderFile))
+                if (Regex.Match(l, @"^\s*(\d{1,19}) (\S+)\s*$") is { Success: true } m && DateTimeOffset.TryParse(m.Groups[2].Value, CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal, out var seen) && seen <= now)
+                    holders[long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)] = seen;
+        var stillHeld = new Dictionary<long, DateTimeOffset>();
+        // The Dec 15 rules (lock holders, queued runs read first, unstarted runs forced) come with the holder file; without it
+        // the sweep is the script's.
+        var locks = holderFile.Length > 0;
         var listed = new HashSet<long>();
         var all = new List<Entry>();
         foreach (var status in Unfinished)
@@ -226,8 +247,9 @@ static class MergeRuleSweepCommand
             if (moot.Length > 0) lines.Add($"warning: {what}: {moot}; skipped; {Diagnostic(call.All)}");
             else { failed++; lines.Add($"FAILED to stop {what}: {Diagnostic(call.All)}"); }
         }
-        // Oldest first: the stuck ones are the old ones, so the read budget goes to them.
-        foreach (var entry in all.OrderBy(e => e.Since).ThenBy(e => e.Id))
+        // Oldest first: the stuck ones are the old ones, so the read budget goes to them. With the holder rule, a queued run
+        // first of all: that is how GitHub lists the one whose judge holds the lock waiting for a runner, holding every other up.
+        foreach (var entry in all.OrderBy(e => locks && e.Status == "queued" ? 0 : 1).ThenBy(e => e.Since).ThenBy(e => e.Id))
         {
             if (!dead.Contains(entry.Id) && (now - entry.Since).TotalMinutes <= Math.Min(waitingMax, runningMax)) continue;
             // Verify before writing: 2 reads a run, at most MaxReads a sweep; past that it waits for the next sweep.
@@ -247,7 +269,9 @@ static class MergeRuleSweepCommand
             {
                 var deadWhat = $"run {entry.Id} ({status}, {(int)Math.Round((now - since).TotalMinutes, MidpointRounding.ToEven)} min, dead weight: {reason})";
                 if (dryRun) lines.Add($"would cancel {deadWhat}");
-                else Post(entry.Id, "cancel", deadWhat);
+                // With the Dec 15 rules (a holder file), nothing of it runs, so force: a plain cancel leaves its always() judge
+                // waiting in the lock queue.
+                else Post(entry.Id, locks ? "force-cancel" : "cancel", deadWhat);
                 continue;
             }
             var jobsRead = Call("api", $"repos/{repository}/actions/runs/{entry.Id}/attempts/{attempt}/jobs?per_page=20");
@@ -265,6 +289,21 @@ static class MergeRuleSweepCommand
                 jobCount != jobs.Count || !(unstarted || state is "queued" or "waiting" or "pending" || started is not null))
             { lines.Add($"skipped run {entry.Id} ({status}): its jobs gave no complete judge evidence; never cancelled blind"); continue; }
             var running = started is not null;
+            // A judge queued for a runner holds the lock (its run is listed queued); seen so on two sweeps holderMax apart, it is
+            // stuck, the newest per key too: nothing of it has started.
+            if (locks && !running && status == "queued" && state == "queued" && Field(judges[0], "id") is { } jobId)
+            {
+                var job = Number(jobId);
+                var first = holders.TryGetValue(job, out var seenAt) ? seenAt : now;
+                stillHeld[job] = first;
+                if ((now - first).TotalMinutes >= holderMax)
+                {
+                    var holdWhat = $"run {entry.Id} ({status}, judge {job} holding the lock queued for a runner since at least {first:yyyy-MM-dd'T'HH:mm'Z'})";
+                    if (dryRun) lines.Add($"would force-cancel {holdWhat}");
+                    else Post(entry.Id, "force-cancel", holdWhat);
+                    continue;
+                }
+            }
             var limit = running ? runningMax : waitingMax;
             var age = (now - (started ?? since)).TotalMinutes;
             if (age <= limit) continue;
@@ -275,8 +314,9 @@ static class MergeRuleSweepCommand
             var why = isNewest ? $"newest: yes, stuck over {stuckLimit} min" : $"newest: no, over {limit} min {(running ? "running" : "waiting")}";
             var what = $"run {entry.Id} ({status}, {(int)Math.Round(age, MidpointRounding.ToEven)} min, {why})";
             if (dryRun) { lines.Add($"would cancel {what}"); continue; }
-            // Only age selects force-cancel.
-            Post(entry.Id, age > 2 * limit ? "force-cancel" : "cancel", what);
+            // With the Dec 15 rules, a run that hasn't started is forced: its always() judge survives a plain cancel in the lock
+            // queue. A running one is cancelled, and forced only past twice its limit.
+            Post(entry.Id, locks && !running || age > 2 * limit ? "force-cancel" : "cancel", what);
         }
         // Remember the ghosts still listed; a save that fails still prints every action above, and fails the sweep.
         if (ghostFile.Length > 0 && !dryRun)
@@ -286,6 +326,13 @@ static class MergeRuleSweepCommand
                     .Select(g => g.ToString(CultureInfo.InvariantCulture)), new UTF8Encoding(false));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed++; lines.Add($"FAILED to save the ghost file: {Diagnostic(e.Message)}"); }
+        if (holderFile.Length > 0 && !dryRun)
+            try
+            {
+                File.WriteAllLines(holderFile, stillHeld.OrderBy(h => h.Key)
+                    .Select(h => $"{h.Key.ToString(CultureInfo.InvariantCulture)} {h.Value.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'}"), new UTF8Encoding(false));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed++; lines.Add($"FAILED to save the holder file: {Diagnostic(e.Message)}"); }
         if (known > 0) lines.Add($"skipped {known} run(s) GitHub said earlier were never queued (no call)");
         if (old > 0) lines.Add($"skipped {old} run(s) older than {IgnoreOlderThanDays} days outright (ghosts GitHub still lists)");
         if (deferred > 0) lines.Add($"budget: {deferred} more run(s) left for the next sweep (at most {MaxReads} run and jobs reads per sweep, 2 per run)");

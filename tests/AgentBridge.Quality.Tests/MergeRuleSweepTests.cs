@@ -32,7 +32,7 @@ public sealed class MergeRuleSweepTests
     {
         var created = At(age);
         jobs[id] = [new JsonObject { ["name"] = "backstop", ["status"] = "completed", ["started_at"] = created },
-            new JsonObject { ["name"] = "merge-rule-scoped-v1", ["status"] = judgeQueued switch { true => "queued", false => "in_progress", _ => "auto" },
+            new JsonObject { ["id"] = id * 10 + 1, ["name"] = "merge-rule-scoped-v1", ["status"] = judgeQueued switch { true => "queued", false => "in_progress", _ => "auto" },
                 ["started_at"] = judgeQueued == true ? created : At(runningMinutes >= 0 ? runningMinutes : age) }];
         var attemptStart = attemptMinutes >= 0 ? At(attemptMinutes) : created;
         return new JsonObject
@@ -122,6 +122,42 @@ public sealed class MergeRuleSweepTests
     static string JobsJson(int total, string judge) => $$"""{"total_count":{{total}},"jobs":[{"name":"backstop","status":"completed"}{{judge}}]}""";
     static string Pr(int number, string state, string oid, string branch, bool cross = false) =>
         $$"""{"number":{{number}},"state":"{{state}}","headRefOid":"{{oid}}","headRefName":"{{branch}}","isCrossRepository":{{(cross ? "true" : "false")}}}""";
+
+    // Dec 15: a judge held the global lock 2.7 h queued for a hosted runner, and every plain cancel left an always() judge
+    // in the lock queue. With a holder file, a judge seen queued for a runner on sweeps holderMax apart is forced (the newest
+    // too), and a run that hasn't started is forced, never plainly cancelled. Without one, the sweep stays the script's.
+    [Fact]
+    public void A_lock_holder_queued_for_a_runner_across_sweeps_is_force_cancelled_and_unstarted_runs_are_forced()
+    {
+        var holders = Path.GetTempFileName();
+        try
+        {
+            Set("queued", Run(70, 40, judgeQueued: true));
+            var first = MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, false, Gh, holderFile: holders, holderMax: 10);
+            Assert.Equal(("", 0), (Writes(), first.Acted));
+            Assert.Equal($"701 {Now.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'}", Assert.Single(File.ReadAllLines(holders)));
+            // Five minutes on it is not yet stuck; ten minutes after it was first seen it is, though it is the newest run.
+            MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now.AddMinutes(5), false, Gh, holderFile: holders, holderMax: 10);
+            Assert.Equal("", Writes());
+            var stuck = MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now.AddMinutes(10), false, Gh, holderFile: holders, holderMax: 10);
+            Assert.Equal(("f:70", 1), (Writes(), Lines(stuck, @"^force-cancelled run 70 \(queued, judge 701 holding the lock")));
+
+            // A holder that got its runner is forgotten.
+            Reset(); File.WriteAllText(holders, $"701 {Now.AddMinutes(-60).UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'}\n");
+            Set("in_progress", Run(70, 40, runningMinutes: 1));
+            MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, false, Gh, holderFile: holders, holderMax: 10);
+            Assert.Equal(("", 0), (Writes(), File.ReadAllLines(holders).Length));
+
+            // A waiting run past its limit: forced with the holder file, plainly cancelled without it.
+            Reset(); Set("pending", Run(71, 45), Keeper());
+            MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, false, Gh, holderFile: holders, holderMax: 10);
+            Assert.Equal("f:71", Writes());
+            Reset(); Set("pending", Run(71, 45), Keeper());
+            Sweep();
+            Assert.Equal("c:71", Writes());
+        }
+        finally { File.Delete(holders); }
+    }
 
     [Fact]
     public void Plain_cancel_past_its_limit_force_cancel_past_twice_by_age_only_never_as_a_fallback()
