@@ -1897,6 +1897,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // before the process starts (StillFresh), and the discovery hold below is checked after it. A refusal or a throw starts
             // nothing; an agent's is audited.
             Func<string?>? proofFresh = null;
+            Func<CancellationToken, Task<SlotProof>>? reprove = null;
             if (slotProofs.TryRemove(key, out var proof))
             {
                 var left = queueLeft.Value?.Invoke();
@@ -1913,6 +1914,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (queueLeft.Value?.Invoke() <= TimeSpan.Zero) { RequestNotStarted?.Invoke(key); return QueueTimedOut; }
                 if (proved.Refusal is { } unproven) { return agentPrincipal is null ? Refused(unproven) : RefuseAudited(key, agentPrincipal, unproven, "the slot proof refusal"); }
                 proofFresh = proved.StillFresh;
+                reprove = proof;
             }
             // And again last thing: preparing a worktree takes seconds, in which a hold can begin.
             // The reservation and any staged attachments are released below.
@@ -1974,6 +1976,36 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             LaunchResult? lapsed = null;
             Started started;
             string? Stale() => proofFresh is null ? null : proofFresh() is var fresh && queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh;
+            // #7492: evidence whose window passed only through this host's own waits (`unavailable`, the queue deadline still open) is
+            // proved again once, by a fresh challenge, at whichever look first finds it so: here or the starter's last look, before the
+            // agent runs. Never a retry of a lost reply; a kill switch, a deadline, a refusal or a second lapse still refuses.
+            async Task<string?> ProvedAgainAsync(CancellationToken token)
+            {
+                Func<CancellationToken, Task<SlotProof>> prove;
+                lock (pendingGate)
+                {
+                    if (Stale() is var stale && (stale != "unavailable" || reprove is null)) { return stale; }
+                    (prove, reprove) = (reprove, null);
+                }
+                log($"launch {Short(key)}: the slot proof's window passed during the start; proving it again once");
+                var left = queueLeft.Value?.Invoke();
+                using var queueDeadline = left is { } budget ? new CancellationTokenSource(budget > TimeSpan.Zero ? budget : TimeSpan.Zero, options.Time) : new CancellationTokenSource();
+                using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct, token, queueDeadline.Token);
+                SlotProof proved;
+                try { proved = await prove(bounded.Token); }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    log($"launch {Short(key)}: the second slot proof failed: {e.GetType().Name}");
+                    proved = new("unavailable");
+                }
+                lock (pendingGate)
+                {
+                    if (queueLeft.Value?.Invoke() <= TimeSpan.Zero) { return "queue-timeout"; }
+                    if (proved.Refusal is { } refused) { return refused; }
+                    proofFresh = proved.StillFresh ?? (static () => null);
+                    return Stale();
+                }
+            }
             LaunchResult Lapsed(string stale) { log($"launch {Short(key)}: the slot proof lapsed before the start: {stale}"); return stale == "queue-timeout" ? QueueTimedOut : new(LaunchOutcome.Refused, stale); }
             LaunchResult Settle(LaunchResult result)
             {
@@ -1982,10 +2014,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             try
             {
-                lock (pendingGate)
+                // A window that passes between that look and this one goes round once more, to the unused re-prove.
+                for (var lookAgain = true; lookAgain;)
                 {
-                    if (Stale() is { } stale) { lapsed = Lapsed(stale); }
-                    else { creatingConsole = plan.Launcher.Kind == AgentKind.Copilot ? new(sessionId, 0, options.Time.GetUtcNow(), DateTimeOffset.MaxValue) : null; }
+                    var beforeStart = proofFresh is null ? null : await ProvedAgainAsync(ct);
+                    lock (pendingGate)
+                    {
+                        var stale = beforeStart ?? Stale();
+                        lookAgain = beforeStart is null && stale == "unavailable" && reprove is not null;
+                        if (lookAgain) { continue; }
+                        if (stale is not null) { lapsed = Lapsed(stale); }
+                        else { creatingConsole = plan.Launcher.Kind == AgentKind.Copilot ? new(sessionId, 0, options.Time.GetUtcNow(), DateTimeOffset.MaxValue) : null; }
+                    }
                 }
                 if (lapsed is not null)
                 {
@@ -1994,7 +2034,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     return Settle(lapsed);
                 }
                 // The bootstrap waits for registration before resuming the suspended client.
-                started = await starter.StartAsync(proofFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } } }, identity =>
+                started = await starter.StartAsync(proofFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } }, Reprove = ProvedAgainAsync }, identity =>
                 {
                     lock (pendingGate)
                     {
