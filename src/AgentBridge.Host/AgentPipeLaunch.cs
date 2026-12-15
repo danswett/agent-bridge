@@ -248,7 +248,10 @@ public sealed class AgentPipeLaunch
         {
             if (Take(id) is not null) { gate.LaunchFinished(principal, request.Request); }
             Save(() => store.Refuse(key, result.Outcome == LaunchOutcome.Busy ? "busy" : result.Code is { } code
-                && (code == "queue-full" || KeptCodes.Contains(code, StringComparer.Ordinal)) ? code : "refused"));
+                && (code == "queue-full" || KeptCodes.Contains(code, StringComparer.Ordinal)) ? code
+                // A fleet launch keeps its receipt's code, so a repeat is told the same one: an ungranted launch has no counter row to tell it from.
+                : fleet is not null && FleetGrantLaunch.Reason(result) is var told && told.Length <= 64 && told.All(c => char.IsAsciiLetter(c) || c == '-')
+                    ? told : "refused"));
             try { LocalApi.AuditRefusal(principal, caller.Chain, LaunchProtocol.Launch, data, audit, result.Reason ?? "the launch service refused", refusals); }
             catch (InvalidOperationException) { }
         }
@@ -342,6 +345,8 @@ public sealed class AgentPipeLaunch
         LaunchRequestState.Refused when r.Code == "queue-full" => new(LaunchOutcome.Refused, "queue-full") { Code = "queue-full" },
         LaunchRequestState.Refused when r.Code is { } kept && KeptCodes.Contains(kept, StringComparer.Ordinal)
             => new(LaunchOutcome.Refused, kept) { Code = kept },
+        // A fleet launch's receipt code, told as the reason FleetGrantLaunch.Reason reads back.
+        LaunchRequestState.Refused when r.Code is { } told && told is not ("refused" or "busy") => new(LaunchOutcome.Refused, told),
         LaunchRequestState.Refused => new(r.Code == "busy" ? LaunchOutcome.Busy : LaunchOutcome.Refused, "this request was refused already; it is not launched again"),
         // Its start turn never came, so nothing started: not unconfirmed (#5551).
         LaunchRequestState.Failed when r.Code == "queue-timeout" => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" },

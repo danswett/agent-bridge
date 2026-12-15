@@ -993,6 +993,24 @@ public sealed class AgentPipeLaunchTests : IDisposable
         if (!atDispatch) { Assert.NotEmpty(AuditRows()); }
     }
 
+    // An ungranted launch has no counter row: its repeat is told the first refusal's code from the request's record.
+    [Theory]
+    [InlineData("the launch could not be recorded (auditUnwritable)", "audit-unavailable")]
+    [InlineData("fleetName is held by another session", "name-gate")]
+    [InlineData("the launch service refused", "policy")]
+    [InlineData("diskLow", "diskLow")]
+    public async Task Phase1_a_repeat_of_an_ungranted_refusal_is_told_its_first_code(string text, string code)
+    {
+        using var key = P256KeyPair.Generate();
+        var pipe = Open(grantKey: key, grantOnly: true);
+        launcher.Answer = new(LaunchOutcome.Refused, text);
+        var first = await GrantedLaunch(pipe, Ungranted());
+        Assert.Equal((LaunchOutcome.Refused, code), (first.Result.Outcome, first.Reason));
+        launcher.Answer = null;
+        var again = await GrantedLaunch(pipe, Ungranted());
+        Assert.Equal((LaunchOutcome.Refused, code, 0), (again.Result.Outcome, again.Reason, launcher.Launches));
+    }
+
     [Fact]
     public async Task An_unavailable_shared_request_store_does_not_change_the_ordinary_legacy_route()
     {
