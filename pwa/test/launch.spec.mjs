@@ -298,6 +298,25 @@ test.describe('on a phone', () => {
     expect(sent).toMatchObject({ workspace: 'notes', headless: true });
   });
 
+  test('a ticked launch the machine refuses leaves Headless unticked, so the next press is a console session', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
+    await openPanel(page);
+    await field(page, 'workspace').selectOption('notes');
+    const tick = field(page, 'headless');
+    await expect(tick).toBeChecked();
+    await page.evaluate(() => window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: 'the headless launch store has no room' }));
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await expect(tick).not.toBeChecked();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [, sent] = await log(page);
+    expect(sent.workspace).toBe('notes');
+    expect(sent.headless).toBeUndefined();
+    await expect(tick).toBeChecked();
+  });
+
   test('a machine with no approved folder says how to approve one at the machine', async ({ page }) => {
     await openDemo(page);
     await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, workspaces: [], resumable: [] }; });

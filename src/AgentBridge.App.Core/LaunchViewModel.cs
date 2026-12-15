@@ -827,6 +827,8 @@ public sealed partial class LaunchViewModel : Observable
         FollowLate(m, d);
         if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
         if (outcome is "started" or "unconfirmed") { Headless = true; }
+        // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
+        if (outcome == "refused") { Headless = false; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.

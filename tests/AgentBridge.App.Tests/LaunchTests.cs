@@ -591,6 +591,27 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(Assert.Single(Sent()).TryGetProperty("agentScope", out _));
     }
 
+    // #7636 follow-up: a refused ticked launch (a full headless store, before the host's options catch up) leaves Headless unticked, so the
+    // next press is typed; a start ticks it again.
+    [Fact]
+    public async Task A_refused_headless_launch_unticks_headless_so_the_next_press_is_typed()
+    {
+        options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        Assert.True(launch.ShowHeadless);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "the headless launch store has no room");
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.False(launch.Headless);
+
+        outcome = _ => new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.False(Sent()[^1].TryGetProperty("headless", out _));
+        Assert.True(launch.Headless);
+    }
+
     [Fact]
     public async Task A_launch_the_machine_reports_failed_can_be_tried_again_as_a_new_request()
     {

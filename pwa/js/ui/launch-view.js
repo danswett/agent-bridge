@@ -1011,9 +1011,9 @@ export class LaunchPanel {
     this.#track(hostId, entry);
     this.#show(entry);
     this.#drawTrust();
-    // As on the desktop: off after a send that failed, so the next press is a console session unless ticked again (Try again resends
+    // As on the desktop: off after a send that failed or a launch the machine refused, so the next press is a console session unless ticked again (Try again resends
     // the launch as it was); ticked again after a launch starts.
-    if (entry?.state === 'failed') { this.els.headless.checked = false; this.#drawHeadless(); }
+    if (entry?.state === 'failed' || (entry?.state === 'done' && entry.outcome === 'refused')) { this.els.headless.checked = false; this.#drawHeadless(); }
     if (entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome)) { this.els.headless.checked = true; this.#drawHeadless(); }
     if (entry?.state !== 'done') { return; }
     if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
