@@ -8,7 +8,7 @@ namespace AgentBridge.Host.Delivery;
 // everything in ~/.copilot/mcp-config.json and has no flag for "only these", so the host reads
 // the server names there at every launch (never cached: a server added since is still denied)
 // and passes --disable-mcp-server for each one the role's launch.workerMcp entry does not list.
-// A role with no entry keeps none. Only names are read and counted; no name or definition is
+// A role with no entry keeps none but the messaging server (Messaging below). Only names are read and counted; no name or definition is
 // ever logged. A server added between this read and the agent's own read of the file would
 // load: a window of milliseconds, accepted rather than guarded with a timer or a copy of the
 // whole Copilot home.
@@ -17,6 +17,9 @@ internal static partial class WorkerMcp
     public const string File = "mcp-config.json";
     // Copilot's own servers, switched off as a group when the role lists neither.
     static readonly string[] BuiltIn = ["github-mcp-server", "githubiq"];
+    // The product's own messaging server (and its pre-rename name): every launched worker keeps it, whatever its role
+    // lists, so a fleet worker can always send and reply. It is this host's own surface, not a person's extra server.
+    static readonly string[] Messaging = ["slipgates", "agent-bridge"];
 
     public sealed record Result(IReadOnlyList<string> Arguments, int Disabled, int Kept, string? Refusal);
 
@@ -108,7 +111,7 @@ internal static partial class WorkerMcp
         var kept = 0;
         foreach (var name in names.Distinct(StringComparer.Ordinal))
         {
-            if (keep.Contains(name, StringComparer.Ordinal)) { kept++; continue; }
+            if (keep.Contains(name, StringComparer.Ordinal) || Messaging.Contains(name, StringComparer.Ordinal)) { kept++; continue; }
             // Passed as a separate argument, so a name Copilot could read as a flag cannot be
             // denied safely; refuse rather than leave that server loading.
             if (!Safe().IsMatch(name)) { return new Result([], 0, 0, "an MCP server in the person's list has a name that cannot be disabled safely; nothing was started"); }

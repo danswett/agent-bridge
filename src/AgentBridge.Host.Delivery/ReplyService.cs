@@ -810,10 +810,13 @@ public sealed partial class ReplyService : ISessionReplier
         };
 
         // Enter went but the transcript never advanced: the lane may press one more fenced Enter on its own whole text (owner Q2, Dec 6).
-        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || finalEffect is null || sent == SubmitKey.Queue
-            || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended || seen.Advanced
+        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended
+            ? confirmed
+            : finalEffect is null || sent == SubmitKey.Queue || seen.Advanced
             // A busy session queues what it is sent and clears the box: only an idle session can have kept the text.
-            || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded() ? confirmed
+            || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded()
+            // #6858: no recovery Enter here, but the agent may yet submit what it queued: the lane reads the transcript, keyless.
+            ? confirmed with { Recorded = Keyless() }
             : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, () => Recorded(seen), () => Unrecorded() && !seen.Advanced) };
         // #6110: the lane's own words recorded since `from`, whichever Enter sent them: a parked send the agent took is delivered.
         // Prompts are recorded in order, so another prompt first, the session's end or an unreadable transcript means never.
@@ -823,8 +826,29 @@ public sealed partial class ReplyService : ISessionReplier
             // MSGREL-4A: whatever this scan saw past `from` gives up the whole handoff's Enter before Unrecorded() measures,
             // so a file put back between the two still relinquishes (r4831281962); ScannedTo stops before an unfinished line.
             if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0 || (latch is not null && Jsonl.Length(transcript) != from)) { latch?.Advance(); }
-            return FirstOf(since.Prompts, Took, p => p.At).Found
-                ? true : since.Prompts.Count > 0 || since.SessionEnded || !since.Readable ? false : null;
+            return Verdict(since);
+        }
+        // Only the first prompt past `from` can be ours: a later identical one (a person's copy) never delivers it.
+        bool? Verdict(CopilotPromptsSince since) =>
+            since.Prompts.Count > 0 ? Took(since.Prompts[0]) : since.SessionEnded || !since.Readable ? false : null;
+        // #6858: the lane's keyless probe resumes each read where the last found no prompt, so a day's watch rereads no tail;
+        // its first answer is final, so a later read never turns a "never" into delivered.
+        Func<bool?> Keyless()
+        {
+            var start = from;
+            bool? final = null;
+            var gate = new object();
+            return () =>
+            {
+                lock (gate)
+                {
+                    if (final is not null) { return final; }
+                    var since = CopilotPrompts.Since(transcript, start);
+                    final = Verdict(since);
+                    if (final is null) { start = since.ScannedTo; }
+                    return final;
+                }
+            };
         }
         // Any advance or replacement since `from` relinquishes that Enter, as for a failed reply's cleanup (#3153).
         // Measured on the stream it validated, so an append between the two cannot pass; any read error fails closed.

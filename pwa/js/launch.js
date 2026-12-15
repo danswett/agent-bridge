@@ -38,6 +38,9 @@ const commandPart = (s, max) => typeof s === 'string' && s.length > 0 && s.lengt
 export function checkLaunch(l) {
   if (l.fleetName != null && (l.resume != null || l.transfer != null)) { return 'fleetName is only for a new session'; }
   if (l.agent != null && !LAUNCHERS.includes(l.agent)) { return `unknown agent '${cut(l.agent)}'; this protocol launches ${LAUNCHERS.join(', ')}`; }
+  if (l.headless === true && (l.agent !== 'copilot' || l.resume != null || l.transfer != null || l.oneShot === true || (l.attachments?.length ?? 0) > 0)) {
+    return 'headless is only for an explicit new copilot session, without oneShot or attachments';
+  }
   for (const name of ['workspace', 'resume', 'profile', 'model', 'effort', 'context']) {
     const v = l[name];
     if (v == null) { continue; }
@@ -127,6 +130,8 @@ export function readLaunchOptions(raw) {
       permissions: d.permissions === ALLOW_ALL ? ALLOW_ALL : ASK,
     },
     busy: str(o.busy),
+    // The host admits a headless Copilot launch now (agents.headless.copilot on): the form may offer its Headless tick.
+    headless: o.headless === true,
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
   };
 }

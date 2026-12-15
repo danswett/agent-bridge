@@ -229,6 +229,8 @@ export class LaunchPanel {
     e.permissions = h('select', { name: 'permissions' },
       h('option', { value: ASK }, 'Ask permission'),
       h('option', { value: ALLOW_ALL }, 'Allow all'));
+    // The Headless tick (ACP pilot, session-adoption.md section 4), as the desktop Launch form has it: no console, its input its inbox.
+    e.headless = h('input', { type: 'checkbox', name: 'headless' });
     e.prompt = h('textarea', { name: 'prompt', rows: 4, placeholder: 'What should the session do first? (optional)', oninput: () => this.#drawCount() });
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
     // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
@@ -243,6 +245,7 @@ export class LaunchPanel {
       effort: field('Effort', e.effort),
       context: field('Context', e.context),
       permissions: field('Permissions', e.permissions),
+      headless: h('label', { class: 'check launch-headless', hidden: true }, e.headless, ' Headless (no console: messages go to its inbox)'),
       prompt: field('First message', e.prompt, e.count),
       fleetName: field('Fleet name', e.fleetName),
     };
@@ -598,6 +601,8 @@ export class LaunchPanel {
     e.fields.workspace.hidden = (!!resume && !resume.remote) || o.workspaces.length === 0;
     e.fields.profile.hidden = !agent?.profiles;
     e.fields.permissions.hidden = false;
+    // Only while the machine offers it, for a new Copilot session.
+    e.fields.headless.hidden = !(o.headless && !resume && agent?.id === 'copilot');
     e.fields.prompt.hidden = false;
     e.fields.fleetName.hidden = !!resume;
     e.prompt.placeholder = agent?.needsPrompt && !resume ? `${agent.label} starts on a first message: what should it do?` : 'What should the session do first? (optional)';
@@ -661,6 +666,7 @@ export class LaunchPanel {
     }
     if (e.prompt.value.trim()) { launch.prompt = e.prompt.value; }
     if (!e.fields.fleetName.hidden && e.fleetName.value.trim()) { launch.fleetName = e.fleetName.value.trim(); }
+    if (!e.fields.headless.hidden && e.headless.checked) { launch.headless = true; }
     return launch;
   }
 
@@ -679,6 +685,8 @@ export class LaunchPanel {
       ?? (launch.transfer && !target.transfers ? `this machine does not take sessions from other machines` : null)
       ?? (launch.transfer ? null : checkLaunch(launch))
       ?? (launch.fleetName != null && !FLEET_NAME.test(launch.fleetName) ? 'a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters' : null)
+      ?? (launch.headless && this.#options.workspaces.find((w) => w.label === launch.workspace)?.isolate
+        ? 'a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless' : null)
       ?? (agent?.needsPrompt && !launch.resume && !launch.transfer && !launch.prompt ? `${agent.label} starts its session only on a first message; give it a prompt` : null);
     if (problem) {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
@@ -988,6 +996,9 @@ export class LaunchPanel {
     this.#track(hostId, entry);
     this.#show(entry);
     this.#drawTrust();
+    // Off again after a launch or a send that failed, as on the desktop: the next press is a console
+    // session unless ticked again (Try again resends the launch as it was).
+    if (entry?.state === 'failed' || (entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome))) { this.els.headless.checked = false; }
     if (entry?.state !== 'done') { return; }
     if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A

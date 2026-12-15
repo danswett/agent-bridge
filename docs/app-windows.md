@@ -139,7 +139,9 @@ if the dialog cannot open, the offer stays pending for the next ready foreground
 The recovery review starts expanded and shows the exact structured report; optional
 notes, screenshots and session turns are hidden. With an available sender the report is
 sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
-that upload finish. Proven-unsent failures wait for a later foreground launch; uncertain
+that upload finish. Settings > This app > **Send crash reports automatically** (on by default,
+#742) turns this off: the dialog then shows the report and a Send button, nothing goes until
+Send is pressed, and closing it unsent discards that report so it is not offered again. Proven-unsent failures wait for a later foreground launch; uncertain
 uploads are retained without automatic replay. A clean run can offer retained pending
 custody, except on the start after an update ended the app (a newer version, the app's own update
 hand-over, a run marked by the update hook or closing for another profile's update, whether the

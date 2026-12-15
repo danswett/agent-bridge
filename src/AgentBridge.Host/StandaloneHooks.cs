@@ -441,18 +441,32 @@ public sealed partial class StandaloneHooks(
 
     McpCommand? mcp;
 
-    // Why the last staging fell back to the host itself, for the host's log; null when it did not.
+    // Why the last MCP command was the host itself in an installed host's shim's place; null when it was not.
     internal string? McpShimProblem { get; private set; }
 
-    // The command agents' CLIs run as this profile's MCP server (McpShimStage). A staged shim is kept for the host's life (its files do not
-    // change under it); a fallback is not, so the next use tries again.
+    // Where each such reason is said as it happens (the host's log, or setup's stderr), so setup at any time is logged, not only startup.
+    internal Action<string>? McpLog { get; set; }
+
+    // The command agents' CLIs run as this profile's MCP server (McpShimStage): the host itself while config.json's mcp.shim is false (the
+    // kill switch, read each time), though the shim is still staged so its pointer follows this host for any registration still on it.
     internal McpCommand Mcp()
+    {
+        McpShimProblem = null;
+        var command = Staged();
+        if (HostSettings.Load(profile).Settings.McpShim) { return command; }
+        McpShimProblem = $"[{McpShimStage.DirectCode}] mcp.shim is false in config.json, so the host is registered as its own MCP server";
+        McpLog?.Invoke(McpShimProblem);
+        return McpCommand.Direct(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(hookSource))!, "agent-bridge-host.exe"));
+    }
+
+    // A staged shim is kept for the host's life (its files do not change under it); a fallback is not, so the next use tries again.
+    McpCommand Staged()
     {
         if (mcp is not null) { return mcp; }
         McpShimProblem = null;
         var command = McpShimStage.Prepare(profile, Path.GetDirectoryName(Path.GetFullPath(hookSource))!,
             new[] { "copilot", "claude", "codex" }.Select(agent => OwnershipText(Path.Combine(Home(agent), "agent-bridge-mcp.json"))),
-            problem => McpShimProblem = problem);
+            problem => { McpShimProblem = problem; McpLog?.Invoke(problem); });
         if (McpShimProblem is null) { mcp = command; }
         return command;
     }
@@ -460,7 +474,7 @@ public sealed partial class StandaloneHooks(
     // At serve start: a profile whose registrations ever used the shim gets this host in the shim's pointer, whichever agent registered it.
     internal void RefreshMcpPointer()
     {
-        if (Directory.Exists(Path.Combine(Runtime, "mcp"))) { _ = Mcp(); }
+        if (Directory.Exists(Path.Combine(Runtime, "mcp"))) { _ = Staged(); }
     }
 
     // An MCP ownership record's text: empty when there is none, null when there may be one that cannot be read.
