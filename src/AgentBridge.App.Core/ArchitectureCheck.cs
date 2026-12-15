@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using AgentBridge.Host.Core.Updates;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
@@ -14,18 +15,18 @@ public static partial class ArchitectureCheck
     public static Mismatch? Check(Architecture build, Architecture machine, string version) => (build, machine) switch
     {
         (Architecture.X64, Architecture.Arm64) => new(
-            "This is the Intel/AMD (x64) build of Slipgates, but this PC is Arm. Install the Arm build instead: it runs natively, not emulated.",
+            $"This is the Intel/AMD (x64) build of {Product.Name}, but this PC is Arm. Install the Arm build instead: it runs natively, not emulated.",
             "Get the Arm installer", Installer("win-arm64", version)),
         (Architecture.Arm64, Architecture.X64) => new(
-            "This is the Arm build of Slipgates, but this PC is Intel/AMD (x64). Install the Intel/AMD build instead.",
+            $"This is the Arm build of {Product.Name}, but this PC is Intel/AMD (x64). Install the Intel/AMD build instead.",
             "Get the Intel/AMD installer", Installer("win", version)),
         _ => null,
     };
 
-    // The installer each channel publishes (build/app-channels.ps1), from the release of this version; a version that is
-    // not a release links the releases page.
+    // The installer each channel publishes (build/app-channels.ps1, named after the App project's Product, the brand
+    // name), from the release of this version; a version that is not a release links the releases page.
     static Uri Installer(string channel, string version) => ReleaseVersion().IsMatch(version)
-        ? new($"{ReleaseDiscovery.DownloadPrefix}v{version}/Slipgates-{channel}-Setup.exe")
+        ? new($"{ReleaseDiscovery.DownloadPrefix}v{version}/{Product.Name}-{channel}-Setup.exe")
         : new($"{ReleaseDiscovery.Repository}/releases");
 
     // The PC's own architecture from IsWow64Process2's native machine (IMAGE_FILE_MACHINE_*); null for any other, so an
