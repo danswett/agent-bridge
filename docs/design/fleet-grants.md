@@ -575,7 +575,7 @@ after a host start the receiver refuses all `fleet.launch` envelopes until 120 s
 launches to be refused with `warming-up` (before #6839, `policy`) for about 2.5 minutes after a host restart; a
 malformed, mismatched or replayed envelope is still `policy`. The sending host retries `warming-up` automatically (every 60 s for up to 180 s, at most one refusal per launch per minute so concurrent launches stay under the receiver's rate cap,
 each time with every pre-send check made again and a fresh envelope with a new nonce and the SAME request id), so the caller normally sees the launch
-about 2.5 minutes later; a plain `fleet launch --target` waits up to 12 minutes for it (each attempt's relay request waits up to 90 s for the
+about 2.5 minutes later; a plain `fleet launch` (any target, this host included) waits up to 12 minutes for its answer (each attempt's relay request waits up to 90 s for the
 target's start and ready wait; Chief P0, Dec 13: at 30 s a 20 s ready wait lost the answer). The sending host logs each attempt with fixed codes
 (request, short target, attempt, outcome, reason code or failure type). Only if the budget runs out does the caller get `warming-up`, and
 after a REFUSAL the caller may retry with a fresh envelope and the SAME request id (never a new request id: that would be a new operation and could double-launch); an UNCONFIRMED result is never retried or resent, it is resolved with `launches status`. No store or new file is added. Noted alternative, not chosen: a durable (sourceDevice, nonce)

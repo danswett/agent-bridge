@@ -1084,7 +1084,7 @@ the session is idle or still working. Request `data`:
 |---|---|
 | `id` | The session |
 | `request` | A fresh UUID per reply the person sends, with exactly `session.answer`'s semantics: every outcome is remembered for 15 minutes and returned for a repeat, which types nothing; a repeat of a reply still being delivered waits for it |
-| `text` | The prompt: at most 16 KiB of UTF-8. Not blank, unless the reply has attachments |
+| `text` | The prompt: at most 16 KiB of UTF-8. Not blank, unless the reply has attachments. The apps send no reply as too long: to a session that takes files, longer text goes whole as an attachment, `reply.md` (`text/markdown`), up to the attachment limit (256 KiB, or 100 MiB through the blob store), with a short note naming it as `text` |
 | `attachments` | Optional. Files and images for the agent, in order: `[{ "id": "<attachment>" }]`, at most 10, each sent whole by **this device** with `attachment.start` and `attachment.chunk` first ([Attachments](#attachments)). Absent, `null` and `[]` mean none. A host without `sessions.attach` refuses a reply that has any |
 | `mode` | Optional: `queue` (a new turn after the running one) or `steer` (join the running turn). Absent or `null` means `steer`, today's behaviour; an unknown value or wrong type is a request error (`ok: false`, nothing typed), never defaulted. Agent senders using the extension below explicitly send `queue` unless marked urgent, then `steer`. A person's app or PWA reply stays `steer` by leaving it absent |
 | `progress` | Optional, as for `session.answer` ([Progress](#progress)) |
@@ -1160,9 +1160,20 @@ in the existing typed lane for a verified-empty safe point and survives a host r
 the same UUID returns its current queue outcome without a second send.
 This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
 The app and PWA show `queued, will type when the session is ready`, without a
-delivered check or an error. They remove only the accepted draft, preserving later
+delivered check or an error. A reply to an inbox-owned (headless) session is never
+typed: the host appends it to the session's inbox and answers `queued` with a
+`reason` starting `inbox:` (`inbox:queued`, `inbox:provider-admitted`), and the app
+and PWA show `queued, delivered to its inbox` instead. They remove only the accepted draft, preserving later
 edits; queued acceptance is not permission to resend it. Older clients read this
 outcome as `unconfirmed`. Attachments and signed clears keep their existing direct path.
+A headless session's reply takes the same attachments, under the same limits and checks (uploaded with
+`attachment.start`, from the same device): the host stages private copies and names them in the inbox
+append, and the session's keeper hands them to the agent with the words (over ACP, an image inline when the
+agent declares `promptCapabilities.image`, any other file as a `resource_link` to its staged copy). They go
+with the reply once it is queued or delivered; a busy, refused or stale reply leaves them for another try.
+A retry of the same request within an hour reuses the same staged copies, so it reports the first outcome.
+The staged copies are deleted 24 hours after staging, so a reply still waiting then reaches the agent with links
+to files that are gone. A signed clear is still refused there (`unsupported:clear`).
 Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `asking`,
 `composerUnverified`, or `busy`. Absent or unknown means `other`; older clients ignore
 the field and still show `reason`. It never authorizes retrying the same request.
@@ -2215,7 +2226,7 @@ is for disposable evaluation, not production service enrollment.
 | `pr` | object? | `{"state":"unknown"}`, confirmed `{"state":"none"}`, or `{"state":"known","number":...}` |
 | `finished` | object? | `{"state":"unknown"}` until known; otherwise `{"state":"known","value":true\|false}`. Idle, merged PRs and closed-unmerged PRs do not establish this evidence |
 | `agent` | `"copilot"` \| `"claude"` \| `"codex"` | Hosts send only these. A client reads anything else as `unknown` |
-| `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name`; for Claude, the session's set name (the last non-blank `custom-title` read: a person's rename, but a hook or a branch can write it too; the host cannot tell who wrote it. Past the skim byte limit a name in unread bytes is not found, and an older one can show), else Claude's own title (the latest `ai-title`; before any, the first `summary` record), which never replaces a set name; sidechain records name nothing. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
+| `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name` (a multi-line one, as an ACP session's whole first prompt, is a YAML block scalar read whole, never its `|-` header); for Claude, the session's set name (the last non-blank `custom-title` read: a person's rename, but a hook or a branch can write it too; the host cannot tell who wrote it. Past the skim byte limit a name in unread bytes is not found, and an older one can show), else Claude's own title (the latest `ai-title`; before any, the first `summary` record), which never replaces a set name; sidechain records name nothing. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
 | `displayTitle` | string? | Person-set host-held display text, 1 to 120 UTF-16 code units; spaces allowed, otherwise no `Invisible.Is` characters. Invalid/non-string reads as absent. Clients show `displayTitle ?? title`; `title` is unchanged. Clearing removes the override. No transfer/resume carry or notification-text change in this slice |
 | `cwd` | string? | Working directory |
 | `repository` | string? | `owner/name`, if known |

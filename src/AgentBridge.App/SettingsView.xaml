@@ -269,7 +269,6 @@
                 <TextBlock Style="{StaticResource AbSecondaryText}" Text="{x:Bind ViewModel.RelayText, Mode=OneWay}" />
                 <TextBox Header="Relay" AutomationProperties.AutomationId="RelayUrl" Text="{x:Bind ViewModel.RelayUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Visibility="{x:Bind local:Ui.Show(ViewModel.RelayEditable)}" />
                 <TextBlock AutomationProperties.AutomationId="RelayFixed" AutomationProperties.Name="Relay" TextWrapping="Wrap" IsTextSelectionEnabled="True" Text="{x:Bind ViewModel.RelayUrl, Mode=OneWay}" Visibility="{x:Bind local:Ui.Show(ViewModel.RelayFixed)}" />
-                <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" Text="{x:Bind ViewModel.RelayNote}" Visibility="{x:Bind local:Ui.Some(ViewModel.RelayNote)}" />
                 <local:WrapRow Spacing="8">
                     <Button
                         Content="{x:Bind ViewModel.SignInLabel, Mode=OneWay}"
@@ -459,6 +458,9 @@
                 <ToggleSwitch Header="Notify me when a session asks something" AutomationProperties.AutomationId="Toasts" IsOn="{x:Bind ViewModel.Toasts, Mode=TwoWay}" />
                 <ToggleSwitch Header="Notify me when a session finishes a turn" AutomationProperties.AutomationId="FinishedToasts" IsEnabled="{x:Bind ViewModel.Toasts, Mode=OneWay}" IsOn="{x:Bind ViewModel.FinishedToasts, Mode=TwoWay}" />
                 <ToggleSwitch Header="Start the app in the notification area when I sign in" AutomationProperties.AutomationId="AppAtSignIn" IsOn="{x:Bind ViewModel.AppStartsAtSignIn, Mode=TwoWay}" />
+                <!-- #742: the crash report on the next start goes without a click unless the person turns this off. -->
+                <ToggleSwitch Header="Send crash reports automatically" AutomationProperties.AutomationId="AutoSendCrashReports" IsOn="{x:Bind ViewModel.AutoSendCrashReports, Mode=TwoWay}" />
+                <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" Text="After the app, its host or the agent hook stops unexpectedly, the next start sends a short report: the version, the error type and code, and when it happened. Off, you see the report first and choose Send." />
                 <!-- Updates, one element for the self-test's pictures of them (Creative, #719). -->
                 <StackPanel AutomationProperties.AutomationId="UpdateRow" Spacing="8">
                     <ToggleSwitch Header="Include pre-releases in updates" AutomationProperties.AutomationId="Prereleases" IsOn="{x:Bind ViewModel.Prereleases, Mode=TwoWay}" />

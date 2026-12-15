@@ -834,19 +834,24 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     // S3 row 3: a proof that lapses while the console creates the agent (suspended): it is never resumed, nothing is registered.
-    [WindowsFact]
+    // #7492: the last look is awaited there (a re-prove), and one that passes lets the agent run.
+    [WindowsTheory]
+    [InlineData("unavailable")]
+    [InlineData(null)]
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    public async Task A_proof_that_lapses_while_the_console_creates_the_agent_never_lets_it_run()
+    public async Task A_proof_that_lapses_while_the_console_creates_the_agent_never_lets_it_run(string? late)
     {
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root), name, false, out _)!;
         var (looks, registered, resumed) = (0, false, false);
-        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => registered = true, CancellationToken.None, stillFresh: () => { looks++; return "unavailable"; });
+        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => registered = true, CancellationToken.None,
+            lapsed: async _ => { looks++; await Task.Yield(); return late; });
         var bootstrap = Task.Run(() => SessionConsole.Run(name, _ => new Started(4242, DateTimeOffset.UtcNow), () => resumed = true));
 
-        Assert.Equal("unavailable", (await Assert.ThrowsAsync<StartLapsedException>(() => exchange)).Message);
-        Assert.Equal(1, await bootstrap);
-        Assert.Equal((1, false, false), (looks, registered, resumed));
+        if (late is null) { Assert.Equal(4242, (await exchange).ProcessId); }
+        else { Assert.Equal(late, (await Assert.ThrowsAsync<StartLapsedException>(() => exchange)).Message); }
+        Assert.Equal(late is null ? 0 : 1, await bootstrap);
+        Assert.Equal((1, late is null, late is null), (looks, registered, resumed));
     }
 
     [WindowsFact]

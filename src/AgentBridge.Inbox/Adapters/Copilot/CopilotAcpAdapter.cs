@@ -10,7 +10,8 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // §5/§8 Copilot over ACP (`copilot --acp`). ACP v1 runs one session/prompt per session at a time: a turn ends only when the agent answers
 // the prompt with a stopReason, and only then may the client prompt again (https://agentclientprotocol.com/protocol/v1/prompt-turn).
 // So a send during a turn is held in this adapter's FIFO, never refused or typed, and becomes the next session/prompt.
-public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity) : IInboxAdapter
+// resume: a session to load (ACP session/load) rather than one to start; see ResumeFailure.
+public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity, string? resume = null) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     const string OnePrompt = "acp:one-prompt-per-turn";
@@ -27,10 +28,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Turn-content session/update variants (prompt-turn#session-updates); command, mode, config, info and usage updates may come outside any turn.
     static readonly HashSet<string> TurnContent = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"];
     // Only identity, progress and result outlive submission: the payload is dropped once its prompt write was attempted or it was withdrawn.
-    sealed class Op(Guid id, string fingerprint, ReadOnlyMemory<byte> payload)
+    sealed class Op(Guid id, string fingerprint, InboxPromptBody prompt)
     {
         public readonly (Guid Id, string Fingerprint) Key = (id, fingerprint);
-        public ReadOnlyMemory<byte>? Payload = payload;
+        public InboxPromptBody? Prompt = prompt;
         // The caller's withdrawal while held; released (never waited on, as its callback takes the gate) once the op leaves the FIFO.
         public CancellationTokenRegistration Withdrawal;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -70,8 +71,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     long cursor, turns;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
-    // The agent's session id from session/new; null until negotiated. The keeper reports it to the host (keeper.session) before any prompt.
+    // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
+    public bool TakesImages { get; private set; }
+    // The agent's session id from session/new (or the loaded one); null until negotiated, and after a failed load. The keeper reports it to
+    // the host (keeper.session) before any prompt.
     public string? SessionId { get { lock (gate) { return sessionId; } } }
+    // Why the session to resume was not loaded: "acp:load-unsupported" (the agent declared no loadSession) or the load's error. Negotiation
+    // still completes, with no session, so the keeper sends nothing and ends.
+    public string? ResumeFailure { get { lock (gate) { return resumeFailure; } } }
+    string? resumeFailure;
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
         lock (gate) { negotiation ??= NegotiateOnceAsync(); }
@@ -88,6 +96,21 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var init = await acp.RequestAsync("initialize", new(1, new(new(false, false), false), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, default);
         if (init.GetProperty("protocolVersion").GetInt32() != 1) { throw new NotSupportedException("acp:protocol-version"); }
         CanLoadSession = init.TryGetProperty("agentCapabilities", out var caps) && caps.TryGetProperty("loadSession", out var load) && load.ValueKind == JsonValueKind.True;
+        TakesImages = caps.ValueKind == JsonValueKind.Object && caps.TryGetProperty("promptCapabilities", out var prompts) && prompts.ValueKind == JsonValueKind.Object
+            && prompts.TryGetProperty("image", out var image) && image.ValueKind == JsonValueKind.True;
+        if (resume is not null)
+        {
+            // The load replays the session's history as session/update before it answers; sessionId is set only after, so none of it is
+            // read as a turn's content.
+            string? failure = !CanLoadSession ? "acp:load-unsupported" : null;
+            if (failure is null)
+            {
+                try { await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
+                catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
+            }
+            lock (gate) { if (failure is null) { sessionId = resume; } else { resumeFailure = failure; } Emit("negotiated", null, null); }
+            return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
+        }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         lock (gate) { sessionId = session.GetProperty("sessionId").GetString(); Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
@@ -97,6 +120,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         var f = envelope.Fields;
         if (f.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
+        // A reply with attachments (InboxPrompt) names the host's staged files; any other payload is the prompt's text.
+        var body = f.ContentType != InboxPrompt.ContentType ? new InboxPromptBody(Encoding.UTF8.GetString(f.Payload.Span), [])
+            : InboxPrompt.Decode(f.Payload.Span);
+        if (body is null) { return Done(Outcome.Unsupported, "unsupported:prompt-body"); }
         Op op;
         lock (gate)
         {
@@ -105,7 +132,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // At the cap a settled identity makes room; unsettled work is never evicted, so new work is refused without effect instead.
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload));
+            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body));
         }
         if (ct.CanBeCanceled)
         {
@@ -114,6 +141,38 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         _ = PumpAsync();
         return op.Admission.Task;
+    }
+    // At most this much of a prompt's images goes inline, each at most InlineImageBytes (under common model image limits); the rest are linked.
+    internal const long InlineImageBytes = 3 * 1024 * 1024, InlineBytes = 15 * 1024 * 1024;
+    static readonly HashSet<string> InlineTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+    // A prompt's ContentBlocks: its words, then each file in order. An image the agent can take inline goes as an image (its uri naming the
+    // staged copy); anything else, or an image that cannot be read now, is a resource_link to the staged copy, which the agent, running as
+    // the same user on this machine, reads itself.
+    internal static List<AcpContent> Content(InboxPromptBody body, bool images)
+    {
+        var blocks = new List<AcpContent>();
+        if (body.Text.Length > 0 || body.Files.Count == 0) { blocks.Add(new("text", Text: body.Text)); }
+        var budget = InlineBytes;
+        foreach (var file in body.Files)
+        {
+            var uri = new Uri(file.Path).AbsoluteUri;
+            if (images && InlineTypes.Contains(file.MimeType) && Inline(file.Path, ref budget) is { } data)
+            { blocks.Add(new("image", Data: data, MimeType: file.MimeType, Uri: uri)); }
+            else { blocks.Add(new("resource_link", Uri: uri, Name: file.Name, MimeType: file.MimeType, Size: file.Size)); }
+        }
+        return blocks;
+    }
+    static string? Inline(string path, ref long budget)
+    {
+        try
+        {
+            if (new FileInfo(path) is not { Exists: true, Length: var length } || length > InlineImageBytes || length > budget) { return null; }
+            var bytes = File.ReadAllBytes(path);
+            if (bytes.Length > budget) { return null; }
+            budget -= bytes.Length;
+            return Convert.ToBase64String(bytes);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
     public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer));
     // An answer selects one option the agent offered for that open question (the payload is its optionId). Writing it is provider admission
@@ -190,19 +249,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         : prior.Fingerprint == envelope.Fingerprint ? prior.Result : Done(Outcome.Refused, "identity-conflict", IdentityConflict);
     async Task PumpAsync()
     {
-        Turn turn; AcpPrompt prompt;
+        Turn turn; InboxPromptBody body; string session;
         lock (gate)
         {
             if (writing is not null || current is not null || holdPrompts > 0 || quiesced || lost || held.Count == 0) { return; }
             (writing, early) = (turn = new($"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
             held[0].Withdrawal.Unregister();
             held.RemoveAt(0);
-            (turn.Op.Now.Turn, prompt, turn.Op.Payload) = (turn.Id, new(sessionId!, [new("text", Encoding.UTF8.GetString(turn.Op.Payload!.Value.Span))]), null);
+            (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Prompt!, sessionId!, null);
             var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history
             ended.Remove(old); cancels.Remove(old);
         }
         Task<JsonElement> response;
-        try { response = await acp.SendRequestAsync("session/prompt", prompt, AcpJson.Default.AcpPrompt, default); }
+        // Built outside the gate (it may read images); `writing` holds dispatch meanwhile.
+        try { response = await acp.SendRequestAsync("session/prompt", new AcpPrompt(session, Content(body, TakesImages)), AcpJson.Default.AcpPrompt, default); }
         // A partial write may have reached the agent: the op reconciles, `writing` stays set so dispatch stays blocked, and early content is discarded.
         catch (Exception e) when (e is not OutOfMemoryException) { Lose(turn); turn.Op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:" + e.GetType().Name)); return; }
         // Turn content counts only from the start of this prompt's write, and only once the write succeeded.
@@ -401,7 +461,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     void Withdraw(Op op, string reason)
     {
-        lock (gate) { if (!held.Remove(op)) { return; } op.Withdrawal.Unregister(); ops.Remove(op.Key.Id); op.Payload = null; }
+        lock (gate) { if (!held.Remove(op)) { return; } op.Withdrawal.Unregister(); ops.Remove(op.Key.Id); op.Prompt = null; }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
     void Emit(string kind, Turn? t, ReceiptState? state, Guid? question = null, Guid? op = null)

@@ -11,18 +11,18 @@ public sealed record LaunchReply(LaunchStatus Status, string? Refused = null);
 // f2 launch once (§7.6) over the account store. INERT: nothing constructs it yet; the keeper process, its pipe and authentication, and
 // activation (r-t) are later cuts. Narrowest readings, open:
 // - the keeper identity passed to Register is already authenticated by the transport;
-// - a failed first spawn leaves the row starting for the next reattach's sweep; a failed replacement spawn keeps its candidate for the next
-//   sweep call, same nonce: should the failed spawn have started a keeper after all, the identity compare-and-set admits only one of them;
-// - Reattach runs before this incarnation launches anything and snapshots the rows still starting, each with its replacement nonce; from
-//   RegistrationGrace later the sweep works through that snapshot only, so neither a replacement still starting (the §7 budget allows it
-//   15 s) nor a launch of this incarnation is replaced. A candidate leaves it only once handled, so a failed sweep resumes on the next call.
+// - a failed first spawn leaves the row starting for the next reattach's sweep, which gives it up;
+// - Reattach runs before this incarnation launches anything and snapshots the rows still starting; from RegistrationGrace later the sweep
+//   gives up exactly those (keeper reconnect, MESSAGING and LANE-NATIVE, Dec 14): their spawn parameters are never persisted, so a row a host
+//   restart left starting is never replaced, and the person launches again. A launch of this incarnation is never touched. A candidate
+//   leaves the snapshot only once handled, so a failed sweep resumes on the next call.
 
 public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Func<DateTimeOffset> clock)
 {
     public static readonly TimeSpan RegistrationGrace = TimeSpan.FromSeconds(10);
     readonly Lock gate = new();
 
-    readonly Queue<(Guid Request, Guid Old, Guid Fresh)> candidates = [];
+    readonly Queue<(Guid Request, Guid Nonce)> candidates = [];
     DateTimeOffset? reattachedAt;
     bool sweeping;
 
@@ -47,6 +47,7 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     public LaunchReply Status(Guid requestId) => store.Launch(requestId) switch
     {
         null => new(LaunchStatus.Refused, "unknown-request"),
+        { GivenUp: true } => new(LaunchStatus.Refused, "host-restarted"),
         { Registered: true } => new(LaunchStatus.Registered),
         _ => new(LaunchStatus.Starting),
     };
@@ -58,37 +59,37 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
         {
             if (reattachedAt is not null) { return; }
             reattachedAt = clock();
-            foreach (var (request, row) in store.StartingLaunches()) { candidates.Enqueue((request, row.Nonce, Guid.NewGuid())); }
+            foreach (var (request, row) in store.StartingLaunches()) { candidates.Enqueue((request, row.Nonce)); }
         }
     }
 
-    // After the grace, each row still starting at Reattach gets its fresh nonce by compare-and-set and one replacement under the same
-    // request ID. Losing the compare-and-set means the original registered: adopt it. A late original then fails the nonce check. A row
-    // already at the fresh nonce and unregistered is this sweep's own commit whose spawn was lost to a failure: spawn it now.
-    public async Task<int> SweepAsync(CancellationToken ct = default)
+    // Rows snapshotted at Reattach not yet handled: a sweep before the grace (a wall clock set back) handles none.
+    public bool Waiting { get { lock (gate) { return candidates.Count > 0; } } }
+
+    // After the grace, each row still starting at Reattach is given up by compare-and-set (InboxStore.GiveUpStarting): it answers refused
+    // "host-restarted" from then on, and a late original keeper is refused "given-up". Losing the compare-and-set means the row registered or
+    // was given up meanwhile: leave it. Returns how many were given up.
+    public Task<int> SweepAsync(CancellationToken ct = default)
     {
         lock (gate)
         {
-            if (sweeping || reattachedAt is not { } started || clock() < started + RegistrationGrace) { return 0; }
+            if (sweeping || reattachedAt is not { } started || clock() < started + RegistrationGrace) { return Task.FromResult(0); }
             sweeping = true;
         }
-        var spawned = 0;
+        var givenUp = 0;
         try
         {
             while (true)
             {
-                (Guid Request, Guid Old, Guid Fresh) c;
+                ct.ThrowIfCancellationRequested();
+                (Guid Request, Guid Nonce) c;
                 lock (gate) { if (!candidates.TryPeek(out c)) { break; } }
-                if (store.ReplaceNonce(c.Request, c.Old, c.Fresh) || store.Launch(c.Request) is { Registered: false } row && row.Nonce == c.Fresh)
-                {
-                    if (!await Spawn(c.Request, c.Fresh, ct)) { break; }
-                    spawned++;
-                }
+                if (store.GiveUpStarting(c.Request, c.Nonce)) { givenUp++; }
                 lock (gate) { candidates.Dequeue(); }
             }
         }
         finally { lock (gate) { sweeping = false; } }
-        return spawned;
+        return Task.FromResult(givenUp);
     }
 
     async Task<bool> Spawn(Guid requestId, Guid nonce, CancellationToken ct)

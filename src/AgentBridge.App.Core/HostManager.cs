@@ -261,6 +261,23 @@ public sealed partial class HostManager
     // Registered and not disabled in Task Scheduler.
     public bool TaskEnabled => tasks.IsEnabled(TaskName);
 
+    // D3c (update-coordinator.md): before a slot install hands over, every profile's logon task that is on and enabled is
+    // registered again through the root alias, so each host keeps starting from the active slot after the switch. None is
+    // run, stopped or turned on; one a person disabled is left as it is. Nothing happens until the root alias exists.
+    public int RouteSignInThroughStableEntry()
+    {
+        if (!OperatingSystem.IsWindows() || SlotEntry.StablePath(layout.AppFolder, "agent-bridge-hostw.exe") is null) { return 0; }
+        var routed = 0;
+        foreach (var profile in OtherProfiles().Select(Path.GetFileName).Prepend(layout.Profile).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!AgentBridge.Transport.Identity.IsValidProfile(profile)) { continue; }
+            var owner = string.Equals(profile, layout.Profile, StringComparison.OrdinalIgnoreCase) ? this
+                : new HostManager(layout with { Profile = profile! }, tasks, processes, userId: userId, userSid: userSid);
+            if (owner.TaskEnabled) { owner.SetStartAtSignIn(true); routed++; }
+        }
+        return routed;
+    }
+
     // The unattended-start switch (#1624). Null where it is not offered, which refuses like a laptop.
     public IUnattendedStart? Unattended { get; init; }
     // Why this machine cannot start unattended (a laptop), or null; the default asks Windows.

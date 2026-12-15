@@ -48,14 +48,61 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Equal((true, 1), (keeper.Started, starts));
         var nonce = spawner.Spawned[0].Nonce;
         Assert.Equal(("stale-nonce", "wrong-keeper"), (host.Register(request, Guid.NewGuid(), "keeper-1"), host.Register(request, nonce, "keeper-2")));
+        // #7424 (#7228 P3): the row joins the keeper and its session with a space, so a keeper identity with one is never registered.
+        Assert.Equal("invalid-keeper", store.Register(request, nonce, "keeper 1"));
+        // #7424 (#7313 P3): a store folder is the account's 32 hex digits, nothing else.
+        Assert.True(InboxStore.IsStoreFolder("0123456789abcdef0123456789abcdef"));
+        Assert.False(InboxStore.IsStoreFolder("0123456789abcdef0123456789abcde"));
+        Assert.False(InboxStore.IsStoreFolder("0123456789abcdef0123456789abcdeg"));
         now += HeadlessLaunch.RegistrationGrace;
         Assert.Equal(0, await host.SweepAsync());
         Assert.Equal(LaunchStatus.Registered, (await host.LaunchAsync(request)).Status);
         Assert.Single(spawner.Spawned);
     }
 
+    // An app update suspends a named keeper's row: its session stays the launch's and inbox-owned, the stopping keeper can never register
+    // again, and only the keeper spawned at the resume's nonce takes the row back, re-acked for the same session. A failed load marks it.
     [Fact]
-    public async Task A_late_original_loses_to_one_replacement_spawned_after_the_grace_under_the_same_request()
+    public async Task A_suspended_launch_is_taken_back_only_by_the_resumed_keeper_and_a_failed_load_marks_it()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = Assert.Single(spawner.Spawned).Nonce;
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(await Keeper(nonce).RegisterAsync());
+        Assert.False(store!.Suspend(request, "keeper-1")); // not named yet
+        Assert.Null(store.NameSession(request, "keeper-1", session));
+        Assert.False(store.Suspend(request, "keeper-2"));
+        Assert.True(store.Suspend(request, "keeper-1"));
+        Assert.Equal((true, false, session), (store.Launch(request)!.Suspended, store.Launch(request)!.Registered, store.Launch(request)!.Session));
+        Assert.Equal((request, session), Assert.Single(store.SuspendedLaunches()));
+        Assert.Equal(request, store.LaunchOf(session));
+        Assert.Equal("stale-nonce", store.Register(request, nonce, "keeper-1"));
+        Assert.Equal(LaunchRow.SuspendedCode, store.NameSession(request, "keeper-1", session));
+        Assert.Equal("invalid-keeper", store.Register(request, store.Launch(request)!.Nonce, "*"));
+        var resumed = Guid.NewGuid();
+        Assert.True(store.Resume(request, resumed));
+        Assert.Null(store.Register(request, resumed, "keeper-3"));
+        Assert.Null(store.Register(request, resumed, "keeper-3"));
+        Assert.Equal("wrong-keeper", store.Register(request, resumed, "keeper-4"));
+        Assert.Null(store.NameSession(request, "keeper-3", session));
+        Assert.Equal("session-named", store.NameSession(request, "keeper-3", Guid.NewGuid().ToString("D")));
+        Assert.False(store.Resume(request, Guid.NewGuid())); // registered again: not suspended
+        Assert.True(store.Suspend(request, "keeper-3"));
+        var again = Guid.NewGuid();
+        Assert.True(store.Resume(request, again));
+        Assert.False(store.FailResume(request, resumed));
+        Assert.True(store.FailResume(request, again));
+        Assert.Equal((true, session), (store.Launch(request)!.ResumeFailed, store.Launch(request)!.Session));
+        Assert.Equal(LaunchRow.ResumeFailedCode, store.Register(request, again, "keeper-5"));
+        Assert.Empty(store.SuspendedLaunches());
+        Assert.False(store.Resume(request, Guid.NewGuid()));
+    }
+
+    // The keeper reconnect (Dec 14): a row a host restart left starting is given up after the grace, never replaced (its spawn parameters are
+    // not persisted). Its late original is refused, its request answers host-restarted, and this incarnation's own launch is untouched.
+    [Fact]
+    public async Task A_row_left_starting_by_a_restart_is_given_up_after_the_grace_and_its_late_original_refused()
     {
         Restart();
         await host.LaunchAsync(request);
@@ -63,21 +110,16 @@ public sealed class LaunchOnceTests : IDisposable
         var t0 = now;
         Restart().Reattach();
         var mine = Guid.NewGuid();
-        await host.LaunchAsync(mine); // this incarnation's own launch is never replaced
+        await host.LaunchAsync(mine);
         now = t0 + HeadlessLaunch.RegistrationGrace - TimeSpan.FromTicks(1);
         Assert.Equal(0, await host.SweepAsync());
         now = t0 + HeadlessLaunch.RegistrationGrace;
         Assert.Equal(1, await host.SweepAsync());
-        var (replacedRequest, fresh) = spawner.Spawned[2];
-        Assert.Equal((request, 3), (replacedRequest, spawner.Spawned.Count));
-        now += TimeSpan.FromSeconds(15); // the replacement takes a nonzero startup; it is not replaced again meanwhile
         Assert.Equal(0, await host.SweepAsync());
-        Assert.Equal("stale-nonce", await original.RegisterAsync());
-        var replacement = Keeper(fresh, "keeper-2");
-        Assert.Null(await replacement.RegisterAsync());
-        Assert.Equal("stale-nonce", await original.RegisterAsync());
-        Assert.Equal((false, true, 1), (original.Started, replacement.Started, starts));
-        Assert.True(now - t0 <= TimeSpan.FromSeconds(30)); // inside the §7 reattach/reconcile/dispatch allocation
+        Assert.Equal(2, spawner.Spawned.Count);
+        Assert.Equal(("given-up", false, 0), (await original.RegisterAsync(), original.Started, starts));
+        Assert.Equal((LaunchStatus.Refused, "host-restarted"), (host.Status(request).Status, host.Status(request).Refused));
+        Assert.Equal(LaunchStatus.Starting, host.Status(mine).Status);
     }
 
     [Fact]
@@ -97,23 +139,23 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Equal(new LaunchReply(LaunchStatus.Refused, "backpressure: launches"), await host.LaunchAsync(Guid.NewGuid()));
     }
 
+    // A sweep that fails after a give-up commits resumes on the next call, and gives each row up once.
     [Fact]
-    public async Task A_sweep_failing_after_its_replacement_commit_resumes_and_spawns_that_replacement_once()
+    public async Task A_sweep_failing_after_a_give_up_resumes_and_gives_each_row_up_once()
     {
         Restart();
         await host.LaunchAsync(request);
+        var second = Guid.NewGuid();
+        await host.LaunchAsync(second);
         Restart().Reattach();
         now += HeadlessLaunch.RegistrationGrace;
-        store!.Fault = p => { if (p == "after-replace") { throw new IOException("store failed"); } };
+        store!.Fault = p => { if (p == "after-give-up") { throw new IOException("store failed"); } };
         await Assert.ThrowsAsync<IOException>(() => host.SweepAsync());
         store.Fault = null;
-        spawner.Fail = true; // then its spawn fails: the candidate stays, same nonce
-        Assert.Equal((1, 0, 2), (spawner.Spawned.Count, await host.SweepAsync(), spawner.Spawned.Count));
-        spawner.Fail = false;
-        Assert.Equal((1, 0), (await host.SweepAsync(), await host.SweepAsync()));
-        Assert.Equal((3, spawner.Spawned[1].Nonce), (spawner.Spawned.Count, spawner.Spawned[2].Nonce));
-        Assert.Null(await Keeper(spawner.Spawned[2].Nonce).RegisterAsync());
-        Assert.Equal((request, 1), (spawner.Spawned[2].Request, starts));
+        Assert.Equal(1, await host.SweepAsync());
+        Assert.Equal(0, await host.SweepAsync());
+        Assert.Equal(("host-restarted", "host-restarted"), (host.Status(request).Refused, host.Status(second).Refused));
+        Assert.Equal(2, spawner.Spawned.Count);
     }
 
     // The v2-to-v3 migration charges the larger bootstrap; a store it would push over the DB cap stays version 2, unopened.
@@ -190,6 +232,43 @@ public sealed class LaunchOnceTests : IDisposable
         }
         using var migrated = Open();
         Assert.Equal((object)6L, migrated.Pragma("user_version"));
+    }
+
+    // The keeper reconnect (MESSAGING and LANE-NATIVE, Dec 14): a row still starting at a host restart is given up, never replaced, since its
+    // spawn parameters are not persisted. The row stays, so the request never starts again, and a late original is refused.
+    [Fact]
+    public async Task A_row_given_up_after_a_restart_refuses_its_request_its_late_original_and_a_second_give_up()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = spawner.Spawned[0].Nonce;
+        Restart().Reattach();
+        Assert.True(store!.GiveUpStarting(request, nonce));
+        Assert.False(store.GiveUpStarting(request, nonce));
+        Assert.Equal((LaunchStatus.Refused, "host-restarted"), ((await host.LaunchAsync(request)).Status, host.Status(request).Refused));
+        Assert.Single(spawner.Spawned);
+        Assert.Equal(("given-up", "given-up"), (host.Register(request, nonce, "keeper-1"), host.CommitSession(request, "keeper-1", Guid.NewGuid().ToString("D"))));
+        Assert.Empty(store.StartingLaunches());
+        Restart().Reattach(); // persisted: a later incarnation neither sweeps it nor forgets it
+        Assert.Equal("host-restarted", host.Status(request).Refused);
+    }
+
+    [Fact]
+    public async Task A_registration_or_a_replaced_nonce_wins_over_a_give_up()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = spawner.Spawned[0].Nonce;
+        Assert.False(store!.GiveUpStarting(request, Guid.NewGuid()));
+        Assert.Null(host.Register(request, nonce, "keeper-1"));
+        Assert.False(store.GiveUpStarting(request, nonce));
+        Assert.Equal(LaunchStatus.Registered, host.Status(request).Status);
+        var other = Guid.NewGuid();
+        await host.LaunchAsync(other);
+        var old = spawner.Spawned[1].Nonce;
+        Assert.True(store.ReplaceNonce(other, old, Guid.NewGuid()));
+        Assert.False(store.GiveUpStarting(other, old));
+        Assert.Equal(LaunchStatus.Starting, host.Status(other).Status);
     }
 
     sealed class Spawner : IKeeperSpawner

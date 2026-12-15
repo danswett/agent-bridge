@@ -255,6 +255,28 @@ a stamp outside their catalog). `fleet list --json` carries it on the row, and t
 output adds a trailing `held: input box not empty` column. Host readers other than the dark shard reader ignore a member
 they lack, so it publishes live; the shard flip's reader floor must include this member.
 
+### Latest tool call
+
+Relays advertise `rosterLastToolV1`. Only on that connection does a host add optional session
+`lastTool: { kind, state, startedAt, endedAt? }` from the session's latest tool call (roster cut 14, #5728). `kind` is a
+closed category of the tool's name (`shell`, `read`, `edit`, `search`, `web`, `agent`, `other`), never its arguments or
+summary; `state` is `running`, `done` or `failed`; `endedAt` is present only on a finished call whose end the host saw, and
+never before `startedAt`. Anything else rejects the record. No tool seen is absent, which readers treat as unknown. It is
+evidence only and grants nothing, and like `laneHold` it is never stamped in `fieldObservedAt`. `fleet list --json` carries it
+on the row. Host readers other than the dark shard reader ignore a member they lack, so it publishes live; the shard flip's
+reader floor must include this member.
+
+### Latest turn
+
+Relays advertise `rosterTurnV1`. Only on that connection does a host add optional session
+`turn: { id, startedAt, running }` for the session's latest turn (roster cut 14, #5728). `id` is `activity.turn`, the
+16-character id of the record that started it ([v1-history.md](v1-history.md)), never its text; `startedAt` is that record's
+own time; `running` is whether the session is working. A turn whose id or start the host cannot read is absent, which readers
+treat as unknown. The object has exactly those three members; anything else rejects the record. It is evidence only and grants
+nothing, and like `laneHold` it is never stamped in `fieldObservedAt`. `fleet list --json` carries it on the row. Host readers
+other than the dark shard reader ignore a member they lack, so it publishes live; the shard flip's reader floor must include
+this member.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
@@ -476,6 +498,12 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   It refreshes on the existing heartbeat and uses the same signature/age checks. `fleet.list`
   appends `Dev Box may hibernate` to machine `attention` without replacing a lane warning.
   Success clears it; a busy pass or diagnostic dry run does not. No account or diagnostic text is sent.
+  Optional `hostChannel` (`release` or `dev`, the host's build) and `hostArch` (`x64`, `arm64` or `x86`, its process
+  architecture) are `{value, observedAt}` beside `hostVersion`, on every heartbeat (owner, Dec 15: the fleet view shows each
+  machine's version, channel and architecture from the roster only). They require `rosterHostBuildV1` in `ready`; other values
+  or extra fields reject the record. A reader from before them drops the whole health block, so hosts read them now and publish
+  them only once `MachineHealth.PublishHostBuild` is turned on in a later release, after every host reads them. `fleet.list`
+  carries them in `health`, and its text line appends `<channel>/<arch>` after `minimum=` when the roster has either.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
