@@ -4,7 +4,8 @@ namespace AgentBridge.Host;
 
 // Whether ending a session in this folder could lose work (#2741): uncommitted or untracked files, a stash, a commit
 // on any local branch that no remote has, or a local branch with no upstream. Fails closed: a folder git cannot
-// read, or a git that does not answer in time, counts as pending. An open pull request is GitHub's to say and the
+// read, or a git that does not answer in time, counts as pending. The one exception (Chief ruling, Dec 15): a folder
+// git itself says is not in any repository has no git work to lose, so it is not pending (a reviewer's plain workspace). An open pull request is GitHub's to say and the
 // host knows nothing of it, so that part stays with the caller's policy.
 internal static class UnpushedWork
 {
@@ -25,7 +26,11 @@ internal static class UnpushedWork
         try
         {
             // The repository's own config must not hide work: untracked files and submodule changes always count.
-            if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none") is not { Length: 0 }) { return true; }
+            var notRepository = false;
+            var status = Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, (exit, error) => notRepository = NotRepository(exit, error),
+                "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none");
+            if (notRepository) { return false; }
+            if (status is not { Length: 0 }) { return true; }
             if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "stash", "list") is not { Length: 0 }) { return true; }
             if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "for-each-ref", "--format=%(upstream)%00%(upstream:track)%00", "refs/heads") is not { } branches) { return true; }
             // NUL-separated (upstream, track) pairs, one pair per branch; git ends each record with a newline.
@@ -41,9 +46,17 @@ internal static class UnpushedWork
         catch (Exception e) when (e is IOException or InvalidOperationException or System.ComponentModel.Win32Exception) { return true; }
     }
 
+    // git's own answer for a folder in no repository (exit 128, its message in the C locale); any other failure is not this.
+    internal static bool NotRepository(int exit, string error) => exit == 128 && error.Contains("not a git repository", StringComparison.Ordinal);
+
     // null for any failure or for the deadline, so a failed or slow read is never taken for "nothing pending".
     static string? Run(string folder, Func<TimeSpan> elapsed, Func<ProcessStartInfo, IGitProcess> startGit, TimeSpan bound,
-        IReadOnlyDictionary<string, string>? inherited, Action? deadlineExpired, params string[] args)
+        IReadOnlyDictionary<string, string>? inherited, Action? deadlineExpired, params string[] args) =>
+        Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, null, args);
+
+    // failed: told git's exit code and error text when git finished in time but failed (never on a deadline or a broken pipe).
+    static string? Run(string folder, Func<TimeSpan> elapsed, Func<ProcessStartInfo, IGitProcess> startGit, TimeSpan bound,
+        IReadOnlyDictionary<string, string>? inherited, Action? deadlineExpired, Action<int, string>? failed, params string[] args)
     {
         if (bound != Timeout.InfiniteTimeSpan && elapsed() >= bound) { deadlineExpired?.Invoke(); return null; }
         var info = StartInfo(folder, inherited, args);
@@ -57,7 +70,11 @@ internal static class UnpushedWork
         try
         {
             if (WaitForGit(all, bound, elapsed()))
-            { return git.ExitCode == 0 ? output.Result.Trim() : null; }
+            {
+                if (git.ExitCode == 0) { return output.Result.Trim(); }
+                failed?.Invoke(git.ExitCode, git.Error.Result);
+                return null;
+            }
             deadlineExpired?.Invoke();
         }
         catch (AggregateException) { /* A failed pipe or exit wait is pending work, never clean. */ }
@@ -107,6 +124,9 @@ internal static class UnpushedWork
         // would point git at another repository), the folder is named with -C, and no config-run programs, index lock or prompt.
         foreach (var name in info.Environment.Keys.Where(k => k.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToList()) { info.Environment.Remove(name); }
         info.Environment["GIT_OPTIONAL_LOCKS"] = "0";
+        // git's messages in English, so "not a git repository" is recognised whatever the user's language.
+        info.Environment["LC_ALL"] = "C";
+        info.Environment["LANGUAGE"] = "C";
         info.Environment["GIT_TERMINAL_PROMPT"] = "0";
         foreach (var a in new[] { "-C", folder, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL" }) { info.ArgumentList.Add(a); }
         foreach (var a in args) { info.ArgumentList.Add(a); }
