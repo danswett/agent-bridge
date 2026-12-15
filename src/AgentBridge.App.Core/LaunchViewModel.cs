@@ -228,7 +228,7 @@ public sealed partial class LaunchViewModel : Observable
     public Choice? Permissions { get => permissions; set => Pick(ref permissions, value); }
 
     // Whether a quit would lose a launch being written (#7004), on this page or left for another.
-    public bool HasDraft => prompt.Length > 0 || coordinatorRole.Length > 0;
+    public bool HasDraft => prompt.Length > 0 || coordinatorRole.Length > 0 || fleetName.Length > 0;
 
     public string Prompt
     {

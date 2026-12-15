@@ -74,6 +74,10 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(launch.HasDraft);
         launch.CoordinatorRole = "";
         Assert.False(launch.HasDraft);
+        launch.FleetName = "SG Headless";
+        Assert.True(launch.HasDraft);
+        launch.FleetName = "";
+        Assert.False(launch.HasDraft);
     }
     [Fact]
     public async Task A_launch_sends_every_setting_and_the_whole_prompt_then_opens_the_new_sessions_card()
