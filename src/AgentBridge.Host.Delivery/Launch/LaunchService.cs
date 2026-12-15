@@ -1204,7 +1204,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
         // names its session (NameLaunched, on the first keeper.session ack). It reaches the keeper by its environment only (Eng's (5)), which
         // the keeper's Copilot and its agent-bridge MCP server inherit, so the session can send as a console one can (owner, pilot Dec 14).
-        if (credentials is not null && options.AgentsOn?.Invoke() != false)
+        // Only with agents on (a host with no switch wired mints nothing: fails closed).
+        if (credentials is not null && options.AgentsOn?.Invoke() == true)
         {
             try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(Provisional(key), Provisional(key), agentPrincipal is not null ? 1 : 0); }
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
@@ -1221,7 +1222,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: the headless launch record could not be given up: {e.Message}"); return; }
             if (!gone) { return; }
-            DropCredential(key);
+            DropCredential(key, named: Volatile.Read(ref following) != 0);
             if (failed) { RequestFailed?.Invoke(key); } else { RequestNotStarted?.Invoke(key); }
         }
         // The keeper's commit, or a Started answer with no commit (the keeper path found the session already named): one follower either way.
@@ -1328,6 +1329,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: the agent credential could not be named (attempt {attempt}): {e.GetType().Name}"); }
+            // Unawaited: anything else is a bug, logged here and not retried, never left unobserved.
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                log($"launch {Short(key)}: the agent credential could not be named: {e.GetType().Name}; not retried");
+                return;
+            }
             if (left <= TimeSpan.Zero)
             {
                 log($"launch {Short(key)}: headless session {Short(session)} was left with no agent credential: naming kept failing");
@@ -1340,10 +1347,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
-    // A headless launch given up: its unnamed credential (H2) is dead too.
-    void DropCredential(Guid key)
+    // A headless launch given up: its credential (H2) is dead too. Unnamed, it is dropped; named already (the keeper committed, then its
+    // session was never bound), it is revoked by its launch, as the unnamed-only drop would find nothing and leave it valid for days.
+    void DropCredential(Guid key, bool named = false)
     {
-        try { credentials?.AbandonUnnamed(Provisional(key)); }
+        try
+        {
+            if (named) { credentials?.RevokeLaunch(Provisional(key), "its headless session was never seen registering"); }
+            else { credentials?.AbandonUnnamed(Provisional(key)); }
+        }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: the unnamed agent credential could not be given up: {e.GetType().Name}"); }
     }
@@ -1368,7 +1380,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (provenance.AbandonUnbound(key))
                 {
-                    DropCredential(key);
+                    DropCredential(key, named: true);
                     log($"launch {Short(key)}: headless session {Short(session)} was not seen registering; its launch record is given up");
                     RequestFollowingEnded?.Invoke(key, null);
                 }

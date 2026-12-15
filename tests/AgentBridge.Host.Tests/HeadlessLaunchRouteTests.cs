@@ -167,6 +167,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public readonly List<string> Calls = [];
         // Naming saves that fail (the credential store cannot be written for a moment) before one succeeds.
         public int FailNames;
+        // A naming that throws something no store failure does (a bug): logged and given up, never left unobserved.
+        public bool NameBug;
         public string? Prepare(string session, string launchId, int depth = 1) { Calls.Add("prepare (console)"); return "console-token"; }
         public string? PrepareHeadless(string provisional, string launchId, int depth) { Calls.Add($"prepare {provisional} {launchId} {depth}"); return "issued-token"; }
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {launchId} {processId}");
@@ -174,10 +176,12 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool NameLaunched(string provisional, string session)
         {
             lock (Calls) { Calls.Add($"name {provisional} {session}"); }
+            if (NameBug) { throw new NullReferenceException("naming bug"); }
             if (Interlocked.Decrement(ref FailNames) >= 0) { throw new IOException("credential store busy"); }
             return true;
         }
         public void AbandonUnnamed(string provisional) => Calls.Add($"unnamed {provisional}");
+        public void RevokeLaunch(string launchId, string why) { lock (Calls) { Calls.Add($"revoke {launchId}"); } }
     }
 
     [Theory]
@@ -189,7 +193,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var issued = new Issued();
         var request = Request();
         var key = LaunchService.Provisional(Guid.Parse(request.Request));
-        var result = await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+        var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: () => true).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
         var start = Assert.Single(playing.Seen);
         Assert.Equal("issued-token", start.Environment[Launchers.TokenVariable]);
         Assert.Equal(how == "started" ? [$"prepare {key} {key} 1", $"bind {key} 7000", $"name {key} {Session}"] : [$"prepare {key} {key} 1", $"unnamed {key}"], issued.Calls);
@@ -208,7 +212,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         var playing = new Playing(f);
         var issued = new Issued { FailNames = 1 }; // the fixture's frozen clock fires only the first (100 ms) back-off
-        var result = await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => { }, () => null);
+        var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: () => true).LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => { }, () => null);
         Assert.Equal(LaunchOutcome.Started, result.Outcome);
         for (var i = 0; i < 200 && Names() < 2; i++) { await Task.Delay(25); }
         Assert.Equal(2, Names());
@@ -218,16 +222,45 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // Eng's #7509 (4): with agents.enabled off on this host, a headless launch mints no agent credential (the session still starts, as a
-    // console launch's session would, with no token).
-    [Fact]
-    public async Task With_agents_off_a_headless_launch_mints_no_credential()
+    // console launch's session would, with no token). #7424 (#7509 P3): nor does a host with no agents switch wired (fails closed).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task With_agents_off_a_headless_launch_mints_no_credential(bool unwired)
     {
         var playing = new Playing(f);
         var issued = new Issued();
-        var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: () => false).LaunchAsync(Request(), "phone");
+        var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: unwired ? null : () => false).LaunchAsync(Request(), "phone");
         Assert.Equal(LaunchOutcome.Started, result.Outcome);
         Assert.DoesNotContain(issued.Calls, c => c.StartsWith("prepare", StringComparison.Ordinal));
         Assert.Null(Assert.Single(playing.Seen).Environment.GetValueOrDefault(Launchers.TokenVariable));
+    }
+
+    // #7424 (#7337 P2): a session the keeper named but that is never seen registering is given up, and its credential, named by then, is
+    // revoked with it rather than left valid for days (an unnamed-only give-up finds nothing to drop once it is named).
+    [Fact]
+    public async Task A_named_credential_whose_session_is_never_seen_registering_is_revoked()
+    {
+        var playing = new Playing(f) { OwnsIt = false };
+        var issued = new Issued();
+        var request = Request();
+        var key = LaunchService.Provisional(Guid.Parse(request.Request));
+        var result = await Launcher(Config(), headless: playing, credentials: issued, follow: TimeSpan.FromMilliseconds(300), agentsOn: () => true)
+            .LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+
+        Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
+        lock (issued.Calls) { Assert.Contains($"revoke {key}", issued.Calls); }
+    }
+
+    // #7424 (#7509 P3): the naming retry runs unawaited; an exception it does not expect is logged and ends it, never left unobserved.
+    [Fact]
+    public async Task A_naming_that_throws_unexpectedly_is_logged_not_left_unobserved()
+    {
+        var issued = new Issued { NameBug = true };
+        var result = await Launcher(Config(), headless: new Playing(f), credentials: issued, agentsOn: () => true)
+            .LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("could not be named") && l.Contains(nameof(NullReferenceException))), TimeSpan.FromSeconds(10)));
     }
 
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher
