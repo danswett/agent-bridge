@@ -94,6 +94,7 @@ public sealed class KeeperJournalTests : IDisposable
         (runtime.Query, runtime.QueryThrows) = (true, true); // a failing runtime query never hides the journal's admission
         await keeper.NegotiateAsync(default);
         Assert.Equal(new AdapterResult(Outcome.Evidence, "native", State: S.ProviderAdmitted), await keeper.QueryOutcomeAsync(a.Fields.OperationId, default));
+        await Assert.ThrowsAsync<IOException>(() => keeper.QueryOutcomeAsync(b.Fields.OperationId, default)); // nor reads as a lasting unknown
     }
 
     [Fact]

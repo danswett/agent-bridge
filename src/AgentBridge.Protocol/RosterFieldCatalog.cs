@@ -33,6 +33,9 @@ public static class RosterFieldCatalog
     public static readonly RosterFieldGroup Health = new("sessionHealth", RosterSessionHealth.RelayCapability);
     public static readonly RosterFieldGroup DurableError = new("durableError", RosterDurableError.RelayCapability);
     public static readonly RosterFieldGroup Wait = new("wait", RosterWait.RelayCapability);
+    public static readonly RosterFieldGroup ExecutionIdentity = new("executionIdentity", RosterExecutionIdentity.RelayCapability);
+    public static readonly RosterFieldGroup LaneHold = new("laneHold", RosterLaneHold.RelayCapability);
+    public static readonly RosterFieldGroup LastTool = new("lastTool", RosterLastTool.RelayCapability);
 
     // Whole-row readers check cross-member rules, so every member of a group shares one instance and runs it once.
     // They refuse rather than throw; the base checks below throw as the relay always has, so their order is kept.
@@ -42,6 +45,7 @@ public static class RosterFieldCatalog
     static readonly Func<JsonElement, bool> ObservedAtValid = Guard(row => RosterFieldObservedAt.Read(row) is var _);
     static readonly Func<JsonElement, bool> ScreenProofValid = Guard(row => RosterScreenProof.Read(row) is var _);
     static readonly Func<JsonElement, bool> DurableErrorValid = Guard(RosterDurableError.ValidRow);
+    static readonly Func<JsonElement, bool> ExecutionIdentityValid = Guard(RosterExecutionIdentity.ValidRow);
 
     // In check order.
     public static IReadOnlyList<RosterField> Fields { get; } =
@@ -54,6 +58,8 @@ public static class RosterFieldCatalog
         new("state", Session, 'E', Host, row => Text(row, "state", RegistrySessionStates.IsKnown)),
         new("since", Session, 'E', Host, row => !row.TryGetProperty("since", out var since) || Time(since, out _)),
         new(RosterWait.Member, Wait, 'E', Host, Guard(RosterWait.ValidRow)),
+        new(RosterLaneHold.Member, LaneHold, 'E', Host, Guard(RosterLaneHold.ValidRow)),
+        new(RosterLastTool.Member, LastTool, 'S', Host, Guard(RosterLastTool.ValidRow)),
         new("model", ModelContext, 'E', Host, ModelContextValid),
         new("contextUse", ModelContext, 'E', Host, ModelContextValid),
         // Before the evidence check, so a refused durable group is trimmed first and a durable error then fails as a lane error.
@@ -65,6 +71,7 @@ public static class RosterFieldCatalog
         new("error", Errors, 'E', Host, EvidenceValid),
         new("fieldObservedAt", ObservedAt, 'E', Host, ObservedAtValid),
         .. RosterScreenProof.Members.Select(m => new RosterField(m, ScreenProof, 'S', Host, ScreenProofValid)),
+        .. RosterExecutionIdentity.Members.Select(m => new RosterField(m, ExecutionIdentity, 'E', Host, ExecutionIdentityValid)),
         new("metadata", Metadata, 'V', Host, Guard(row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m) is var _)),
         // GetString throws on a lone surrogate, which must refuse the record, not drop the socket.
         new("claim", Claim, 'V', Host, Guard(row => !row.TryGetProperty("claim", out var c) || c.ValueKind == JsonValueKind.String && LaunchClaims.Valid(c.GetString()))),

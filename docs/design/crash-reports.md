@@ -167,8 +167,23 @@ Host/hook evidence is read through a new, bounded, local person-app seam, not by
 reusing remote diagnostics on the local pipe: that contract excludes the pipe.
 The seam must verify the actual local person-app caller, current profile and
 incident identity, expose no arbitrary file reader and grant no agent access.
-Until that separately reviewed seam ships, the app reports host/hook evidence
-unavailable rather than scraping their logs or relaxing authorization.
+**Shipped for the host (#742):** that seam is `host.crashes` ([local-pipe.md](../protocol/local-pipe.md)),
+refused to anything but the app beside the host by the local pipe's existing `host.*` caller check, and it reads
+only the host's own journal: no file path, no other profile. The host's journal keeps an `UnhandledException` its
+handler saw, as type and frames only (written on the thread pool and waited for at most 2 s, so a stuck journal never
+holds the dying host), beside a failed `HostStopped`. On its next launch the app reads the newest crash it has not
+offered before (remembered by its record id, the journal seq and time, with any record within 10 s of it as the same failure, in the profile's `runs\<profile>\host-crash-offered.txt`, written only once
+its dialog has opened, sending or not, so an offer that waited and was never seen comes again) and offers it through the
+same recovery dialog and send path as its own run: "The Slipgates host stopped unexpectedly", a report with the
+host's release, the allowlisted exception type and `Component: "host"`, nothing else. The app's own unclean run is
+offered first; the host's waits for a later start.
+
+**Shipped for the hook (#742):** a hook run that fails unexpectedly still gives the agent its fixed reply and exits 0,
+and leaves the host a note in the runtime's `agent-bridge-hook-failures` folder ([host-hooks.md](../host-hooks.md)):
+the hook's release and the exception's type name, nothing else, in one of three fixed slots. The host's hook intake reads
+each note (strictly, at most 1 KiB, never through a link or a linked folder), removes it, fit or not, and journals it as `HookFailed`,
+whose release and type the journal keeps only from its closed sets. `host.crashes` carries it like a host crash, and
+the app offers it the same way, as "The Slipgates agent hook failed" with `Component: "hook"`. No hook uploads.
 
 ## Opt-in and automatic send
 
@@ -190,7 +205,15 @@ Proven-unsent failures retry on a later launch's foreground recovery dialog, at 
 once per run. A durable request-started disposition survives process death; uncertain
 uploads remain local and are never automatically replayed, including after relaunch.
 Receiver-side idempotency is deferred to the inbox follow-up (#6309); no exactly-once
-receiver guarantee is claimed. Consent, quotas and other proposed behavior remain unshipped.
+receiver guarantee is claimed.
+Each report also carries `UncleanExits`: how many runs of that version (1 to 9999) ended
+uncleanly on this profile, so the team can track crash frequency per version even when an
+earlier report was dropped or never sent. The app keeps a local count (`unclean-exits.state`,
+the eight newest versions) and adds every recovered abandoned run once, not only the one
+reported: the last 64 counted markers are remembered, so one read again after a failed cleanup
+is not counted again. A run an update ended is never counted, and a count that cannot be kept is
+sent as null, never guessed. The field is optional when read, so reports stored before it
+existed stay valid. Consent, quotas and other proposed behavior remain unshipped.
 
 Automatic crash reports are **off by default, worldwide**. A person's local
 Settings choice explains exactly which closed metadata is sent, its destination,

@@ -53,14 +53,14 @@ public class CiNuGetMirrorTests
     }
 
     [Fact]
-    public void Only_a_self_hosted_plan_product_or_app_step_reads_the_runners_mirror_and_it_writes_the_tested_config()
+    public void Only_a_self_hosted_plan_product_app_or_light_dotnet_step_reads_the_runners_mirror_and_it_writes_the_tested_config()
     {
         var readers = Jobs().Children
             .SelectMany(job => Steps((YamlMappingNode)job.Value).Select(step => (Job: ((YamlScalarNode)job.Key).Value, Step: step)))
             .Where(s => (Scalar(s.Step, "run") ?? "").Contains("AGENT_BRIDGE_NUGET_SOURCE", StringComparison.Ordinal))
             .ToList();
 
-        Assert.Equal(["app", "app-pack", "plan", "product"], readers.Select(r => r.Job).Order(StringComparer.Ordinal));
+        Assert.Equal(["app", "app-pack", "light-dotnet", "plan", "product", "product-complete"], readers.Select(r => r.Job).Order(StringComparer.Ordinal));
         foreach (var (_, step) in readers)
         {
             Assert.Equal("runner.environment == 'self-hosted'", Scalar(step, "if"));
@@ -73,6 +73,7 @@ public class CiNuGetMirrorTests
     [InlineData("ci.yml", "app-pack")]
     [InlineData("ci.yml", "app")]
     [InlineData("ci.yml", "plan")]
+    [InlineData("ci.yml", "product-complete")]
     [InlineData("merge-rule.yml", "backstop")]
     public void Mirror_generation_bootstraps_without_packages_and_refuses_before_exporting_restore_settings(string file, string name)
     {
@@ -104,6 +105,7 @@ public class CiNuGetMirrorTests
     [InlineData("ci.yml", "app-pack")]
     [InlineData("ci.yml", "app")]
     [InlineData("ci.yml", "plan")]
+    [InlineData("ci.yml", "product-complete")]
     [InlineData("merge-rule.yml", "backstop")]
     [Trait("Category", "Process")]
     public async Task A_native_refusal_fails_the_actual_mirror_step_without_exporting_settings(string file, string name)

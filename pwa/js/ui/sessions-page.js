@@ -548,6 +548,11 @@ export class SessionsPage {
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
         return route.client.request('session.window.show', { id }, { timeoutMs: 15000 });
       },
+      clearInput: (id, confirm) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request('session.input.clear', confirm ? { id, confirm } : { id }, { timeoutMs: 15000 });
+      },
       // #5868's person verbs for one session's inbox (#5891), offered with inbox.person.
       inbox: (verb, session) => {
         const route = this.hosts.route(hostId);

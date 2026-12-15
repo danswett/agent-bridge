@@ -59,7 +59,7 @@ public sealed partial class MailboxActivationTests : IDisposable
             if (plan.Final?.Invoke() is not null) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "stopped")); }
             Sent.Add(send);
             if (send.Enter && Next.Enter is { } status) { return Task.FromResult(new InjectionResult(status, "lost")); }
-            Rows = send.Enter ? Box() : Box(send.Text, Next.Width, Next.Width + 3);
+            Rows = send.Enter || send.Text.EndsWith('\u0015') ? Box() : Box(send.Text, Next.Width, Next.Width + 3); // Ctrl+U: a clear
             if (!send.Enter) { AfterPaste?.Invoke(); }
             if (!send.Enter && PasteResult is { } pasted) { return Task.FromResult(pasted); }
             return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "ok") { TextWritten = send.Text.Length, TextFingerprint = InjectionResult.Fingerprint(send.Text) });
@@ -146,6 +146,27 @@ public sealed partial class MailboxActivationTests : IDisposable
         var composer = Interrupted(); console.Rows = gap ? [.. Box(Ring).Take(3), "\u2503", .. Box(Ring).Skip(3)] : Box(Ring, 60);
         Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
         console.Rows = Box(Ring); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); Assert.DoesNotContain(console.Sent, s => s.Enter);
+    }
+
+    // Owner P0 (Dec 14): an Enter the CLI absorbed leaves the pointer in the box; only text this composer wrote whole and entered, read
+    // back exactly in the same incarnation, is entered again. Other words spend the evidence; a recovered or never-entered ring has none.
+    [Fact]
+    public void Only_its_own_entered_pointer_still_in_the_box_is_entered_again()
+    {
+        var composer = Composer();
+        Assert.False(composer.ReenterOwn(S, Ring, () => true)); // nothing entered yet
+        Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        console.Rows = Box(Ring); // absorbed: still there
+        Assert.False(composer.ReenterOwn(S, "other", () => true));
+        Assert.False(composer.ReenterOwn(S, Ring, () => false));
+        Assert.True(composer.ReenterOwn(S, Ring, () => true));
+        Assert.Equal([false, true, true], console.Sent.Select(s => s.Enter));
+        console.Rows = Box(Ring + " and more"); Assert.False(composer.ReenterOwn(S, Ring, () => true));
+        console.Rows = Box(Ring); Assert.False(composer.ReenterOwn(S, Ring, () => true)); // spent on the other box
+        console.Rows = Box(); Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        console.Rows = Box(Ring); source.Process = new(42, Started.AddSeconds(1)); Assert.False(composer.ReenterOwn(S, Ring, () => true)); // another incarnation
+        source.Process = new(42, Started); console.Rows = Box(); Assert.False(Interrupted().ReenterOwn(S, Ring, () => true)); // never entered
+        Assert.Equal(3, console.Sent.Count(s => s.Enter));
     }
 
     [Fact]

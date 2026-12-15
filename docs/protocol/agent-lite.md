@@ -221,7 +221,8 @@ The receiver and sender preserve `pending`, `queued` and `unconfirmed` separatel
 Only this lane `queued` adds the optional `durable: true` (#6809), which lets the sending host
 release its sender custody; busy Claude's memory-only `queued` and older receivers omit it.
 A durable `queued` acknowledgement's `code` is `accepted; typing at next safe point`
-(messaging audit item 6): admission, not a stall. Once the item is more than 30 s old,
+(messaging audit item 6): admission, not a stall. When a draft has held the unparked lane's input box for 2 min
+(a `composerNotEmpty` verdict seen in the last 10 s), the code is `held: input box not empty` instead. Once the item is more than 30 s old,
 an authenticated same-ID reoffer's acknowledgement adds `; deferred: <reason> since <UTC time>`
 (`yyyy-MM-ddTHH:mm:ssZ`) when the lane knows why it waits: `busy`, `composerNotEmpty` or
 `screenUnreadable` (a readiness verdict seen in the last 10 s), `lane-parked` (since the lane or a doorbell ahead of it parked;
@@ -300,7 +301,9 @@ own `issuedAt`; otherwise it is ignored and the header says `send time not given
 
 When a send ends `unconfirmed` (no acknowledgement in 10 s, the channel lost, or the mode switched off while waiting) the sender
 cannot say whether the text was typed, and `reply-session` prints "Delivery is uncertain; Receipt lookup is unavailable; do not
-resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). The receiver/probe and pipe foundation A
+resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). A channel that never opened, whatever
+ended the open (an I/O error, a refused or failed handshake, a closed relay socket, no answer), is not a lost channel: nothing was
+sent, so the send is offline and the sender's custody holds it for resend under the same request id (#7502). The receiver/probe and pipe foundation A
 are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is **NOT YET BUILT**. The sender contract below is prospective.
 Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
 
