@@ -340,9 +340,9 @@ a name of at most 255 UTF-8 bytes with no control characters.
   the text. Ids are not bound. A changed file list is data the envelope did not sign, and is refused.
 - **Retries.** Each id is derived (HMAC-SHA256 under a key the host process keeps in memory) from the sender, the request, the file's
   position, sha256, size and name, so a retry of the same request puts the same files under the same ids and is the same mail to the
-  inbox, not an identity conflict. To another machine each attempt seals its files afresh, so a retry after the target took the first
-  attempt's files is refused `attachmentFailed` (started differently) until the target's hold on them expires (15 minutes); re-offering
-  the first attempt's blobs follows. The sender's
+  inbox, not an identity conflict; to another machine the host re-offers, for an hour, the blobs the first attempt sealed (overlapping
+  attempts share them). It keeps at most 256 such blobs; with every one in use by an attempt, another file is refused
+  `attachmentFailed` before it is sealed, and can be sent again shortly. The sender's
   credential and the mode are checked again after the files are read and again after another machine has fetched them; if either
   changed meanwhile nothing is signed and the copies are discarded.
 - **Custody.** The inbox claims, stages and names the files in the mail exactly as it does an owner reply's uploads (the keeper sends

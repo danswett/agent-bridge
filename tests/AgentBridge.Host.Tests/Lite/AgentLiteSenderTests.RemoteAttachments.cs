@@ -19,12 +19,18 @@ public partial class AgentLiteSenderTests
         public readonly Dictionary<string, byte[]> Sealed = [];
         public readonly List<string> Forgotten = [];
         public Exception? FetchFails;
-        public int Puts;
+        public Func<byte[], bool> Fails = _ => true;
+        public TaskCompletionSource? Gate;
+        public Func<byte[], bool>? PutFails;
+        public int Puts, Started;
 
         public async Task<BlobRef> PutAsync(string to, string path, string sha256, CancellationToken ct)
         {
             Assert.Equal(Other, to);
+            Interlocked.Increment(ref Started);
+            if (Gate is { } gate) { await gate.Task.WaitAsync(ct); }
             var bytes = await File.ReadAllBytesAsync(path, ct);
+            if (PutFails?.Invoke(bytes) == true) { throw new IOException("relay down"); }
             if (Attachments.Base64Url(SHA256.HashData(bytes)) != sha256) { throw new ArgumentException("changed"); }
             var id = Guid.NewGuid().ToString("N");
             lock (Sealed) { Sealed[id] = bytes; Puts++; }
@@ -37,7 +43,7 @@ public partial class AgentLiteSenderTests
         {
             byte[] bytes;
             lock (Sealed) { bytes = Sealed[blob.Id]; }
-            if (FetchFails is { } e) { throw e; }
+            if (FetchFails is { } e && Fails(bytes)) { throw e; }
             await output.WriteAsync(bytes, cancellationToken);
             progress(bytes.Length);
         }
@@ -188,6 +194,163 @@ public partial class AgentLiteSenderTests
         Assert.Equal(LiteKind.Refused, noStore.Kind);
         Assert.StartsWith(LiteAttachments.Unsupported, noStore.Code);
         Assert.Equal((0, 0, 0, 0), (relay.Puts, target.Asked, r.Link.Opened, r.Signed));
+    }
+
+    // gpt review: a retry after one file failed there re-seals only that one; the file the target already holds keeps its blob.
+    [Fact]
+    public async Task A_retry_after_one_file_failed_there_reseals_only_that_file_and_delivers()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var relay = new BlobRelay { FetchFails = new InvalidDataException("not what was sealed"), Fails = bytes => bytes[0] == 2 };
+        using var target = new Target(relay);
+        ReceivingThere(r, new FileDeliver(new LiteDelivery(true, null)));
+        var sender = Remote(r, relay, target);
+        var input = new LiteSendInput(Other, "agent-b2", "hi", Request: Guid.NewGuid().ToString("D")) { Files = [files.Put("a.txt", [1]), files.Put("b.txt", [2])] };
+
+        var first = await sender.SendAsync(Caller, input, default);
+        relay.FetchFails = null;
+        var again = await sender.SendAsync(Caller, input, default);
+
+        Assert.StartsWith($"{LiteAttachments.Failed}: b.txt", first.Code);
+        Assert.True(again.Kind == LiteKind.Delivered, again.Code);
+        Assert.Equal(3, relay.Puts);
+    }
+
+    // gpt review round 2: a failed upload of one file forgets only what that attempt sealed, and a full cache still finds a retry's own
+    // sealing, so the file the target holds keeps the blob it holds it by.
+    [Fact]
+    public async Task A_failed_upload_or_a_full_cache_never_reseals_a_file_the_target_holds()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var relay = new BlobRelay { FetchFails = new InvalidDataException("not what was sealed"), Fails = bytes => bytes[0] == 2 };
+        using var target = new Target(relay);
+        ReceivingThere(r, new FileDeliver(new LiteDelivery(true, null)));
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => r.Live, () => r.Signer, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20))
+        { Blobs = relay, Requests = target, StagePoll = TimeSpan.FromMilliseconds(10), SealCap = 2 };
+        var input = new LiteSendInput(Other, "agent-b2", "hi", Request: Guid.NewGuid().ToString("D")) { Files = [files.Put("a.txt", [1]), files.Put("b.txt", [2])] };
+
+        var fetchFailed = await sender.SendAsync(Caller, input, default);
+        relay.FetchFails = null;
+        relay.PutFails = bytes => bytes[0] == 2;
+        var putFailed = await sender.SendAsync(Caller, input, default);
+        relay.PutFails = null;
+        var delivered = await sender.SendAsync(Caller, input, default);
+        var atCap = await sender.SendAsync(Caller, input, default);
+
+        Assert.StartsWith($"{LiteAttachments.Failed}: b.txt", fetchFailed.Code);
+        Assert.StartsWith(LiteAttachments.Failed, putFailed.Code);
+        Assert.True(delivered.Kind == LiteKind.Delivered, delivered.Code);
+        Assert.False(atCap.Code?.StartsWith(LiteAttachments.Failed, StringComparison.Ordinal) == true, atCap.Code);
+        Assert.Equal(3, relay.Puts);
+    }
+
+    // gpt review round 3: a target that took the files and then turned off still holds them by their blobs; a retry offers the same.
+    [Fact]
+    public async Task A_target_that_turns_off_after_taking_the_files_finds_them_the_same_on_a_retry()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var relay = new BlobRelay();
+        using var target = new Target(relay);
+        ReceivingThere(r, new FileDeliver(new LiteDelivery(true, null)));
+        var sender = Remote(r, relay, target);
+        var input = new LiteSendInput(Other, "agent-b2", "hi", Request: Guid.NewGuid().ToString("D")) { Files = [files.Put("a.txt", [1])] };
+        target.Answer = request =>
+        {
+            var taken = JsonSerializer.SerializeToElement(new LiteAttachments.Receiver(target.Mode, () => target.Store).Serve(target.Channel, request));
+            target.Answer = _ => JsonSerializer.SerializeToElement(new { refused = LiteReceiver.Off });
+            return JsonSerializer.SerializeToElement(new { files = new[] { new { id = taken.GetProperty("files")[0].GetProperty("id").GetString(), received = 0, complete = false } } });
+        };
+
+        var off = await sender.SendAsync(Caller, input, default);
+        target.Answer = null;
+        var again = await sender.SendAsync(Caller, input, default);
+
+        Assert.Equal((LiteKind.Refused, LiteReceiver.Off), (off.Kind, off.Code));
+        Assert.True(again.Kind == LiteKind.Delivered, again.Code);
+        Assert.Equal(1, relay.Puts);
+    }
+
+    // gpt review round 4: an attempt whose own ask is refused forgets no blob an overlapping attempt has offered and the target holds.
+    [Fact]
+    public async Task A_refused_attempt_forgets_no_blob_an_overlapping_attempt_offered()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var relay = new BlobRelay();
+        using var target = new Target(relay);
+        ReceivingThere(r, new FileDeliver(new LiteDelivery(true, null)));
+        var sender = Remote(r, relay, target);
+        var input = new LiteSendInput(Other, "agent-b2", "hi", Request: Guid.NewGuid().ToString("D")) { Files = [files.Put("a.txt", [1])] };
+        LiteOutcome? overlapping = null;
+        target.Answer = _ =>
+        {
+            // The first attempt's ask: the overlapping retry runs and the target takes its files, then this ask is refused.
+            target.Answer = null;
+            overlapping = Task.Run(() => sender.SendAsync(Caller, input, default)).GetAwaiter().GetResult();
+            return JsonSerializer.SerializeToElement(new { refused = LiteReceiver.Off });
+        };
+
+        var refused = await sender.SendAsync(Caller, input, default);
+        var again = await sender.SendAsync(Caller, input, default);
+
+        Assert.Equal(LiteReceiver.Off, refused.Code);
+        Assert.True(overlapping!.Kind == LiteKind.Delivered, overlapping.Code);
+        Assert.False(again.Code?.StartsWith(LiteAttachments.Failed, StringComparison.Ordinal) == true, again.Code);
+        Assert.Equal(1, relay.Puts);
+    }
+
+    // gpt review: overlapping attempts of one request seal each file once and offer the target the same blob.
+    [Fact]
+    public async Task Overlapping_attempts_of_one_request_share_one_sealing_per_file()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var relay = new BlobRelay { Gate = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        using var target = new Target(relay);
+        ReceivingThere(r, new FileDeliver(new LiteDelivery(true, null)));
+        var sender = Remote(r, relay, target);
+        var input = new LiteSendInput(Other, "agent-b2", "hi", Request: Guid.NewGuid().ToString("D")) { Files = [files.Put("a.txt", [1])] };
+
+        var one = sender.SendAsync(Caller, input, default);
+        var two = sender.SendAsync(Caller, input, default);
+        while (Volatile.Read(ref relay.Started) == 0) { await Task.Delay(5); }
+        await Task.Delay(200);
+        relay.Gate.SetResult();
+        var results = await Task.WhenAll(one, two);
+
+        Assert.Equal(1, relay.Puts);
+        Assert.All(results, o => Assert.False(o.Code?.StartsWith(LiteAttachments.Failed, StringComparison.Ordinal) == true, o.Code));
+    }
+
+    // gpt review round 6: with every cached sealing held by an attempt, another file is refused unsealed, never sealed uncached (a blob no
+    // retry could offer again); once that attempt stops, it goes.
+    [Fact]
+    public async Task A_cache_full_of_held_sealings_refuses_another_file_until_one_is_free()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var relay = new BlobRelay { Gate = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        using var target = new Target(relay);
+        ReceivingThere(r, new FileDeliver(new LiteDelivery(true, null)));
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => r.Live, () => r.Signer, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20))
+        { Blobs = relay, Requests = target, StagePoll = TimeSpan.FromMilliseconds(10), SealCap = 1 };
+        var first = new LiteSendInput(Other, "agent-b2", "hi", Request: Guid.NewGuid().ToString("D")) { Files = [files.Put("a.txt", [1])] };
+        var second = new LiteSendInput(Other, "agent-b2", "hi", Request: Guid.NewGuid().ToString("D")) { Files = [files.Put("b.txt", [2])] };
+
+        var one = sender.SendAsync(Caller, first, default);
+        while (Volatile.Read(ref relay.Started) == 0) { await Task.Delay(5); }
+        var full = await sender.SendAsync(Caller, second, default);
+        relay.Gate.SetResult();
+        var delivered = await one;
+        var later = await sender.SendAsync(Caller, second, default);
+
+        Assert.StartsWith($"{LiteAttachments.Failed}: this host is sending 1 attachments already", full.Code);
+        Assert.True(delivered.Kind == LiteKind.Delivered, delivered.Code);
+        Assert.True(later.Kind == LiteKind.Delivered, later.Code);
+        Assert.Equal(2, relay.Puts);
     }
 
     // A resend re-seals the text alone and the files were staged for one attempt: a message with them is never held for resend.
