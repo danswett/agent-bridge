@@ -459,15 +459,34 @@ public sealed partial class SessionCardViewModel : Observable
 
     void RefreshPrompt()
     {
+        var shown = Shown();
+        promptSeen = prompts.Observe(shown);
+        prompt = PromptOrigin.Of(shown, promptSeen.Repeat, ctx.MachineNameOf);
+        if (promptSeen.Fresh || promptTurn != shown.Activity.Turn) { promptOpen = false; }
+        promptTurn = shown.Activity.Turn;
+    }
+
+    Session Shown()
+    {
         var shown = session;
         if (string.IsNullOrEmpty(shown.Activity.UserMessage) && stored?.PromptFor(shown.Activity.Turn) is { } held)
         {
             shown = shown with { Activity = shown.Activity with { UserMessage = held.Text, UserMessageFrom = held.From, UserMessageLabel = held.Label } };
         }
-        promptSeen = prompts.Observe(shown);
-        prompt = PromptOrigin.Of(shown, promptSeen.Repeat, ctx.MachineNameOf);
-        if (promptSeen.Fresh || promptTurn != shown.Activity.Turn) { promptOpen = false; }
-        promptTurn = shown.Activity.Turn;
+        return shown;
+    }
+
+    // Bumped when the machines' names change, so history drawn with the old names is drawn again.
+    public int MachineNames { get; private set; }
+
+    // A machine arrived or was named since this card's prompt was read: an agent's message from it names it now. The prompt is not
+    // observed again, which would count it as a repeat.
+    public void MachineNamesChanged()
+    {
+        prompt = PromptOrigin.Of(Shown(), promptSeen.Repeat, ctx.MachineNameOf);
+        MachineNames++;
+        Raise(nameof(MachineNames));
+        foreach (var name in ConversationProperties) { Raise(name); }
     }
 
     void OnStoredChanged() => (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>

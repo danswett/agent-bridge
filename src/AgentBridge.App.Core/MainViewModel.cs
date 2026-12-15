@@ -288,6 +288,9 @@ public sealed partial class MainViewModel : Observable
 
     // The name shown for a machine by its relay device id, or by a start of it of at least 8 characters that only one
     // machine's id has (an agent's message label cuts the id short); null for one this app does not list.
+    // Each machine's device id and name, as cards last drew agents' messages with them.
+    string? machineNames;
+
     public string? MachineNameOf(string id)
     {
         if (id.Length < 8) { return null; }
@@ -413,6 +416,12 @@ public sealed partial class MainViewModel : Observable
 
     void RefreshLabels()
     {
+        var names = string.Join('\n', machines.Select(m => $"{(m.IsLocal ? LocalMachineId : m.Key)}\t{m.Name}"));
+        if (names != machineNames)
+        {
+            machineNames = names;
+            foreach (var c in byId.Values) { c.MachineNamesChanged(); }
+        }
         foreach (var choice in Machines)
         {
             if (choice.Key is null) { choice.Label = "All machines"; choice.Short = "All"; continue; }

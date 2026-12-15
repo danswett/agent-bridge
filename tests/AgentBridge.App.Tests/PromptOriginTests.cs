@@ -150,6 +150,20 @@ public sealed class PromptOriginTests
         Assert.Null(main.MachineNameOf("47e5a5f1"));
         Assert.Null(main.MachineNameOf("47e5a5f"));
         Assert.Null(main.MachineNameOf("0123456789abcdef"));
+
+        // A card read before the sender's machine was known names it once the machine arrives, and history is drawn again.
+        var known = false;
+        var card = new SessionCardViewModel(Make.Session() with { Activity = new Activity { UserMessage = "Run it.", UserMessageFrom = UserMessageFrom.Agent,
+            UserMessageLabel = ById, TurnCount = 1 } }, new() { Deliveries = new Deliveries(connection, new LockedDispatcher()), Folds = new FoldStore(null),
+            Capabilities = () => [], MachineNameOf = id => known ? main.MachineNameOf(id) : null });
+        Assert.Equal("From: " + ById, card.PromptLabel);
+        var raised = new List<string?>();
+        card.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        known = true;
+        card.MachineNamesChanged();
+        Assert.Equal("From: a92902d6-a52b-4a20-9322-20df7b5089ea on VM4", card.PromptLabel);
+        Assert.Contains(nameof(SessionCardViewModel.MachineNames), raised);
+        Assert.Contains(nameof(SessionCardViewModel.PromptLabel), raised);
     }
 
     [Fact]

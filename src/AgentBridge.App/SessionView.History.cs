@@ -72,7 +72,7 @@ public sealed partial class SessionView
     {
         var turns = history?.Turns ?? [];
         var liveTurn = Card?.LiveTurn;
-        var key = (history, history?.State, history?.HasOlder, history?.Start, liveTurn, Card?.UserMessage);
+        var key = (history, history?.State, history?.HasOlder, history?.Start, liveTurn, Card?.UserMessage, Card?.MachineNames);
         var retained = turns.Where(t => t.Id != liveTurn).ToArray();
         if (Equals(historyDrawKey, key) && historyDrawn.SequenceEqual(retained)) { return; }
         historyDrawKey = key;
