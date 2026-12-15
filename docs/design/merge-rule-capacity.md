@@ -132,7 +132,8 @@ tests, not tests run or behavior shipped by this documentation-only PR.
 
 ## Option 2: do less work per run, no group change
 
-Keep the global lock and shorten what each run does. The evaluator is already cached in `merge-rule.yml`, keyed on
+Keep the global lock and shorten what each run does. (Superseded Dec 14 by the shipped (C) below: the key is now
+main's sha, by Engineering's condition.) The evaluator is already cached in `merge-rule.yml`, keyed on
 the build inputs (a key on main's sha would be worse: it would miss on every merge to main). So the cache is not
 the lever. R8b's figure is about 33 seconds a run, of which the **judge step is about 22 seconds** (GitHub reads
 for each pull request); 205e98bd is profiling it, and its numbers are the basis for this option, not mine.

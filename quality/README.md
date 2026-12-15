@@ -1201,8 +1201,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Workflow cron/flag changes remain separate; the workflow already ignores this context.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
-     with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
-     its source, and built (then saved) only when main changed it. With `FLEET_MERGERULE`
+     with no 45 second wait and no build: it checks out only main's `quality/`, and a self-contained evaluator
+     is restored from a cache keyed by main's exact commit and the rules' hash, built (then saved) once per
+     main commit, so no .NET install either (#7462). With `FLEET_MERGERULE`
      not `off`, `pull_request_target` admission in `.github/workflows/merge-rule.yml`
      is per pull request and other scoped events' per head. `cancel-in-progress` replaces superseded
      scoped runs even when their job is waiting for the writer lock. The running writer's `always()`

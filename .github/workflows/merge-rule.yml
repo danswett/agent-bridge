@@ -235,7 +235,10 @@ jobs:
       - name: Main's commit, which the evaluator and its rules are pinned to
         id: main
         if: always() && !failure()
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        # An assignment, so bash -e stops the job if git can't name the commit (an echo would hide it).
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       # The built evaluator, self-contained (no .NET install), kept per main's exact commit and its rules: a hit is
       # what building that commit produces, so a pull request can't change how it is judged. Only main's workflow
       # runs here, in main's cache scope, so no pull request can plant a binary. A miss builds below and saves it.
@@ -246,6 +249,8 @@ jobs:
         with:
           path: ${{ runner.temp }}/merge-rule-evaluator
           key: merge-rule-evaluator-sc-${{ runner.os }}-${{ steps.main.outputs.sha }}-${{ hashFiles('quality/merge-rule.yml', 'quality/catalog.yml') }}
+      # The sparse checkout is blobless; widening fetches main's blobs anonymously, which works because this
+      # repository is public (no credential is persisted above).
       - name: Main's whole tree, to build its evaluator
         if: always() && !failure() && (vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true')
         run: git sparse-checkout disable
