@@ -399,6 +399,18 @@ public sealed class CopilotMcpSetupTests : IDisposable
     }
 
     [Fact]
+    public async Task A_malformed_mcpServers_map_is_not_read_as_a_removal()
+    {
+        Assert.True((await Install(false)).Completed);
+        Assert.NotNull(setup.AutoRegisterMcp());
+        File.WriteAllText(Config, """{"mcpServers":[]}""");
+
+        Assert.Null(setup.AutoRegisterMcp());
+        Assert.False(File.Exists(Path.Combine(Profile, "mcp-optout.json")));
+        Assert.True(File.Exists(Ownership));
+    }
+
+    [Fact]
     public async Task Removing_Copilots_setup_keeps_slipgates_out_of_a_later_setup_without_the_MCP_tick()
     {
         PersonalConfig();

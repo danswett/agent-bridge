@@ -39,8 +39,8 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
             var bytes = Read(System.IO.Path.Combine(home, "mcp-config.json"));
             if (bytes == null) return true;
             using var document = Parse(bytes);
-            return !(document.RootElement.TryGetProperty("mcpServers", out var servers) && servers.ValueKind == JsonValueKind.Object
-                && (servers.TryGetProperty(Name, out _) || servers.TryGetProperty(LegacyName, out _)));
+            if (!document.RootElement.TryGetProperty("mcpServers", out var servers)) return true;
+            return servers.ValueKind == JsonValueKind.Object && !servers.TryGetProperty(Name, out _) && !servers.TryGetProperty(LegacyName, out _);
         }
         catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException or NotSupportedException
             or IOException or UnauthorizedAccessException) { return false; }
