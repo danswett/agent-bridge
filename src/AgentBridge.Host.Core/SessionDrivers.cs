@@ -359,8 +359,7 @@ public sealed partial class SessionDriver
             else if (said is not null && said != lastMessage && expectedMail.Count > 0 && full.Activity.UserMessage is { } shown)
             {
                 expectedMail.RemoveAll(e => now - e.At >= ExpectedFor);
-                // Exactly, or (a long message's prompt cut to its limit) its start, as Matches judges an arm's words.
-                var i = expectedMail.FindIndex(e => Matches(e.Words, shown));
+                var i = expectedMail.FindIndex(e => MailMatches(e.Words, shown));
                 if (i >= 0) { (agentPrompt, agentPromptLabel) = (said, expectedMail[i].Label); expectedMail.RemoveAt(i); }
             }
             if (prompts is not null) { lastPrompts = prompts; }
@@ -414,6 +413,14 @@ public sealed partial class SessionDriver
         return (cut ?? Cut(shown))
             && (words.StartsWith(said, StringComparison.Ordinal)
                 || Enumerable.Range(1, said.Length - 1).Any(i => said[i - 1] == ' ' && Attachments().IsMatch(said[..(i - 1)]) && words.StartsWith(said[i..], StringComparison.Ordinal)));
+    }
+
+    // Inbox mail is delivered as its own words, one text block, nothing put before them: exactly those words, or (a long message's prompt cut
+    // to its limit) their start. Never Matches' attachment branch: a person's "@file <the words>" is the person's.
+    static bool MailMatches(string words, string shown)
+    {
+        var said = Collapse(shown);
+        return said == words || Cut(shown) && said.Length > 0 && words.StartsWith(said, StringComparison.Ordinal);
     }
 
     [GeneratedRegex(@"^(?:@\S+|(?:\[Image #\d+\])+)(?: (?:@\S+|(?:\[Image #\d+\])+))*$")]

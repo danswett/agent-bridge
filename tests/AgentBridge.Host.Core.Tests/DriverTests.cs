@@ -53,10 +53,16 @@ public class DriverTests
         Assert.False(d.PromptIsAgents);
         d.Observe(At(6, SessionStatus.Working, "[Slipgates · from an agent on A] three and more"), Fixture.T0.AddMinutes(24), drivers.Arm);
         Assert.False(d.PromptIsAgents);
+        // A person's prompt that names a file before the expected words is the person's, and leaves the mail expected.
+        d.ExpectAgentPrompt(Fixture.T0, "[Slipgates · from an agent on D] four", "agent:d/s4", "s4 on D");
+        d.Observe(At(8, SessionStatus.Working, "@notes.md [Slipgates · from an agent on D] four"), Fixture.T0.AddMinutes(24), drivers.Arm);
+        Assert.False(d.PromptIsAgents);
+        d.Observe(At(9, SessionStatus.Working, "[Slipgates · from an agent on D] four"), Fixture.T0.AddMinutes(24), drivers.Arm);
+        Assert.Equal((true, "s4 on D"), d.PromptSender);
         // A long message's prompt is shown cut to its limit: its start still matches.
         var whole = "[Slipgates · from an agent on C] " + new string('x', 4000);
         d.ExpectAgentPrompt(Fixture.T0, whole, "agent:c/s3", "s3 on C");
-        d.Observe(At(7, SessionStatus.Working, Limits.KeepStart(whole, Limits.UserMessage)), Fixture.T0.AddMinutes(25), drivers.Arm);
+        d.Observe(At(10, SessionStatus.Working, Limits.KeepStart(whole, Limits.UserMessage)), Fixture.T0.AddMinutes(25), drivers.Arm);
         Assert.Equal((true, "s3 on C"), d.PromptSender);
     }
 
