@@ -55,7 +55,7 @@ public interface ILiteLaunches
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null, IProcessInspector? processes = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null, IProcessInspector? processes = null, IInputOwnership? ownership = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
@@ -92,7 +92,7 @@ public static class LiteComposition
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
                 recovery: recovery) { RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
-                    id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers),
+                    id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers, ownership),
                 // Owner (Dec 13): a stuck box is flagged to the Chief. HOLD plan B1b: to its seat's holder, here or on its host, through the
                 // sender the host sets once its seat client, registry and peer link exist (Program); until then it is logged only.
                 Flag = (stuck, hold) =>
@@ -116,7 +116,7 @@ public static class LiteComposition
     internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,
         InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, SessionProcess, bool, bool> keys, Func<string?>? readOnly = null,
-        Func<string, bool>? fleetLaunched = null, SessionDrivers? drivers = null) => (journal, on) =>
+        Func<string, bool>? fleetLaunched = null, SessionDrivers? drivers = null, IInputOwnership? ownership = null) => (journal, on) =>
     {
         bool Writable() => readOnly?.Invoke() is null;
         var defaultProfile = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "default";
@@ -138,7 +138,7 @@ public static class LiteComposition
             var turns = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys); // #6191: and the lane's switch
             // Owner, Dec 13: the doorbell's own lines are drawn as the mailbox's, never the person's (AttributedDoorbellComposer).
-            var ringer = new DoorbellRinger(store, journal, drivers is null ? composer : new AttributedDoorbellComposer(composer, drivers, time), time, log, gate, readers.Version);
+            var ringer = new DoorbellRinger(store, journal, drivers is null ? composer : new AttributedDoorbellComposer(composer, drivers, time), time, log, gate, readers.Version, ownership);
             var delivery = new MailboxDelivery(() => on() ? MailboxMode(folder, settings, readOnly) : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, Fleet, readers,
                 store, ringer, journal, s => { var now = source.Get(s); if (now?.Activity?.Turn is { } turn) { turns[s] = turn; } else { turns.TryRemove(s, out _); } return now is null ? 0 : Consumed(now); },
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())

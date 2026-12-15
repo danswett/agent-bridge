@@ -275,8 +275,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         }
     }
 
-    // Built observes only; recovery probes can initialize a newly enabled lane.
-    DeliveryLaneScheduler? Built { get { lock (sync) { return scheduler; } } }
+    // Built observes only (it never opens a journal; r-l reads its request bindings); recovery probes can initialize a newly enabled lane.
+    internal DeliveryLaneScheduler? Built { get { lock (sync) { return scheduler; } } }
 
     // #6401: the host's own interrupted pastes an earlier run left in a still-running process's box park that lane again, clear-only.
     // A record whose session is not seen yet waits in `unseenResidues` and is tried again when that session next changes (HasPending).
