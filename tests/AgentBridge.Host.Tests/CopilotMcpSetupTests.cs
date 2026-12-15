@@ -90,6 +90,8 @@ public sealed class CopilotMcpSetupTests : IDisposable
         File.Delete(pointer);
         File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":false}}""");
         (installed, _) = Installed();
+        var logged = new List<string>();
+        installed.McpLog = logged.Add;
 
         installed.RefreshMcpPointer();
         Assert.NotNull(installed.MessagingMcp(true, ownedOnly: true));
@@ -98,6 +100,7 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal(Path.Combine(install, "current", "agent-bridge-host.exe"), (string?)entry["command"]);
         Assert.Equal(["mcp"], entry["args"]!.AsArray().Select(a => (string?)a));
         Assert.StartsWith("[mcp-shim-direct] ", installed.McpShimProblem);
+        Assert.Equal([installed.McpShimProblem!], logged);
         Assert.True(File.Exists(pointer));
 
         File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":true}}""");
