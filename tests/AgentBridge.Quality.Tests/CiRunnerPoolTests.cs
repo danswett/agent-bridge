@@ -28,11 +28,11 @@ public class CiRunnerPoolTests
     // Windows runners (any pool) of each VM's idle ab-ci-main runners, and still keeps one back for the next plan. A busy Linux
     // runner on the VM does not count: Linux shards have their own bound, so a PR's Linux shards cannot shut a push out of a VM.
     [Theory]
-    [InlineData(null, "[1,2,3,4,5]", "per-VM cap (3)")]
-    [InlineData("5", "[1,2,3,4,5,6,7,8]", "per-VM cap (5)")]
-    [InlineData("0", "[1,2,3,4,5]", "per-VM cap (3)")]
-    [InlineData("x", "[1,2,3,4,5]", "per-VM cap (3)")]
-    [InlineData("16", "[1,2,3,4,5,6,7,8,9]", "none")]
+    [InlineData(null, "[7,5,6,8,9]", "per-VM cap (3)")]
+    [InlineData("5", "[7,5,6,8,9,3,4,1]", "per-VM cap (5)")]
+    [InlineData("0", "[7,5,6,8,9]", "per-VM cap (3)")]
+    [InlineData("x", "[7,5,6,8,9]", "per-VM cap (3)")]
+    [InlineData("16", "[7,5,6,8,9,3,4,1,2]", "none")]
     public void A_push_admits_at_most_the_per_vm_cap_minus_each_vms_busy_windows_runners(string? cap, string expected, string reason)
     {
         // vm01: 6 idle, 2 busy (one ab-ci-pr). vm02: 4 idle, 1 busy Linux runner. One idle runner whose name names no VM.
@@ -52,12 +52,12 @@ public class CiRunnerPoolTests
     // plan still in progress held its runner then too, so the cap does not count it; a hosted plan, a name that is not an
     // ab-ci-vmN runner's, or a failed read counts as before.
     [Theory]
-    [InlineData("ab-ci-vm01-7", 0, "[1,2,3,4,5,6]")]
-    [InlineData("GitHub Actions 12|ab-ci-vm01-7", 0, "[1,2,3,4,5,6]")]
-    [InlineData("ab-ci-vm02-1", 0, "[1,2,3,4,5]")]
-    [InlineData("ab-ci-vm01-7 x", 0, "[1,2,3,4,5]")]
-    [InlineData("GitHub Actions 12", 0, "[1,2,3,4,5]")]
-    [InlineData("ab-ci-vm01-7", 1, "[1,2,3,4,5]")]
+    [InlineData("ab-ci-vm01-7", 0, "[7,5,6,8,9,3]")]
+    [InlineData("GitHub Actions 12|ab-ci-vm01-7", 0, "[7,5,6,8,9,3]")]
+    [InlineData("ab-ci-vm02-1", 0, "[7,5,6,8,9]")]
+    [InlineData("ab-ci-vm01-7 x", 0, "[7,5,6,8,9]")]
+    [InlineData("GitHub Actions 12", 0, "[7,5,6,8,9]")]
+    [InlineData("ab-ci-vm01-7", 1, "[7,5,6,8,9]")]
     public void A_push_does_not_count_its_own_plan_runner_against_the_per_vm_cap(string plan, int fail, string expected)
     {
         var runners = Enumerable.Range(1, 6).Select(i => Runner("ab-ci-main", name: $"ab-ci-vm01-{i}"))
@@ -169,11 +169,11 @@ public class CiRunnerPoolTests
     // shards can never hold every runner that plan needs; a pull request's pool keeps nothing back.
     [InlineData("push", 0, "[]")]
     [InlineData("push", 1, "[]")]
-    [InlineData("push", 2, "[1]")]
-    [InlineData("push", 4, "[1,2,3]")]
-    [InlineData("push", 6, "[1,2,3,4,5]")]
-    [InlineData("push", 8, "[1,2,3,4,5,6,7]")]
-    [InlineData("push", 10, "[1,2,3,4,5,6,7,8,9]")]
+    [InlineData("push", 2, "[7]")]
+    [InlineData("push", 4, "[7,5,6]")]
+    [InlineData("push", 6, "[7,5,6,8,9]")]
+    [InlineData("push", 8, "[7,5,6,8,9,3,4]")]
+    [InlineData("push", 10, "[7,5,6,8,9,3,4,1,2]")]
     [InlineData("pull_request", 0, "[]")]
     [InlineData("pull_request", 1, "[8]")]
     [InlineData("pull_request", 3, "[8,9]")]
@@ -187,10 +187,22 @@ public class CiRunnerPoolTests
         Assert.Equal(expected, RunPool(eventName, JsonSerializer.Serialize(pages)).Shards);
     }
 
+    // Self-hosted, the NuGet cache is saved by the shard a push admits first: any other shard could stay hosted on every run
+    // and leave the self-hosted key unwritten.
+    [Fact]
+    public void The_self_hosted_nuget_cache_writer_is_the_first_shard_a_push_admits()
+    {
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = 2, runners = new[] { Runner("ab-ci-main"), Runner("ab-ci-main") } } });
+        var first = RunPool("push", pages).Shards.Trim('[', ']');
+        var save = ((YamlSequenceNode)((YamlMappingNode)Jobs()["product"])["steps"]).Children.Cast<YamlMappingNode>()
+            .Single(s => Text(s, "name") == "Save NuGet packages to main's cache");
+        Assert.Contains($"\"self-hosted-{first}\"", Text(save, "if"), StringComparison.Ordinal);
+    }
+
     // #5532: GitHub lists at most 100 runners per page, so idle capacity past the 100th runner is only on a later
     // page, and a read that stopped early must not pass as the whole inventory.
     [Theory]
-    [InlineData(2, false, "[1,2]")]
+    [InlineData(2, false, "[7,5]")]
     [InlineData(1, false, "[]")]
     [InlineData(1, true, "[]")]
     public void Eligible_runners_are_counted_across_every_page_and_a_missing_or_failed_page_stays_hosted(int pagesRead, bool fail, string expected)

@@ -87,7 +87,8 @@ static class RunnerPoolPolicy
                 }).Count
                 $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
                 $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
-                $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4, 5, 6, 7, 8, 9) } else { @(8, 9) }
+                # Lightest Windows shards first: a self-hosted runner runs a shard slower than a hosted one, so shards 1-2 stay hosted longest.
+                $eligible = if ($env:EVENT -eq 'push') { @(7, 5, 6, 8, 9, 3, 4, 1, 2) } else { @(8, 9) }
                 $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
                 # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
                 # most the cap minus the VM's busy Windows runners (any pool) of its idle ones (ab-ci-vmN-*), and route the rest hosted.
