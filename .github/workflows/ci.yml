@@ -1828,7 +1828,7 @@ jobs:
     # Not in plan's own runner: a failing check there would skip every job that needs the plan.
     needs: plan
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-node == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_LINUX_PRODUCT == 'true' && fromJSON('["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
@@ -1837,6 +1837,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # On a push to main these jobs may run on a reused ab-ci-linux runner (docs/design/ci-runners.md, "Light jobs on
+      # ab-ci-linux"): npm's and NuGet's folders and MSBuild's nodes for this job alone, in a clean workspace.
+      - name: npm, NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
+        shell: bash
+        run: |
+          t="$RUNNER_TEMP"
+          printf '%s\n' "NUGET_PACKAGES=$t/nuget-packages" "NUGET_HTTP_CACHE_PATH=$t/nuget-http" "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins" "DOTNET_CLI_HOME=$t/dotnet-home" "MSBUILDDISABLENODEREUSE=1" "npm_config_cache=$t/npm-cache" >> "$GITHUB_ENV"
+          git clean -ffdx
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -1862,11 +1870,15 @@ jobs:
       - name: Playwright's system packages leave a slow apt mirror only for Canonical's archive
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'playwright-apt')) }}
         run: bash .github/actions/playwright-system-packages/test.sh
+      - name: Stop this job's build servers
+        if: always()
+        shell: bash
+        run: if command -v dotnet >/dev/null; then dotnet build-server shutdown; fi
 
   light-dotnet:
     needs: plan
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-dotnet == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_LINUX_PRODUCT == 'true' && fromJSON('["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
@@ -1875,6 +1887,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # On a push to main these jobs may run on a reused ab-ci-linux runner (docs/design/ci-runners.md, "Light jobs on
+      # ab-ci-linux"): npm's and NuGet's folders and MSBuild's nodes for this job alone, in a clean workspace.
+      - name: npm, NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
+        shell: bash
+        run: |
+          t="$RUNNER_TEMP"
+          printf '%s\n' "NUGET_PACKAGES=$t/nuget-packages" "NUGET_HTTP_CACHE_PATH=$t/nuget-http" "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins" "DOTNET_CLI_HOME=$t/dotnet-home" "MSBUILDDISABLENODEREUSE=1" "npm_config_cache=$t/npm-cache" >> "$GITHUB_ENV"
+          git clean -ffdx
+      # The ab-ci runners reach NuGet only through their mirror, as product's self-hosted legs do.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: runner.environment == 'self-hosted'
+        with:
+          dotnet-version: '10.0.404'
+      - name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          cfg="$RUNNER_TEMP/mirror-$(cat /proc/sys/kernel/random/uuid).nuget.config"
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out "$cfg"
+          printf '%s\n' "RestoreConfigFile=$cfg" "NUGET_MIRROR_CONFIG=$cfg" >> "$GITHUB_ENV"
       - name: The lab drafts plan only and refuse execution
         # Against a stand-in for az: nothing reaches Azure.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-scripts')) }}
@@ -1950,11 +1982,15 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/lab/test-nightly.ps1
+      - name: Stop this job's build servers
+        if: always()
+        shell: bash
+        run: if command -v dotnet >/dev/null; then dotnet build-server shutdown; fi
 
   light-pwa:
     needs: plan
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-pwa == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_LINUX_PRODUCT == 'true' && fromJSON('["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
@@ -1963,6 +1999,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # On a push to main these jobs may run on a reused ab-ci-linux runner (docs/design/ci-runners.md, "Light jobs on
+      # ab-ci-linux"): npm's and NuGet's folders and MSBuild's nodes for this job alone, in a clean workspace.
+      - name: npm, NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
+        shell: bash
+        run: |
+          t="$RUNNER_TEMP"
+          printf '%s\n' "NUGET_PACKAGES=$t/nuget-packages" "NUGET_HTTP_CACHE_PATH=$t/nuget-http" "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins" "DOTNET_CLI_HOME=$t/dotnet-home" "MSBUILDDISABLENODEREUSE=1" "npm_config_cache=$t/npm-cache" >> "$GITHUB_ENV"
+          git clean -ffdx
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -2085,6 +2129,10 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             echo "::warning title=docs-links::lychee found broken links or anchors (exit $rc); the job summary lists them."
           fi
+      - name: Stop this job's build servers
+        if: always()
+        shell: bash
+        run: if command -v dotnet >/dev/null; then dotnet build-server shutdown; fi
 
   quality-gate:
     # The one check that sums up this workflow (quality/README.md §4.7), and the one to make
