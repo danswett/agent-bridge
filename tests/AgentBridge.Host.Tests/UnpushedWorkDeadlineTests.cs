@@ -146,6 +146,19 @@ public sealed class UnpushedWorkDeadlineTests
         Assert.Equal(1, calls);
     }
 
+    // Self-review: the walk for a .git above the folder spends the same one deadline; past it, "no repository" is never believed.
+    [Fact]
+    public void A_no_repository_answer_past_the_deadline_is_pending()
+    {
+        var expired = false;
+        var elapsed = TimeSpan.Zero;
+        var outside = Path.Combine(Path.GetTempPath(), "unpushed-none-" + Guid.NewGuid().ToString("N")[..8]);
+        Assert.True(UnpushedWork.Pending(outside, null, TimeSpan.FromSeconds(5), () => expired = true,
+            startGit: _ => { elapsed = TimeSpan.FromSeconds(6); return new GitProcess { ExitCode = 128, Error = Task.FromResult("fatal: not a git repository (or any of the parent directories): .git") }; },
+            elapsed: () => elapsed));
+        Assert.True(expired);
+    }
+
     [Fact]
     public void A_failed_pipe_is_pending_and_cleans_up_git()
     {

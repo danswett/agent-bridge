@@ -29,7 +29,7 @@ internal static class UnpushedWork
             var notRepository = false;
             var status = Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, (exit, error) => notRepository = NotRepository(exit, error),
                 "-c", "status.showUntrackedFiles=all", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none");
-            if (notRepository && !GitEntryAbove(folder)) { return false; }
+            if (notRepository && NoGitEntryAbove(folder, bound, elapsed, deadlineExpired)) { return false; }
             if (status is not { Length: 0 }) { return true; }
             if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "stash", "list") is not { Length: 0 }) { return true; }
             if (Run(folder, elapsed, startGit, bound, inherited, deadlineExpired, "for-each-ref", "--format=%(upstream)%00%(upstream:track)%00", "refs/heads") is not { } branches) { return true; }
@@ -51,20 +51,29 @@ internal static class UnpushedWork
     internal static bool NotRepository(int exit, string error) =>
         exit == 128 && error.Contains("not a git repository (or any of the parent directories)", StringComparison.Ordinal);
 
-    // Any .git file or folder in the folder or above it: then a failure is a repository git cannot read, never "no repository". A folder that
-    // cannot be inspected counts as having one (fail closed).
-    static bool GitEntryAbove(string folder)
+    // True only when no .git file or folder is in the folder or above it, each confirmed absent; then git's "no repository" is believed. A path
+    // that cannot be inspected counts as a .git (fail closed), and the walk is held to what is left of the check's one deadline on its own
+    // thread (a stalled share never holds the caller): past it the answer is pending.
+    static bool NoGitEntryAbove(string folder, TimeSpan bound, Func<TimeSpan> elapsed, Action? deadlineExpired)
+    {
+        var walk = Task.Factory.StartNew(() => NoGitEntry(folder), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        if (WaitForGit(walk, bound, elapsed())) { return walk.Result; }
+        deadlineExpired?.Invoke();
+        return false;
+    }
+
+    static bool NoGitEntry(string folder)
     {
         try
         {
             for (var dir = new DirectoryInfo(Path.GetFullPath(folder)); dir is not null; dir = dir.Parent)
             {
-                if (Path.Exists(Path.Combine(dir.FullName, ".git"))) { return true; }
+                try { File.GetAttributes(Path.Combine(dir.FullName, ".git")); return false; }
+                catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
             }
-            return false;
+            return true;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
-        { return true; }
+        catch (Exception) { return false; }
     }
 
     // null for any failure or for the deadline, so a failed or slow read is never taken for "nothing pending".
