@@ -8,7 +8,7 @@ namespace AgentBridge.Host.Delivery;
 // everything in ~/.copilot/mcp-config.json and has no flag for "only these", so the host reads
 // the server names there at every launch (never cached: a server added since is still denied)
 // and passes --disable-mcp-server for each one the role's launch.workerMcp entry does not list.
-// A role with no entry keeps none. Only names are read and counted; no name or definition is
+// A role with no entry keeps none but the messaging server (Messaging below). Only names are read and counted; no name or definition is
 // ever logged. A server added between this read and the agent's own read of the file would
 // load: a window of milliseconds, accepted rather than guarded with a timer or a copy of the
 // whole Copilot home.
