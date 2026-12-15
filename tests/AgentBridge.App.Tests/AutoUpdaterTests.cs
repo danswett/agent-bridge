@@ -36,7 +36,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     readonly string app = Path.Combine(Path.GetTempPath(), "abu-" + Guid.NewGuid().ToString("N")[..8]);
     // An update window open all day (#4468): these tests are of what happens inside it, at Make.T0 (21:00 Pacific, outside
     // the default 02:00-05:00). The window's own tests set the default back (DefaultWindow).
-    AppPreferences prefs = new() { InstallWindowStart = "00:00", InstallWindowEnd = "00:00" };
+    // Restart to update, chosen: these tests follow what a person's press does; each test of Install between turns sets it.
+    AppPreferences prefs = new() { InstallWindowStart = "00:00", InstallWindowEnd = "00:00", WhenUpdateReady = UpdateWhenReady.RestartToUpdate };
     Action<AppPreferences>? saved;
     HostConnection connection = null!;
     HostManager manager = null!;
@@ -1726,18 +1727,20 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     // hold it; unread sessions still do (#6500, #6530).
     void InstallBetweenTurns() => prefs = prefs with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns };
 
+    // Owner, Dec 14 15:09: machines take updates as often as they are offered. Unset is Install between turns, so every
+    // machine nobody set moves over; a person's explicit Restart to update stays.
     [Fact]
-    public void When_an_update_is_ready_is_Restart_to_update_on_a_machine_nobody_set()
+    public void When_an_update_is_ready_is_Install_between_turns_on_a_machine_nobody_set()
     {
-        Assert.Equal(UpdateWhenReady.RestartToUpdate, new AppPreferences().WhenReady);
+        Assert.Equal(UpdateWhenReady.InstallBetweenTurns, new AppPreferences().WhenReady);
         // Unset stays unset when saved, so a later default (Product's, for agent machines) reaches it.
         var file = Path.Combine(app, "prefs.json");
         new AppPreferences().Save(file);
         Assert.Null(AppPreferences.Load(file).WhenUpdateReady);
         Assert.DoesNotContain("whenReady", File.ReadAllText(file), StringComparison.Ordinal);
         Assert.DoesNotContain("whenUpdateReady", File.ReadAllText(file), StringComparison.Ordinal);
-        (new AppPreferences() with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns }).Save(file);
-        Assert.Equal(UpdateWhenReady.InstallBetweenTurns, AppPreferences.Load(file).WhenReady);
+        (new AppPreferences() with { WhenUpdateReady = UpdateWhenReady.RestartToUpdate }).Save(file);
+        Assert.Equal(UpdateWhenReady.RestartToUpdate, AppPreferences.Load(file).WhenReady);
     }
 
     [Fact]

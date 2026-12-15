@@ -18,7 +18,8 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
     readonly Package package = new();
     readonly List<string> log = [];
     FakeTimeProvider clock = new(Make.T0);
-    AppPreferences prefs = new();
+    // A press from another device is what these follow: a machine set to Restart to update installs nothing by itself.
+    AppPreferences prefs = new() { WhenUpdateReady = UpdateWhenReady.RestartToUpdate };
     bool saveFails;
     Exception? freshStatusFailure;
     readonly List<AppPreferences> saves = [];

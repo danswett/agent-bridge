@@ -8,12 +8,12 @@ namespace AgentBridge.App.Core;
 
 // Downloads updates in the background, and installs them as Settings' "When an update is ready"
 // says, per machine and profile (owner decision on #689, 6674007815; Product, 6674016765):
-// * Restart to update (the default, for a machine a person uses; #516): only when a person asks.
+// * Restart to update (for a machine a person uses, when a person chose it; #516): only when a person asks.
 //   The release waits, ready (Ready), for as long as it takes: the app's banner and Settings offer
 //   Restart to update. Before #516 the app installed by itself once the host had been idle for two
 //   minutes, or after six hours whatever it was doing, and so exited under the person without a
 //   word.
-// * Install between turns (for a machine agents use): by itself, at the first moment no session
+// * Install between turns (the default since Dec 14: machines take updates as often as they are offered): by itself, at the first moment no session
 //   here has a turn running or a question waiting, over a snapshot settled for SettleFor (not
 //   two minutes idle, which a machine of busy agents never reaches). A running turn does
 //   not hold the update (#6500), nor does a pending question (#6530): with a complete snapshot,
