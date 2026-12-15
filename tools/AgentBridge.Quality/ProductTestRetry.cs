@@ -180,7 +180,7 @@ internal static class ProductTestRetry
         return cap;
     }
     // A Linux runner's shard runs one project at a time; this is each test host's processor count (#7594). Physical cores and the
-    // Windows runner folders can't be read there, and three projects at full width per runner timed out real-time test backstops on VM7.
+    // Windows runner folders can't be read there, and three projects at full width per runner timed out real-time test backstops on one VM.
     internal static int LinuxCap(Func<string, string?> env, Func<(int Cpus, int Runners)> share, TextWriter output)
     {
         if (env("RUNNER_ENVIRONMENT") != "self-hosted") return 0;
