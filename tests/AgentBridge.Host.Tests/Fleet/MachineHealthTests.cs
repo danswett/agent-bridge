@@ -31,6 +31,26 @@ public sealed class MachineHealthTests
         Assert.Null(health.Fresh(Start.AddSeconds(-61)));
     }
 
+    // Owner, Dec 15: the host's channel and architecture ride the roster's health beside its version, in fixed words only.
+    [Theory]
+    [InlineData("hostChannel", "release", true)]
+    [InlineData("hostChannel", "dev", true)]
+    [InlineData("hostChannel", "beta", false)]
+    [InlineData("hostArch", "x64", true)]
+    [InlineData("hostArch", "arm64", true)]
+    [InlineData("hostArch", "x86", true)]
+    [InlineData("hostArch", "ppc64", false)]
+    public void Host_channel_and_architecture_ride_health_in_fixed_words(string member, string value, bool accepted)
+    {
+        using var doc = JsonDocument.Parse($$$"""{"{{{member}}}":{"value":"{{{value}}}","observedAt":"2026-12-01T12:00:00Z"}}""");
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.Equal(value, (member == "hostChannel" ? health!.HostChannel : health!.HostArch)!.Value);
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
     public MachineHealthTests()
     {
         world.Genesis("P");
