@@ -125,8 +125,10 @@ public sealed partial class SessionDriver
     long generation;
     // Inbox mail the host took custody of for an inbox-owned (headless) session, by its exact framed words, each with its sender's label:
     // the keeper delivers it later, in order, and nothing is typed for an arm to watch. A new prompt that is one of these words is the agent's;
-    // each is spent once (the same words mailed twice are expected twice). Bounded, oldest out, and forgotten after ExpectedFor.
-    readonly List<(string Words, string? Label, DateTimeOffset At, object Mail)> expectedMail = [];
+    // each is spent once. Keyed by the mail's request id: the same words mailed twice are expected twice, and a retry of one request is one
+    // expectation (a spent one is not expected again). Bounded, oldest out, and forgotten after ExpectedFor.
+    readonly List<(string Words, string? Label, DateTimeOffset At, string Key)> expectedMail = [];
+    readonly List<(string Key, DateTimeOffset At)> spentMail = [];
     internal const int MaxExpectedMail = 64;
     internal static readonly TimeSpan ExpectedFor = TimeSpan.FromHours(6);
 
@@ -186,26 +188,27 @@ public sealed partial class SessionDriver
 
     // An agent's mail the inbox took custody of (LiteDeliver's inbox path): its prompt, when the keeper delivers it, is the agent's. The driver
     // shown is not changed: no keys go, and the person may type at the machine meanwhile.
-    // Returns this mail's handle, for WithdrawAgentPrompt.
-    public object? ExpectAgentPrompt(DateTimeOffset now, string words, string? agentPrincipal, string? label)
+    // True when this call added the expectation (not a retry of a request already expected or spent): only then may WithdrawAgentPrompt
+    // take it back.
+    public bool ExpectAgentPrompt(DateTimeOffset now, string request, string words, string? agentPrincipal, string? label)
     {
-        if (Collapse(words) is not { Length: > 0 } said) { return null; }
-        var mail = new object();
+        if (string.IsNullOrEmpty(request) || Collapse(words) is not { Length: > 0 } said) { return false; }
         lock (gate)
         {
             expectedMail.RemoveAll(e => now - e.At >= ExpectedFor);
-            expectedMail.Add((said, Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel), now, mail));
+            spentMail.RemoveAll(e => now - e.At >= ExpectedFor);
+            if (expectedMail.Exists(e => e.Key == request) || spentMail.Exists(e => e.Key == request)) { return false; }
+            expectedMail.Add((said, Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel), now, request));
             if (expectedMail.Count > MaxExpectedMail) { expectedMail.RemoveAt(0); }
+            return true;
         }
-        return mail;
     }
 
-    // Mail expected before the inbox answered that the inbox then refused (no custody): it will never be delivered, so it is not expected.
-    // Only that mail: the same words still in custody stay expected.
-    public void WithdrawAgentPrompt(object? mail)
+    // Mail expected before the inbox answered that the inbox then took no custody of: it will never be delivered, so it is not expected.
+    // Only that request: other mail in the same words stays expected.
+    public void WithdrawAgentPrompt(string request)
     {
-        if (mail is null) { return; }
-        lock (gate) { expectedMail.RemoveAll(e => ReferenceEquals(e.Mail, mail)); }
+        lock (gate) { expectedMail.RemoveAll(e => e.Key == request); }
     }
 
     // An answer continues the turn it was asked in: that turn is the answerer's from now on, and
@@ -371,7 +374,13 @@ public sealed partial class SessionDriver
             {
                 expectedMail.RemoveAll(e => now - e.At >= ExpectedFor);
                 var i = expectedMail.FindIndex(e => MailMatches(e.Words, shown));
-                if (i >= 0) { (agentPrompt, agentPromptLabel) = (said, expectedMail[i].Label); expectedMail.RemoveAt(i); }
+                if (i >= 0)
+                {
+                    (agentPrompt, agentPromptLabel) = (said, expectedMail[i].Label);
+                    spentMail.Add((expectedMail[i].Key, now));
+                    if (spentMail.Count > MaxExpectedMail) { spentMail.RemoveAt(0); }
+                    expectedMail.RemoveAt(i);
+                }
             }
             if (prompts is not null) { lastPrompts = prompts; }
             lastMessage = said;

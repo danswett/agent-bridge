@@ -398,13 +398,15 @@ public sealed class LiteDeliver(
         { return Refused(LiteCodes.NotReplyTarget); }
         var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender };
         // When the keeper delivers it, the prompt is this agent's (no keys go, so no arm can watch for it). Expected before custody: the inbox
-        // wakes the keeper before it answers, so the prompt can show before the inbox call returns. Withdrawn if the inbox takes no custody.
+        // wakes the keeper before it answers, so the prompt can show before the inbox call returns. Withdrawn if the inbox takes no custody
+        // (unconfirmed is the keeper already taking it), and only by the call that added it: a retry's refusal leaves the first's custody.
         var driver = Drivers?.For(id);
-        var expected = driver?.ExpectAgentPrompt(time.GetUtcNow(), mail.Text, Limits.KeepStart(Principal(body.Principal), Limits.DriverPrincipal), SenderLabel(body.Principal));
+        var added = driver?.ExpectAgentPrompt(time.GetUtcNow(), mail.Request, mail.Text, Limits.KeepStart(Principal(body.Principal), Limits.DriverPrincipal), SenderLabel(body.Principal));
         ReplyResult result;
         try { result = await inbox(mail, Principal(body.Principal), ct); }
-        catch { driver?.WithdrawAgentPrompt(expected); throw; }
-        if (result.Outcome is not (AnswerOutcome.Queued or AnswerOutcome.Delivered)) { driver?.WithdrawAgentPrompt(expected); }
+        catch { if (added == true) { driver!.WithdrawAgentPrompt(mail.Request); } throw; }
+        if (added == true && result.Outcome is not (AnswerOutcome.Queued or AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed))
+        { driver!.WithdrawAgentPrompt(mail.Request); }
         return FromInbox(result);
     }
 

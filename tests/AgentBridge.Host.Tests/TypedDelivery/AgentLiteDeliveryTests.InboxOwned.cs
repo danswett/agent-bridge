@@ -39,6 +39,8 @@ public sealed partial class AgentLiteDeliveryTests
     [Theory]
     [InlineData(AnswerOutcome.Queued, true)]
     [InlineData(AnswerOutcome.Delivered, true)]
+    [InlineData(AnswerOutcome.Unconfirmed, true)]
+    [InlineData(AnswerOutcome.Stale, false)]
     [InlineData(AnswerOutcome.Busy, false)]
     [InlineData(AnswerOutcome.Refused, false)]
     public async Task Inbox_mail_in_custody_is_expected_as_the_agents_prompt_by_its_framed_words(AnswerOutcome inboxSays, bool expected)
@@ -79,6 +81,28 @@ public sealed partial class AgentLiteDeliveryTests
         await deliver.DeliverAsync(Envelope("hello there"), "hello there", default);
 
         Assert.Single(routed);
+        Assert.True(driver.PromptIsAgents);
+    }
+
+    // A retry of mail already in custody that the inbox now answers busy (its store briefly unavailable) leaves the first's expectation.
+    [Fact]
+    public async Task A_busy_retry_of_mail_in_custody_leaves_it_expected()
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var routed = new List<(ReplyRequest Mail, string? Peer)>();
+        var drivers = new SessionDrivers();
+        var driver = drivers.For(Target);
+        driver.Observe(new Session { Id = Target, Agent = AgentKind.Copilot, StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Status = SessionStatus.Idle, Activity = new Activity { TurnCount = 1, UserMessage = "before" } },
+            f.Clock.GetUtcNow(), drivers.Arm);
+        var envelope = Envelope("hello there");
+        await InboxDeliver(f, routed, AnswerOutcome.Queued, lane, drivers: drivers).DeliverAsync(envelope, "hello there", default);
+        await InboxDeliver(f, routed, AnswerOutcome.Busy, lane, drivers: drivers).DeliverAsync(envelope, "hello there", default);
+
+        Assert.Equal(2, routed.Count);
+        Assert.Equal(routed[0].Mail.Request, routed[1].Mail.Request);
+        driver.Observe(new Session { Id = Target, Agent = AgentKind.Copilot, StatusSince = f.Clock.GetUtcNow(), UpdatedAt = f.Clock.GetUtcNow(), Status = SessionStatus.Working, Activity = new Activity { TurnCount = 2, UserMessage = routed[0].Mail.Text } },
+            f.Clock.GetUtcNow().AddMinutes(5), drivers.Arm);
         Assert.True(driver.PromptIsAgents);
     }
 
