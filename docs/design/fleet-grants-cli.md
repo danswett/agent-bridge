@@ -140,7 +140,9 @@ Copilot session: it runs under a keeper over ACP and its input is inbox-owned
 twice, it refuses `bad-argument` (exit 2) before contacting the host. The host still
 refuses it unless `agents.headless.copilot` is on and its headless path is composed,
 the workspace is a plain approved one, and no worker `role` (launch.workerMcp) or
-agent scope is asked for. `--role` picks model, effort, context and brief from the
+agent scope is asked for. A remote (`--target`) headless launch is refused, nothing
+started, until the headless path runs its source's signed slot proof. `--role` picks
+model, effort, context and brief from the
 role catalog, but the keeper's ACP runtime applies only the model: an effort or
 context, given or from the role's entry, refuses (exit 2 from the CLI, `bad-argument`
 from the host), never silently dropped. Without the flag nothing

@@ -1181,6 +1181,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {
+        // #7338 P1: this path does not run a remote launch's required slot proof (StartAsync does), so such a launch is refused and its
+        // proof dropped before anything starts. Lifted once HeadlessAsync runs and honors the proof.
+        if (slotProofs.TryRemove(key, out _)) { return Refused("unavailable: a remote headless launch cannot run its source's slot proof yet; nothing was started"); }
         if (options.Headless is not { } headless) { return Refused("headless launch is not available on this host"); }
         if (plan.Launcher.Id != "copilot" || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
         { return Refused("a headless launch is a new Copilot session in a plain approved workspace"); }
