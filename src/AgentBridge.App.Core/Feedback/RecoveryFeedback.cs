@@ -105,7 +105,7 @@ static class RecoveryFeedback
                 or "System.ObjectDisposedException" or "System.TimeoutException" or "System.OutOfMemoryException"
                 or "System.StackOverflowException" or "System.AccessViolationException" or "System.IO.IOException"
                 or "System.OperationCanceledException" or "System.Threading.Tasks.TaskCanceledException"
-                or "System.Runtime.InteropServices.COMException" => type,
+                or "System.Runtime.InteropServices.COMException" or "Microsoft.UI.Xaml.LayoutCycleException" => type,
             _ => null,
         };
     }
