@@ -55,7 +55,8 @@ public interface ILiteLaunches
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null, IProcessInspector? processes = null, IInputOwnership? ownership = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null, IProcessInspector? processes = null, IInputOwnership? ownership = null,
+        Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? inboxReply = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
@@ -88,7 +89,9 @@ public static class LiteComposition
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
-        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
+        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox,
+            // L5 activation cut 2: mail to an inbox-owned session is an inbox append (HostInboxDelivery), never typed or put in the lane.
+            InputOwnership = inboxReply is null ? null : ownership, InboxReply = inboxReply, Notices = notices };
     }
 
     // #6215: owner mail (a queued owner reply filed because the composer could not show it) recovers on the owner queue's fence

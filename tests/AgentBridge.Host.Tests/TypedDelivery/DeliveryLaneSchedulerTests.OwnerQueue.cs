@@ -199,6 +199,47 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.NotNull(source.Held);
         Assert.Equal(1, console.Submits);
     }
+
+    // L5 (gpt G1 on #7317): a person's reply to an inbox-owned session, through the production ingress (SessionService offers it to the owner
+    // queue and gives the replier what the queue declines), is one inbox append: the fenced console can never type a queued reply.
+    [Fact]
+    public async Task An_owner_reply_to_an_inbox_owned_session_is_one_inbox_append_and_never_a_lane_entry()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "");
+        var owned = new InboxOwnsOne(id);
+        var fenced = new InboxOwnedConsoleFence(console, pid => source.Snapshot().Where(s => s.ProcessId == pid).Select(s => s.Id), owned, _ => { });
+        var appends = new List<string>();
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, fenced, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, InputOwnership = owned,
+            InboxReply = (r, _, _) => { appends.Add(r.Request); return Task.FromResult(new ReplyResult(AnswerOutcome.Queued)); },
+        });
+        using var lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
+            LaneScreens.Create(source, fenced, fixture.Time), fixture.Root, _ => { }, fixture.Time);
+        var owner = new OwnerReplyQueue(lane, source, replier, fenced, () => "account", _ => true, () => null, _ => null) { InputOwnership = owned };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "reply", IntentSource = () => ReplyIntent.Steer };
+
+        var queued = await owner.OfferAsync(request, new("person", Local: true), () => true);
+        var reply = queued ?? await replier.ReplyAsync(request, "person");
+        Assert.Null(queued);
+        Assert.Equal(AnswerOutcome.Queued, reply.Outcome);
+        Assert.Equal([request.Request], appends);
+        Assert.False(lane.HasPending(id));
+        Assert.Equal(0, console.Submits);
+    }
+
+    sealed class InboxOwnsOne(string session) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => sessionId == session;
+    }
+
     [Fact]
     public async Task A_direct_person_reply_retried_after_a_restart_into_a_ready_lane_is_not_typed_again()
     {

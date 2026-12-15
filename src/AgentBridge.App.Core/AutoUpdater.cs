@@ -1,3 +1,4 @@
+using AgentBridge.Host.Core.Diagnostics;
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -383,6 +384,36 @@ public sealed class AutoUpdater
     // screen there, and the next start opens it again. Never one that is closed: an update a device
     // started on an unattended machine pops no window (#1159). Read off the UI thread.
     public Func<bool> WindowOpen { get; init; } = () => false;
+
+    // The app's diagnostics journal (#737 S5): each update step by its code, outcome and duration, never a message.
+    public IDiagnosticsJournal? Journal { get; init; }
+
+    // Written in order off the caller's thread, so a slow journal never holds an update or the UI up; only the handoff
+    // waits, for JournalFlushAtMost, so its record is not lost with the process.
+    public static readonly TimeSpan JournalFlushAtMost = TimeSpan.FromSeconds(2);
+    readonly object journalGate = new();
+    Task journalWrites = Task.CompletedTask;
+    internal Task JournalWrites { get { lock (journalGate) { return journalWrites; } } }
+
+    void Journalled(UpdateStepCode step, long started, string? version, JournalOutcome? outcome = null, Exception? failure = null)
+    {
+        if (Journal is not { } journal) { return; }
+        try
+        {
+            // An HttpClient timeout is a failure; only the app's own cancellation is Cancelled (InternalCancellation).
+            var entry = JournalEvents.UpdateStep(step, outcome ?? (failure is null ? JournalOutcome.Ok
+                : InternalCancellation(failure) ? JournalOutcome.Cancelled : JournalOutcome.Failed), time.GetElapsedTime(started), version, failure);
+            lock (journalGate)
+            {
+                journalWrites = journalWrites.ContinueWith(_ =>
+                {
+                    try { journal.Record(entry); }
+                    catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
+                }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+            }
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
+    }
 
     // The release being installed, while the window that was open when the install began shows the
     // Updating screen (#1167); null otherwise. Nothing waits for it: the screen stays as long as
@@ -941,9 +972,11 @@ public sealed class AutoUpdater
             if (!IdleSince(now, SettleFor)) { return; }
             log($"auto-update: this app runs {app} and its host {running}, whose files for {app} are installed: restarting the host onto them (no install)");
             (healSentFor, healSentAt) = (decision.Target, now);
-            try { await host.CallAsync(HostOps.Restart, timeout: TimeSpan.FromSeconds(10)); }
+            var started = time.GetTimestamp();
+            try { await host.CallAsync(HostOps.Restart, timeout: TimeSpan.FromSeconds(10)); Journalled(UpdateStepCode.HostRestart, started, app); }
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
             {
+                Journalled(UpdateStepCode.HostRestart, started, app, failure: e);
                 (healSentFor, healSentAt, healLast) = (null, null, now);
                 healFailures++;
                 log($"auto-update: the host did not restart onto {app} ({e.Message}); not trying again for a while");
@@ -1279,20 +1312,24 @@ public sealed class AutoUpdater
                 var from = updater.Source;
                 var (changed, copy) = (relayChanged, updater.DiscoveredAt);
                 polledAt = now;
+                var checkStarted = time.GetTimestamp();
                 try
                 {
                     found = await updater.CheckAsync();
                     relayChanged = changed && updater.CheckDeferred;
+                    Journalled(UpdateStepCode.Check, checkStarted, found);
                 }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
                 {
-                    if (CheckHeld(e, out var retryAt, out var limited))
+                    var held = CheckHeld(e, out var retryAt, out var limited);
+                    Journalled(UpdateStepCode.Check, checkStarted, null, held ? JournalOutcome.Refused : null, e);
+                    if (held)
                     {
                         relayChanged = false;
                         waitingForFeed = true;
-                        var held = HoldChecks(now, retryAt, e.Message, limited);
-                        (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, held, from);
-                        throw new InvalidOperationException(held, e);
+                        var heldFor = HoldChecks(now, retryAt, e.Message, limited);
+                        (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, heldFor, from);
+                        throw new InvalidOperationException(heldFor, e);
                     }
                     relayChanged |= updater.Source == from && updater.DiscoveredAt is { } adopted && adopted != copy;
                     (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, e.Message, from);
@@ -1332,9 +1369,11 @@ public sealed class AutoUpdater
 
     async Task DownloadAsync(string? check, string? install, string to)
     {
-        try { await updater.DownloadAsync(_ => { }, retryRelease: install is not null ? to : null); }
+        var started = time.GetTimestamp();
+        try { await updater.DownloadAsync(_ => { }, retryRelease: install is not null ? to : null); Journalled(UpdateStepCode.Download, started, to); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
+            Journalled(UpdateStepCode.Download, started, to, failure: e);
             Finish(ref checkRequest, check, UpdateOutcome.Failed, e.Message, to, step: "downloading");
             if (!KeptForNetwork(e, install)) { Finish(ref installRequest, install, UpdateOutcome.Failed, e.Message, to, step: "downloading"); }
             throw;
@@ -2038,6 +2077,8 @@ public sealed class AutoUpdater
     // answers whatever press has come since; else the one being carried out now.
     async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null, Action? beforeHandoff = null, LocalInstall? consent = null, bool? keepHost = null)
     {
+        var started = time.GetTimestamp();
+        var handedOff = false;
         var to = consent?.Release ?? Pending!;
         var source = consent?.Source ?? updater.Source;
         var sourceKey = updater.SourceKey;
@@ -2104,6 +2145,10 @@ public sealed class AutoUpdater
                 // A successful real handoff ends this process, without the tick's finally.
                 beforeHandoff?.Invoke();
                 save(prefs() with { UpdateDeliveryRetry = null });
+                // Ok is handed to the installer: a real handoff ends this process, so nothing after it is recorded.
+                Journalled(UpdateStepCode.Install, started, to);
+                handedOff = true;
+                JournalWrites.Wait(JournalFlushAtMost);
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
             }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep);
             return null;
@@ -2112,6 +2157,7 @@ public sealed class AutoUpdater
         // is ready now is offered instead, with its own notes when it is installed.
         catch (PackageReplacedException e)
         {
+            Journalled(UpdateStepCode.Install, started, to, JournalOutcome.Refused);
             // A departed press ends below; its journal goes in this same save, so a restart before End cannot replay it (D2).
             var replaced = prefs();
             save(replaced with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false,
@@ -2147,6 +2193,7 @@ public sealed class AutoUpdater
                 log($"auto-update: deferring {to} reason=not-quiet: the install conditions changed before handoff");
                 HoldOver(); Changed(); return NotNow;
             }
+            Journalled(UpdateStepCode.Install, started, to, JournalOutcome.Refused);
             if (request is null) { Refused(e.Message); }
             else { End(UpdateOutcome.Refused, e.Message, e.Code); }
             HoldOver(); Changed(); return e.Message;
@@ -2195,6 +2242,8 @@ public sealed class AutoUpdater
         // it (D2); a departed Update now departs again once quiet, the host deciding (GoAhead).
         catch (Exception e) when (InternalCancellation(e) && !prefs().UpdateHandedOver)
         {
+            // The Ok already journalled for a handoff that was then interrupted.
+            if (handedOff) { Journalled(UpdateStepCode.Install, started, to, JournalOutcome.Cancelled); }
             installing = false;
             lock (asks) { if (departed is not null && !keep && installRequest == departed) { (interruptedDeparture, idleSince) = (departed, null); } }
             // A Cleared press is spent on the host with nothing departed to go on again: it ends here, interrupted.
@@ -2207,6 +2256,7 @@ public sealed class AutoUpdater
         {
             // Still this version: nothing to announce. Still offered while the updater has it
             // downloaded, for the person to try again when they choose; never tried again by itself.
+            Journalled(UpdateStepCode.Install, started, to, failure: e);
             var step = prefs().UpdateHandedOver ? "restarting" : "installing";
             // The failed press's journal goes in this same save: a restart before End must not replay it (D2).
             var failed = prefs();

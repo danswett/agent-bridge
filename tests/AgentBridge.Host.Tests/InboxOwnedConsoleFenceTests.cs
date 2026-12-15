@@ -59,6 +59,27 @@ public sealed class InboxOwnedConsoleFenceTests : IDisposable
         Assert.Equal(["inject 20"], inner.Calls);
     }
 
+    // The production layout once a keeper has drained: KeeperCommand's drain-locks folder sits beside the stores. It is not another
+    // account's store, so a legacy session stays typed and only the owned one is fenced; a folder shaped as a store still refuses.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task The_keepers_drain_locks_folder_beside_the_stores_leaves_a_legacy_session_typed()
+    {
+        using var inbox = new HostInbox(root, () => account, () => DateTimeOffset.UtcNow);
+        Assert.Null(inbox.OrCreate()!.SetOwner("owned", InputOwner.Legacy, InputOwner.Inbox));
+        Directory.CreateDirectory(Path.Combine(root, "drain-locks"));
+        var fence = Fence(inbox, new() { [10] = ["owned"], [20] = ["legacy"] });
+
+        Assert.Equal((true, false), (inbox.Owns("owned"), inbox.Owns("legacy")));
+        Assert.Equal(InjectionStatus.Typed, (await fence.InjectAsync(20, Keys())).Status);
+        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(10, Keys())).Status);
+        Assert.Equal(["inject 20"], inner.Calls);
+
+        Directory.CreateDirectory(Path.Combine(root, new string('A', 32)));
+        Assert.Throws<InvalidOperationException>(() => inbox.Owns("legacy"));
+        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(20, Keys())).Status);
+        Assert.Equal(["inject 20"], inner.Calls);
+    }
+
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_session_that_becomes_inbox_owned_while_its_typing_waits_for_the_slot_is_not_typed_into()
     {

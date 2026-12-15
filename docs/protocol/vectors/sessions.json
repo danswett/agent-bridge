@@ -10504,6 +10504,108 @@
           "refusedBy": "parse"
         }
       ]
+    },
+    "ClearInputRequest": {
+      "direction": "client",
+      "valid": [
+        {
+          "name": "a-session",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+          }
+        },
+        {
+          "name": "confirmed",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "confirm": "3f2a9c41d07b5e18"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "not-an-object",
+          "json": [],
+          "refusedBy": "parse"
+        },
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "ClearInputResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "cleared",
+          "json": {
+            "outcome": "cleared",
+            "chars": 94
+          }
+        },
+        {
+          "name": "empty",
+          "json": {
+            "outcome": "empty"
+          }
+        },
+        {
+          "name": "confirm",
+          "json": {
+            "outcome": "confirm",
+            "confirm": "3f2a9c41d07b5e18",
+            "chars": 27
+          }
+        },
+        {
+          "name": "refused",
+          "json": {
+            "outcome": "refused",
+            "reason": "the session is busy or asking; nothing was typed"
+          }
+        },
+        {
+          "name": "failed",
+          "json": {
+            "outcome": "failed",
+            "reason": "the input box did not read empty afterward"
+          }
+        },
+        {
+          "name": "an-unknown-outcome-reads-as-failed",
+          "json": {
+            "outcome": "future",
+            "reason": "later"
+          },
+          "reads": {
+            "outcome": "failed",
+            "reason": "later"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "outcome": "cleared",
+            "chars": 94,
+            "reason": 42
+          },
+          "reads": {
+            "outcome": "cleared",
+            "chars": 94
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "not-an-object",
+          "json": [],
+          "refusedBy": "parse"
+        }
+      ]
     }
   },
   "knownDifferences": [

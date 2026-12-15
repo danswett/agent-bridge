@@ -74,6 +74,7 @@ public sealed partial class LaunchViewModel : Observable
     string coordinatorRole = "";
     bool mayStartAgents = true;
     bool mayStartAgentsEdited;
+    bool headless;
     // What stops the form being launched now (no prompt for Codex, too long...): about the form,
     // not the last launch, so it is said apart from that launch's outcome and its Try again.
     string problem = "";
@@ -247,7 +248,14 @@ public sealed partial class LaunchViewModel : Observable
     // person may untick it, and it is ticked again after a launch starts or is unconfirmed unless the person changed it since that launch went (the
     // next launch's choice). A failed send keeps the person's choice.
     public bool MayStartAgents { get => mayStartAgents; set { if (Set(ref mayStartAgents, value)) { mayStartAgentsEdited = true; } } }
-    public bool ShowMayStartAgents => options?.AgentLaunch == true && Resumed is null && Brought is null && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex };
+    // #7218 F2: a headless session takes no agent launch scope (the host refuses one), so the tick hides while Headless is ticked; it keeps the
+    // person's choice for a console launch.
+    public bool ShowMayStartAgents => options?.AgentLaunch == true && Resumed is null && Brought is null && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex }
+        && !(ShowHeadless && headless);
+    // The Headless tick (ACP pilot, session-adoption.md section 4): the session runs under a keeper, its input its inbox, never a console.
+    // Shown only while the host offers it, for a new Copilot session; off again after a launch, as the May start agents tick is.
+    public bool Headless { get => headless; set { if (Set(ref headless, value)) { Raise(nameof(ShowMayStartAgents)); } } }
+    public bool ShowHeadless => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot";
     public string CountText
     {
         get
@@ -622,7 +630,7 @@ public sealed partial class LaunchViewModel : Observable
         finally { filling = false; }
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowMayStartAgents), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
@@ -660,6 +668,7 @@ public sealed partial class LaunchViewModel : Observable
             Prompt = string.IsNullOrWhiteSpace(prompt) ? null : prompt,
             CoordinatorRole = ShowCoordinatorRole && !string.IsNullOrWhiteSpace(coordinatorRole) ? coordinatorRole.Trim() : null,
             AgentScope = ShowMayStartAgents && mayStartAgents ? AgentProtocol.ScopeReadReplyLaunch : null,
+            Headless = ShowHeadless && headless ? true : null,
         };
     }
 
@@ -675,7 +684,9 @@ public sealed partial class LaunchViewModel : Observable
             ?? (launch.Resume is null && launch.Workspace is null
                 ? o.Workspaces.Count > 0 ? "pick a workspace" : $"no workspace is approved on this machine yet; use {WorkspaceApprovalHint}"
                 : null)
-            ?? (launch.Transfer is not null && !TakesTransfers(m) ? "this machine does not take sessions from other machines now" : null);
+            ?? (launch.Transfer is not null && !TakesTransfers(m) ? "this machine does not take sessions from other machines now" : null)
+            ?? (launch.Headless == true && o.Workspaces.FirstOrDefault(w => w.Label == launch.Workspace)?.Isolate == true
+                ? "a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless" : null);
         if (problem is not null)
         {
             SetProblem($"Not launched: {Sentence(problem)}");
@@ -770,6 +781,7 @@ public sealed partial class LaunchViewModel : Observable
     {
         if (d.Key.StartsWith(TrustKey, StringComparison.Ordinal)) { OnTrustDelivery(m, d); return; }
         if (d.Key != Key) { return; }
+        if (d.State == DeliveryState.Failed) { Headless = false; }
         if (m == lastMachine && (via ?? m) == lastVia && (last is null || d.Request == last.Request)) { last = d; Show(); }
         if (d.State != DeliveryState.Done || handled == d.Request) { return; }
         handled = d.Request;
@@ -780,6 +792,7 @@ public sealed partial class LaunchViewModel : Observable
         if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, d.Request); }
         FollowLate(m, d);
         if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
+        if (outcome is "started" or "unconfirmed") { Headless = false; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.

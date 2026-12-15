@@ -90,7 +90,7 @@ public sealed class DeliveryAdmissionTests
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
         Assert.Single(Regex.Matches(program, @"new DeliveryGate\(").Cast<Match>());
-        Assert.Matches(@"relayBlobs, codexUnsettled, deliveryGate(, Fenced)?(, inputOwnership)?(, headless)?\)", program);
+        Assert.Matches(@"relayBlobs, codexUnsettled, deliveryGate(, Fenced)?(, inputOwnership)?(, headless)?(, inboxDelivery)?\)", program);
         Assert.Matches(@"Launcher\(source, g5, attachments, transfers, deliveryGate(, restore)?(, agentCredentials)?(, diagnosticsJournal)?, machine\.Name, agentAudit(, id => hooksNotSetUp\(id\))?(, Fenced)?(, inputOwnership)?(, headless)?\)", program);
         // Launches only carry an agent credential when the host hands its store to the launcher and the launcher on to LaunchService (#720).
         Assert.Matches(@"restore, agentCredentials, diagnosticsJournal, machine\.Name, agentAudit, id => hooksNotSetUp\(id\)(, Fenced)?(, inputOwnership)?(, headless)?\)", program);
@@ -101,6 +101,7 @@ public sealed class DeliveryAdmissionTests
         Assert.Contains("new LifecycleCoordinator(delivery,", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "ManageComposition.cs")));
         foreach (var name in new[] { "AnswerService", "ReplyService", "StopService" }) { Assert.Contains($"new {name}(gate,", program); }
         Assert.Contains("new LaunchService(deliveryGate,", program);
-        Assert.Contains("new StopOptions { CopilotHome = options.CopilotHome, InputOwnership = owners }", program);
+        // #7314 (L4) adds the keeper end beside the input ownership.
+        Assert.Matches(@"new StopOptions \{ CopilotHome = options\.CopilotHome,(\s*//[^\n]*)?\s*InputOwnership = owners(, InboxEnd = headless\.Channels\.EndAsync)? \}", program);
     }
 }
