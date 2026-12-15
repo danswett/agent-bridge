@@ -106,6 +106,11 @@ public sealed class ReleaseEvidenceTests
         Assert.DoesNotContain("product-x64", cancelled.Skips(), StringComparison.Ordinal);
         var twice = new Fixture(); twice.Jobs.Add(Job("product (windows-latest, 3/9)", id: 999));
         Assert.DoesNotContain("product-x64", twice.Skips(), StringComparison.Ordinal);
+        // Consistent but too few shards: N is ci.yml's, not the run's.
+        var fewer = new Fixture(); fewer.Jobs.RemoveAll(j => Name(j).StartsWith("product (ubuntu-latest", StringComparison.Ordinal)); fewer.Jobs.Add(Job("product (ubuntu-latest, 1/1)"));
+        Assert.DoesNotContain("product-x64", fewer.Skips(), StringComparison.Ordinal);
+        var extra = new Fixture(); extra.Jobs.Add(Job("product (windows-latest, 10/9)"));
+        Assert.DoesNotContain("product-x64", extra.Skips(), StringComparison.Ordinal);
         var unfinished = new Fixture(); unfinished.Jobs[unfinished.Jobs.FindIndex(j => Name(j) == "light-node")] = Job("light-node", status: "in_progress");
         Assert.DoesNotContain("light-node", unfinished.Skips(), StringComparison.Ordinal);
     }
@@ -122,6 +127,15 @@ public sealed class ReleaseEvidenceTests
         var bad = new Fixture().Check("--sha", "HEAD");
         Assert.Equal(1, bad.Code); Assert.Equal("", bad.Outputs); Assert.Empty(new Fixture().Calls);
         Assert.Equal(1, new Fixture().Check("--sha", Sha, "--repository", "not a repo").Code);
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void The_shard_counts_are_ci_yml_product_names()
+    {
+        var ci = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
+        Assert.Contains("format('{0}, {1}/{2}', matrix.os, matrix.shard, matrix.os == 'windows-latest' && 9 || 4)", ci, StringComparison.Ordinal);
+        Assert.Equal([("ubuntu-latest", 4), ("windows-latest", 9)], ReleaseEvidence.ProductSystems);
     }
 
     static string Name(object job) => (string)job.GetType().GetProperty("name")!.GetValue(job)!;

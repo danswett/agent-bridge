@@ -23,8 +23,8 @@ static class ReleaseEvidence
         """;
     /// <summary>The families a release may leave to R0's evidence, and the jobs each is made of.</summary>
     internal static readonly string[] Families = ["product-x64", "light-node", "light-dotnet", "light-pwa", "ha-integration"];
-    /// <summary>The x64 product shards: each system's shards are named "product (os, k/N)", k from 1 to N.</summary>
-    internal static readonly string[] ProductSystems = ["ubuntu-latest", "windows-latest"];
+    /// <summary>The x64 product shards: "product (os, k/N)", k from 1 to N, N as ci.yml's product name gives it.</summary>
+    internal static readonly (string System, int Shards)[] ProductSystems = [("ubuntu-latest", 4), ("windows-latest", 9)];
     internal const string PlanRing = "plan-ring";
 
     [QualityCommand("release-evidence", Usage)]
@@ -114,15 +114,12 @@ static class ReleaseEvidence
             if (family == "product-x64")
             {
                 verdicts[family] = Skip;
-                foreach (var system in ProductSystems)
+                foreach (var (system, count) in ProductSystems)
                 {
-                    var shards = named.Where(j => j.Name.StartsWith($"product ({system}, ", StringComparison.Ordinal)).ToList();
-                    var parsed = shards.Select(j => Regex.Match(j.Name, $@"\Aproduct \({Regex.Escape(system)}, ([1-9]\d?)/([1-9]\d?)\)\z")).ToList();
-                    var total = parsed.FirstOrDefault()?.Groups[2].Value;
-                    var numbers = parsed.Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).Order().ToList();
-                    if (shards.Count == 0 || parsed.Any(m => !m.Success || m.Groups[2].Value != total) ||
-                        !numbers.SequenceEqual(Enumerable.Range(1, int.Parse(total!, CultureInfo.InvariantCulture))))
-                    { verdicts[family] = $"R0 run {id} doesn't have every {system} shard once"; break; }
+                    var shards = named.Where(j => j.Name.StartsWith($"product ({system}", StringComparison.Ordinal)).ToList();
+                    var expected = Enumerable.Range(1, count).Select(k => $"product ({system}, {k}/{count})");
+                    if (!shards.Select(j => j.Name).Order(StringComparer.Ordinal).SequenceEqual(expected.Order(StringComparer.Ordinal), StringComparer.Ordinal))
+                    { verdicts[family] = $"R0 run {id} doesn't have every {system} shard (1-{count}/{count}) once"; break; }
                     if (!shards.All(Green)) { verdicts[family] = $"a {system} shard in R0 run {id} didn't succeed"; break; }
                 }
                 continue;
