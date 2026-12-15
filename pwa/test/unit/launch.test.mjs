@@ -170,6 +170,8 @@ test('a launch the machine would refuse is caught before it is sent, in the mach
   assert.match(checkLaunch({ workspace: 'B\u0007' }), /control characters/);
   assert.match(checkLaunch({ workspace: 'B', attachments: [{ id: 'nope' }] }), /UUID/);
   assert.match(checkLaunch({ workspace: 'B', attachments: [{ id: REQUEST }, { id: REQUEST.toUpperCase() }] }), /twice/);
+  assert.equal(checkLaunch({ workspace: 'B', fleetName: 'SG Headless 1' }), null);
+  assert.equal(checkLaunch({ resume: 'x', fleetName: 'SG Headless 1' }), 'fleetName is only for a new session');
 });
 
 test('a transfer is refused in the host\'s words for its source, session or missing command', () => {
