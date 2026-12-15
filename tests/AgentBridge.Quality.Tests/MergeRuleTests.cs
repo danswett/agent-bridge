@@ -4442,6 +4442,16 @@ public partial class MergeRuleTests
                     Assert.Equal(")", tokens[position++]);
                     return string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args.ToArray());
                 }
+                if (token == "contains")
+                {
+                    // GitHub's contains on two strings: a substring, ignoring case.
+                    Assert.Equal("(", tokens[position++]);
+                    var search = Or();
+                    Assert.Equal(",", tokens[position++]);
+                    var item = Or();
+                    Assert.Equal(")", tokens[position++]);
+                    return search is string s && item is string i && s.Contains(i, StringComparison.OrdinalIgnoreCase);
+                }
                 if (token == "startsWith")
                 {
                     // GitHub's startsWith ignores case, and is false for a value that isn't there.
