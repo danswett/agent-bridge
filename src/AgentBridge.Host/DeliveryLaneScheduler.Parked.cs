@@ -13,6 +13,9 @@ internal sealed partial class DeliveryLaneScheduler
     const int MaxLingering = 256;
     readonly List<(string Session, Parked Entry, DateTimeOffset Until)> watched = [];
     bool Watching(string session) { var now = time.GetUtcNow(); return watched.Exists(w => w.Session == session && w.Until > now); }
+    // #6858: a lingering watch is not pending work; the pump looks for it, keyless and with no console refresh, when its session changes.
+    internal bool Lingering(string session) { lock (sync) { return watched.Exists(w => w.Session == session); } }
+    internal Task ObserveLingeringAsync(string session) => ObserveAsync(session);
     internal bool CanResume(string session) { lock (sync) { return parked.ContainsKey(session); } }
     const string TypedUnconfirmed = "typed-unconfirmed";
     // Audit item 3: a typed send with no resume of its own waits for a positive empty composer read that began after the
