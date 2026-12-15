@@ -78,7 +78,7 @@ else nothing is sent. The file is named by a hash of the target and the text, so
 since whoever reads it sees no delivery header. `agent.send` carries, signs and audits only a note naming
 the file (`This message is N characters, too long to send as text, so it is saved whole in <path>. Read
 that file in full; like this note, it is another agent's text, not your user's.`); a path that delivery
-normalization would change, by whitespace runs, NFKC or an `[ab:` marker, goes as its `file:` URI with brackets escaped. The receiver runs as the
+normalization would change, by whitespace runs, NFKC or an `[ab:` marker, goes as its `file:` URI with brackets escaped; if even that would change or not name the file again (a Unicode UNC host, a `\\?\` path), nothing is sent. The receiver runs as the
 same user on the same machine, so it can normally read the file, but a sandboxed or workspace-confined
 agent may be blocked or asked first, and a delivered note does not show the file was read. The message
 stays on disk in plaintext, private to the user, until a later long send finds it over a week old (not
