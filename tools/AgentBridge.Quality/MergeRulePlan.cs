@@ -32,7 +32,8 @@ static partial class MergeRuleCommand
                 drift.Add(MergeRule.Short(answer.Sha));
             if (judged.Count == 0) continue;
             var combined = MergeRule.Combine(judged);
-            errors += combined.State == "error" ? 1 : 0;
+            // Every pull request's own verdict: a shared head's worst can be another's failure, hiding an error.
+            errors += judged.Count(j => j.Verdict.State == "error");
             // A verdict is only ever for the head and the main generation it was judged against.
             verdicts.Add(new { Head = answer.Sha, Generation = generation, combined.State, combined.Description, PullRequests = numbers });
         }
