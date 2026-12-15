@@ -13,6 +13,7 @@ static class RerunKnownFlakesCommand
         """;
     internal sealed record Match(string Job, string Test, int Issue);
     internal sealed record Decision(bool Rerun, string? Reason, IReadOnlyList<Match> Matched);
+    const int IssueLimit = 1000;
     static bool Same(string? left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
     static bool Red(string conclusion) => Same(conclusion, "failure") || Same(conclusion, "timed_out");
     // The typed-delivery contract stays red even with a flake issue (#4791); ProductTestRetry.cs holds the same list.
@@ -135,8 +136,12 @@ static class RerunKnownFlakesCommand
                     if (ContractHold(gh(["api", $"{prefix}/actions/jobs/{job.GetProperty("id")}/logs", "--allow-escape-sequences"]),
                         Text(job, "name")) is { } held) return Leave(held);
                 var issues = OpenIssue.Parse(gh(["issue", "list", "--repo", repository, "--label", FlakeReport.FlakyLabel,
-                    "--state", "open", "--limit", "200", "--json", "number,title,body,author"]));
-                var decision = timeouts.Length > 0 && failed.Count == 0 ? new(true, null, Array.Empty<Match>()) : Decide(failed, issues);
+                    "--state", "open", "--limit", IssueLimit.ToString(CultureInfo.InvariantCulture), "--json", "number,title,body,author"]));
+                var timeoutsOnly = timeouts.Length > 0 && failed.Count == 0;
+                // gh pages the list up to the limit; a list that reaches it may be cut short, so its failures stay red.
+                if (!timeoutsOnly && issues.Count >= IssueLimit)
+                    return Leave($"{issues.Count} open flaky issues reach the list's limit of {IssueLimit}, so the list may be cut short");
+                var decision = timeoutsOnly ? new(true, null, Array.Empty<Match>()) : Decide(failed, issues);
                 if (!decision.Rerun || dryRun) return decision;
                 gh(["run", "rerun", runId.ToString(CultureInfo.InvariantCulture), "--repo", repository, "--failed"]);
                 var evidence = new List<string> { $"Re-ran failed jobs of run {runId} once from attempt=1; GitHub records the next attempt. A repeated failure stays red." };

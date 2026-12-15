@@ -2152,7 +2152,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   job, every failed job shows a failed test, and every failed test is named in an open `flaky`
   issue by `danswett` or the hunt's bot. It leaves the run red when any failed test has no issue,
   a job failed without a test failure in its log (a build error, a hang), a non-Windows job timed out, the run
-  is already a re-run (attempt 2 or later), or a newer push run exists on `main`. Each re-run is
+  is already a re-run (attempt 2 or later), or a newer push run exists on `main`. It reads up to 1,000 open
+  `flaky` issues; when as many are open, the list may be cut short, so a run with failed tests stays red
+  (a Windows-timeout-only run does not need the list). Each re-run is
   a comment on every flake issue it concerned, one line per test
   (`rerun-known-flakes: test=<name> run=<id> attempt=1 job=<job>`), so the flips of a test can be
   counted against the quarantine thresholds. The workflow builds and runs main's copy of the command with a
