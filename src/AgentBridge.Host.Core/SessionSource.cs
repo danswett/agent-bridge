@@ -659,8 +659,19 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             var preparing = observed.Processes.Where(p => starting.Any(l => l.ProcessId == 0 && l.SessionId == CommandLine.CopilotSessionId(p.CommandLine)
                 && p.StartedAt >= l.StartedAt && _time.GetUtcNow() < l.Until)).Select(p => p.Id).ToHashSet();
             var holds = new List<string>();
-            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList(), holds, observed.Unidentified);
+            var relaunchWrappers = new HashSet<int>();
+            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList(), holds, observed.Unidentified,
+                observed.CopilotRelaunchOf, relaunchWrappers);
             var accounted = sessions.Where(s => s.ProcessId is not null).Select(s => s.ProcessId!.Value).ToHashSet();
+            // #7432: a CLI's self-relaunch wrapper is its session's once the child it waits on is accounted for (a chain of them, each in turn).
+            for (var more = true; more;)
+            {
+                more = false;
+                foreach (var (child, wrapper) in observed.CopilotRelaunchOf)
+                {
+                    if (relaunchWrappers.Contains(wrapper) && accounted.Contains(child) && accounted.Add(wrapper)) { more = true; }
+                }
+            }
             accounted.UnionWith(preparing);
             // Scout's embedded `copilot --headless` is nobody's session and never will be.
             accounted.UnionWith(observed.Processes.Where(p => CommandLine.IsEmbedded(p.CommandLine)).Select(p => p.Id));
