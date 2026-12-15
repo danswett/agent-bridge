@@ -266,7 +266,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    no project folders are approved by default (`launch.workspaces: []`).
    Approve a folder as above. In the Windows **New session** form or phone **Launch** page,
    choose **Machine**, **Agent**, **Workspace**, **Permissions** and **First message**
-   (required for a new Codex session, otherwise optional),
+   (required for a new Codex session, otherwise optional), optionally a **Fleet name** (the name
+   agents find a new session by; 1-64 letters, digits, spaces or `_.+()-`),
    then **Launch**. **Ask permission** is the default; **Allow all** is an explicit wider choice,
    not permission to answer trust questions. The phone submits on Launch; it has no extra
    generic launch-confirmation dialog. CLI sign-in and relay sign-in are separate. Copilot

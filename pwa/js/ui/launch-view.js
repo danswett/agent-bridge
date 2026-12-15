@@ -22,7 +22,7 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, MAX_PROMPT, TRUST, checkLaunch } from '../launch.js';
+import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, checkLaunch } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { LINGER_READ_MS } from './receipt.js';
 
@@ -231,7 +231,9 @@ export class LaunchPanel {
       h('option', { value: ALLOW_ALL }, 'Allow all'));
     e.prompt = h('textarea', { name: 'prompt', rows: 4, placeholder: 'What should the session do first? (optional)', oninput: () => this.#drawCount() });
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
-    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt]) { c.classList.add('text-input'); }
+    // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
+    e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by' });
+    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
     e.fields = {
       resume: field('Resume', e.resume),
       agent: field('Agent', e.agent),
@@ -242,6 +244,7 @@ export class LaunchPanel {
       context: field('Context', e.context),
       permissions: field('Permissions', e.permissions),
       prompt: field('First message', e.prompt, e.count),
+      fleetName: field('Fleet name', e.fleetName),
     };
     e.note = h('p', { class: 'note launch-note', role: 'status' });
     e.busy = h('p', { class: 'note warn launch-busy', role: 'status', hidden: true });
@@ -596,6 +599,7 @@ export class LaunchPanel {
     e.fields.profile.hidden = !agent?.profiles;
     e.fields.permissions.hidden = false;
     e.fields.prompt.hidden = false;
+    e.fields.fleetName.hidden = !!resume;
     e.prompt.placeholder = agent?.needsPrompt && !resume ? `${agent.label} starts on a first message: what should it do?` : 'What should the session do first? (optional)';
 
     const noAgent = o.agents.length === 0;
@@ -656,6 +660,7 @@ export class LaunchPanel {
       if (!e.fields[axis].hidden) { launch[axis] = e[axis].value; }
     }
     if (e.prompt.value.trim()) { launch.prompt = e.prompt.value; }
+    if (!e.fields.fleetName.hidden && e.fleetName.value.trim()) { launch.fleetName = e.fleetName.value.trim(); }
     return launch;
   }
 
@@ -673,6 +678,7 @@ export class LaunchPanel {
         : null)
       ?? (launch.transfer && !target.transfers ? `this machine does not take sessions from other machines` : null)
       ?? (launch.transfer ? null : checkLaunch(launch))
+      ?? (launch.fleetName != null && !FLEET_NAME.test(launch.fleetName) ? 'a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters' : null)
       ?? (agent?.needsPrompt && !launch.resume && !launch.transfer && !launch.prompt ? `${agent.label} starts its session only on a first message; give it a prompt` : null);
     if (problem) {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
@@ -893,12 +899,14 @@ export class LaunchPanel {
     if (outcome === 'started' && sameQuestion(launched?.question, answer.question)) {
       this.#asked.delete(hostId);
       this.#clearPrompt(launched.prompt);
+      this.#clearName(launched.fleetName);
       // That launch's own status says so too, rather than that it was not confirmed.
       if (this.service.get(hostId)?.request === launched.request) { this.#markStarted(hostId, launched.request, answer.result?.session); }
     }
     // The launch followed since its unconfirmed outcome, whose question this was.
     if (late && this.service.get(hostId)?.request === late.request) {
       this.#clearPrompt(this.service.get(hostId).answer?.prompt);
+      this.#clearName(this.service.get(hostId).answer?.fleetName);
       this.#markStarted(hostId, late.request, answer.result?.session);
     }
     if (this.#target?.hostId !== hostId) { return; }
@@ -927,7 +935,7 @@ export class LaunchPanel {
     // first message that went with it, and its request. A later busy launch naming it does not
     // replace it.
     if (entry?.state === 'done' && hostId && entry.outcome === 'unconfirmed' && entry.detail?.trust?.id) {
-      this.#asked.set(hostId, { question: entry.detail.trust, prompt: entry.answer?.prompt ?? null, request: entry.request });
+      this.#asked.set(hostId, { question: entry.detail.trust, prompt: entry.answer?.prompt ?? null, fleetName: entry.answer?.fleetName ?? null, request: entry.request });
     }
   }
 
@@ -938,6 +946,11 @@ export class LaunchPanel {
     if (!samePrompt(this.els.prompt.value, sent)) { return; }
     this.els.prompt.value = '';
     this.#drawCount();
+  }
+
+  // So does the fleet name a started launch took: its session holds it, so a second launch under it would be refused.
+  #clearName(sent) {
+    if (sent != null && this.els.fleetName.value.trim() === sent) { this.els.fleetName.value = ''; }
   }
 
   #markStarted(hostId, request, session) {
@@ -962,6 +975,7 @@ export class LaunchPanel {
     const by = this.#asked.get(hostId);
     if (late.question && sameQuestion(by?.question, late.question)) { this.#asked.delete(hostId); }
     this.#clearPrompt(entry.answer?.prompt);
+    this.#clearName(entry.answer?.fleetName);
     this.#markStarted(hostId, late.request, late.session);
     if (this.#open && this.#target?.hostId === hostId) {
       this.#jumped = late.request;
@@ -975,7 +989,7 @@ export class LaunchPanel {
     this.#show(entry);
     this.#drawTrust();
     if (entry?.state !== 'done') { return; }
-    if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#openSession(false); }
+    if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the
     // choices shown from before may still list as not.
