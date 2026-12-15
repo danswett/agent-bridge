@@ -166,6 +166,23 @@ public sealed class KeeperServeTests
         { foreach (var e in all) { await Task.Yield(); yield return e; } }
     }
 
+    // keeper.attention (#7646 PR 2): the adapter's faults reach the host as fixed codes, never the agent's text, and recovery clears them.
+    [Fact]
+    public async Task Runtime_faults_are_raised_as_fixed_codes_and_recovery_clears_them()
+    {
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "fault:prompt-failed", null, null, null, null),
+            new(2, "turn-start", Guid.NewGuid(), "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(3, "fault:prompt-stalled", null, null, null, null),
+            new(4, "fault:something-else", null, null, null, null),
+            new(5, "recovered", null, null, null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default);
+        Assert.Equal(["acp-prompt-failed", "acp-prompt-stalled", null], raised);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
     [Fact]
     public async Task The_hosts_end_ends_the_runtime()
     {

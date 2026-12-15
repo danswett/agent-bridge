@@ -48,7 +48,10 @@ public static class KeeperCommand
                 try { await connected.HelloAsync(c); return connected; }
                 catch { await connected.DisposeAsync(); throw; }
             },
-            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c)).Refused, error.WriteLine);
+            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c)).Refused, error.WriteLine)
+        {
+            Raise = async (over, code, c) => Refusal(await over.CallAsync(KeeperAttentionOp.Op, new { request = launch.RequestId.ToString("D"), code }, ct: c), "recorded"),
+        };
         using var linked = new CancellationTokenSource();
         await link.ConnectAsync(default);
         KeeperHostDetails? host = null;
@@ -74,6 +77,7 @@ public static class KeeperCommand
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
                     _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
+                    _ = KeeperServe.RaiseFaultsAsync(adapter.SubscribeAsync(0, linked.Token), link.RaiseAsync, linked.Token);
                     return await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         (session, c) => link.NameAsync(async (over, c2) => Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed"), c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,

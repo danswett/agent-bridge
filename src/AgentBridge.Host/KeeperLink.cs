@@ -32,6 +32,16 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
     // The host's answer while its headless composition is not up (KeeperRegisterOp, KeeperSessionOp): not about this keeper.
     internal const string Unavailable = "unavailable";
 
+    // keeper.attention (#7646 PR 2): sends the Error attention code the keeper raised (null clears it) over a named connection, returning a
+    // refusal's reason. The latest code is sent over the current connection, and over each new one, so a host restart shows it again.
+    public Func<IClientChannel, string?, CancellationToken, Task<string?>>? Raise { get; init; }
+    string? raised;
+    (IClientChannel? Channel, string? Code) sent;
+    readonly SemaphoreSlim raising = new(1, 1);
+    int retrying;
+    // What the host holds after a send that failed or was refused: not known, so the next code, a clear too, is sent over that connection.
+    const string Unknown = "";
+
     public ChannelReader<string> Events => events.Reader;
     // Wakes the keeper raises itself (its runtime's progress, #7218 F1), beside the host's.
     public ChannelWriter<string> Wakes => events.Writer;
@@ -58,12 +68,15 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                 if (await name(channel, ct) is { } refused) { return refused; }
                 // A reconnect that installed another connection before the name was recorded did not name it there: name it there too (the
                 // host acks the same keeper naming the same session again).
+                bool named;
                 lock (gate)
                 {
                     rename = name;
-                    if (ReferenceEquals(current, channel)) { return null; }
+                    named = ReferenceEquals(current, channel);
                 }
-                continue;
+                if (!named) { continue; }
+                _ = SendRaisedAsync(ct);
+                return null;
             }
             // The host refusing the call itself is its answer, not a connection lost: waiting would wait on a connection still there.
             catch (AgentBridge.Local.LocalRefusedException refused) { return refused.Message is { Length: > 0 } why ? why : "refused"; }
@@ -144,6 +157,7 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
                 }
                 if (old is not null) { await Quietly(old); }
                 log("keeper: reconnected to the host");
+                _ = SendRaisedAsync(ct);
                 return true;
             }
             catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException
@@ -156,6 +170,67 @@ internal sealed class KeeperLink(Func<CancellationToken, Task<IClientChannel>> c
             // A connection not installed (a refusal, a failure, cancellation mid-registration) goes here, on every path.
             finally { if (!installed && channel is not null) { await Quietly(channel); } }
         }
+    }
+
+    public Task RaiseAsync(string? code, CancellationToken ct)
+    {
+        lock (gate) { raised = code; }
+        return SendRaisedAsync(ct);
+    }
+
+    // One send at a time, each of the latest code, so an older code never lands after a newer one. Only once the session is named (the host
+    // finds it by the launch's session), and nothing to clear on a new connection: the host forgets a keeper's attention when its connection
+    // closes. A send that fails is left to the next connection.
+    async Task SendRaisedAsync(CancellationToken ct)
+    {
+        if (Raise is null) { return; }
+        try
+        {
+            await raising.WaitAsync(ct);
+            try
+            {
+                IClientChannel? channel;
+                string? code;
+                lock (gate)
+                {
+                    if (rename is null) { return; }
+                    (channel, code) = (current, raised);
+                }
+                if (channel is null || sent == (channel, code) || code is null && !ReferenceEquals(sent.Channel, channel)) { return; }
+                // Only an ack is a send: a failure or refusal leaves what the host holds unknown. A refusal for this keeper is final; anything
+                // else (a timeout over a connection still up, a host whose headless launch is not up yet) is tried again later.
+                sent = (channel, Unknown);
+                string? refused;
+                try { refused = await Raise(channel, code, ct); }
+                catch (Exception e) when (e is IOException or ObjectDisposedException or TimeoutException or JsonException or HostErrorException
+                    or LocalRefusedException or InvalidOperationException || e is OperationCanceledException && !ct.IsCancellationRequested)
+                {
+                    log($"keeper: the keeper's attention was not sent ({e.GetType().Name}); trying again");
+                    refused = Unavailable;
+                }
+                if (refused is null) { sent = (channel, code); }
+                else
+                {
+                    if (refused != Unavailable) { log($"keeper: the host refused the keeper's attention ({refused})"); }
+                    else { RetryLater(ct); }
+                }
+            }
+            finally { raising.Release(); }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
+    // One retry pending at a time, after the longest reconnect wait: what the host shows is not urgent, and the keeper must not spin.
+    void RetryLater(CancellationToken ct)
+    {
+        if (Interlocked.Exchange(ref retrying, 1) == 1) { return; }
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(LongestRetry, clock, ct); }
+            catch (OperationCanceledException) { return; }
+            finally { Volatile.Write(ref retrying, 0); }
+            await SendRaisedAsync(ct);
+        }, CancellationToken.None);
     }
 
     sealed class HostUnavailableException() : Exception("the host's headless launch is not up yet");

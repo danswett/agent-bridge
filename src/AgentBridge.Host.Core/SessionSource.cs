@@ -82,6 +82,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
     // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
     public Func<string, string?>? FleetTitle { get; set; }
+    // A headless session's Error attention its keeper raised (keeper.attention): shown while the transcript names none of its own.
+    public Func<string, Attention?>? KeeperAttention { get; set; }
     // The most a Codex nothing accounts for keeps a registration naming no process held, from when
     // it was written: a backstop where what launched what cannot be read (macOS), so nothing
     // that only looks like a session holds discovery for good.
@@ -134,6 +136,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public QueueDeferral? CommittedDeferral;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
         public string? CommittedFleetTitle;
+        public Attention? CommittedKeeperAttention;
         public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
         // history serves: the transcript does not mark them, and history shows them as live did.
@@ -1260,6 +1263,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // it is something a client shows.
     void OnDriverChanged(string id) => _ = RecommitDriverAsync(id);
     public Task DisplayTitleChangedAsync(string id) => RecommitDriverAsync(id);
+    public Task KeeperAttentionChangedAsync(string id) => RecommitDriverAsync(id);
 
     public async Task SetSignInRecoveryAsync(string id, DateTimeOffset errorAt, string generation, RecoveryState state, bool begin = false, CancellationToken cancellationToken = default)
     {
@@ -1449,6 +1453,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var deferral = QueueDeferral?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
+        var keeperAttention = KeeperAttention?.Invoke(full.Id);
         var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
         // The tracker hands back the very session it built last when nothing it reads changed.
         // Fitting and serialising it again (about 37 MB/min, #608) found the same JSON every time.
@@ -1456,7 +1461,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && keeperAttention == entry.CommittedKeeperAttention)
         {
             lock (_gate)
             {
@@ -1469,6 +1474,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         entry.CommittedFleetTitle = fleetTitle;
         if (title is { } display) { shown = shown with { DisplayTitle = display.Text, UpdatedAt = display.At > shown.UpdatedAt ? display.At : shown.UpdatedAt }; }
         entry.CommittedTitle = title;
+        if (keeperAttention is not null && shown.Attention is null) { shown = shown with { Attention = keeperAttention }; }
+        entry.CommittedKeeperAttention = keeperAttention;
         lock (_gate)
         {
             if (_recovery.TryGetValue(full.Id, out var recovery))

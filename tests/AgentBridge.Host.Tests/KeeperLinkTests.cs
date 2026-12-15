@@ -49,13 +49,13 @@ public sealed class KeeperLinkTests : IDisposable
     string? registerRefuses, renameRefuses;
     Func<CancellationToken, Task>? registering;
 
-    KeeperLink Link() => new(_ =>
+    KeeperLink Link(Func<IClientChannel, string?, CancellationToken, Task<string?>>? raise = null) => new(_ =>
         {
             lock (steps) { steps.Add("connect"); }
             return connections.TryDequeue(out var next) ? Task.FromResult<IClientChannel>(next()) : throw new IOException("no host yet");
         },
         async (channel, c) => { lock (steps) { steps.Add("register"); } if (registering is { } wait) { await wait(c); } return registerRefuses; },
-        line => { lock (log) { log.Add(line); } }, clock);
+        line => { lock (log) { log.Add(line); } }, clock) { Raise = raise };
 
     static async Task<string> Next(KeeperLink link) => await link.Events.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
 
@@ -206,6 +206,75 @@ public sealed class KeeperLinkTests : IDisposable
         Assert.Null(await naming.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal(["first", "second"], tried);
         Assert.Same(second, link.Current);
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // keeper.attention (#7646 PR 2): the keeper's attention reaches the host once its session is named, the latest code once over each
+    // connection, so a restarted host shows it again; a clear goes only where a code was raised.
+    [Fact]
+    public async Task The_raised_attention_is_sent_once_named_and_again_over_each_new_connection()
+    {
+        var first = new Conn();
+        var second = new Conn();
+        connections.Enqueue(() => first);
+        connections.Enqueue(() => second);
+        var raised = new List<(string Where, string? Code)>();
+        int Count() { lock (raised) { return raised.Count; } }
+        var link = Link((channel, code, _) =>
+        {
+            lock (raised) { raised.Add((ReferenceEquals(channel, first) ? "first" : "second", code)); }
+            return Task.FromResult<string?>(null);
+        });
+        await link.ConnectAsync(default);
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+
+        await link.RaiseAsync("acp-prompt-failed", default);
+        Assert.Equal(0, Count());
+        Assert.Null(await link.NameAsync((_, _) => Task.FromResult<string?>(null), default));
+        await WaitFor(() => Count() == 1);
+        await link.RaiseAsync("acp-prompt-failed", default);
+        first.Drop();
+        await WaitFor(() => Count() == 2);
+        await link.RaiseAsync(null, default);
+        await link.RaiseAsync(null, default);
+
+        Assert.Equal([("first", "acp-prompt-failed"), ("second", "acp-prompt-failed"), ("second", (string?)null)], raised);
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // A send the host did not ack leaves what it holds unknown: a timeout or an unavailable host is tried again, a refusal is not, and a later
+    // clear still goes over the same connection, so a recovered session is not left showing the error. The refusal arms no retry, so nothing
+    // the stepping clock fires races the clear.
+    [Fact]
+    public async Task An_unacked_attention_is_tried_again_and_a_later_clear_still_goes()
+    {
+        var first = new Conn();
+        connections.Enqueue(() => first);
+        var raised = new List<string?>();
+        var answers = new Queue<Func<string?>>([() => throw new TimeoutException(), () => "unavailable", () => null, () => "session-released", () => null]);
+        int Count() { lock (raised) { return raised.Count; } }
+        var link = Link((_, code, _) =>
+        {
+            Func<string?> answer;
+            lock (raised) { raised.Add(code); answer = answers.Dequeue(); }
+            return Task.FromResult(answer());
+        });
+        await link.ConnectAsync(default);
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+        Assert.Null(await link.NameAsync((_, _) => Task.FromResult<string?>(null), default));
+
+        await link.RaiseAsync("acp-prompt-stalled", default);
+        await WaitFor(() => Count() == 3);
+        await link.RaiseAsync("acp-prompt-stalled", default);
+        Assert.Equal(3, Count());
+        await link.RaiseAsync("acp-prompt-failed", default);
+        await link.RaiseAsync(null, default);
+
+        Assert.Equal(["acp-prompt-stalled", "acp-prompt-stalled", "acp-prompt-stalled", "acp-prompt-failed", null], raised);
         stop.Cancel();
         await running.WaitAsync(TimeSpan.FromSeconds(10));
     }

@@ -149,6 +149,22 @@ public static class KeeperServe
         catch (OperationCanceledException) { }
     }
 
+    // keeper.attention (#7646 PR 2): the adapter's fault raised to the host as the session's Error attention (acp-prompt-failed or
+    // acp-prompt-stalled), and cleared (null) once it recovers.
+    public static async Task RaiseFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Func<string?, CancellationToken, Task> raise, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var e in events.WithCancellation(ct))
+            {
+                if (e.Kind is "fault:prompt-failed" or "fault:prompt-stalled") { await raise("acp-" + e.Kind["fault:".Length..], ct); }
+                else if (e.Kind == "recovered") { await raise(null, ct); }
+            }
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) { }
+    }
+
     static async Task<bool> Succeeded(Task started)
     {
         try { await started; return true; }
