@@ -191,7 +191,7 @@ static partial class MergeRuleCommand
 {
     internal const string Usage = """
           merge-rule (--pr N | --sha SHA | --all) [--slug OWNER/REPO] [--config FILE]
-                     [--post] [--coalesce] [--force-sweep] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]
+                     [--post] [--coalesce] [--force-sweep] [--head-lock] [--target-url URL] [--summary FILE] [--allow-non-main] [--if-changed]
               Judges open pull requests into main against quality/merge-rule.yml: those on the
               numbered one's head, those whose head is SHA, or all of them. Main's CI comes
               first: while the newest product evidence isn't green, or a newer finished run without it
@@ -205,6 +205,10 @@ static partial class MergeRuleCommand
               itself. --allow-non-main judges anyway, with a warning.
               --if-changed requires --all: skips a completed sweep while main and open PRs match
               its authorized marker, under an hour old. --force-sweep always judges.
+              --head-lock (with --coalesce and --pr or --sha) is for a writer that holds only its own head's
+              lock, not the global one: it judges that head alone, never drains, sweeps or checkpoints,
+              and after posting a success reads main again, judging the head again (at most 3 passes)
+              if main changed meanwhile, so a newer verdict is never left behind an older read.
         """;
 
     // Two reads (#524's review, GITHUB_TOKEN's GraphQL budget): the open list without checks or
@@ -401,7 +405,17 @@ static partial class MergeRuleCommand
             var result = 0;
             var widened = false;
             bool dirty;
-            do { result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, drainFailures, ref widened, out dirty); } while (dirty);
+            var headLock = args.Contains("--head-lock");
+            var passes = 0;
+            do
+            {
+                result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, drainFailures, ref widened, out dirty);
+                if (dirty && headLock && ++passes >= HeadLockPasses)
+                {
+                    output.WriteLine($"::warning::merge-rule: main kept changing across {HeadLockPasses} judgements of this head; the next event or sweep judges it again.");
+                    return 1;
+                }
+            } while (dirty);
             return result;
         }
         catch (Exception error)
@@ -438,6 +452,9 @@ static partial class MergeRuleCommand
             throw new ArgumentException("merge-rule needs exactly one of --pr N, --sha SHA or --all.");
         if (options.ContainsKey("if-changed") && !options.ContainsKey("all"))
             throw new ArgumentException("--if-changed requires --all.");
+        var headLock = options.ContainsKey("head-lock");
+        if (headLock && (!options.ContainsKey("coalesce") || options.ContainsKey("all") || options.ContainsKey("force-sweep")))
+            throw new ArgumentException("--head-lock requires --coalesce with --pr or --sha, and no --force-sweep.");
         var configPath = options.GetValueOrDefault("config")
             ?? Path.Combine(ChangedFiles.RepoRoot(Directory.GetCurrentDirectory()), "quality", "merge-rule.yml");
         var config = MergeRuleConfig.Load(configPath);
@@ -517,7 +534,8 @@ static partial class MergeRuleCommand
                 return 0;
             }
         }
-        var sweep = coalesce && (widened || options.ContainsKey("force-sweep") || options.ContainsKey("if-changed") || !CompletedGeneration());
+        // A head-locked writer runs beside the global one, so it never drains: the sweeps, under the global lock, do.
+        var sweep = coalesce && !headLock && (widened || options.ContainsKey("force-sweep") || options.ContainsKey("if-changed") || !CompletedGeneration());
         if (coalesce && options.ContainsKey("all") && !sweep)
         {
             output.WriteLine($"Main evidence generation already drained; duplicate sweep coalesced. API: {session.Cost}.");
@@ -653,6 +671,13 @@ static partial class MergeRuleCommand
             }
             var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, options.GetValueOrDefault("target-url"));
             dirty = publication.MainChanged;
+            // Without the global lock a sweep may have posted a newer verdict here after this run's last read of main:
+            // read main again after a success, and if it changed, judge this head again with it.
+            if (!dirty && headLock && post && publication.Action == "posted" && publication.Combined.State == "success" && EvidenceChanged())
+            {
+                output.WriteLine($"Main changed while {MergeRule.Short(sha)} was posted; judging it again.");
+                dirty = true;
+            }
             if (dirty) break;
             drained &= publication.Drained;
             judged = publication.Judged;
@@ -719,6 +744,9 @@ static partial class MergeRuleCommand
     /// a round trip, so the heads of a sweep are read together, a few at a time.
     /// </summary>
     internal const int HeadsAtOnce = 4;
+
+    /// <summary>How many times a head-locked writer judges its head while main keeps changing under it.</summary>
+    internal const int HeadLockPasses = 3;
 
     sealed record HeadAssessment(string Sha, List<(PullRequestFacts Pr, MergeVerdict? Verdict)> Facts, long ReadyMs);
 
@@ -2088,7 +2116,7 @@ static partial class MergeRuleCommand
         return (parts[0], parts[1]);
     }
 
-    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep", "if-changed" };
+    static readonly HashSet<string> Flags = new(StringComparer.Ordinal) { "post", "all", "allow-non-main", "coalesce", "force-sweep", "if-changed", "head-lock" };
     static readonly HashSet<string> Valued = new(StringComparer.Ordinal) { "pr", "sha", "slug", "config", "target-url", "summary" };
 
     static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)

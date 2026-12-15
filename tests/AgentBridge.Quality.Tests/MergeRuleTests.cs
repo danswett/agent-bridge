@@ -1964,7 +1964,14 @@ public partial class MergeRuleTests
         YamlMappingNode Step(string name) => steps.Single(s => s.Children.ContainsKey(new YamlScalarNode("name")) && Scalar(s, "name") == name);
         var concurrency = (YamlMappingNode)job.Children[new YamlScalarNode("concurrency")];
 
-        Assert.Equal("merge-rule", Scalar(concurrency, "group"));
+        // Off, every writer, scoped or not, takes the one global group again.
+        var group = Scalar(concurrency, "group").Trim();
+        Assert.Contains("format('merge-rule-head-{0}'", group, StringComparison.Ordinal);
+        Assert.Equal("merge-rule", IfExpression.Value(group[3..^2], new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["vars.FLEET_MERGERULE"] = "off", ["github.event_name"] = "pull_request_target", ["github.event.pull_request.head.sha"] = Head,
+            ["github.repository"] = "danswett/agent-bridge",
+        }));
         Assert.Equal("false", Scalar(concurrency, "cancel-in-progress"));
         Assert.Contains("vars.FLEET_MERGERULE == 'off'", Scalar(Step("Let a burst of events settle"), "if"), StringComparison.Ordinal);
         Assert.Contains("vars.FLEET_MERGERULE != 'off'", Scalar(Step("Restore main's built evaluator"), "if"), StringComparison.Ordinal);
@@ -2407,7 +2414,7 @@ public partial class MergeRuleTests
         var args = process.StandardOutput.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries);
         process.WaitForExit();
         Assert.Equal(0, process.ExitCode);
-        Assert.Equal(["--sha", Head, "--coalesce"], args);
+        Assert.Equal(["--sha", Head, "--coalesce", "--head-lock"], args);
     }
 
     [Theory]
@@ -4079,7 +4086,7 @@ public partial class MergeRuleTests
         var group = Scalar(admission, "group");
         Assert.StartsWith("merge-rule-admit-${{", group, StringComparison.Ordinal);
         var cancel = Scalar(admission, "cancel-in-progress").Replace("${{", "").Replace("}}", "");
-        Assert.Equal("merge-rule", Scalar(writer, "group"));
+        var writerGroup = Scalar(writer, "group").Trim();
         Assert.Equal("false", Scalar(writer, "cancel-in-progress"));
         Assert.Equal("max", Scalar(writer, "queue"));
         foreach (var head in new[] { "head-a", "head-b" })
@@ -4106,8 +4113,15 @@ public partial class MergeRuleTests
             github["vars.FLEET_MERGERULE"] = null;
             var name = Scalar(job, "name");
             if (runs)
+            {
                 Assert.Equal(sweep is null ? "merge-rule-scoped-v1" : "merge-rule-sweep-v1",
                     IfExpression.Value(name[3..^2], github));
+                // A scoped writer holds only its head's lock; a sweep holds the global one.
+                Assert.Equal(sweep is null ? "merge-rule-head-" + head : "merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                github["vars.FLEET_MERGERULE"] = "off";
+                Assert.Equal("merge-rule", IfExpression.Value(writerGroup[3..^2], github));
+                github["vars.FLEET_MERGERULE"] = null;
+            }
         }
         github["vars.FLEET_MERGERULE"] = "off";
         Assert.Equal(!runs ? "run-head-b" : eventName == "schedule" ? "backstop" : eventName == "workflow_dispatch" ? "dispatch" : "sweep",

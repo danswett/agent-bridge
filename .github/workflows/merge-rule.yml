@@ -191,13 +191,23 @@ jobs:
     # A Dependabot-triggered run gets neither the environment's secret nor a writable token, so it
     # can't mint the App's token; that mustn't turn the run red when the schedule posts in its place.
     continue-on-error: ${{ github.actor == 'dependabot[bot]' }}
-    # One group for every writer, fast path or kill switch alike: no two evaluations read main's CI
-    # and post on the same head at once, so an older read of main can never land after a newer
-    # verdict (a red main can't be overwritten by a run that saw it green). Admission above
-    # coalesces duplicates; queue: max keeps admitted heads from displacing the waiting sweep.
-    # Main is read inside this lock, by the evaluator, not before waiting for admission.
+    # Sweeps (cron, dispatch, main's CI finishing, the kill-switched path) share one global writer lock and drain
+    # each changed generation of main's evidence. A scoped run (one pull request or head) holds only its head's
+    # lock, so heads are judged side by side instead of each waiting behind every other head (about 35 minutes
+    # queued for about 30 seconds of work, Dec 14). Two writers never post on one head at once; and a scoped
+    # writer (--head-lock) never drains, and after posting a success reads main again and judges its head again
+    # if main changed, so an older read of main can't outlast a newer verdict (a red main can't be overwritten
+    # by a run that saw it green). Admission above coalesces duplicates; queue: max keeps admitted heads from
+    # displacing a waiting sweep. Main is read inside the lock, by the evaluator, not before admission.
     concurrency:
-      group: merge-rule
+      group: >-
+        ${{ vars.FLEET_MERGERULE != 'off'
+        && (github.event.pull_request.head.sha || github.event.sha
+        || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
+        || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha)
+        && format('merge-rule-head-{0}', github.event.pull_request.head.sha || github.event.sha
+        || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
+        || github.event.workflow_run.head_sha) || 'merge-rule' }}
       cancel-in-progress: false
       queue: max
     steps:
@@ -282,6 +292,8 @@ jobs:
               check_suite) [ -n "$SUITE_SHA" ] && [ "$SUITE_BRANCH" != main ] && scope=(--sha "$SUITE_SHA") ;;
               workflow_run) [ -n "$RUN_SHA" ] && { [ "$RUN_BRANCH" != main ] || [ "$RUN_REPOSITORY" != "$GITHUB_REPOSITORY" ]; } && scope=(--sha "$RUN_SHA") ;;
             esac
+            # A scoped run holds only its head's lock (concurrency above), so it must not drain or sweep.
+            if [ "${scope[0]}" != --all ]; then coalescing+=(--head-lock); fi
           fi
           echo "Judging: ${scope[*]}"
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule "${scope[@]}" \
