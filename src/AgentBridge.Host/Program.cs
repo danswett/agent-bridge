@@ -780,7 +780,11 @@ async Task<int> ServeAsync(HostHandover handover)
     // Every messaging gate reads the kill and the fleet flags together (#6873); only the kill's own push and handler take liteKill.
     var fleetFlags = new AgentBridge.Host.Lite.FleetFlags(identity.Folder, machine.Id) { Log = Log };
     var liteMode = new AgentBridge.Host.Lite.FleetMode(liteKill, fleetFlags);
-    using var replyMarkers = new AgentBridge.Host.Lite.ReplyMarkers(identity.Folder, () => identity.Account?.AccountId);
+    using var replyMarkers = new AgentBridge.Host.Lite.ReplyMarkers(identity.Folder, () => identity.Account?.AccountId)
+    {
+        // #7509 gpt P1: a headless session's credential is rooted at its keeper; its replies are claimed against its discovered Copilot runtime.
+        Incarnation = caller => AgentBridge.Host.Lite.ReplyMarkers.ProvenIncarnation(caller, source.ProcessOf, ProcessChain.Read),
+    };
     var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, Fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens()), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteMode.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
         options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes, inputOwnership, inboxDelivery.ReplyAsync);
     // S6: the lane pump stops draining once a stop holds the delivery fence (or a restart commits), never before: a refused stop

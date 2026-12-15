@@ -1352,15 +1352,40 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         { log($"launch {Short(key)}: the agent credential could not be bound to the keeper: {e.GetType().Name}"); }
     }
 
+    // The keeper's commit names the credential once. A save that fails leaves the token unnamed and still nameable (NameLaunched is atomic),
+    // so the naming is retried (#7509 gpt P2), backing off, until it names, finds nothing to name, or the token's commit window has passed.
+    // The first attempt is made at once, before this returns.
     void NameCredential(Guid key, string session)
     {
-        try
+        if (credentials is null) { return; }
+        _ = NameWithRetryAsync(key, session);
+    }
+
+    static readonly TimeSpan NamingWindow = TimeSpan.FromSeconds(110), NamingFirstRetry = TimeSpan.FromMilliseconds(100), NamingMaxRetry = TimeSpan.FromSeconds(5);
+
+    async Task NameWithRetryAsync(Guid key, string session)
+    {
+        var (delay, left) = (NamingFirstRetry, NamingWindow);
+        for (var attempt = 1; ; attempt++)
         {
-            if (credentials?.NameLaunched(Provisional(key), session) == false)
-            { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
+            try
+            {
+                if (credentials!.NameLaunched(Provisional(key), session) == false)
+                { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
+                return;
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            { log($"launch {Short(key)}: the agent credential could not be named (attempt {attempt}): {e.GetType().Name}"); }
+            if (left <= TimeSpan.Zero)
+            {
+                log($"launch {Short(key)}: headless session {Short(session)} was left with no agent credential: naming kept failing");
+                return;
+            }
+            try { await Task.Delay(delay, options.Time); }
+            catch (Exception e) when (e is ObjectDisposedException or OperationCanceledException) { return; }
+            left -= delay;
+            delay = delay * 2 > NamingMaxRetry ? NamingMaxRetry : delay * 2;
         }
-        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
-        { log($"launch {Short(key)}: the agent credential could not be named: {e.GetType().Name}"); }
     }
 
     // A headless launch given up: its unnamed credential (H2) is dead too.

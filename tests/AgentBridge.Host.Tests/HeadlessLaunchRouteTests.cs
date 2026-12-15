@@ -165,11 +165,18 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     sealed class Issued : ILaunchCredentials
     {
         public readonly List<string> Calls = [];
+        // Naming saves that fail (the credential store cannot be written for a moment) before one succeeds.
+        public int FailNames;
         public string? Prepare(string session, string launchId, int depth = 1) { Calls.Add("prepare (console)"); return "console-token"; }
         public string? PrepareHeadless(string provisional, string launchId, int depth) { Calls.Add($"prepare {provisional} {launchId} {depth}"); return "issued-token"; }
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {launchId} {processId}");
         public void Abandon(string launchId) => Calls.Add("abandon");
-        public bool NameLaunched(string provisional, string session) { Calls.Add($"name {provisional} {session}"); return true; }
+        public bool NameLaunched(string provisional, string session)
+        {
+            lock (Calls) { Calls.Add($"name {provisional} {session}"); }
+            if (Interlocked.Decrement(ref FailNames) >= 0) { throw new IOException("credential store busy"); }
+            return true;
+        }
         public void AbandonUnnamed(string provisional) => Calls.Add($"unnamed {provisional}");
     }
 
@@ -192,6 +199,22 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.DoesNotContain("issued-token", start.Request.Prompt ?? "");
         Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(result));
         Assert.DoesNotContain(logged, l => l.Contains("issued-token"));
+    }
+
+    // #7509 gpt P2: a naming whose save fails (NameLaunched throws, leaving the token unnamed and nameable) is retried, bounded by the token's
+    // commit window, rather than left unusable after the launch's one-shot commit.
+    [Fact]
+    public async Task A_naming_whose_save_fails_is_retried_until_it_names_the_credential()
+    {
+        var playing = new Playing(f);
+        var issued = new Issued { FailNames = 1 }; // the fixture's frozen clock fires only the first (100 ms) back-off
+        var result = await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        for (var i = 0; i < 200 && Names() < 2; i++) { await Task.Delay(25); }
+        Assert.Equal(2, Names());
+        await Task.Delay(300);
+        Assert.Equal(2, Names()); // named: no further attempt
+        int Names() { lock (issued.Calls) { return issued.Calls.Count(c => c.StartsWith("name ", StringComparison.Ordinal)); } }
     }
 
     // Eng's #7509 (4): with agents.enabled off on this host, a headless launch mints no agent credential (the session still starts, as a
