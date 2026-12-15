@@ -178,6 +178,25 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         stop.Dispose();
     }
 
+    // RosterStats: a change's publication delay runs from the change to the put that sends it; the first publish is no change's.
+    [Fact]
+    public async Task A_changes_publication_delay_runs_from_the_change_to_its_put()
+    {
+        var delays = new List<TimeSpan>();
+        publication.Published = delays.Add;
+        var heartbeat = clock.Expect(20000);
+        Start();
+        await Read();
+        await heartbeat;
+        var coalescing = clock.Expect(75);
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working };
+        source.Notify();
+        await coalescing;
+        clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        await Read();
+        Assert.Equal(TimeSpan.FromMilliseconds(75), Assert.Single(delays));
+    }
+
     [Fact]
     public async Task Changes_coalesce_for_seventy_five_ms_without_sliding_and_removals_during_put_are_rechecked()
     {

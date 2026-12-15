@@ -137,7 +137,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
                     or InvalidOperationException or TimeoutException or OperationCanceledException)
                 {
-                    if (read == 2 || deadline.IsCancellationRequested) { cause.Value = "roster-" + e.GetType().Name; return Refuse("roster-unavailable"); }
+                    if (read == 2 || deadline.IsCancellationRequested) { cause.Value = "roster-" + e.GetType().Name; RosterRefused?.Invoke(cause.Value); return Refuse("roster-unavailable"); }
                 }
             }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
@@ -231,6 +231,9 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     }
 
     // A 32-hex device id, or the 29-character node id (agent_bridge_ + first 16 hex) resolved against present hosts only.
+    // RosterStats: each launch the roster read refused, by its cause.
+    internal Action<string>? RosterRefused { get; init; }
+
     string? Resolve(string? target)
     {
         if (target is null) { return null; }
