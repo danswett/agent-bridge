@@ -810,10 +810,13 @@ public sealed partial class ReplyService : ISessionReplier
         };
 
         // Enter went but the transcript never advanced: the lane may press one more fenced Enter on its own whole text (owner Q2, Dec 6).
-        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || finalEffect is null || sent == SubmitKey.Queue
-            || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended || seen.Advanced
+        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended
+            ? confirmed
+            : finalEffect is null || sent == SubmitKey.Queue || seen.Advanced
             // A busy session queues what it is sent and clears the box: only an idle session can have kept the text.
-            || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded() ? confirmed
+            || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded()
+            // #6858: no recovery Enter here, but the agent may yet submit what it queued: the lane reads the transcript, keyless.
+            ? confirmed with { Recorded = () => Recorded() }
             : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, () => Recorded(seen), () => Unrecorded() && !seen.Advanced) };
         // #6110: the lane's own words recorded since `from`, whichever Enter sent them: a parked send the agent took is delivered.
         // Prompts are recorded in order, so another prompt first, the session's end or an unreadable transcript means never.
