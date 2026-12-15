@@ -40,7 +40,7 @@ static partial class CachePolicy
     // Pin shell + complete script, not a shell parser: an executable can come from a variable or environment.
     // ci.yml plan changes must deliberately re-review this no-build-server contract before updating a fingerprint.
     static readonly HashSet<string> PlanningScripts = [
-        "62843BAD2B913C0A49CA2FCAEDD0A8CD4A80F63A7A9D0375FBED77102C9385BA", // Manual admission
+        "281874F75E196FE6972D35733F7C3DDEF19D1E2EB9B5DF6F5EAADBFD1021FCBE", // Manual admission
         "107DA710AB2FA8AF98E6C24BB2849F8C344CE6DF6548AAB48C66DCFB82F67766", // PR tree equality
         "04CAAA104AA3E38D1B94033C76BFF204C5E06D39EED3850B156183FF8C9F0498", // Isolation
         "D707CE4D2557A4C8F8B6211A6B3CA3B33323E6E2CFBBA63C93984F7A4F41EBA1", // Mirror bootstrap

@@ -56,15 +56,21 @@ internal static class UnpushedWork
     // thread (a stalled share never holds the caller): past it the answer is pending.
     // A walk stalled on a share cannot be interrupted; at most this many are left blocked, and past that the answer is pending at once.
     internal const int MaxWalks = 4;
-    static int walks;
+    static readonly WalkCount Walks = new();
 
-    static bool NoGitEntryAbove(string folder, TimeSpan bound, Func<TimeSpan> elapsed, Action? deadlineExpired)
+    // The walks in flight (one per host; a test brings its own).
+    internal sealed class WalkCount { internal int Value; }
+
+    static bool NoGitEntryAbove(string folder, TimeSpan bound, Func<TimeSpan> elapsed, Action? deadlineExpired) =>
+        NoGitEntryAbove(folder, bound, elapsed, deadlineExpired, Walks, NoGitEntry);
+
+    internal static bool NoGitEntryAbove(string folder, TimeSpan bound, Func<TimeSpan> elapsed, Action? deadlineExpired, WalkCount walks, Func<string, bool> noGitEntry)
     {
-        if (Interlocked.Increment(ref walks) > MaxWalks) { Interlocked.Decrement(ref walks); return false; }
+        if (Interlocked.Increment(ref walks.Value) > MaxWalks) { Interlocked.Decrement(ref walks.Value); return false; }
         var walk = Task.Factory.StartNew(() =>
         {
-            try { return NoGitEntry(folder); }
-            finally { Interlocked.Decrement(ref walks); }
+            try { return noGitEntry(folder); }
+            finally { Interlocked.Decrement(ref walks.Value); }
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         if (WaitForGit(walk, bound, elapsed())) { return walk.Result; }
         deadlineExpired?.Invoke();
