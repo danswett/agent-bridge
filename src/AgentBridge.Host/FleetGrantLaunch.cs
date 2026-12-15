@@ -295,14 +295,18 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal static FleetLaunchReceipt Receipt(FleetLaunchContext? context, LaunchResult result, FleetLaunchInput? input, string? reason) =>
         new((input ?? context?.Input)?.Request ?? Guid.Empty, (input ?? context?.Input)?.Grant ?? Guid.Empty, context?.Grant?.Generation ?? 0,
             result, null, false, null, context?.Caps, reason);
-    // "policy" is only a refusal's code: an unconfirmed result with no fixed code is "unconfirmed".
-    internal static string Reason(LaunchResult result) => result.Code is LaunchService.NotReadyCode or LaunchService.NotRegisteredCode ? result.Code
+    // "policy" is only a refusal's code: the launch service's own fixed code is carried as it is, a busy result with no code is
+    // "busy", and an unconfirmed result with no fixed code is "unconfirmed".
+    internal static string Reason(LaunchResult result) => result.Code is { } code && ServiceCodes.Contains(code, StringComparer.Ordinal) ? code
         : result.Reason is "scope" or "policy" or "kill-switch" or "diskLow" or "queue-full" or "queue-timeout"
         or "caller-ended" or "unavailable" or "workspace" ? result.Reason
         : result.Reason is { } reason && reason.StartsWith("grant-", StringComparison.Ordinal) ? reason
         : result.Reason?.Contains("audit", StringComparison.OrdinalIgnoreCase) == true ? "audit-unavailable"
         : result.Reason?.Contains("fleetName", StringComparison.Ordinal) == true ? "name-gate"
+        : result.Outcome == LaunchOutcome.Busy ? LaunchService.BusyCode
         : result.Outcome == LaunchOutcome.Unconfirmed ? "unconfirmed" : "policy";
+    static readonly string[] ServiceCodes = [LaunchService.NotReadyCode, LaunchService.NotRegisteredCode,
+        LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode, LaunchService.WorkspaceCode, LaunchService.BadArgumentCode];
     static string CounterReason(GrantCounterResult result) => result.Problem switch
     { GrantCounterProblem.Full => "duplicate-store-full", GrantCounterProblem.Binding => "duplicate-id",
         GrantCounterProblem.Hourly or GrantCounterProblem.Daily or GrantCounterProblem.Live => "grant-exhausted",

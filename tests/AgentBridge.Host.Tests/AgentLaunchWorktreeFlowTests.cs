@@ -299,7 +299,7 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         Assert.Equal("ahead-refused", (await first.WaitAsync(Patience)).Reason);
         release.TrySetResult();
 
-        Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "the machine couldn't start the session"), await queued.WaitAsync(Patience));
+        Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "the machine couldn't start the session") { Code = "start-failed" }, await queued.WaitAsync(Patience));
         Assert.Equal(LaunchOutcome.Started, (await after.WaitAsync(Patience)).Outcome);
         Assert.Contains(Guid.Parse(mid.Request), notStarted);
         await Unlocked(Assert.Single(starter.Specs).WorkingDirectory);
