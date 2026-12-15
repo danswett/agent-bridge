@@ -908,6 +908,8 @@ public class FeedbackBundleTests
         using var offDoc = JsonDocument.Parse(off.Text);
         using var onDoc = JsonDocument.Parse(on.Text);
         Assert.False(offDoc.RootElement.TryGetProperty("additionalLog", out _));
+        Assert.False(offDoc.RootElement.GetProperty("additionalDiagnostics").GetBoolean());
+        Assert.True(onDoc.RootElement.GetProperty("additionalDiagnostics").GetBoolean());
         Assert.Equal(offDoc.RootElement.EnumerateObject().Select(p => p.Name).Append("additionalLog"), onDoc.RootElement.EnumerateObject().Select(p => p.Name));
         var lines = onDoc.RootElement.GetProperty("additionalLog").EnumerateArray().Select(l => l.GetString()!).ToList();
         Assert.InRange(lines.Count, 1, FeedbackLimits.MaxAdditionalLogLines - 1);
