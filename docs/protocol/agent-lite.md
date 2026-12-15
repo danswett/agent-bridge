@@ -88,7 +88,8 @@ UTF-8 text, with no header, as `<hash>.txt` in the same folder and `agent.send` 
 `text`; the host checks the file (name, size, hash), audits only `long text: N characters, sha256 <hex>`, and sends it
 only to a machine online now: no relay lane route and no custody, so an absent target is refused
 `longNeedsOnline` with `nothingSent: true`. The host uploads it as a sealed relay blob for that host alone
-(`blobUnavailable` when the relay has no blob store or too little room), signs an envelope over its SHA-256, and
+(`blobUnavailable` when the relay has no blob store or too little room, or the upload fails or takes over 10 minutes;
+the command waits up to 12 minutes for `agent.send`, so it always hears the outcome), signs an envelope over its SHA-256, and
 sends the blob's ticket, key, size and hash instead of text. The receiver answers `queued` with code `blobFetching`,
 fetches and checks the blob, saves it with the header above in its own `long-messages` folder and delivers a note naming
 that file ([v1-sessions](v1-sessions.md#agentlitesend-own-agents-messaging-1351)). The sender deletes the blob on
@@ -504,7 +505,7 @@ Receiver refusals, in the order they are checked:
 | `notSameAccount` | the sender is not a host the relay lists as present on this signed-in account |
 | `notPeer` | the channel's static key does not hash to the sender's device id |
 | `malformed`, envelope codes | no `signPoint` (the sender's agent signing key); unsigned, bad signature, expired, from the future, another account, not the reply action, lacks the lite markers, or the text is not bound or too long (each has its own code) |
-| `blobMalformed`, `blobUnavailable` | a long send (u69 PR2b) whose `blob` is out of shape, or a receiver with no blob store or long-messages folder; never plain `malformed`. A failed fetch or check later records `blobFailed` for the receipt lookup |
+| `blobMalformed`, `blobUnavailable` | a long send (u69 PR2b) whose `blob` is out of shape, or a receiver with no blob store or long-messages folder, or already fetching two long sends; never plain `malformed`. A failed fetch or check later records `blobFailed` for the receipt lookup |
 | `replay` | this request was already seen |
 | `rate` | the pair went over its limit |
 | `notReplyTarget` | the target is not a session this host can type into. The lane supports Copilot, Claude and Codex under the same signed account, launch/grant and process-incarnation fences. With the lane off, legacy delivery still supports only Copilot and Claude; unknown adapters always refuse. Claude lane composers must be strictly empty; legacy suggestions/commands retain their existing rules. A lost grant, kill switch or account stops the final keys |

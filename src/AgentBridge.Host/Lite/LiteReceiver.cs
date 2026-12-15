@@ -51,6 +51,9 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     // u69 PR2b, a long send (a sealed relay blob): its own codes, never plain malformed, which a sender reads as an older receiver.
     public const string BlobFetching = "blobFetching", BlobMalformed = "blobMalformed", BlobUnavailable = "blobUnavailable", BlobFailed = "blobFailed";
     public static readonly TimeSpan BlobWait = TimeSpan.FromMinutes(20);
+    public const int MaxBlobFetches = 2;
+    int blobFetches;
+    internal int BlobFetchesInFlight => Volatile.Read(ref blobFetches);
 
     readonly TimeProvider time = time ?? TimeProvider.System;
     public ReplayStore Replays { get; } = new(time ?? TimeProvider.System);
@@ -171,12 +174,20 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             // Queued before the fetch, which may take minutes: the sender's acknowledgement wait is seconds. From here this host owns the blob.
             if (blob is { } fetch)
             {
+                // At most MaxBlobFetches long sends are fetched at once; another is refused before its queued answer, and the sender deletes its blob.
+                if (Interlocked.Increment(ref blobFetches) > MaxBlobFetches)
+                {
+                    Interlocked.Decrement(ref blobFetches);
+                    Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken);
+                    return Stopped(Done(key, generation, Refuse(BlobUnavailable, body.Request)));
+                }
                 var queued = Done(key, generation, new LiteAck("queued", BlobFetching, body.Request, mode.KillEpoch, ReplyTo: replyTo));
                 var (work, request) = (verified, body.Request);
                 LastBlobWork = Task.Run(async () =>
                 {
                     try { await FetchAndDeliverAsync(work, fetch, key, generation); }
                     catch (Exception x) { log?.Invoke($"lite: long send {request} failed: {x.GetType().Name}"); }
+                    finally { Interlocked.Decrement(ref blobFetches); }
                 });
                 return Stopped(queued);
             }
@@ -235,11 +246,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
                 await using var file = PrivateFolder.CreateNew(part);
                 await Blobs!.FetchAsync(blob.Ref, blob.Size, file, _ => { }, fetching.Token);
             }
-            var bytes = await File.ReadAllBytesAsync(part);
-            if (bytes.Length != blob.Size || !CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), blob.Hash))
-            { throw new InvalidDataException("the fetched text is not the text the sender signed"); }
-            text = Strict.GetString(bytes);
-            if (text.Length is 0 or > LongMessages.MaxChars) { throw new InvalidDataException("the fetched text is empty or too long"); }
+            text = await ReadCheckedAsync(part, blob);
         }
         catch (Exception x) { Fail("refused", BlobFailed, x.GetType().Name); return; }
         finally
@@ -263,6 +270,17 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             : (result.MayHaveTyped ? "unconfirmed" : "refused", result.Code ?? DeliveryFailed);
         Replays.Record(key, generation, done.State, done.Code);
         log?.Invoke($"lite: long send {body.Request} {done.State}{(done.Code is null ? "" : ": " + done.Code)}");
+    }
+
+    // The fetched bytes are dropped here, so a long send holds only its text while it is delivered.
+    static async Task<string> ReadCheckedAsync(string part, LongBlob blob)
+    {
+        var bytes = await File.ReadAllBytesAsync(part);
+        if (bytes.Length != blob.Size || !CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), blob.Hash))
+        { throw new InvalidDataException("the fetched text is not the text the sender signed"); }
+        var text = Strict.GetString(bytes);
+        if (text.Length is 0 or > LongMessages.MaxChars) { throw new InvalidDataException("the fetched text is empty or too long"); }
+        return text;
     }
 
     // A long send's blob as agent.lite.send carries it: the relay's ticket, the 32-byte key it is sealed with, the text's size in bytes and

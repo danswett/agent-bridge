@@ -295,9 +295,14 @@ public static class BlobTransfer
         var sha256 = await SHA256.HashDataAsync(file, ct);
         file.Position = 0;
         var slot = await relay.BlobPutAsync(to, BlobFormat.StoredSize(size), ct);
-        var url = BlobHttp.Resolve(relay.Relay, slot.Url) ?? throw new BlobRefusedException("bad-url");
+        var url = BlobHttp.Resolve(relay.Relay, slot.Url);
+        var id = BlobFormat.IdOf(slot.Blob);
+        if (url is null || id is null)
+        {
+            await ForgetAsync(relay, slot.Blob);
+            throw new BlobRefusedException(url is null ? "bad-url" : "bad-ticket");
+        }
         var key = BlobFormat.NewKey();
-        var id = BlobFormat.IdOf(slot.Blob) ?? throw new BlobRefusedException("bad-ticket");
         var pipe = new System.IO.Pipelines.Pipe();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var sealing = Task.Run(async () =>
@@ -323,10 +328,19 @@ public static class BlobTransfer
             // The upload gave up: the sealer is told, and waited for, before the file closes.
             stop.Cancel();
             try { await sealing; } catch (Exception) { }
+            await ForgetAsync(relay, slot.Blob);
             throw;
         }
-        await sealing;
+        try { await sealing; }
+        catch { await ForgetAsync(relay, slot.Blob); throw; }
         return new Sent(slot.Blob, key, sha256, size);
+    }
+
+    // A blob whose upload failed is never handed to anyone: it is deleted now (best effort), not left for the relay's lifecycle.
+    static async Task ForgetAsync(RelayClient relay, string blob)
+    {
+        try { await relay.BlobDeleteAsync(blob, CancellationToken.None); }
+        catch (Exception) { }
     }
 
     // Writes the file to output and returns its SHA-256; the caller compares it with the one

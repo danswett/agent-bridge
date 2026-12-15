@@ -94,7 +94,9 @@ of any other size is deleted and refused (`size-mismatch`).
 
 `{ "t": "blob-delete", "id": 9, "blob": "<ticket>" }`, by its sender or its recipient.
 Result: `{ "t": "blob-result", "id": 9, "deleted": true }` (`false` if it was already gone).
-A recipient deletes a blob as soon as it has checked it, and one it cannot use.
+A recipient deletes a blob as soon as it has checked it, and one it cannot use. A sender whose
+upload of a file fails after `blob-put` deletes the ticket it was given (best effort), so a failed
+upload is never left for the lifecycle rule.
 
 ### Errors
 

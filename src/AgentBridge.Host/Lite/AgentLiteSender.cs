@@ -57,6 +57,8 @@ public sealed class AgentLiteSender(
     public const string TimedOut = "timeout", ModeSwitchedOff = "mode switched off", ChannelLost = "channel lost", BadAck = "unreadable acknowledgement";
     // u69 PR2b: a long send's own refusals, all made before the receiver saw anything.
     public const string UpgradeRequired = "upgradeRequired", LongNeedsOnline = "longNeedsOnline", BlobUnavailable = LiteReceiver.BlobUnavailable, LongTextChanged = "longTextChanged";
+    // A long send's upload is given up after this; the CLI waits for agent.send a little longer, so it always hears the outcome.
+    public static readonly TimeSpan LongUploadFor = TimeSpan.FromMinutes(10), LongSendReplyTimeout = TimeSpan.FromMinutes(12);
 
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly string machine = Wire.DeviceId(staticPublic);
@@ -171,8 +173,13 @@ public sealed class AgentLiteSender(
         if (signed is not { } key) { return Out(LiteKind.Refused, NoSigner); }
         if (!credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
         LiteBlob blob;
-        try { blob = await blobs.PutAsync(input.Machine, longText.Path, ct).ConfigureAwait(false); }
-        catch (Exception) when (!ct.IsCancellationRequested) { return Out(LiteKind.Refused, BlobUnavailable); }
+        // The upload is bounded, so the agent.send caller's wait (LongSendReplyTimeout) always outlasts it.
+        using (var uploading = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            uploading.CancelAfter(LongUploadFor);
+            try { blob = await blobs.PutAsync(input.Machine, longText.Path, uploading.Token).ConfigureAwait(false); }
+            catch (Exception) when (!ct.IsCancellationRequested) { return Out(LiteKind.Refused, BlobUnavailable); }
+        }
         // The file may have changed since agent.send checked it: only the bytes it checked are sent.
         var changed = blob.Size != longText.Bytes || Codec.Base64Url(blob.Sha256) != longText.Sha256;
         if (changed || !Open() || !credentialLive(caller))

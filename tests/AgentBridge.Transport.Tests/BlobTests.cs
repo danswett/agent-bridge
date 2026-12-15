@@ -255,6 +255,35 @@ public class BlobStoreTests
         Assert.Empty(Store(relay).Stored);
     }
 
+    // Storage takes the upload but its answer never arrives.
+    sealed class LostReply() : DelegatingHandler(new SocketsHttpHandler())
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            using var reply = await base.SendAsync(request, ct);
+            throw new HttpRequestException("the reply was lost");
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_file_upload_that_fails_after_its_ticket_deletes_the_blob()
+    {
+        await using var relay = await StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        var phone = await relay.ConnectAsync(token, "phone", "pwa");
+        var host = await relay.ConnectAsync(token, "host", "host");
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllBytesAsync(path, RandomNumberGenerator.GetBytes(10_000));
+            using var http = new HttpClient(new LostReply());
+            await Assert.ThrowsAsync<HttpRequestException>(() => BlobTransfer.SendFileAsync(phone.Relay, http, host.Id, path));
+            Assert.Empty(Store(relay).Stored);
+        }
+        finally { File.Delete(path); }
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_ticket_altered_to_name_another_device_or_moved_to_another_account_is_refused()

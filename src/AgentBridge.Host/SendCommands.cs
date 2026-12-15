@@ -157,10 +157,13 @@ public static class SendCommands
             async Task<LiteSendReply> SendAsync()
             {
                 await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
+                // A long send to another machine waits while the host uploads the text, which it bounds (AgentLiteSender.LongUploadFor).
+                var longSend = false;
                 exchange ??= async (op, data) => op == Ops.Hello
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
-                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout : null);
-                // This host's own device id, from hello: a long send goes only to a session on this machine.
+                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout
+                        : op == LiteAgentSend.Op && longSend ? AgentLiteSender.LongSendReplyTimeout : null);
+                // This host's own device id, from hello: a long send to it is staged here; to another machine, sent as a blob.
                 string? self = null;
                 if (token is not null)
                 {
@@ -356,6 +359,7 @@ public static class SendCommands
                     {
                         var saved = LongMessages.StageRaw(longMessages, machine + "/" + session, text, DateTimeOffset.UtcNow);
                         longText = new { name = Path.GetFileNameWithoutExtension(saved), chars = length };
+                        longSend = true;
                     }
                 }
                 // #5412: a busy refusal is retried, and only it, at most three times, like the retired reply-session.ps1;

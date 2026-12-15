@@ -1109,4 +1109,40 @@ public class LiteReceiverTests
             Assert.Equal("hello", r.Deliver.Text);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    sealed class HeldBlobs(byte[] bytes) : AgentBridge.Host.Delivery.Staging.IBlobSource
+    {
+        public long MaxBytes => LongMessages.MaxBytes;
+        public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Forgotten;
+        public async Task FetchAsync(AgentBridge.Protocol.BlobRef blob, long size, Stream output, Action<long> progress, CancellationToken ct)
+        { await Release.Task.WaitAsync(ct); await output.WriteAsync(bytes, ct); }
+        public Task ForgetAsync(AgentBridge.Protocol.BlobRef blob) { Interlocked.Increment(ref Forgotten); return Task.CompletedTask; }
+    }
+
+    [Fact]
+    public async Task A_long_send_over_the_fetch_cap_is_refused_blob_unavailable_before_it_is_queued()
+    {
+        var folder = LongFolder();
+        try
+        {
+            var signed = Encoding.UTF8.GetBytes(new string('x', 5000));
+            var blobs = new HeldBlobs(signed);
+            using var r = new Rig(blobs: blobs, longMessages: folder);
+            for (var i = 1; i <= LiteReceiver.MaxBlobFetches; i++)
+            { Assert.Equal("queued", (await r.Send(r.LongRequest(signed, id: Id(i.ToString())))).Status); }
+            var over = await r.Send(r.LongRequest(signed, id: Id("9")));
+            Refused(over, LiteReceiver.BlobUnavailable);
+            Assert.Equal(Id("9"), over.Request);
+            blobs.Release.SetResult();
+            var until = DateTime.UtcNow.AddSeconds(10);
+            while (r.Receiver.BlobFetchesInFlight > 0 && DateTime.UtcNow < until) { await Task.Delay(20); }
+            Assert.Equal(0, r.Receiver.BlobFetchesInFlight);
+            Assert.Equal(LiteReceiver.MaxBlobFetches, blobs.Forgotten);
+            // A slot is free again once a fetch ends.
+            Assert.Equal("queued", (await r.Send(r.LongRequest(signed, id: Id("8")))).Status);
+            await r.Receiver.LastBlobWork;
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }}
