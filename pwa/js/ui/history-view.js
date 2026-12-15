@@ -28,6 +28,10 @@ export const WORDS = {
 
 let promptIds = 0;
 
+// The origin a drawn prompt reads as: a reused prompt takes a new one when its sender's machine
+// name becomes known (or changes), keeping its disclosure open or shut.
+const shownOrigins = new WeakMap();
+
 // A prompt the person didn't type, collapsed as the live card draws it (#1611): its title in agent
 // colour, who sent it, one line of it, and Show prompt for the rest. Open or shut is kept by the
 // node, which a render reuses while the turn is the same.
@@ -41,12 +45,13 @@ function originView(origin, at = null) {
   const root = h('div', { class: 'prompt-origin', dataset: { from: origin.from } },
     h('p', { class: 'prompt-label' }, origin.icon ? h('span', { class: 'prompt-icon' }, origin.icon === 'clock' ? designIcon('clock', { size: 16 }) : drivenBadge()) : null, facts, origin.by ? h('span', { class: 'prompt-by' }, origin.by) : null, timeButton(at)),
     h('p', { class: 'prompt-preview' }, origin.preview), toggle, full);
+  shownOrigins.set(root, origin);
   toggle.addEventListener('click', () => {
     const open = toggle.getAttribute('aria-expanded') !== 'true';
     full.hidden = !open;
     root.toggleAttribute('data-open', open);
     toggle.setAttribute('aria-expanded', String(open));
-    toggle.setAttribute('aria-label', disclosureName(origin, open));
+    toggle.setAttribute('aria-label', disclosureName(shownOrigins.get(root), open));
     words.textContent = open ? 'Hide prompt' : 'Show prompt';
   });
   return root;
@@ -175,6 +180,10 @@ export const SLICE = 2;
 const SLICE_MS = 6;
 
 const nextFrame = (fn) => (globalThis.requestAnimationFrame ? globalThis.requestAnimationFrame(fn) : setTimeout(fn, 16));
+
+// Who a turn's prompt reads as from: a drawn turn is redrawn when this changes, as when its
+// sender's machine name becomes known after it was drawn.
+const senderOf = (t, machineName) => (t.prompt && !t.unreadable ? historyPromptOrigin(t.prompt, t.kind, machineName)?.spoken ?? '' : '');
 
 function syncChildren(parent, nodes) {
   const wanted = new Set(nodes);
@@ -308,8 +317,9 @@ export class HistoryView {
       const { placements, keptQuestions } = questionPlaces(t, inline);
       this.hosted ||= placements.includes(inline.slot);
       const old = this.#drawn.get(t.id);
+      const sender = senderOf(t, this.machineName);
       let node = old?.node;
-      if (old?.turn !== t || old.keptQuestions !== keptQuestions || old.placements?.length !== placements.length || placements.some((p, i) => old.placements[i] !== p || !old.node.contains(p))) {
+      if (old?.turn !== t || old.sender !== sender || old.keptQuestions !== keptQuestions || old.placements?.length !== placements.length || placements.some((p, i) => old.placements[i] !== p || !old.node.contains(p))) {
         // Build around placeholders so a live question is never detached while its turn updates.
         const holders = new Map(placements.map((p) => [p, h('span')]));
         const fresh = turnView(t, { ...inline, slot: holders.get(inline.slot) ?? inline.slot, records: new Map([...inline.records ?? []].map(([id, p]) => [id, holders.get(p) ?? p])) }, this.machineName);
@@ -318,15 +328,21 @@ export class HistoryView {
         const nextPrompt = fresh.querySelector(':scope > .prompt-origin');
         if (previousPrompt && nextPrompt && old.turn.kind === t.kind && JSON.stringify(old.turn.prompt) === JSON.stringify(t.prompt)) {
           // Reply updates keep the person's disclosure choice and focused toggle; a new date still draws.
-          if (old.turn.at !== t.at) {
+          if (old.turn.at !== t.at || old.sender !== sender) {
             previousPrompt.querySelector('.prompt-label').replaceWith(nextPrompt.querySelector('.prompt-label'));
+          }
+          if (old.sender !== sender) {
+            const origin = shownOrigins.get(nextPrompt);
+            shownOrigins.set(previousPrompt, origin);
+            const toggle = previousPrompt.querySelector('.prompt-toggle');
+            toggle.setAttribute('aria-label', disclosureName(origin, toggle.getAttribute('aria-expanded') === 'true'));
           }
           originals.set(nextPrompt, previousPrompt);
         }
         node ??= fresh;
         syncChildren(node, [...fresh.children].map((p) => originals.get(p) ?? p));
       }
-      keep.set(t.id, { turn: t, node, placements, keptQuestions });
+      keep.set(t.id, { turn: t, sender, node, placements, keptQuestions });
       nodes.push(node);
     }
     this.#drawn = keep;
@@ -363,7 +379,7 @@ export class HistoryView {
       batch.unshift(t);
       const places = questionPlaces(t, this.#inline);
       this.hosted ||= places.placements.includes(this.#inline.slot);
-      this.#drawn.set(t.id, { turn: t, node: turnView(t, this.#inline, this.machineName), ...places });
+      this.#drawn.set(t.id, { turn: t, sender: senderOf(t, this.machineName), node: turnView(t, this.#inline, this.machineName), ...places });
     }
     if (batch.length) {
       const nodes = batch.map((t) => this.#drawn.get(t.id).node);
