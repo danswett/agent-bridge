@@ -242,8 +242,7 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         if (pinnedKeep is { } keep && keep != slots) { throw new InvalidOperationException("the install's mode changed while it was prepared (the slot setting was switched); nothing was installed"); }
         if (slots)
         {
-            ApplyThroughSlots(root, packages, file, version, profileFolder!, PackageDigest.Of(release.SHA256, release.SHA1)
-                ?? throw new PackageMismatchException($"the release feed gives no checksum for {version}, so nothing was installed"), handedOverTo);
+            ApplyThroughSlots(root, packages, file, version, profileFolder!, SlotInstall.Digest(mark, version, source!), handedOverTo);
             return;
         }
         var copy = handoff.Prepare(file, version, source!);

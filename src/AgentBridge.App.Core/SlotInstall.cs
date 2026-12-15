@@ -18,6 +18,12 @@ public static class SlotInstall
         && !string.Equals(Path.GetFileName(folder), "current", StringComparison.OrdinalIgnoreCase)
         && string.Equals(Path.GetFileName(Path.GetDirectoryName(folder)), "slots", StringComparison.OrdinalIgnoreCase);
 
+    // The digest a slot install verifies the package against: the mark's, bound to the version and the source selected now,
+    // as the legacy hand-over takes it (PackageHandoff.Prepare). Never the release asset's own checksums: Velopack builds a
+    // package an earlier run downloaded (#516) without them, and they carry no source.
+    public static PackageDigest Digest(DownloadMark mark, string version, string source) => mark.DigestFor(version, source)
+        ?? throw new PackageMismatchException($"no package downloaded for {version} from the source selected now has been checked; nothing was installed");
+
     // The staged copy (held until this process exits) and the coordinator's start. prepareSlot is SlotMigration.Prepare.
     public static (CoordinatorHandoff.Copy Copy, ProcessStartInfo Start) Stage(CoordinatorHandoff handoff, UpdateCoordinatorRequest request,
         string installedHostw, Action<string, string, PackageDigest> prepareSlot)

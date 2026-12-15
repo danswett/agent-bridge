@@ -42,6 +42,22 @@ public sealed class SlotInstallTests : IDisposable
         Assert.True(SlotInstall.On(Root));
     }
 
+    // A package an earlier run downloaded comes back from Velopack without checksums: the digest is the mark's, and only for
+    // the version and source it vouches for.
+    [Fact]
+    public void A_slot_install_takes_its_digest_from_the_download_mark_for_this_version_and_source()
+    {
+        var mark = new DownloadMark(Path.Combine(home, "update-downloaded.txt"));
+        var digest = HostwBundleTests.Digest(File.ReadAllBytes(Package));
+        Assert.Throws<PackageMismatchException>(() => SlotInstall.Digest(mark, "0.2.0", "feed|False"));
+
+        mark.Accept(Package, "0.2.0", "feed|False", digest);
+
+        Assert.Equal(digest, SlotInstall.Digest(mark, "0.2.0", "feed|False"));
+        Assert.Throws<PackageMismatchException>(() => SlotInstall.Digest(mark, "0.2.0", "feed|True"));
+        Assert.Throws<PackageMismatchException>(() => SlotInstall.Digest(mark, "0.3.0", "feed|False"));
+    }
+
     [Fact]
     public void The_slot_is_prepared_from_the_staged_verified_target_and_the_coordinator_is_started_on_its_manifest()
     {
