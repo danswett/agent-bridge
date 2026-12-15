@@ -17,8 +17,9 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     static readonly TimeSpan ScanTimeout = TimeSpan.FromSeconds(20);
     // Agency rebuilds its whole catalog on every list, so a host with thousands of old session folders spent each
     // scan near or past the 20 s cap (#7471). Only the newest are asked for, as many as Copilot's own store keeps,
-    // and a background scan starts no sooner than RescanGap after the last one ended, so a burst of sessions
-    // registering and ending cannot keep Agency rebuilding back to back.
+    // which trims the output but not the rebuild. What this mitigates is the rate: a background scan starts no sooner
+    // than RescanGap after the last one ended, so a burst of sessions registering and ending cannot keep Agency
+    // rebuilding back to back. Listing from Copilot's store instead of Agency is #7526.
     internal const int SessionLimit = ResumableStore.ScanLimit;
     internal static readonly TimeSpan RescanGap = TimeSpan.FromSeconds(30);
     static readonly string[] Limited = ["hub", "list-local-sessions", "--json", "--limit", SessionLimit.ToString(CultureInfo.InvariantCulture)];

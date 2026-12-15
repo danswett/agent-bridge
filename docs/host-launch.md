@@ -250,10 +250,12 @@ the host starts and when a session registers or ends (data events, never a timer
 and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one
 background scan at a time, and an event during one asks for one more after it. Agency rebuilds its
 whole catalog on every list, which with thousands of old session folders ran past the 20 s cap
-(#7471), so a scan asks only for the newest 200 (`--limit 200`, as many as Copilot's own store keeps;
-an Agency that refuses `--limit` as a usage error is listed in full from then on), and a background
-scan starts no sooner than 30 s after the previous one ended: a burst of sessions registering and
-ending waits for that gap instead of keeping Agency rebuilding back to back. Agency ranks by its own
+(#7471). A scan asks only for the newest 200 (`--limit 200`, as many as Copilot's own store keeps;
+an Agency that refuses `--limit` as a usage error is listed in full from then on), which trims the
+output but not the rebuild, so one scan can still take as long as before. What is mitigated is the
+rate: a background scan starts no sooner than 30 s after the previous one ended, so a burst of
+sessions registering and ending waits for that gap instead of keeping Agency rebuilding back to back
+(listing from Copilot's store instead is #7526). Agency ranks by its own
 `updated_at`, which can stay at a session's start, so a cut list (Agency printed a next cursor) is
 topped up with Copilot's own store's newest 200 by transcript activity, offered under Agency after
 Agency's own entries, leaving out any Agency's page marked not resumable and any with an empty or
