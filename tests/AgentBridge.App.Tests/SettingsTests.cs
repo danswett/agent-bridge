@@ -1785,6 +1785,18 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Empty(Directory.GetFiles(app, "*.tmp"));
     }
 
+    [Fact]
+    public void Turning_off_automatic_crash_reports_is_kept_across_restarts_and_an_older_settings_file_defaults_on()
+    {
+        var file = Path.Combine(app, "crash-settings.json");
+        File.WriteAllText(file, "{\"autoUpdate\":true}");
+        Assert.True(AppPreferences.Load(file).AutoSendCrashReports);
+
+        (prefs with { AutoSendCrashReports = false }).Save(file);
+
+        Assert.False(AppPreferences.Load(file).AutoSendCrashReports);
+    }
+
     [Theory]
     [InlineData("set up and not tested yet")]
     [InlineData("setup that did not finish")]

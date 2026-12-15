@@ -620,12 +620,16 @@ async Task<int> ServeAsync(HostHandover handover)
     var sessionTitles = new AgentBridge.Host.Fleet.SessionTitles(identity.Folder);
     await using var source = new SessionSource(options, processes, drivers: drivers, answerAttempted: attempts.IsClaimed, hostId: machine.Id);
     source.DisplayTitle = sessionTitles.Get;
+    var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder);
     attempts.Changed += source.AnswerAttemptsChanged;
     // L5 activation (session-adoption.md §4 and §9): each session's input owner is read from the account's inbox store, and every console
     // typist goes through one fence, so nothing typed or read acts on an inbox-owned session. A session is inbox-owned only once keeper.session
     // persists it (agents.headless.copilot on); until then no store exists and nothing changes.
     using var hostInbox = new HostInbox(Path.Combine(identity.Folder, "inbox"), () => identity.Account?.AccountId, () => DateTimeOffset.UtcNow);
     var inputOwnership = new InboxInputOwnership(hostInbox.Owns, Log);
+    // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
+    // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
+    source.FleetTitle = fleetNames.HeadlessTitle(id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } });
     // A process is held by every session discovery binds to it, by recorded pid or tracked process, so either binding refuses.
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
     IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
@@ -941,7 +945,6 @@ async Task<int> ServeAsync(HostHandover handover)
         () => settings.ReadOnly ? (settingsProblem is null ? DiagnosticsReadOnly.ConfigReadOnly : DiagnosticsReadOnly.ConfigProblem, null)
             : RemoteDiagnostics.AgentHaBridge(g5),
         log: Log, pathState: pathHealth.State);
-    var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder);
     var hostRoster = new HostRosterReader(HostRosterPinWriter.PinPath(identity.Folder), HostRoster.Now);
     RelayClient? pinRelay = null;
     var samePcPin = new SamePcPinHandoff(identity.Folder, () => identity.Account?.AccountId,
@@ -1066,14 +1069,14 @@ async Task<int> ServeAsync(HostHandover handover)
     var agentSetup = standaloneHooks is null ? null : new AgentSetupService(standaloneHooks, ServeReadOnly, stop.Token);
     if (agentSetup is not null)
     {
-        try { standaloneHooks!.RefreshMcpPointer(); }
+        standaloneHooks!.McpLog = Log;
+        try { standaloneHooks.RefreshMcpPointer(); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         { Log($"The MCP shim's host pointer could not be refreshed: {e.Message}"); }
         // An update may refresh prior consent, never opt a new profile in.
         try { agentSetup.MessagingMcp(AgentBridge.Host.Lite.LiteKill.IsOn(identity.Folder), ownedOnly: true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         { Log($"Owned Copilot MCP registration could not be refreshed: {e.Message}"); }
-        if (standaloneHooks!.McpShimProblem is { } problem) { Log(problem); }
     }
     if (agentSetup is not null) { manage.Hooks = new AgentSetupHookRepair(agentSetup, agentHomes, identity.Folder); }
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,

@@ -21,14 +21,16 @@ public sealed class HostUpdatesTests : IDisposable
     }
 
     [Fact]
-    public async Task The_host_update_gate_exempts_only_readable_canonical_mcp_clients()
+    public async Task The_host_update_gate_exempts_only_readable_cli_clients()
     {
         NativeHostProcesses.Observed mcp = new(8181, Path.Combine(root, "agent-bridge-host.exe"),
             "\"agent-bridge-host.exe\" mcp", DateTimeOffset.UnixEpoch);
         Assert.Null(await HostUpdateGate.ReadyAsync(() => HostUpdateGate.OtherHosts(root, 1, [mcp]), null, CancellationToken.None));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = null }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { StartedAt = null }]));
-        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe inbox read --session-id 0123456789abcdef" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe keeper --profile work" }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe serve --profile work" }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = Path.Combine(root + "-other", "host.exe") }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1,

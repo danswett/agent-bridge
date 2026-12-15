@@ -311,6 +311,9 @@ After trimming, nonempty names must be 1 to 64 ASCII characters of `A-Za-z0-9 sp
 The host durably saves `fleet-names.json` in its profile, keyed by session id; unreadable state
 is an error, never an empty store. Titles, transcripts, `workspace.yaml` and folders are not sources.
 This is the same-user host-state safety rail, not tamper-proof identity.
+A headless (inbox-owned) session that its agent never named (an ACP Copilot takes no `--name`)
+is listed with its fleet name as its `title`, so it never reads as its first prompt; the title a
+person sets (`displayTitle`) still wins in clients, and other sessions keep their own `title`.
 
 After caller and input validation, the host privately checks live local host-owned names and
 its account-scoped registry before one durable save. Only its own machine/session pair is
@@ -1154,7 +1157,8 @@ registers `agent-bridge-host.exe mcp` as before, as does an installed host whose
 host's log says why).
 On startup/update only a previously owned registration is refreshed, subject to read-only
 and messaging/kill guards; a deleted entry requires fresh setup consent, not automatic recreation.
-Existing stdio MCP children are not serving-host update blockers.
+Existing stdio MCP children, and readable `agent-bridge-host` runs of `send`, `inbox read`, `fleet list` and `fleet end`,
+are clients, not serving-host update blockers; the app waits up to 10 s for non-MCP ones to end.
 
 The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
 is what Copilot, Claude and Codex run, from a copy outside the installation, since Update.exe ends every
@@ -1171,6 +1175,11 @@ recorded SHA-256 matching and the files held open until the start. When an updat
 unanswered calls get an error saying they may have taken effect, as does a call whose write to it failed, which is
 never sent again; the next call starts it again, replaying the client's `initialize` first. The token reaches the server only through inherited environment. A host whose
 parent is the shim and that has no agent above it is classed Other, never the host's command line.
+`config set mcp.shim false` ([host-config.md](../host-config.md)) is the kill switch: every registration goes back to
+the host itself (Copilot's at the next host start, Claude's and Codex's at their next setup), while the pointer is
+still kept. That, and every fallback above, is logged with the fixed code `mcp-shim-direct`. The limit: a session
+whose registration runs the host directly, as one made before the shim or by a fallback does, loses its MCP server at
+the first update, as before the shim.
 
 ## The host without the relay
 
