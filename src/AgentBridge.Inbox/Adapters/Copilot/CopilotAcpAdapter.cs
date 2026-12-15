@@ -292,8 +292,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (failures >= FaultAfter) { Faulted("prompt-failed", turn); }
         }
         await End(turn, retry ? null : "error");
-        // A withdrawn retry has already released the queue (Withdrawn); a later retry's backoff is its own.
-        if (retry) { await after(delay, CancellationToken.None); lock (gate) { if (backoff == mine) { (retrying, backoff) = (false, null); } } }
+        // A withdraw between those locks found `current` still set: pump now, and `retrying` holds back any backoff still live.
+        if (retry) { _ = PumpAsync(); await after(delay, CancellationToken.None); lock (gate) { if (backoff == mine) { (retrying, backoff) = (false, null); } } }
         _ = PumpAsync();
     }
     // A written prompt with no turn content for StallAfter (the CLI holding its queued turns while a managed policy is not applied) faults the
