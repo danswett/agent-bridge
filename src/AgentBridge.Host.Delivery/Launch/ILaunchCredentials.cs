@@ -17,4 +17,16 @@ public interface ILaunchCredentials
 
     // The launch did not start: the token is dead.
     void Abandon(string launchId);
+
+    // A headless launch (H2, Eng ruling Dec 14): Copilot chooses its session's id over ACP after it has started, so the token is issued
+    // under the launch's provisional session with a short life to commit, bound to the keeper at spawn (Bind), and answers nothing until the
+    // keeper names the session (NameLaunched, once). Null when unsupported.
+    string? PrepareHeadless(string provisional, string launchId, int depth) => null;
+    bool NameLaunched(string provisional, string session) => false;
+
+    // The headless launch named no session: its unnamed token is dead.
+    void AbandonUnnamed(string provisional) { }
+
+    // The keeper named a second, different session: its launch's token is revoked.
+    void RevokeLaunch(string launchId) { }
 }

@@ -38,6 +38,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         public volatile KeeperProcess? Keeper;
         public volatile bool SpawnFailed;
+        // The launch's slot proof went stale before its keeper was spawned: refused with the proof's words, nothing started.
+        public volatile string? Refusal;
     }
 
     // The keeper starts Copilot and ACP negotiates before it can name a session; past this the launch answers unconfirmed.
@@ -134,6 +136,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }
         var reply = await headless.LaunchAsync(start.Key, ct);
+        if (waiting.Refusal is { } refused) { return new(LaunchOutcome.Refused, refused); }
         if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
@@ -171,6 +174,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!pending.TryGetValue(request, out var waiting)) { throw new InvalidOperationException("no launch is waiting for this keeper"); }
         var start = waiting.Start;
         var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model);
+        // The source's slot proof, checked again last thing: stale now, no keeper is started and the launch is refused (it answers that itself,
+        // so it is not told Ended, which means a keeper that was started) (#7338 follow-up).
+        if (start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))
+        {
+            waiting.Refusal = stale;
+            log($"launch {request.ToString("D")[..8]}: its slot proof is no longer fresh; no headless keeper was started");
+            throw new InvalidOperationException("the launch's slot proof is no longer fresh");
+        }
         KeeperProcess keeper;
         try { keeper = startKeeper(start, arguments.ToArguments()); }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -185,6 +196,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
+        try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
+        catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
     }
 

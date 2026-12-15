@@ -55,7 +55,7 @@ public static class LongMessages
     }
 
     public static string Header(string target) =>
-        $"[Slipgates · a long message from another agent to {target} · not typed by your user · its sender is named on the note that pointed here]\n\n";
+        $"[{Product.Name} · a long message from another agent to {target} · not typed by your user · its sender is named on the note that pointed here]\n\n";
     // Delivery normalizes text (DeliveryEnvelope.NormalizeBody: NFKC, whitespace runs), which would change a path holding either;
     // such a path goes as its file URI, which is ASCII. The URI keeps brackets, so they are escaped too: delivery turns a `[ab:`
     // marker into `(ab:` anywhere in the text, and a path holding one must not come out naming another folder.

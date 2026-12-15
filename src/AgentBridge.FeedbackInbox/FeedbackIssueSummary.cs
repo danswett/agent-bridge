@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgentBridge.Host.Core.Diagnostics;
 
 namespace AgentBridge.FeedbackInbox;
 
@@ -22,17 +23,32 @@ internal static partial class FeedbackIssueSummary
         [0x80131509] = "COR_E_INVALIDOPERATION", [0x80131500] = "COR_E_EXCEPTION",
     };
 
-    public static (string Title, string Header) Of(FeedbackPrivateRecord record)
+    // users, machines: the reporters' names the worker was given, masked wherever they appear (Eng ruling m242).
+    public static (string Title, string Header) Of(FeedbackPrivateRecord record, IReadOnlyCollection<string>? users = null, IReadOnlyCollection<string>? machines = null)
     {
         // A summary never stops the sweep: anything the reader cannot decode makes the report "unreadable", and its record is kept.
-        try { return Summarize(record); }
+        // Masking that fails is different: it throws FeedbackRedactionException, which nothing catches, so nothing is posted.
+        try { return Summarize(record, users ?? [], machines ?? []); }
         catch (InvalidOperationException) { return Unreadable("unreadable"); }
+    }
+
+    // Test seam: makes the masking throw, as a sanitizer that cannot run would.
+    internal static readonly AsyncLocal<bool> FailMasking = new();
+
+    static string Masked(string note, IReadOnlyCollection<string> users, IReadOnlyCollection<string> machines)
+    {
+        try
+        {
+            if (FailMasking.Value) { throw new InvalidOperationException("test"); }
+            return AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask(note.Length > MaxNoteChars ? note[..MaxNoteChars] + "…" : note, users, machines);
+        }
+        catch (Exception e) { throw new FeedbackRedactionException(e.GetType().Name); }
     }
 
     static (string Title, string Header) Unreadable(string why) =>
         ($"[feedback] unreadable report ({why})", $"**What:** a report the inbox could not read (`{why}`); the comments below hold what was received.");
 
-    static (string Title, string Header) Summarize(FeedbackPrivateRecord record)
+    static (string Title, string Header) Summarize(FeedbackPrivateRecord record, IReadOnlyCollection<string> users, IReadOnlyCollection<string> machines)
     {
         JsonElement root = default;
         var parsed = false;
@@ -55,7 +71,7 @@ internal static partial class FeedbackIssueSummary
             var exception = Text(r, "ExceptionType") is { } type && TypePattern().IsMatch(type) ? type : null;
             var hresult = r.TryGetProperty("HResult", out var h) && h.ValueKind == JsonValueKind.Number && h.TryGetInt32(out var code)
                 ? unchecked((uint)code) : (uint?)null;
-            lines.Add($"**What:** previous app run, `{kind}`");
+            lines.Add($"**What:** {kind switch { "crash" => "the app crashed", "hang" => "the app stopped responding", "unclean-exit" => "the app did not close cleanly", "clean-exit" => "the app closed normally", _ => "a previous app run ended" }} (reported when it next started)");
             lines.Add($"**App version:** `{version}`");
             lines.Add($"**Run started:** {Show(Time(r, "StartedAt"))}");
             lines.Add($"**Reported:** {Show(reported)}");
@@ -71,16 +87,21 @@ internal static partial class FeedbackIssueSummary
         {
             kind = "feedback";
             version = Version(root.TryGetProperty("versions", out var v) && v.ValueKind == JsonValueKind.Object ? Text(v, "app") : null);
-            lines.Add("**What:** feedback sent from the app");
+            lines.Add("**What:** someone sent feedback from the app");
             lines.Add($"**App version:** `{version}`");
+            var os = v.ValueKind == JsonValueKind.Object ? Text(v, "os") : null;
+            lines.Add($"**OS:** {(os is not null && OsPattern().IsMatch(os) ? $"`{os}`" : "unknown")}");
             lines.Add($"**Reported:** {Show(reported)}");
             if (root.TryGetProperty("crashes", out var c) && c.ValueKind == JsonValueKind.Array) { lines.Add($"**Crash records attached:** {c.GetArrayLength()}"); }
         }
         var note = Text(root, "note");
-        var body = string.Join("\n", lines.Select(line => "- " + line)) + "\n\n" + (string.IsNullOrWhiteSpace(note) ? "**Note:** none" : "**Note:**\n\n" + Fenced(note))
+        var body = string.Join("\n", lines.Select(line => "- " + line)) + "\n\n"
+            + (string.IsNullOrWhiteSpace(note) ? "**Note:** none" : "**Note** (paths, names, emails, addresses, ids and secrets masked):\n\n" + Fenced(Masked(note, users, machines)))
             + "\n\nThe full record is in the comments below.";
         var at = reported is { } when ? " · " + when.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture) : "";
-        return ($"[{kind}] {version}{at}{detail}", body);
+        // The known names are masked across everything rendered, not only the note (Eng ruling m242).
+        try { return (PublicFeedbackCheck.MaskNames($"[{kind}] {version}{at}{detail}", users, machines), PublicFeedbackCheck.MaskNames(body, users, machines)); }
+        catch (Exception e) { throw new FeedbackRedactionException(e.GetType().Name); }
     }
 
     // A string the JSON reader cannot decode (an escaped lone surrogate) is no value, never an error that stops the sweep.
@@ -131,10 +152,17 @@ internal static partial class FeedbackIssueSummary
     [GeneratedRegex("`+", RegexOptions.CultureInvariant)]
     private static partial Regex BackticksPattern();
 
-    [GeneratedRegex(@"\A[0-9A-Za-z][0-9A-Za-z.+-]{0,63}\z", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\A\d{1,9}(\.\d{1,9}){1,3}([-+][0-9A-Za-z.]{1,32})?\z", RegexOptions.CultureInvariant)]
     private static partial Regex VersionPattern();
-    [GeneratedRegex(@"\A[A-Za-z_][A-Za-z0-9_.]{0,127}\z", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\A(System|Microsoft|AgentBridge)(\.[A-Za-z_][A-Za-z0-9_]{0,63}){1,8}\z", RegexOptions.CultureInvariant)]
     private static partial Regex TypePattern();
     [GeneratedRegex(@"\A[a-z0-9][a-z0-9-]{0,47}\z", RegexOptions.CultureInvariant)]
     private static partial Regex CodePattern();
+    [GeneratedRegex(@"\A(Microsoft )?(Windows|macOS|Linux|iOS|Android)( [0-9][0-9.]{0,30})?( (x64|arm64|x86|arm))?\z", RegexOptions.CultureInvariant)]
+    private static partial Regex OsPattern();
+}
+
+// The note could not be masked: the worker posts nothing for the report and keeps it in storage (Eng ruling m242, fail closed).
+public sealed class FeedbackRedactionException(string cause) : Exception($"The feedback note could not be masked ({cause}).")
+{
 }

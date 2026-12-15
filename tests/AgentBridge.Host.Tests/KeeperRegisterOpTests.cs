@@ -55,6 +55,24 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(InputOwner.Inbox, store.OwnerOf(Session));
     }
 
+    // H2 (Eng ruling, Dec 14): a keeper naming a second, different session is refused, and its launch's agent credential is revoked.
+    [Fact]
+    public async Task A_keeper_naming_another_session_is_refused_and_its_launch_loses_its_credential()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var revoked = new List<(Guid, string)>();
+        var op = new KeeperSessionOp(() => true, () => launch, _ => Keeper, refusedNaming: (r, why) => revoked.Add((r, why)));
+
+        Assert.Equal("committed", Of(op.Handle(new Chan(), Named(request)), "result"));
+        Assert.Equal("committed", Of(op.Handle(new Chan(), Named(request)), "result"));
+        Assert.Empty(revoked);
+        var second = op.Handle(new Chan(), Named(request, "0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d"));
+        Assert.Equal(("refused", KeeperSessionOp.SessionNamed), (Of(second, "result"), Of(second, "reason")));
+        Assert.Equal([(request, KeeperSessionOp.SessionNamed)], revoked);
+    }
+
     [Fact]
     public async Task Keeper_session_takes_exactly_a_request_and_a_session_and_refuses_naming_the_setting_before_it_is_composed()
     {

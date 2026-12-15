@@ -147,9 +147,17 @@ static class ArmCheckCommand
                 : suites.GetProperty("nodes").EnumerateArray()
                     .Where(s => s.TryGetProperty("app", out var a) && a.ValueKind == JsonValueKind.Object
                         && a.TryGetProperty("databaseId", out var id) && id.GetInt64() == app)
-                    .SelectMany(s => s.GetProperty("checkRuns").GetProperty("nodes").EnumerateArray())
-                    .Where(r => r.GetProperty("name").GetString() == context)
-                    .OrderByDescending(r => r.GetProperty("databaseId").GetInt64()).FirstOrDefault() is { ValueKind: JsonValueKind.Object } run
+                    .Select(s => (Suite: s, Runs: s.GetProperty("checkRuns").GetProperty("nodes").EnumerateArray()
+                        .Where(r => r.GetProperty("name").GetString() == context).ToList()))
+                    .Where(s => s.Runs.Count > 0)
+                    // Between runs, as merge-rule reads the head's: the newest whose run didn't finish cancelled (Dec 15: a
+                    // cancelled duplicate hid the older run's green one), the newest when every one was. Within the run its
+                    // latest attempt, so a cancelled retry is never passed over for an earlier green one.
+                    .OrderBy(s => s.Suite.GetProperty("status").GetString() == "COMPLETED" && s.Suite.GetProperty("conclusion").GetString() == "CANCELLED" ? 1 : 0)
+                    .ThenByDescending(s => s.Suite.TryGetProperty("workflowRun", out var w) && w.ValueKind == JsonValueKind.Object
+                        ? w.GetProperty("databaseId").GetInt64() : s.Runs.Max(r => r.GetProperty("databaseId").GetInt64()))
+                    .Select(s => s.Runs.MaxBy(r => r.GetProperty("databaseId").GetInt64()))
+                    .FirstOrDefault() is { ValueKind: JsonValueKind.Object } run
                     && run.GetProperty("status").GetString() == "COMPLETED" && run.GetProperty("conclusion").GetString() == "SUCCESS";
             if (!green)
                 no.Add($"{(context == MergeRule.StatusContext ? context : "required-check")} {context} is not success on {head}");

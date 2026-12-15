@@ -1043,7 +1043,7 @@ public partial class MergeRuleTests
     [Theory]
     [InlineData("light-node", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-node@*" })]
     [InlineData("light-pwa", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-node@*" })]
-    [InlineData("light-dotnet", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-dotnet@*", ".NET for the native Quality command callers" })]
+    [InlineData("light-dotnet", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-dotnet@*", "Run actions/setup-node@*", ".NET for the native Quality command callers" })]
     public void The_jobs_split_out_of_light_excuse_only_their_setup_and_teardown_steps(string job, string[] steps)
     {
         var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
@@ -1650,6 +1650,43 @@ public partial class MergeRuleTests
         Assert.Equal(
             ["Apple clients pending", "CodeQL success", "Dependencies pending", "HA contract drift failure", "Perf pending", "Relay deploy failure", "Workflow lint failure", "ci/legacy failure", "drift success", "external failure", "native-clients pending", "perf success", "product success", "psrule success", "pwa-ui success", "scan success"],
             facts.Checks.Select(c => $"{c.Name} {c.State}").Order(StringComparer.Ordinal));
+    }
+
+    // Dec 15 (#7337 and armed others held on failure): a newer CI run, cancelled, never hides an older run of the same
+    // workflow that finished otherwise (here its green re-run); a newer run still going does, and with every run cancelled
+    // the newest counts.
+    [Theory]
+    [InlineData("COMPLETED", "CANCELLED", "COMPLETED", "SUCCESS", "product success")]
+    [InlineData("COMPLETED", "CANCELLED", "COMPLETED", "FAILURE", "CI failure, product failure")]
+    [InlineData("IN_PROGRESS", null, "COMPLETED", "SUCCESS", "CI pending, product pending")]
+    [InlineData("COMPLETED", "CANCELLED", "COMPLETED", "CANCELLED", "CI failure, product failure")]
+    [InlineData("COMPLETED", "FAILURE", "COMPLETED", "SUCCESS", "CI failure, product failure")]
+    public void A_newer_cancelled_run_never_hides_an_older_runs_result(string newerStatus, string? newerConclusion, string olderStatus, string olderConclusion, string expected)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head,
+            extraSuites:
+            [
+                Suite("github-actions", Workflow(30, "CI"), olderStatus, olderConclusion, Job(300, "product", olderStatus, olderConclusion)),
+                Suite("github-actions", Workflow(31, "CI"), newerStatus, newerConclusion, Job(310, "product", newerStatus, newerConclusion)),
+            ]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(expected, string.Join(", ", facts.Checks.Where(c => c.Name is "CI" or "product").Select(c => $"{c.Name} {c.State}").Order(StringComparer.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("CANCELLED", "SUCCESS")]
+    [InlineData("SUCCESS", "SUCCESS")]
+    [InlineData("FAILURE", "FAILURE")]
+    public void A_newer_cancelled_codeql_run_never_hides_an_older_runs_result(string newer, string judged)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, extraSuites:
+            [Suite("github-actions", Workflow(9000, "CodeQL"), "COMPLETED", "SUCCESS"), Suite("github-actions", Workflow(9001, "CodeQL"), "COMPLETED", newer)]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(judged, facts.CodeQlRun!.Conclusion);
     }
 
     [Fact]
@@ -4442,6 +4479,14 @@ public partial class MergeRuleTests
                     Assert.Equal(")", tokens[position++]);
                     return string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args.ToArray());
                 }
+                if (token == "fromJSON")
+                {
+                    // Enough of GitHub's fromJSON for a number held in a variable.
+                    Assert.Equal("(", tokens[position++]);
+                    var json = Assert.IsType<string>(Or());
+                    Assert.Equal(")", tokens[position++]);
+                    return int.Parse(json, System.Globalization.CultureInfo.InvariantCulture);
+                }
                 if (token == "contains")
                 {
                     // GitHub's contains on two strings: a substring, ignoring case.
@@ -4901,6 +4946,29 @@ public partial class MergeRuleTests
         }
     }
 
+    // Design §3.10: with the release-train switch on, a push run may leave out the Arm64 app legs when their x64 siblings ran;
+    // a present one still counts, a whole missing family still holds, and with the switch off a missing producer holds.
+    [Theory]
+    [InlineData("true", "absent", "success")]
+    [InlineData("TRUE", "absent", "success")]
+    [InlineData("true", "failure", "failure")]
+    [InlineData("true", "success", "success")]
+    [InlineData("true", "family-absent", "failure")]
+    [InlineData("false", "absent", "failure")]
+    [InlineData(null, "absent", "failure")]
+    public void A_release_train_push_may_leave_out_only_the_Arm64_app_legs(string? train, string arm64, string state)
+    {
+        var jobs = ProductRun();
+        if (arm64 == "family-absent")
+            jobs = With(With(jobs, "app-pack (win-x64)", "absent"), "app-pack (win-arm64)", "absent");
+        else
+            jobs = With(With(jobs, "app-pack (win-arm64)", arm64), "app (win-arm64)", arm64);
+
+        var (posted, _) = JudgeRealMain(new() { [6] = jobs }, train: train);
+
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("green", "success")]
     [InlineData("failed", "failure")]
@@ -5040,7 +5108,7 @@ public partial class MergeRuleTests
     // Conclusion "running" is an unfinished job; "infra" a setup step that failed with a 503. Run `going` is itself still in progress.
     // Every run's plan records that it relied on none, unless `records` says otherwise ("" for no record).
     static (string Posted, string Output) JudgeRealMain(Dictionary<long, Dictionary<string, string?>> runs, long going = 0,
-        Dictionary<long, string>? records = null, Dictionary<long, string>? raw = null, string[]? pages = null, string? notes = null)
+        Dictionary<long, string>? records = null, Dictionary<long, string>? raw = null, string[]? pages = null, string? notes = null, string? train = null)
     {
         var jobs = runs.ToDictionary(run => run.Key, run => JsonSerializer.Serialize(new
         {
@@ -5065,7 +5133,7 @@ public partial class MergeRuleTests
             annotations: notes ?? """[{"annotation_level":"failure","message":"Response status code does not indicate success: 503."}]""");
         var output = new StringWriter();
         var config = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml");
-        MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, () => MainNow, _ => null);
+        MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain, () => MainNow, name => name == "AB_CI_RELEASE_TRAIN" ? train : null);
         return (Assert.Single(github.Posted), output.ToString());
     }
 

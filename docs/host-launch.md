@@ -202,7 +202,9 @@ one. It cannot end its own session.
 Work is never ended over: the host reads git in the session's folder, once per request, and refuses with
 `policy` on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit
 on any local branch that has not been pushed, a local branch with no upstream, or git that cannot be read
-or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer). An open pull request is GitHub's to say and the host
+or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer).
+A folder git itself says is in no repository (exit 128, "not a git repository") has no git work to lose and is not refused for it
+(Chief ruling, Dec 15: reviewers run in a plain workspace folder); any other git failure still refuses. An open pull request is GitHub's to say and the host
 makes no GitHub call, so the caller checks it first: `agent-bridge-quality end-check --repository OWNER/REPO
 --folder PATH` reads the folder's branch and its upstream name, asks GitHub in one GraphQL read for open pull
 requests headed by either name from any fork, and exits 0 only when there are none (a detached HEAD owns no branch).
@@ -236,48 +238,23 @@ refusal is still answered, and one made before the launcher is then recorded now
 `read+reply+launch` scope at depth 0, but default-empty `agents.resume.roles` keeps resume off and on HOLD until trusted
 own-lane enforcement exists. No enabling step is supplied.
 
-## Answering `launch.options` without a sessions scan of its own (#1527)
+## Listing sessions to resume without asking Agency (#1527, #7526)
 
-Agency's `hub list-local-sessions --json` took 18.5 s on a cold run against its 20 s cap, so
-`launch.options` no longer waits for a scan of its own. It takes the sessions from the last scan
-that worked. With `launch.resumeCount` above 0 and Agency installed, while none has worked it
-answers with its other choices and `resumablePending: true`; at 0 it lists nothing to resume, sends
-no `resumablePending` and starts no scan. Profile lookup has a separate turn from session scans
-(#4711), so even a resume waiting on a slow scan cannot delay a pre-check's cached or fresh profile
-lookup. Agency is still asked for profiles when the copy is old; this change does not bound that
-separate lookup or the resume folder checks. The scan runs in the background when
-the host starts and when a session registers or ends (data events, never a timer, owner rule #1511),
-and, with `launch.resumeCount` above 0, when `launch.options` asks while no scan has worked, one
-background scan at a time, and an event during one asks for one more after it. A scan that times
-out or fails keeps the last good list. A resume, a restore and handing a session to another machine
-wait for a scan (its cap is 20 s), unless one was waited for within the last minute, and are
-validated against the list held then, the one `launch.options` answers with (#4104).
-Background scans can overlap scans that resumes wait for. The held list is from the successful
-scan that started last, not the one that finished last: a slower, earlier scan cannot replace a
-newer successful result. Agency Copilot candidates are ranked by the later of Agency's `updated_at`
-and the local `events.jsonl` last-write time, read anew even when the catalog is cached: a long-lived
-session's transcript activity need not update its workspace metadata. With `launch.resumeCount` 0
-there is no resume picker list, but a person's explicit session id, like a resume the host runs itself
-(a restore, `fleet.resume`, the deaf-session resume), is looked up beyond that limit and waits for a
-scan. A hand-over still requires its session on the list. While no
-scan has worked for this Agency executable, Agency adds nothing: the next resume that waits for a
-scan scans again, and so does the next `launch.options` when `launch.resumeCount` is above 0; a
-resume the host runs itself waits for one such scan, not two (with resume lists on, its second,
-by-id lookup does not wait, though it can start a background scan). Sessions seen running, or
-started here and still starting, are left out whichever list is used. While scans fail, the held
-list ages: a session Agency has since dropped, or moved to another folder, can still be resumed, in
-the folder the list has, if that folder is approved. A scan that exits 0 with output that cannot be
-read keeps the last good list; a valid empty list replaces it, so removed sessions leave the cache
-after a successful refresh. A launch that resumes nothing builds no resume list at all (no scan of
-its own, no transcript reads, no resume folder checks). While no scan has worked, each queued resume
-that waits for a scan runs its own, at most about 20 s of scanning for each; profile lookups and
-pre-checks do not join that queue, regardless of the cached session count.
-Each `launch.options` call logs one line of phase times
-(launcher lookup, profiles, resumable) and each scan one line (count, timed out or failed,
-milliseconds): counts and milliseconds only. A timeout explicitly says `sessions scan timed out`
-and names the 20000 ms limit and cached session count (`unknown` before a successful scan), not
-an offline host. The cached count is not a claim about how many sessions the timed-out command
-would have returned. No launcher script, host setting or scan limit is changed by this native fix.
+`launch.options`, a resume, a restore and a hand-over never ask Agency for its session list. Its
+`hub list-local-sessions --json` rebuilt Agency's whole catalog on every ask (18.5 s cold against a
+20 s cap, and past the cap with thousands of old session folders, #7471) and held no session
+Copilot's own store lacks. With Agency installed, Copilot's store's sessions are listed under Agency,
+ranked by transcript activity (the `events.jsonl` last-write time), leaving out any with an empty or
+missing transcript, as Agency's list did; with Copilot alone they are listed under Copilot, as before.
+`resumablePending` is no longer sent. Agency is still asked for profiles, on a separate turn (#4711);
+this does not bound that lookup or the resume folder checks. A person's explicit session id, like a
+resume the host runs itself (a restore, `fleet.resume`, the deaf-session resume), is looked up beyond
+the newest 200 and with `launch.resumeCount` 0, and a Copilot session is resumed under Agency when it
+is installed. A hand-over still requires its session on the list. Sessions seen running, or started
+here and still starting, are left out. A launch that resumes nothing builds no resume list at all (no
+transcript reads, no resume folder checks). Each `launch.options` call logs one line of phase times
+(launcher lookup, profiles, resumable): counts and milliseconds only. No launcher script or host
+setting is changed.
 
 ## Agent launch readback and cap tuning (#2173, staged C1)
 
@@ -539,14 +516,13 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
 ### The PWA keeps the last choices
 
 `launch.options` puts the agents, profiles and resumable sessions together on each call (Agency's
-profiles kept for up to 10 minutes, its sessions from the last scan that worked, above), which can
+profiles kept for up to 10 minutes, sessions from each agent's own store, above), which can
 be slow on a loaded machine (its 60 s budget bounds only the resume folder checks). The PWA
 therefore keeps the last answer from each machine (memory only) and shows it at once, with its age,
 while it asks again in the background (#1527). The kept copy is only for display: the host checks a
 launch's agent, workspace and settings against what it offers then, so a stale choice of those is
 refused there, never launched. A person's resume is found in the host's resume list or looked up by
-id in the held catalog or local store, still checked for an approved folder and a non-live session.
-The catalog can itself be old while Agency's scans fail (above).
+id in the local store, still checked for an approved folder and a non-live session.
 
 ## Isolation
 
