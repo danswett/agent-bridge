@@ -109,6 +109,17 @@ the processor observes a different time. A completed bundle is not written twice
 when its receipt has not yet been saved.
 Unclassified bundles use a separate issue keyed by a hash of the bundle name. This design
 requires exactly one writer at a time; the deployment must enforce that invariant. Duplicate
-group issues stop processing for manual reconciliation. The adapter does not implement a
-credential provider and is tested only against fakes; the receipt store and the scheduled worker's
-writer lock are `FileFeedbackProcessedReceipts` and `FeedbackInboxWorker` above.
+group issues stop processing for manual reconciliation. The receipt store and the scheduled
+worker's writer lock are `FileFeedbackProcessedReceipts` and `FeedbackInboxWorker` above.
+
+The host binds the two credentials (#6310); both are tested only against fakes.
+`FeedbackKeyVaultSecrets.Reader` is `FeedbackSecretKeyProvider`'s binding to the worker's vault,
+through a `SecretClient` the host builds with the worker's managed identity. A configured name may
+pin the immutable version the custody packet records (`name/version`), and the secret's content type
+must be `x25519-raw-base64url`. A missing secret is an unavailable key, and a vault that cannot be
+reached or refuses just now is transient; an unknown key id stays an envelope failure.
+`FeedbackGitHubAppTokenProvider` is `FeedbackGitHubPrivateStore`'s credential: a GitHub App
+installation token for `slipgates-feedback` alone with issues write and metadata read, bought with an
+RS256 JWT of nine minutes signed by the app key the host supplies, and kept until five minutes before
+it expires. A failed exchange is transient and says only its status. No key, JWT, token or response
+body appears in an exception or a log.
