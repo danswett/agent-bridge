@@ -136,7 +136,7 @@ public static class SendCommands
         var byId = sessionId is not null || role is not null;
         var sent = false;
         var busyExhausted = false;
-        // The saved file of a long send (LongMessages), removed again if the host vouches nothing left it.
+        // The saved file of a long send (LongMessages), removed again when nothing left: no agent.send went, or the host vouches none did.
         string? saved = null;
         try
         {
@@ -148,7 +148,7 @@ public static class SendCommands
                 string.IsNullOrWhiteSpace(text) || text.Length > (longMessages is null ? LiteAgentSend.MaxText : LongMessages.MaxChars) ||
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             var reply = await SendAsync();
-            if (reply is { Outcome: "off" or "undeliverable" } or { Outcome: "refused", NothingSent: true }) { LongMessages.Forget(saved); }
+            if (!sent || reply is { Outcome: "off" or "undeliverable" } or { Outcome: "refused", NothingSent: true }) { LongMessages.Forget(saved); }
             var exit = busyExhausted ? 8 : reply.Outcome switch
             {
                 "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" or "discarded" => 2,
@@ -348,7 +348,7 @@ public static class SendCommands
                         return new("refused", "textTooLong", AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: true);
                     }
                     var length = text.Length;
-                    saved = LongMessages.Stage(longMessages, text, DateTimeOffset.UtcNow);
+                    saved = LongMessages.Stage(longMessages, machine + "/" + session, text, DateTimeOffset.UtcNow);
                     text = LongMessages.Note(saved, length);
                 }
                 // #5412: a busy refusal is retried, and only it, at most three times, like the retired reply-session.ps1;
@@ -397,7 +397,7 @@ public static class SendCommands
             }
         }
         catch (ArgumentException) when (!sent)
-        { error.WriteLine("send: refused; invalidArgument"); return (new("refused", "invalidArgument", ""), byId ? 1 : 2); }
+        { LongMessages.Forget(saved); error.WriteLine("send: refused; invalidArgument"); return (new("refused", "invalidArgument", ""), byId ? 1 : 2); }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException or ArgumentException or McpToolException)
         {
             var detail = e is HostErrorException or McpToolException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
@@ -406,6 +406,7 @@ public static class SendCommands
             { code = lookup; }
             // Exception wording is not a structured nothingSent receipt, including terminal audit failures.
             var refused = !sent;
+            if (refused) { LongMessages.Forget(saved); }
             error.WriteLine($"send: {(refused ? "not sent" : "unconfirmed; do not resend")}; {detail}");
             // A caller-supplied request id is still the lookup key for what may have been sent (#6399); never answer it with "".
             return (new(refused ? "refused" : "unconfirmed", code ?? (sent ? "unconfirmed" : "notSent"),

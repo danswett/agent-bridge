@@ -1337,6 +1337,43 @@ public sealed class SendCommandsTests
     }
 
     [Fact]
+    public async Task A_repeated_long_send_carries_the_same_note_and_one_file()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "lm-" + Guid.NewGuid().ToString("N"));
+        var request = Guid.NewGuid().ToString("D");
+        var notes = new List<string>();
+        try
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                using var output = new StringWriter();
+                using var error = new StringWriter();
+                Assert.Equal(0, await SendCommands.RunAsync(Normal[..^2].Concat(["--request-id", request, "--text=" + new string('x', 5000)]).ToArray(), root, output, error, "fixture-only", (op, data) =>
+                {
+                    if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) } })); }
+                    if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+                    notes.Add(JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("text").GetString()!);
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, request), ProtocolJson.Options));
+                }));
+            }
+            Assert.Equal(notes[0], notes[1]);
+            Assert.Single(Directory.GetFiles(Path.Combine(root, LongMessages.Folder)));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void A_path_delivery_would_normalize_goes_as_its_file_uri()
+    {
+        var plain = Path.Combine(Path.GetTempPath(), "a.md");
+        Assert.Contains(plain, LongMessages.Note(plain, 5000));
+        var spaced = Path.Combine(Path.GetTempPath(), "two  spaces", "a.md");
+        var note = LongMessages.Note(spaced, 5000);
+        Assert.DoesNotContain(spaced, note);
+        Assert.Contains(new Uri(spaced).AbsoluteUri, note);
+        Assert.Equal(note, DeliveryEnvelope.NormalizeBody(note));
+    }
+    [Fact]
     public async Task Reading_long_input_stops_one_character_past_the_cap()
     {
         Assert.Equal(11, (await LongMessages.ReadAsync(new StringReader(new string('x', 50)), 10)).Length);

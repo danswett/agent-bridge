@@ -1,4 +1,6 @@
+using System.Security.Cryptography;
 using System.Text;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
@@ -11,17 +13,33 @@ public static class LongMessages
     public const int MaxChars = 100 * 1024 * 1024;
     public static readonly TimeSpan Keep = TimeSpan.FromDays(7);
 
-    public static string Stage(string folder, string text, DateTimeOffset now)
+    // The name is the hash of the target and the text, so a retry of the same send (same --request-id) carries the same note
+    // and finds the same file, never a second copy.
+    public static string Stage(string folder, string target, string text, DateTimeOffset now)
     {
-        Directory.CreateDirectory(folder);
+        if (OperatingSystem.IsWindows()) { Directory.CreateDirectory(folder); }
+        else { Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
         Sweep(folder, now);
-        var path = Path.GetFullPath(Path.Combine(folder, Guid.NewGuid().ToString("N") + ".md"));
-        File.WriteAllText(path, text, new UTF8Encoding(false));
+        var bytes = new UTF8Encoding(false).GetBytes(text);
+        var name = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(target + "\n").Concat(bytes).ToArray()))[..32];
+        var path = Path.GetFullPath(Path.Combine(folder, name + ".md"));
+        if (File.Exists(path) && new FileInfo(path).Length == bytes.Length) { File.SetLastWriteTimeUtc(path, now.UtcDateTime); return path; }
+        // Written aside and moved in, so a reader never sees half a file; off Windows created owner-only, as Identity's files are.
+        var part = path + "." + Guid.NewGuid().ToString("N") + ".part";
+        using (var file = new FileStream(part, OperatingSystem.IsWindows() ? new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write }
+            : new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite }))
+        { file.Write(bytes); }
+        File.Move(part, path, overwrite: true);
         return path;
     }
 
-    public static string Note(string path, int length) =>
-        $"This message is {length} characters, too long to send as text, so it is saved whole in {path}. Read that file in full.";
+    // Delivery normalizes text (DeliveryEnvelope.NormalizeBody: NFKC, whitespace runs), which would change a path holding either;
+    // such a path goes as its file URI, which is ASCII.
+    public static string Note(string path, int length)
+    {
+        var name = DeliveryEnvelope.NormalizeBody(path) == path ? path : new Uri(path).AbsoluteUri;
+        return $"This message is {length} characters, too long to send as text, so it is saved whole in {name}. Read that file in full.";
+    }
 
     public static void Forget(string? path)
     {
@@ -32,7 +50,7 @@ public static class LongMessages
 
     static void Sweep(string folder, DateTimeOffset now)
     {
-        foreach (var file in Directory.EnumerateFiles(folder, "*.md"))
+        foreach (var file in Directory.EnumerateFiles(folder))
         {
             try { if (File.GetLastWriteTimeUtc(file) < (now - Keep).UtcDateTime) { File.Delete(file); } }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
