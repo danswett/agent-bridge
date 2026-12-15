@@ -31,14 +31,32 @@ public sealed class FleetViewModelTests
           ]
         }
         """);
-        var roster = FleetRoster.Read(doc.RootElement);
+        var roster = FleetRoster.Read(doc.RootElement)!;
         Assert.Equal([new RosterMachine(A, true, "Studio", new DateTimeOffset(2026, 12, 15, 20, 59, 0, TimeSpan.Zero), true, "0.1.14156"),
             new RosterMachine(B, false)], roster.Machines.Select(m => m with { SessionsByState = null }));
         Assert.Equal(1, roster.Machines[0].SessionsByState!["working"]);
         Assert.Null(roster.Machines[1].SessionsByState); // a negative count is not a count
         Assert.Equal([S(A, "agent_bridge_0000000000000001", "working", "Fix it", "gpt-6.1-sol", "high", "long_context"),
             S(B, "agent_bridge_0000000000000002", stale: true)], roster.Sessions);
-        Assert.Equal(FleetRoster.Empty.Machines, FleetRoster.Read(JsonDocument.Parse("[]").RootElement).Machines);
+        Assert.Null(FleetRoster.Read(JsonDocument.Parse("[]").RootElement));
+    }
+
+    // A paged read is used only whole: every page of one snapshot, in order, with every row (agent-operations.md "Paging").
+    [Fact]
+    public void A_paged_read_is_the_roster_only_with_every_page_of_one_snapshot()
+    {
+        JsonElement Page(int index, string snapshot = "s1", int rows = 2) => JsonDocument.Parse($$"""
+            { "machines": [ { "machine": "{{A}}", "state": "online", "complete": true } ],
+              "sessions": [ { "machine": "{{A}}", "node": "n{{index}}", "state": "idle" } ],
+              "page": { "snapshot": "{{snapshot}}", "index": {{index}}, "count": 2, "rows": {{rows}}, "next": null } }
+            """).RootElement;
+        var whole = FleetRoster.Read(Page(0), Page(1))!;
+        Assert.Equal(["n0", "n1"], whole.Sessions.Select(s => s.Node));
+        Assert.Equal("2 sessions", FleetViewModel.Build(whole, Now).Cards[0].Line2);
+        Assert.Null(FleetRoster.Read(Page(0)));                            // a page missing: never a confirmed shorter count
+        Assert.Null(FleetRoster.Read(Page(1), Page(0)));                   // out of order
+        Assert.Null(FleetRoster.Read(Page(0), Page(1, snapshot: "s2")));   // two snapshots
+        Assert.Null(FleetRoster.Read(Page(0, rows: 3), Page(1, rows: 3))); // rows not all there
     }
 
     [Fact]

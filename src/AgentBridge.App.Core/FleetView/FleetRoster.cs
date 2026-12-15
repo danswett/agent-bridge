@@ -16,10 +16,31 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
 {
     public static readonly FleetRoster Empty = new([], []);
 
-    // A fleet.list reply. An entry without its identifying fields is left out; a field that is missing or malformed stays unknown.
-    public static FleetRoster Read(JsonElement reply)
+    // A fleet.list read: one unpaged reply, or every page of one snapshot in order (agent-operations.md "Paging": the same snapshot,
+    // count and rows, each index in turn, rows sessions in all). Anything else is a failed read (null), never a shorter fleet: a
+    // machine whose sessions sit on a page not read would otherwise show a confirmed zero. An entry without its identifying fields
+    // is left out; a field that is missing or malformed stays unknown.
+    public static FleetRoster? Read(params JsonElement[] pages)
     {
-        if (reply.ValueKind != JsonValueKind.Object) { return Empty; }
+        if (pages.Length == 0 || pages.Any(r => r.ValueKind != JsonValueKind.Object)) { return null; }
+        var paged = pages[0].TryGetProperty("page", out var first);
+        if (!paged) { return pages.Length == 1 ? Parse(pages[0], Items(pages[0], "sessions")) : null; }
+        if (first.ValueKind != JsonValueKind.Object || Text(first, "snapshot") is not { } snapshot
+            || Count(first, "count") != pages.Length || Count(first, "rows") is not { } rows) { return null; }
+        for (var i = 0; i < pages.Length; i++)
+        {
+            if (!pages[i].TryGetProperty("page", out var page) || page.ValueKind != JsonValueKind.Object || Text(page, "snapshot") != snapshot
+                || Count(page, "count") != pages.Length || Count(page, "rows") != rows || Count(page, "index") != i) { return null; }
+        }
+        var sessions = pages.SelectMany(r => Items(r, "sessions")).ToList();
+        return sessions.Count == rows ? Parse(pages[0], sessions) : null;
+    }
+
+    static int? Count(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) && n >= 0 ? n : null;
+
+    static FleetRoster Parse(JsonElement reply, IEnumerable<JsonElement> sessionItems)
+    {
         var machines = new List<RosterMachine>();
         foreach (var m in Items(reply, "machines"))
         {
@@ -40,7 +61,7 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
                 m.TryGetProperty("complete", out var c) && c.ValueKind == JsonValueKind.True, version, counts));
         }
         var sessions = new List<RosterSession>();
-        foreach (var s in Items(reply, "sessions"))
+        foreach (var s in sessionItems)
         {
             if (Text(s, "machine") is not { } machine || Text(s, "node") is not { } node) { continue; }
             var stale = s.TryGetProperty("stale", out var st) && st.ValueKind == JsonValueKind.True
