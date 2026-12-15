@@ -199,8 +199,6 @@ public sealed record AgentPolicy
                 default: Unknown($"agents.{p.Name}", problems); break;
             }
         }
-        // Headless is the default (owner, Dec 15): unstated is on, with restrictions on or off; only a stated false turns it off.
-        if (!headlessStated) { policy = policy with { HeadlessCopilot = true }; }
         // Phase 1: unstated switches are on while restrictions are off, and off when they are on; a stated value always stands.
         var stated = s.TryGetProperty("launch", out var launchSection) && launchSection.ValueKind == JsonValueKind.Object && launchSection.TryGetProperty("enabled", out _);
         if (!policy.Restrictions)
@@ -208,6 +206,9 @@ public sealed record AgentPolicy
             if (!s.TryGetProperty("enabled", out _)) { policy = policy with { Enabled = true }; }
             if (!stated) { policy = policy with { LaunchEnabled = true }; }
         }
+        // Headless is the default (owner, Dec 15): unstated, it follows agents.enabled, so a host with agents off
+        // never admits a headless session it did not state; a stated value always stands.
+        if (!headlessStated) { policy = policy with { HeadlessCopilot = policy.Enabled }; }
         // Phase 1 (#6382): with restrictions off a missing limit is its built-in default; a stated bad value is still a problem.
         var parsedLimits = AgentLaunchLimits.Read(launchLimits, policy.LaunchEnabled && policy.Restrictions, problems);
         return (policy with { InboundLocal = inboundLocal, InboundRemote = inboundRemote, Limits = policy.Limits with { Launch = parsedLimits } }, problems);

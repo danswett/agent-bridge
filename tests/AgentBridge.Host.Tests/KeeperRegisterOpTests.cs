@@ -293,10 +293,13 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [InlineData("""{"agents":{"headless":{"copilot":true}}}""", true)]
     [InlineData("""{"agents":{"headless":{"copilot":false}}}""", false)]
     [InlineData("""{"agents":{}}""", true)]
-    [InlineData("""{"agents":{"restrictions":"on"}}""", true)]
+    [InlineData("""{"agents":{"restrictions":"on"}}""", false)]
+    [InlineData("""{"agents":{"restrictions":"on","enabled":true}}""", true)]
+    [InlineData("""{"agents":{"enabled":false}}""", false)]
+    [InlineData("""{"agents":{"enabled":false,"headless":{"copilot":true}}}""", true)]
     [InlineData("""{"version":1}""", true)]
     [InlineData("""{"agents":null}""", false)]
-    public void The_setting_is_on_unless_stated_false(string config, bool on)
+    public void The_setting_follows_agents_enabled_unless_stated(string config, bool on)
     {
         Directory.CreateDirectory(root);
         File.WriteAllText(Path.Combine(root, HostSettings.FileName), config);

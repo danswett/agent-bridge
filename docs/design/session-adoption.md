@@ -172,7 +172,7 @@ launch or adoption chooses its launch mode, and `inputOwner` is persisted from t
 
 A launch that names no mode stays legacy until the owner rules that new Copilot launches default to headless (he did, Dec 15;
 fleet launch and the launch forms follow). A host setting
-`agents.headless.copilot` (person-only, on unless stated `false`, Dec 15) admits **new** headless launches and **new** adoptions on that
+`agents.headless.copilot` (person-only; unstated it follows `agents.enabled`, so on wherever agents are on, Dec 15) admits **new** headless launches and **new** adoptions on that
 host (Eng, accepted 14:43). Turning it off refuses only those; it never strands an existing session. Keeper reattach, restart
 recovery and an adoption already in progress still complete, and sessions already inbox-owned are untouched. The refusal names
 the setting (`agents.headless.copilot is off on this host`), so the owner is not left guessing which key to set. When the pilot
