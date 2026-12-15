@@ -564,8 +564,9 @@ jobs:
     if: "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped') && (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true')"
     strategy:
       fail-fast: false
-      # Leave hosted capacity for main and app jobs; every selected shard still runs.
-      max-parallel: ${{ github.event_name == 'pull_request' && 7 || 13 }}
+      # Leave hosted capacity for main and app jobs; every selected shard still runs. AB_CI_PR_MAX_PARALLEL (1-13, unset 7)
+      # sheds a burst: Dec 15, 41 hosted jobs (the cap of 40) starved Merge rule's hosted evaluate (docs/design/ci-runners.md).
+      max-parallel: ${{ github.event_name == 'pull_request' && fromJSON(vars.AB_CI_PR_MAX_PARALLEL || '7') || 13 }}
       matrix:
         os: ${{ fromJSON(needs.plan.outputs.product-os) }}
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
@@ -1928,13 +1929,19 @@ jobs:
           cfg="$RUNNER_TEMP/mirror-$(cat /proc/sys/kernel/random/uuid).nuget.config"
           dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out "$cfg"
           printf '%s\n' "RestoreConfigFile=$cfg" "NUGET_MIRROR_CONFIG=$cfg" >> "$GITHUB_ENV"
+      # ab-ci-linux's own node is the distribution's 18, which has no global Web Crypto, so the lab's PWA driver checks
+      # (pwa/js/noise-p256.js) cannot load there; ubuntu-latest brings a current node of its own.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: '22'
       - name: The lab drafts plan only and refuse execution
         # Against a stand-in for az: nothing reaches Azure.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-scripts')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/lab/test-scripts.ps1
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes') || contains(fromJSON(env.SUITES), 'post-receipt')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes') || contains(fromJSON(env.SUITES), 'post-receipt') || contains(fromJSON(env.SUITES), 'merge-rule-sweep')) }}
         with:
           dotnet-version: '10.0.404'
       - name: The native receipts publisher refuses bad input and preserves exact status bodies
@@ -1950,9 +1957,9 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'red-minutes')) }}
         run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~RedMinutesCommandTests
       - name: The Merge rule sweep cancels only stuck Merge rule runs, offline
+        # A stand-in for gh: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'merge-rule-sweep')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-merge-rule-sweep.ps1
+        run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~MergeRuleSweepTests
       - name: .NET for the native Quality command callers
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test') || contains(fromJSON(env.SUITES), 'pwa-site-csp')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0

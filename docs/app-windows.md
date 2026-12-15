@@ -141,7 +141,10 @@ notes, screenshots and session turns are hidden. With an available sender the re
 sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
 that upload finish. Proven-unsent failures wait for a later foreground launch; uncertain
 uploads are retained without automatic replay. A clean run can offer retained pending
-custody; demo and self-test runs do not offer recovery. The existing recipient-key, upload setting and
+custody, except on the start after an update ended the app (a newer version, the app's own update
+hand-over, a run marked by the update hook or closing for another profile's update, whether the
+update then succeeded or failed): no dialog then, and a later start offers it.
+Demo and self-test runs do not offer recovery. The existing recipient-key, upload setting and
 accepting-relay checks remain: when unavailable, the notice says the report was not sent and
 why (no feedback key issued yet, upload off in Settings, or service unreachable) and offers
 Close only, without collecting other feedback sources.
@@ -195,11 +198,15 @@ at the first start's size on its display, once, from a low-priority callback (th
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
-posted through the UI thread's synchronization context, host and peer events the app posts to its UI thread, and the
-posted callbacks that force layout (Settings announcements and focus, a session row's focus, Tab into the conversation,
-sign-in banner focus) run inside `UiCallbackGuard`. It writes each exception to `crash.log` and survives at most three
+posted through the UI thread's synchronization context, host and peer events the app posts to its UI thread, and every
+callback the app queues itself (`TryEnqueueGuarded`) and every timer tick (`UiCallbacks.Ticks`, `TimerTicks`) run inside
+`UiCallbackGuard`; a source test keeps raw `TryEnqueue` and unguarded ticks out of the app (the owner's desktop P0, Dec 14: a host
+leaving while the reply box had focus raised a cycle in an unguarded callback, which ended the app though
+`App.UnhandledException` had handled it). The two quit paths stay unguarded, so a quit that fails midway still ends the
+process. The guard writes each exception to `crash.log` and survives at most three
 in ten seconds, counted apart from `App.UnhandledException`'s allowance; past that, or in the self-test, the exception
-leaves the callback as before. `app.log` says `UI callback exception survived` with the type and HRESULT only.
+leaves the callback as before. `app.log` says `UI callback exception survived` with the type and HRESULT only, and a
+survived layout cycle gets the window's one fallback to its first start's size, as one `App.UnhandledException` sees does.
 
 Flowing labels and button rows measure children only during measure, never during
 arrange. Wrapped text can desire less width than it was offered; measuring it again

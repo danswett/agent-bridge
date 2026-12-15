@@ -2,7 +2,10 @@
 
 Design note for [diagnostics and feedback privacy](https://github.com/danswett/agent-bridge/issues/732).
 **Design requirements, not implementation, security clearance or deployed facts.**
-Optional diagnostic uploads remain held. Real-report processing runs for the beta by the
+Full diagnostics in a feedback report are allowed for the beta: a tester may choose them
+for each report (owner rulings u65 and u66, under Eng's m266 and u65 conditions). Only the
+separate automatic diagnostics service ([#741](https://github.com/danswett/agent-bridge/issues/741)),
+which is not built, waits for its own clearance. Real-report processing runs for the beta by the
 owner's Dec 14 ruling ([feedback-custody.md](feedback-custody.md)), not by clearance. The independent
 security review required by that issue must precede further F3, F4 or F7 feature
 work; merging this note or an author self-review does not satisfy that review.
@@ -249,8 +252,9 @@ queue; a node leaving does not authorize reconstruction from private logs.
 
 The published notice address is <https://slipgates.com/privacy>. The beta guide
 owns current provider/region/contact facts and unknowns; do not publish proposed
-controls as deployed promises. Keep the optional-diagnostics hold visible until its clearance;
-the real-report hold was lifted by the owner's Dec 14 ruling (#7451). Proposed feature wording, to be
+controls as deployed promises. Keep the automatic-diagnostics (#741) hold visible until its clearance;
+the real-report hold was lifted by the owner's Dec 14 ruling (#7451), and testers may send full
+diagnostics with a feedback report (u65). Proposed feature wording, to be
 reviewed with Compliance and reconciled with that factual notice before use:
 
 > **Optional diagnostics:** Off unless you choose Allow diagnostics. If enabled,

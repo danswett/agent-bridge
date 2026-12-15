@@ -61,7 +61,7 @@ public sealed partial class SessionView
     }
 
     // Raised on whichever thread finished the load.
-    void OnHistoryChanged() => DispatcherQueue.TryEnqueue(ShowHistory);
+    void OnHistoryChanged() => DispatcherQueue.TryEnqueueGuarded(ShowHistory);
 
     void ShowHistory() => ShowHistory(opening: false);
 
@@ -102,16 +102,16 @@ public sealed partial class SessionView
             {
                 historyDraw = DispatcherQueue.CreateTimer();
                 historyDraw.Interval = TimeSpan.FromMilliseconds(16);
-                historyDraw.Tick += (_, _) =>
+                historyDraw.Tick += UiCallbacks.Ticks((_, _) =>
                 {
                     if (historyDrawQueued) { return; }
                     var session = shownHistory;
-                    historyDrawQueued = DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+                    historyDrawQueued = DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
                     {
                         historyDrawQueued = false;
                         if (session == shownHistory) { DrawEarlier(); }
                     });
-                };
+                });
             }
             if (!historyDraw.IsRunning && historyFirstFrame is null)
             {
@@ -239,7 +239,7 @@ public sealed partial class SessionView
             if (earlierExtent is not null && !retried)
             {
                 retried = true;
-                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore);
+                DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore);
             }
             return false;
         }
@@ -267,7 +267,7 @@ public sealed partial class SessionView
         }
         // Compensate a prepend before input can land between insertion and correction.
         if (earlierExtent is not null) { Restore(); }
-        else { DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore); }
+        else { DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore); }
     }
 
     void OnHistoryRetry(object sender, RoutedEventArgs e) => _ = history?.LoadOlderAsync();

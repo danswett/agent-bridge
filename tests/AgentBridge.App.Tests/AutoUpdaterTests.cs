@@ -47,6 +47,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     Func<string?>? othersProbe;
     // How the app's link reaches the host, when a test makes it hang.
     Func<CancellationToken, Task<LocalChannel>>? linkConnect;
+    // The UI the link posts to (its state among what it posts), when a test holds it back.
+    IUiDispatcher? linkUi;
     Func<CancellationToken, Task<LocalChannel>>? managerConnect;
     // The app's updater as Settings shares it, when a test plays Settings too.
     ObservedUpdater? shared;
@@ -499,7 +501,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         host.Sessions.AddRange(sessions);
         host.Start();
         connection = linkConnect is { } connect
-            ? new HostConnection(connect, new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
+            ? new HostConnection(connect, linkUi ?? new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
             : host.Connect(new LockedDispatcher(), start: false);
         connection.Start();
         manager = new HostManager(new InstallLayout(app, host.Folder, "test"), tasks, processes,
