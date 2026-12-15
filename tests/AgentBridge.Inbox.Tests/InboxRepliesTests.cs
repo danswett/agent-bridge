@@ -30,9 +30,9 @@ public sealed class InboxRepliesTests : IDisposable
         var replies = Replies();
         var request = Request();
 
-        Assert.Equal(new ReplyResult(AnswerOutcome.Queued), await replies.ReplyAsync(request, "phone", default));
+        Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:queued"), await replies.ReplyAsync(request, "phone", default));
         now = now.AddSeconds(5); // a retry is a later call: its envelope differs, so it must find the operation, not admit again
-        Assert.Equal(new ReplyResult(AnswerOutcome.Queued), await replies.ReplyAsync(request, "phone", default));
+        Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:queued"), await replies.ReplyAsync(request, "phone", default));
 
         var id = Guid.Parse(request.Request);
         Assert.Equal([id], store!.Outbox(0).Select(o => o.Op).Distinct());
@@ -57,10 +57,10 @@ public sealed class InboxRepliesTests : IDisposable
     // The keeper delivers it; a retry then reports what the keeper's drain recorded. Only runtime ingestion is delivered (inbox-contract §1):
     // a write the provider admitted can still be lost with its transport, so it stays queued, and an uncertain handoff is never delivered.
     [Theory]
-    [InlineData("admitted", AnswerOutcome.Queued)]
-    [InlineData("ingested", AnswerOutcome.Delivered)]
-    [InlineData("uncertain", AnswerOutcome.Unconfirmed)]
-    public async Task A_retry_reports_the_receipt_the_keeper_recorded(string recorded, AnswerOutcome outcome)
+    [InlineData("admitted", AnswerOutcome.Queued, "inbox:provider-admitted")]
+    [InlineData("ingested", AnswerOutcome.Delivered, null)]
+    [InlineData("uncertain", AnswerOutcome.Unconfirmed, InboxHost.Dispatching)]
+    public async Task A_retry_reports_the_receipt_the_keeper_recorded(string recorded, AnswerOutcome outcome, string? reason)
     {
         var replies = Replies();
         var request = Request();
@@ -74,7 +74,7 @@ public sealed class InboxRepliesTests : IDisposable
             _ => receipt.Uncertain(InboxHost.Dispatching),
         }));
         now = now.AddSeconds(5);
-        Assert.Equal(outcome, (await replies.ReplyAsync(request, null, default)).Outcome);
+        Assert.Equal(new ReplyResult(outcome, reason), await replies.ReplyAsync(request, null, default));
         Assert.Single(store.Outbox(0).Select(o => o.Op).Distinct());
     }
 
