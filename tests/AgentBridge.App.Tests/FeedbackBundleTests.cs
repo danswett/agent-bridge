@@ -945,7 +945,7 @@ public class FeedbackBundleTests
     }
 
     [Fact]
-    public async Task Additional_diagnostic_data_masks_a_credential_entry_in_place_and_keeps_the_next_entry()
+    public async Task Additional_diagnostic_data_masks_a_credential_entry_and_the_entry_after_it()
     {
         var wide = new List<string> { "2026-11-08T09:00:00.0000000+00:00 started", "2026-11-08T09:00:01.0000000+00:00 password=", "  MapleBoat7!", "2026-11-08T09:00:02.0000000+00:00 connected" };
         var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
@@ -954,7 +954,7 @@ public class FeedbackBundleTests
         Assert.Equal(3, lines.Count);
         Assert.EndsWith(" started", lines[0]);
         Assert.Equal(FeedbackBundleSource.LineMasked, lines[1]);
-        Assert.EndsWith(" connected", lines[2]);
+        Assert.Equal(FeedbackBundleSource.LineMasked, lines[2]);
         Assert.DoesNotContain("MapleBoat7", on.Text);
     }
 
