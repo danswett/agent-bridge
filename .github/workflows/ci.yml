@@ -83,6 +83,7 @@ jobs:
       actions: read # main's last passed CI run, the base its plan diffs from
       checks: read # the plan-base annotations of main's passed runs
       attestations: read # authenticate shadow-only PR-result records
+      issues: read # main's open flaky issues, for the Linux product shards' known-flake retry
     outputs:
       # 'true' when gated jobs and steps run whatever the selector says, except app and installer:
       # a ready pull request or main's change touches what decides selection, main's base is
@@ -103,6 +104,8 @@ jobs:
       product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
       test-filter: ${{ steps.select.outputs.test-filter }}
       product-ref: ${{ steps.reuse-head.outputs.ref }}
+      # Main's trusted open flaky issues, compacted (KnownFlakes); empty elsewhere or when the read failed.
+      known-flakes: ${{ steps.known-flakes.outputs.known-flakes }}
     steps:
       # A run by hand is Quality's critical release of main's head and nothing else (the apt fallback
       # proof is full.yml's): a reason is required and is checked here, before checkout, so a run that
@@ -317,6 +320,16 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q --disable-build-servers
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
+      # Read once here, so the shards need no token. A failed read only means no known-flake retry on
+      # this run; rerun-known-flakes.yml stays the fallback (quality/README.md §5).
+      - name: Open flaky issues for the known-flake retry
+        id: known-flakes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll known-flakes
       - name: Shadow PR-result reuse (never skips tests)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
@@ -682,6 +695,8 @@ jobs:
       # needs no package in the test projects. Coverage and the TRX timings are only reported
       # (quality/README.md §5): nothing here fails the run but the tests themselves. TEST_FILTER is
       # ring 0's in-process filter on a draft (the fast ring), and empty otherwise: every test runs.
+      # On a push to main only, a shard whose failed tests are all known flakes (at most five, each
+      # named in an open flaky issue the plan listed) retries just those once (quality/README.md §5).
       - name: dotnet test, with coverage and per-test times
         if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
         shell: pwsh
@@ -691,6 +706,7 @@ jobs:
         timeout-minutes: 20
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
+          AB_KNOWN_FLAKES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.known-flakes || '' }}
       - name: Windows product tests retry only failed cases once
         if: env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
         shell: pwsh

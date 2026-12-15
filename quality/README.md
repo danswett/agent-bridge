@@ -2168,6 +2168,25 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
   Command: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline
   `RerunKnownFlakesTests` (catalog suite `rerun-known-flakes`). The legacy `quality/rerun-known-flakes.ps1` and its test are retired.
+- **Known flakes on `main`'s Linux product shards are retried in the job** (Engineering approval
+  2026-12-14), so a known flake costs one test's re-run, not a whole run's re-run after the run ends.
+  On a push to `main` only, the plan job reads the open `flaky` issues once (`agent-bridge-quality
+  known-flakes`, `issues: read`), keeps those by `danswett` or the hunt's bot, and passes them as its
+  `known-flakes` output: each issue cut down to the dotted words of its title and body, gzipped, so a
+  test name matches the list exactly where `rerun-known-flakes` would match the whole issue. The
+  `ubuntu-latest` shards get it as `AB_KNOWN_FLAKES` and no token. With it set, `product-test-shards`
+  runs each project through `product-test-retry`, which retries only the failed tests, once, and only
+  when no more than five failed and every one (its fully qualified name) is named in a listed issue.
+  The five are the shard's, shared across its projects: a project whose failures would take the
+  shard past five is not retried, so the shard stays red.
+  Everything `product-test-retry` already refuses stays red: a build error, a crash or abort, a hang
+  the watchdog killed, an exit other than 1, missing or ambiguous TRX, and the typed-delivery
+  contract tests. A retry that passes is named in the job summary, test by test with its issue
+  number, and counted in a `Known-flake retry` notice on the run; one that fails again keeps the
+  job red with both attempts' TRX. Pull requests, and a run whose plan could not read the issues,
+  run the Linux shards once as before; `rerun-known-flakes.yml` stays the fallback. Windows legs keep
+  their own retry, above. Command: `agent-bridge-quality known-flakes [--repository OWNER/REPO]`
+  (writes `known-flakes=` to `GITHUB_OUTPUT`), with `RerunKnownFlakesTests`, `ProductTestRetryTests` and `ProductTestShardsTests`.
 - **Native Merge rule sweep, not yet wired** (#4956, slices 1 to 3 of 3): `agent-bridge-quality merge-rule-sweep
   [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--ghost-file FILE] [--dry-run]`
   ports `quality/merge-rule-sweep.ps1` with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and

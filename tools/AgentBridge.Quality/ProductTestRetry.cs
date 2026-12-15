@@ -22,7 +22,7 @@ internal static class ProductTestRetry
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<string, string?> env,
         Func<ProcessStartInfo, (int Exit, string Output)> execute, Func<int>? physicalCores = null,
-        Func<bool>? windowsArm64 = null)
+        Func<bool>? windowsArm64 = null, Func<int, bool>? reserveKnownFlakes = null)
     {
         if (args.Count == 1 && args[0] is "--help" or "-h") { output.WriteLine(Usage); return 0; }
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -71,13 +71,27 @@ internal static class ProductTestRetry
                 "TypedDeliveryContractTests" or "TypedDeliveryContractGuardTests"), "A never-retried contract test failed; the job stays red.");
             var summary = env("GITHUB_STEP_SUMMARY");
             Require(!string.IsNullOrEmpty(summary), "GITHUB_STEP_SUMMARY is required to record retries.");
+            // Main's Linux shards retry only known flakes: at most five, every one named in an open flaky issue.
+            var known = env(KnownFlakes.Variable) is { Length: > 0 } list ? KnownFlakes.Decode(list) : null;
+            var issues = new Dictionary<ProductTrxCase, int>();
+            if (known is not null)
+            {
+                Require(failed.Length <= KnownFlakes.MaxRetried, $"{failed.Length} tests failed, more than {KnownFlakes.MaxRetried}; not retried as known flakes.");
+                foreach (var row in failed)
+                    issues[row] = KnownFlakes.Find(row.FullyQualifiedName, known) ??
+                        throw new InvalidDataException($"{row.FullyQualifiedName} has no open flaky issue; not retried.");
+                // A shard's projects share the five: one that would take the shard past them stays red, and so does the shard.
+                Require(reserveKnownFlakes?.Invoke(failed.Length) ?? true,
+                    $"More than {KnownFlakes.MaxRetried} known flaky tests failed in this shard; not retried.");
+            }
             void Ledger(string line) => File.AppendAllText(summary!, line + Environment.NewLine);
-            Ledger("### Windows product: failed tests retried once");
+            Ledger(known is null ? "### Windows product: failed tests retried once" : "### Known flakes: failed tests retried once");
             Ledger("Flake ledger: https://github.com/danswett/agent-bridge/issues/3191");
             var retryExit = 0;
             foreach (var group in failed.GroupBy(row => row.Assembly, StringComparer.OrdinalIgnoreCase))
             {
-                foreach (var row in group) Ledger("- <code>" + WebUtility.HtmlEncode($"{row.Assembly}: {row.Name}") + "</code>");
+                foreach (var row in group) Ledger("- <code>" + WebUtility.HtmlEncode($"{row.Assembly}: {row.Name}") + "</code>" +
+                    (issues.TryGetValue(row, out var issue) ? $" (issue #{issue})" : ""));
                 var methods = group.Select(row => row.FullyQualifiedName).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
                 var directory = Path.Combine(results, "retry-" + group.Key);
                 var retry = Dotnet([.. Test(projects[group.Key], directory), "--filter",
@@ -89,6 +103,10 @@ internal static class ProductTestRetry
                         row.FullyQualifiedName == test.FullyQualifiedName && row.Name == test.Name) != 1)) retryExit = 1;
             }
             Ledger(retryExit == 0 ? "**Retry passed; original failed TRX retained.**" : "**Retry failed; job remains failed.**");
+            if (known is not null)
+                output.WriteLine($"::notice title=Known-flake retry::{failed.Length} known flaky test(s) " +
+                    (retryExit == 0 ? "passed on retry: " : "failed again: ") +
+                    string.Join("; ", failed.Select(row => $"{row.FullyQualifiedName} (issue #{issues[row]})")).Replace("%", "%25"));
             if (retryExit != 0) output.WriteLine("Retry failed; job remains failed.");
             return retryExit;
         }
