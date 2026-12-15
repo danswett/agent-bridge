@@ -90,7 +90,7 @@ public sealed partial class AgentCredentialsTests
     [Fact]
     public void A_wrapper_holding_a_lock_in_another_sessions_folder_never_attributes_the_caller_to_that_session()
     {
-        // VM4: ROSTER's chain was its CLI (42120) under a self-relaunch wrapper (7100) that discovery tied to another session.
+        // Seen live: ROSTER's chain was its CLI (42120) under a self-relaunch wrapper (7100) that discovery tied to another session.
         var store = Store();
         var chain = new ProcessAncestry([new PeerProcess(300, Started.AddMinutes(5), "agent-bridge-host.exe"), new PeerProcess(42120, Started.AddSeconds(30), "copilot.exe"),
             new PeerProcess(7100, Started, "copilot.exe"), new PeerProcess(29692, Started.AddSeconds(-5), "copilot.exe")], true);

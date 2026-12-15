@@ -47,7 +47,7 @@ public sealed partial class AgentCredentials
         }
         var (session, process) = matches[0];
         // A Copilot CLI nearer the caller than the match is not discovered yet: the match may be a wrapper that holds a lock in another
-        // session's folder (#7427, ROSTER on VM4), so never attribute through it. Once the nearer one is discovered both match: ambiguous.
+        // session's folder (#7427, seen live with ROSTER), so never attribute through it. Once the nearer one is discovered both match: ambiguous.
         if (chain.TakeWhile(p => p.Id != process.Id).Any(Copilot)) { return new AgentAncestryDecision(null, false, PendingRetryMs, null); }
         var started = process.StartedAt!.Value;
         if (!ValidSession(session) || !rootAlive(process.Id, started)) { return AncestryRefused("outside-session", "the session's process is not running", ancestry); }
