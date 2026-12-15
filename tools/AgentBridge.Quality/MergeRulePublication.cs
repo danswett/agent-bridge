@@ -60,7 +60,9 @@ internal static partial class MergeRuleCommand
                 // head's): read the pull requests again after a success, and post the newer verdict if it no longer holds.
                 if (recheck && combined.State == "success")
                 {
-                    var after = Judged(judged.Select(j => Reread(session, j.Pr)).ToList(), sha, listCut);
+                    // Every open pull request now on this head, not only those judged: one opened since (a draft) counts too.
+                    var (onHead, cut) = FetchOnHead(session, sha, null);
+                    var after = Judged(onHead.Select(pr => Reread(session, pr)).ToList(), sha, cut ?? listCut);
                     if (after.Count > 0 && MergeRule.Combine(after) is { State: not "success" } newer)
                     {
                         session.GitHub.PostStatus(session.Slug, sha, newer.State, MergeRule.StatusContext, newer.Description, targetUrl);

@@ -101,6 +101,30 @@ public partial class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    // The re-read after a success rediscovers the head's pull requests: one opened on it meanwhile (here held) counts.
+    [Fact]
+    public void A_pull_request_opened_on_the_head_meanwhile_replaces_a_sweeps_success()
+    {
+        var a = GraphQLPullRequest(Head, number: 42);
+        var held = GraphQLPullRequest(Head, number: 7, labels: ["hold"]);
+        var byNumber = new Dictionary<int, string> { [42] = a };
+        FakeGitHub? github = null;
+        github = new FakeGitHub(a, listed: [a], byNumber: byNumber, onPost: sha =>
+        {
+            if (sha != Head || byNumber.ContainsKey(7)) return;
+            byNumber[7] = held;
+            github!.CurrentListed = [a, held];
+        });
+        var config = WriteConfig();
+        try
+        {
+            MergeRuleCommand.Run(["--all", "--coalesce", "--force-sweep", "--post", "--config", config], new StringWriter(), github, OnMain);
+            Assert.StartsWith($"{Head} success merge-rule ", github.Posted[0], StringComparison.Ordinal);
+            Assert.StartsWith($"{Head} failure merge-rule #7: Held by the label 'hold'", github.Posted.Last(), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
     [Theory]
     [InlineData("--sha", "--post")]
     [InlineData("--all", "--coalesce")]

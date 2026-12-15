@@ -409,7 +409,7 @@ static partial class MergeRuleCommand
             var passes = 0;
             do
             {
-                var lastPass = headLock && passes == HeadLockPasses - 1;
+                var lastPass = headLock && passes >= HeadLockPasses - 1;
                 result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, drainFailures, ref widened, out dirty, lastPass);
                 passes++;
             } while (dirty);
@@ -670,9 +670,11 @@ static partial class MergeRuleCommand
             var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, options.GetValueOrDefault("target-url"), recheck: coalesce);
             dirty = publication.MainChanged;
             // Without the global lock a sweep may have posted a newer verdict here after this run's last read of main:
-            // read main again after a success, and if it changed, judge this head again with it.
-            if (!dirty && headLock && post && publication.Action == "posted" && publication.Combined.State == "success" && EvidenceChanged())
+            // read main again after a success, and if it changed, judge this head again with it. Main moving before the
+            // post (MainChanged) counts toward the same limit.
+            if (headLock && post && (dirty || publication.Action == "posted" && publication.Combined.State == "success" && EvidenceChanged()))
             {
+                dirty = false;
                 if (!lastPass)
                 {
                     output.WriteLine($"Main changed while {MergeRule.Short(sha)} was posted; judging it again.");
