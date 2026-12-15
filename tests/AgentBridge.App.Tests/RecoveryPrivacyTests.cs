@@ -86,7 +86,7 @@ public sealed class RecoveryPrivacyTests
         Assert.Equal(0, sources.Reads);
         using var doc = JsonDocument.Parse(bundle.CanonicalBytes);
         Assert.Equal(["schema", "bundleId", "createdAt", "recovery"], doc.RootElement.EnumerateObject().Select(p => p.Name));
-        Assert.Equal(["Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult"],
+        Assert.Equal(["Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult", "UncleanExits"],
             doc.RootElement.GetProperty("recovery").EnumerateObject().Select(p => p.Name));
         var item = Assert.Single(bundle.Items);
         Assert.Contains("structured metadata only", item.Summary, StringComparison.OrdinalIgnoreCase);
@@ -209,6 +209,14 @@ public sealed class RecoveryPrivacyTests
         Assert.Equal(1, uplink.Slots);
     }
 
+    [Fact]
+    public async Task The_recovery_report_carries_the_versions_unclean_exit_count()
+    {
+        var bundle = await Gather(new(true, "1.2.3") { UncleanExits = 4 });
+        using var doc = JsonDocument.Parse(bundle.CanonicalBytes);
+        Assert.Equal(4, doc.RootElement.GetProperty("recovery").GetProperty("UncleanExits").GetInt32());
+    }
+
     [Theory]
     [InlineData(double.NaN)]
     [InlineData(double.PositiveInfinity)]
@@ -246,6 +254,11 @@ public sealed class RecoveryPrivacyTests
     [InlineData("\"ExceptionType\":null", "\"ExceptionType\":\"System.Exception: details\"")]
     [InlineData("\"ExceptionType\":null", "\"ExceptionType\":\"System.InvalidOperationException 0x80131509\"")]
     [InlineData("\"ExceptionType\":null", "\"ExceptionType\":\"Unknown.Type\"")]
+    [InlineData("\"HResult\":null", "\"HResult\":null,\"UncleanExits\":0")]
+    [InlineData("\"HResult\":null", "\"HResult\":null,\"UncleanExits\":10000")]
+    [InlineData("\"HResult\":null", "\"HResult\":null,\"UncleanExits\":\"3\"")]
+    [InlineData("\"HResult\":null", "\"HResult\":null,\"UncleanExits\":1.5")]
+    [InlineData("\"HResult\":null", "\"HResult\":null,\"UncleanExits\":1,\"UncleanExits\":1")]
     [InlineData("\"bundleId\":\"" + Id + "\"", "\"bundleId\":0")]
     [InlineData("\"bundleId\":\"" + Id + "\"", "\"bundleId\":\"AQAAAAAAAAAAAAAAAAAAAA\"")]
     [InlineData("\"bundleId\":\"" + Id + "\"", "\"bundleId\":\"" + Id + "==\"")]
@@ -268,6 +281,8 @@ public sealed class RecoveryPrivacyTests
     [Theory]
     [InlineData("null")]
     [InlineData("-2147467259")]
+    [InlineData("null,\"UncleanExits\":9999")]
+    [InlineData("null,\"UncleanExits\":null")]
     public async Task Allowed_structured_values_continue_through_the_existing_sender(string hresult)
     {
         using var key = Key.Create(KeyAgreementAlgorithm.X25519);
