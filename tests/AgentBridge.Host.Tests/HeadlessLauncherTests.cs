@@ -282,6 +282,8 @@ public sealed class HeadlessLauncherTests : IDisposable
     [InlineData("unbound", HeadlessLauncher.NotComposed)]
     public async Task Off_signed_out_or_unbound_it_is_refused_and_starts_nothing(string why, string reason)
     {
+        // Unbound is reached signed in with the switch on, so the store opens: it needs DPAPI.
+        if (why == "unbound" && !OperatingSystem.IsWindows()) { return; }
         on = why != "off";
         if (why == "signed-out") { account = null; }
         var headless = Open(composed: why != "unbound");
