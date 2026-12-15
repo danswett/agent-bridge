@@ -2033,7 +2033,10 @@ static partial class MergeRuleCommand
     /// <summary>
     /// The head's check runs, as the verdict reads them. A workflow that ran more than once on the
     /// head (a draft's run, then ready for review's; a cancelled run, then its replacement) counts
-    /// by its latest run only, and a job retried within a run by its latest attempt. The merge
+    /// by its latest run only, and a job retried within a run by its latest attempt. A run that finished
+    /// cancelled never hides an older run of the same workflow that didn't (Dec 15: a newer duplicate,
+    /// cancelled, hid the older run's green re-run and held armed pull requests on failure); only when
+    /// every run was cancelled does the newest count. The merge
     /// rule's own workflows are left out (they're running while it judges), and CodeQL's workflow
     /// and code scanning's check are read apart, for their own messages.
     /// </summary>
@@ -2064,7 +2067,9 @@ static partial class MergeRuleCommand
                 }
                 if (config.IgnoreWorkflows.Contains(workflow, StringComparer.Ordinal) || IgnoredRun(config, wr))
                     continue;
-                if (!latestRun.TryGetValue(workflow, out var current) || id > current.Id)
+                static bool Cancelled(JsonElement s) => s.GetProperty("status").GetString() == "COMPLETED" && s.GetProperty("conclusion").GetString() == "CANCELLED";
+                if (!latestRun.TryGetValue(workflow, out var current)
+                    || (Cancelled(suite) == Cancelled(current.Suite) ? id > current.Id : Cancelled(current.Suite)))
                     latestRun[workflow] = (id, suite);
                 continue;
             }
