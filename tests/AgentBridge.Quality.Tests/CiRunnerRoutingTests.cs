@@ -30,14 +30,16 @@ public sealed class CiRunnerRoutingTests
     [InlineData("pull_request", 9, "true", "", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 9, "true", "false", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 9, "true", "1", false, "windows-latest", "windows-latest")]
-    // #5034, with AB_CI_RUNNER_POOLS on: main and opted-in PR shards each take their own pool, only while idle.
+    // #5034, with AB_CI_RUNNER_POOLS on: main and opted-in PR shards each take their own pool, only while idle; a PR takes any admitted shard.
     [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci-main", "true")]
     [InlineData("push", 4, "true", "", false, "windows-latest", "windows-latest", "true", false)]
     [InlineData("push", 9, "true", "", false, "windows-latest", "ab-ci-main", "true")]
     [InlineData("pull_request", 8, "true", "true", false, "windows-latest", "ab-ci-pr", "true")]
     [InlineData("pull_request", 9, "true", "true", false, "windows-latest", "windows-latest", "true", false)]
-    [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "windows-latest", "true")]
-    [InlineData("pull_request", 7, "true", "true", false, "windows-latest", "windows-latest", "true")]
+    [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "ab-ci-pr", "true")]
+    [InlineData("pull_request", 7, "true", "true", false, "windows-latest", "ab-ci-pr", "true")]
+    [InlineData("pull_request", 7, "true", "true", false, "windows-latest", "windows-latest", "true", false)]
+    [InlineData("pull_request", 7, "true", "", false, "windows-latest", "windows-latest", "true")]
     [InlineData("pull_request", 8, "true", "", false, "windows-latest", "windows-latest", "true")]
     [InlineData("pull_request", 9, "true", "true", true, "windows-latest", "windows-latest", "true")]
     [InlineData("push", 4, "false", "", false, "windows-latest", "windows-latest", "true")]
@@ -105,8 +107,9 @@ public sealed class CiRunnerRoutingTests
     }
 
     [Theory]
-    // Back to sending every PR shard to the pool, or back to PR shards 8-9 there without the owner's switch.
-    [InlineData(" && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '8' || matrix.shard == '9')))", "")]
+    // Back to sending every PR shard to the pool, PR shards there without the owner's switch, or every PR shard there without inventory admission.
+    [InlineData(" && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9')))", "")]
+    [InlineData("vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8'", "vars.AB_CI_RUNNER_POOLS != 'true' || matrix.shard == '8'")]
     [InlineData("vars.AB_CI_PR_SHARDS == 'true' && ", "")]
     public void Routing_lint_rejects_giving_PR_shards_the_self_hosted_pool_without_the_switch(string pinned, string edit)
     {

@@ -1521,8 +1521,8 @@ now. Release order no longer rests on `ci.yml`: the release train orders release
 the **`ab-ci` pool**, labels `[self-hosted, windows, x64, ab-ci]`, ephemeral repo-level runners that SRE R4 registers on
 SRE-owned machines (tools: git, GitHub CLI `gh`, pwsh 7, the .NET SDK from `global.json`, Node 20, Visual Studio Build Tools and the
 Windows SDK). **Main has a disjoint reservation:** with `AB_CI_SELF_HOSTED=true`, main push
-product legs require `ab-ci-main`, and same-repository PR Windows product shards run on hosted `windows-latest`. Shards 8-9 (3-4 before Windows went to six shards on Dec 12, 5-6 until nine) of a
-same-repository PR require `ab-ci-pr` only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
+product legs require `ab-ci-main`, and same-repository PR Windows product shards run on hosted `windows-latest`. With `AB_CI_RUNNER_POOLS`, the shards a
+same-repository PR's idle `ab-ci-pr` runners admit (lightest first, as on main; without it, shards 8-9) require `ab-ci-pr` only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
 shards queued behind them (#5034). Pool labels are now required even without inventory admission; no runner may have both.

@@ -175,8 +175,8 @@ public class CiRunnerPoolTests
     [InlineData("push", 8, "[7,5,6,8,9,3,4]")]
     [InlineData("push", 10, "[7,5,6,8,9,3,4,1,2]")]
     [InlineData("pull_request", 0, "[]")]
-    [InlineData("pull_request", 1, "[8]")]
-    [InlineData("pull_request", 3, "[8,9]")]
+    [InlineData("pull_request", 1, "[7]")]
+    [InlineData("pull_request", 3, "[7,5,6]")]
     public void Only_idle_capacity_in_the_correct_pool_is_assigned_and_the_rest_overflows(string eventName, int count, string expected)
     {
         var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
@@ -248,7 +248,8 @@ public class CiRunnerPoolTests
     [InlineData("push", 10, "none")]
     [InlineData("pull_request", 0, "no eligible runners")]
     [InlineData("pull_request", 1, "insufficient eligible runners")]
-    [InlineData("pull_request", 2, "none")]
+    [InlineData("pull_request", 2, "insufficient eligible runners")]
+    [InlineData("pull_request", 9, "none")]
     public void The_summary_counts_both_disjoint_idle_pools_and_explains_overflow(string eventName, int count, string reason)
     {
         var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
