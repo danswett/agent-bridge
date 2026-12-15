@@ -70,7 +70,9 @@ public static class FleetLaunchCommands
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
                     : await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp or LaunchWatch.Op ? Timeout.InfiniteTimeSpan
                         : op == LaunchProtocol.Launch ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait
-                        : op is WatchOp or LaunchWatch.Op ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : null);
+                        // An ungranted watch runs until now + FollowWait, so its pipe call is held that long plus the reply budget.
+                        : op == WatchOp ? FollowWait + AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait
+                        : op == LaunchWatch.Op ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : null);
                 async Task Greet()
                 {
                     stage = Ops.Hello;
