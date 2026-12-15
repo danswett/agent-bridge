@@ -116,6 +116,8 @@ public sealed class LaunchServiceOptions
     // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
     // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
     public Func<bool>? AgentLaunchOn { get; init; }
+    // Whether agents.enabled is on, read fresh. False: a headless launch mints no agent credential (Eng's #7509 (4)). Null: not checked.
+    public Func<bool>? AgentsOn { get; init; }
     // The headless path (L3); without it, or until it is Composed, a headless request is refused, never started as a console.
     public IHeadlessLauncher? Headless { get; init; }
     // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
@@ -1197,7 +1199,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // Copilot account in it as for a console launch (#1518). The pilot is a new Copilot session in a plain approved workspace. An audited launch
     // is held to what a console launch is (MESSAGING's m144): the audit's intent and the launch's record before the keeper starts; once the
     // session the keeper named registers (Copilot's hooks register an ACP session as a console one), the record bound to its process, the
-    // audit's terminal row and RequestRegistered. An agent's is the plain ungranted worker's only; its credential is named once its session is bound, and not yet delivered (H2, dark).
+    // audit's terminal row and RequestRegistered. An agent's is the plain ungranted worker's only; its credential is named once its session is bound (H2).
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {
@@ -1265,11 +1267,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true);
         // H2 (Eng ruling, Dec 14): the session's agent credential, issued before Copilot chooses the session's id, one per launch under the
         // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
-        // names its session (NameLaunched, on the first keeper.session ack). DARK (Eng's hold condition 3): the token is not delivered (not in
-        // the keeper's environment), so nothing reads it; delivering it is a later PR, when the pilot needs it.
-        if (credentials is not null)
+        // names its session (NameLaunched, on the first keeper.session ack). It reaches the keeper by its environment only (Eng's (5)), which
+        // the keeper's Copilot and its agent-bridge MCP server inherit, so the session can send as a console one can (owner, pilot Dec 14).
+        if (credentials is not null && options.AgentsOn?.Invoke() != false)
         {
-            try { _ = credentials.PrepareHeadless(Provisional(key), Provisional(key), agentPrincipal is not null ? 1 : 0); }
+            try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(Provisional(key), Provisional(key), agentPrincipal is not null ? 1 : 0); }
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: no agent credential was issued: {e.GetType().Name}"); }
         }
@@ -1367,15 +1369,40 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         { log($"launch {Short(key)}: the agent credential could not be bound to the keeper: {e.GetType().Name}"); }
     }
 
+    // The keeper's commit names the credential once. A save that fails leaves the token unnamed and still nameable (NameLaunched is atomic),
+    // so the naming is retried (#7509 gpt P2), backing off, until it names, finds nothing to name, or the token's commit window has passed.
+    // The first attempt is made at once, before this returns.
     void NameCredential(Guid key, string session)
     {
-        try
+        if (credentials is null) { return; }
+        _ = NameWithRetryAsync(key, session);
+    }
+
+    static readonly TimeSpan NamingWindow = TimeSpan.FromSeconds(110), NamingFirstRetry = TimeSpan.FromMilliseconds(100), NamingMaxRetry = TimeSpan.FromSeconds(5);
+
+    async Task NameWithRetryAsync(Guid key, string session)
+    {
+        var (delay, left) = (NamingFirstRetry, NamingWindow);
+        for (var attempt = 1; ; attempt++)
         {
-            if (credentials?.NameLaunched(Provisional(key), session) == false)
-            { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
+            try
+            {
+                if (credentials!.NameLaunched(Provisional(key), session) == false)
+                { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
+                return;
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            { log($"launch {Short(key)}: the agent credential could not be named (attempt {attempt}): {e.GetType().Name}"); }
+            if (left <= TimeSpan.Zero)
+            {
+                log($"launch {Short(key)}: headless session {Short(session)} was left with no agent credential: naming kept failing");
+                return;
+            }
+            try { await Task.Delay(delay, options.Time); }
+            catch (Exception e) when (e is ObjectDisposedException or OperationCanceledException) { return; }
+            left -= delay;
+            delay = delay * 2 > NamingMaxRetry ? NamingMaxRetry : delay * 2;
         }
-        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
-        { log($"launch {Short(key)}: the agent credential could not be named: {e.GetType().Name}"); }
     }
 
     // A headless launch given up: its unnamed credential (H2) is dead too.
