@@ -1666,6 +1666,10 @@ start within about a minute; a queue that grows is the signal to add runners or 
   whole solution's test step comes too close to its 20 minute limit. Nothing has to be set on a machine;
   `AB_TEST_THREADS` (1 to 999) overrides N, and any other value fails the step. Hosted runs are unchanged, and no other
   step of the job is capped by this.
+  A self-hosted Linux runner (VM7's ab-ci-linux, #7594) can't read physical cores or those folders, and three projects
+  at full width per runner timed out real-time test backstops there. Its shard runs one project at a time, and each
+  test host gets `DOTNET_PROCESSOR_COUNT` = the CPUs .NET sees (cgroup quota and affinity applied) divided by the
+  `Runner.Listener` processes on the host, never under 1 or over 4. `AB_TEST_THREADS` overrides it as on Windows.
 
 `ProductTrx.Read` in `tools/AgentBridge.Quality` is the reusable native reader/classifier
 for `product-test-retry`, now called directly by `ci.yml`'s hosted ARM leg. Sharded legs
