@@ -23,8 +23,7 @@ public sealed partial class AgentCredentials
     const int MaxRevoked = 1024;
 
     // A session incarnation a person revoked: ancestry attributes it no more until it ends or is resumed (a new process).
-    // Expired: a launched or adopted credential expired while this process ran; it holds for the whole session while the process runs.
-    sealed record RevokedIncarnation(string Session, int Pid, DateTimeOffset StartedAt, bool Expired = false);
+    sealed record RevokedIncarnation(string Session, int Pid, DateTimeOffset StartedAt);
     sealed record SavedRevoked(int Version, RevokedIncarnation[] Revoked);
 
     List<RevokedIncarnation>? revoked;
@@ -60,14 +59,12 @@ public sealed partial class AgentCredentials
         lock (gate)
         {
             if (problem is not null) { return AncestryRefused("store-unavailable", $"the credential store is unavailable: {problem}", ancestry); }
-            // Expiry first: a launched or adopted credential that just expired blocks its process.
             var now = time.GetUtcNow();
             Prune(now);
             RevokeEnded(rootAlive);
             if (RevokedNow() is not { } blocked) { return AncestryRefused("revoked", "the record of revoked sessions could not be read", ancestry); }
-            if (blocked.Any(b => b.Session == session && (InChain(b.Pid, b.StartedAt) || b.Expired && Running(b.Pid, b.StartedAt)))
-                || records.Any(r => r.Credential.Session == session && r.Credential.ExpiresAt <= now))
-            { return AncestryRefused("revoked", $"session {session} was revoked, or its own credential expired, while this process runs", ancestry); }
+            if (blocked.Any(b => b.Session == session && InChain(b.Pid, b.StartedAt)))
+            { return AncestryRefused("revoked", $"a person revoked session {session} while this process runs", ancestry); }
             var mine = records.Where(r => r.Credential.Kind == "session" && r.Credential.Session == session).ToList();
             // A credential bound to this incarnation (its process, or the launcher or keeper it runs under) is the one it holds: same scope,
             // depth and expiry. Never a wider one.
@@ -152,34 +149,16 @@ public sealed partial class AgentCredentials
 
     DateTimeOffset revokedSwept = DateTimeOffset.MinValue;
 
-    // Ended only when known to be gone: a process that cannot be read still holds its restriction.
-    bool Running(int pid, DateTimeOffset at) => rootAlive(pid, at) || !Gone(pid, at);
-
-    // With the gate held: a launched or adopted credential that expired while its process still runs is not re-issued by ancestry
-    // (wider, or at all) until that process ends or a person adopts the session again. Returns the ones whose block is not saved:
-    // they stay in the store, expired, so a restart cannot lose the restriction.
-    List<Record> BlockExpired(IEnumerable<Record> gone)
-    {
-        var kept = new List<Record>();
-        foreach (var g in gone.Where(r => r.Credential is { Kind: "session", RootPid: > 0 } c && c.LaunchId != AncestryLaunch && ValidSession(c.Session)
-            && !Provisional(c.Session) && Running(c.RootPid, c.RootStartUtc)).GroupBy(r => r.Credential.Session))
-        {
-            if (RevokedNow() is null || BlockIncarnations(g.Key, g.Select(r => (r.Credential.RootPid, r.Credential.RootStartUtc)), expired: true).Error is not null)
-            { kept.AddRange(g); }
-        }
-        return kept;
-    }
-
     // With the gate held: a person's revoke stops ancestry from attributing these incarnations again.
     // Error is set when the block holds only until the host restarts; no live block is ever evicted.
-    (bool Added, string? Error) BlockIncarnations(string session, IEnumerable<(int Pid, DateTimeOffset StartedAt)> processes, bool expired = false)
+    (bool Added, string? Error) BlockIncarnations(string session, IEnumerable<(int Pid, DateTimeOffset StartedAt)> processes)
     {
         if (RevokedNow() is not { } blocked) { return (false, null); }
         var added = false;
         foreach (var (pid, at) in processes.Where(p => p.Pid > 0).Distinct())
         {
             if (blocked.Any(b => b.Session == session && b.Pid == pid && b.StartedAt == at)) { continue; }
-            blocked.Add(new RevokedIncarnation(session, pid, at, expired));
+            blocked.Add(new RevokedIncarnation(session, pid, at));
             added = true;
         }
         if (!added && !revokedUnsaved) { return (false, null); }

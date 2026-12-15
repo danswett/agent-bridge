@@ -88,39 +88,6 @@ public sealed partial class AgentCredentialsTests
     }
 
     [Fact]
-    public void A_launched_credential_that_expires_while_its_process_runs_blocks_attribution_of_that_process()
-    {
-        var clock = new Clock(Started);
-        var store = Store(clock);
-        store.Mint(Sess, "launch-1", 100, Started, AgentProtocol.ScopeRead, lifetime: TimeSpan.FromHours(1));
-        clock.Now = Started.AddHours(2);
-        var live = Live((Sess, 100, Started));
-        Assert.Equal("revoked", store.Attribute(Under(100, Started), live, true).Refusal);
-        Assert.Equal("revoked", Store(clock).Attribute(Under(100, Started), live, true).Refusal);
-        Assert.Equal(0, store.Count);
-        // Bound to a keeper outside the chain: another incarnation is refused too while the keeper runs.
-        Assert.Equal("revoked", store.Attribute(Under(500, Started.AddHours(1)), Live((Sess, 500, Started.AddHours(1))), true).Refusal);
-    }
-
-    [Fact]
-    public void An_expired_launched_credential_whose_block_cannot_be_saved_stays_until_it_is()
-    {
-        Directory.CreateDirectory(Path.Combine(root, AgentCredentials.RevokedFileName));
-        var clock = new Clock(Started);
-        var store = Store(clock);
-        store.Mint(Sess, "launch-1", 100, Started, AgentProtocol.ScopeRead, lifetime: TimeSpan.FromHours(1));
-        clock.Now = Started.AddHours(2);
-        var live = Live((Sess, 100, Started));
-        Assert.Equal("revoked", store.Attribute(Under(100, Started), live, true).Refusal);
-        Assert.Equal(1, Store(clock).Count);
-        Directory.Delete(Path.Combine(root, AgentCredentials.RevokedFileName));
-        var restarted = Store(clock);
-        Assert.Equal("revoked", restarted.Attribute(Under(100, Started), live, true).Refusal);
-        Assert.Equal(0, restarted.Count);
-        Assert.Equal("revoked", Store(clock).Attribute(Under(100, Started), live, true).Refusal);
-    }
-
-    [Fact]
     public void A_waiting_adoption_sets_the_scope_for_its_own_process_only()
     {
         var store = Store();
