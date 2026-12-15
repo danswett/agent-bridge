@@ -385,13 +385,19 @@ public sealed class FleetLaunchCommandsTests
         var running = Run([.. Flags, "--wait", "1"], (op, _) =>
         {
             if (op == LaunchProtocol.Launch) { launches++; if (submission) { return never.Task; } }
-            if (op == LaunchWatch.Op) { watches++; return never.Task; }
+            if (op == LaunchWatch.Op) { Interlocked.Increment(ref watches); return never.Task; }
             return Task.FromResult(JsonSerializer.SerializeToElement(
                 op == LaunchProtocol.Launch ? (object)Receipt(false) : new { }, ProtocolJson.Options));
         }, time: time);
         time.Advance(TimeSpan.FromSeconds(1) + (submission ? TimeSpan.Zero : LaunchWatch.ReplyMargin));
-        // A submission with no answer by the deadline is resolved by one watch of its request id, held to the reply margin.
-        for (var i = 0; submission && i < 100 && !running.IsCompleted; i++) { await Task.Delay(20); time.Advance(TimeSpan.FromSeconds(1)); }
+        // A submission with no answer by the deadline is resolved by one watch of its request id, held to the reply margin. Both deadlines
+        // are absolute, so the clock is moved once, to the margin's end, after the watch is asked: never ahead of the code (#7424, a main
+        // flake: a free-running clock overshot the bound under load). The wall clock only bounds the wait for the watch to be asked.
+        if (submission)
+        {
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref watches) == 1 || running.IsCompleted, TimeSpan.FromSeconds(10)));
+            time.Advance(LaunchWatch.ReplyMargin);
+        }
         try
         {
             var result = await running.WaitAsync(TimeSpan.FromSeconds(5));
