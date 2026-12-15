@@ -1296,11 +1296,15 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 3 --results "$env:RUNNER_TEMP/shards/shard-1.json" --results "$env:RUNNER_TEMP/shards/shard-2.json" --results "$env:RUNNER_TEMP/shards/shard-3.json"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 1 --results "$env:RUNNER_TEMP/whole/whole.json"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          "All canonical stages passed both sharded and whole on this architecture and run. Shadow only; no speedup or promotion claimed." | Add-Content $env:GITHUB_STEP_SUMMARY
+          # Each stage's checks in its shard against the whole run's (#6369), and both stage times.
+          $joined = dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 3 --results "$env:RUNNER_TEMP/shards/shard-1.json" --results "$env:RUNNER_TEMP/shards/shard-2.json" --results "$env:RUNNER_TEMP/shards/shard-3.json" --whole "$env:RUNNER_TEMP/whole/whole.json"
+          $code = $LASTEXITCODE
+          $joined
+          if ($code) { exit $code }
+          "All canonical stages passed both sharded and whole on this architecture and run, each with as many checks in its shard as in the whole run. Shadow only; no speedup or promotion claimed." | Add-Content $env:GITHUB_STEP_SUMMARY
+          $joined | Add-Content $env:GITHUB_STEP_SUMMARY
       - name: Record an incomplete shadow comparison
         if: "!cancelled() && steps.compare.outcome != 'success'"
         continue-on-error: true
