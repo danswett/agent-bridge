@@ -111,6 +111,16 @@ public partial class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    [Theory]
+    [InlineData("https://run/1", "https://run/1?generation=fedcba9876543210")]
+    [InlineData("https://run/1?generation=0123456789abcdef", "https://run/1?generation=fedcba9876543210")]
+    [InlineData("https://run/1?a=1&generation=0123456789abcdef&b=2#logs", "https://run/1?a=1&b=2&generation=fedcba9876543210#logs")]
+    public void A_target_url_carries_exactly_one_generation_before_its_fragment(string url, string tagged)
+    {
+        Assert.Equal(tagged, MergeRuleCommand.WithGeneration(url, "fedcba9876543210" + new string('0', 48)));
+        Assert.Equal("fedcba9876543210", MergeRuleCommand.GenerationTag(tagged));
+    }
+
     // Writers of one head can now run beside each other: a sweep's success read before a hold landed is replaced by
     // the hold as soon as the sweep has posted it, not left until the next event.
     [Fact]
