@@ -810,24 +810,22 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Update_now_spends_its_own_slot_before_a_shared_one()
+    public async Task Update_now_spends_no_restart_slot()
     {
         var (phone, ch) = await OpenAsync();
 
-        await UpdateNowAsync(phone, ch);
-        Compose();
-
-        Assert.Equal(Shared, (await ManageStateAsync(ch)).Restarts.Left);
-        // Its own slot spent, the next takes a shared one.
-        await UpdateNowAsync(phone, ch);
-        Compose();
-        Assert.Equal(Shared - 1, (await ManageStateAsync(ch)).Restarts.Left);
+        for (var i = 0; i < 3; i++)
+        {
+            await UpdateNowAsync(phone, ch);
+            Compose();
+            Assert.Equal(Shared, (await ManageStateAsync(ch)).Restarts.Left);
+        }
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task At_the_restart_cap_Update_now_is_recorded_once_as_Update_when_idle_without_spending_a_slot(bool busy)
+    // Owner, Dec 14 15:09: updates are taken as often as they are offered. Past what the old caps allowed (Update now's own
+    // 1 in 6 hours and the shared remote-restart cap, spent here), an Update now is still an Update now and spends nothing.
+    [Fact]
+    public async Task Past_the_old_restart_caps_Update_now_is_still_offered_and_spends_no_slot()
     {
         var (phone, ch) = await OpenAsync();
         await UpdateNowAsync(phone, ch);
@@ -835,43 +833,16 @@ public sealed class UpdateNowTests : IAsyncLifetime
         await UpdateNowAsync(phone, ch);
         Compose();
         await RemoteRestartAsync(phone, ch);
-
-        if (busy)
-        {
-            sessions.Set(S(Id(1), SessionStatus.Working));
-            updates.Report(app, new UpdateReport(Reported with
-            {
-                Phase = UpdatePhase.Waiting, Request = Id(2), RequestNow = true, WaitingCode = UpdateWaitingCode.TurnRunning,
-            }, null, true));
-        }
-        var state = await StateAsync(ch);
         var counters = File.ReadAllText(Path.Combine(folder, ManageService.FileName));
+
+        var state = await StateAsync(ch);
         var press = Press(phone);
-        var request = RequestOf(press);
         var result = await PressAsync(ch, press);
 
-        Assert.Equal((false, UpdateNowWhy.RestartCap), (state.CanUpdateNow, state.UpdateNowWhy));
-        Assert.Equal(Now + ManageService.UpdateNowWindow, state.UpdateNowAt);
+        Assert.Equal((true, (string?)null, (DateTimeOffset?)null), (state.CanUpdateNow, state.UpdateNowWhy, state.UpdateNowAt));
         Assert.Equal(UpdateAck.Accepted, result.Outcome);
-        Assert.Null(result.Code);
-        Assert.Equal(busy ? Id(2) : null, result.State!.Request);
-        var ask = Assert.Single(updates.Asks);
-        Assert.Equal((request, UpdateAskKind.Install), (ask.Request, ask.Kind));
-        Assert.Null(ask.Now);
-        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
-        Assert.Single(updates.Asks);
-        Assert.Equal(counters, File.ReadAllText(Path.Combine(folder, ManageService.FileName)));
-        Assert.Equal(state.UpdateNowAt, (await StateAsync(ch)).UpdateNowAt);
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(request)));
-
-        updates.Report(app, new UpdateReport(Reported with { Phase = UpdatePhase.Waiting, Request = request }, [request], true));
-        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
-        Assert.Empty(updates.Asks);
-        var changed = await PressAsync(ch, Press(phone, release: "0.3.0"));
-        Assert.Equal((UpdateAck.Refused, UpdateCode.ReleaseChanged), (changed.Outcome, changed.Code));
-        Compose();
-        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
-        Assert.Empty(updates.Asks);
+        Assert.NotNull(Assert.Single(updates.Asks).Now);
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press))).Outcome);
         Assert.Equal(counters, File.ReadAllText(Path.Combine(folder, ManageService.FileName)));
     }
 
@@ -907,14 +878,15 @@ public sealed class UpdateNowTests : IAsyncLifetime
         await UpdateNowAsync(phone, ch);
         Compose();
 
-        // The Update now took its own slot, still free after the restart: the shared one left is untouched.
+        // The Update now took no slot: the shared one left is untouched.
         Assert.Equal(Shared - 1, (await ManageStateAsync(ch)).Restarts.Left);
     }
 
+    // A remote restart taking the last shared slot while an Update now downloads never refuses it: updates spend no slot.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task A_remote_restart_committed_while_an_Update_now_downloads_taking_the_last_shared_slot_with_the_own_slot_spent_leaves_the_Update_now_refused_restart_cap(bool keepRunning)
+    public async Task A_remote_restart_taking_the_last_shared_slot_never_refuses_an_Update_now(bool keepRunning)
     {
         var (phone, ch) = await OpenAsync();
         await UpdateNowAsync(phone, ch);
@@ -922,22 +894,19 @@ public sealed class UpdateNowTests : IAsyncLifetime
         await RemoteRestartAsync(phone, ch);
         var press = Press(phone);
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
-
-        // While the app downloads, a remote restart takes the last shared slot; the host comes back.
         time.Advance(TimeSpan.FromMinutes(1));
         await RemoteRestartAsync(phone, ch);
-        var departure = await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning);
 
-        Assert.Equal((UpdateDepartureOutcome.Refused, UpdateCode.RestartCap), Outcome(departure));
+        Assert.Equal(keepRunning ? UpdateDepartureOutcome.Cleared : UpdateDepartureOutcome.Committed,
+            (await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning)).Outcome);
         Assert.Equal(0, (await ManageStateAsync(ch)).Restarts.Left);
-        AssertServing();
     }
 
-    // With the allowance gone and the policy running out at the late look, both answer restart-cap first, as the commit does.
+    // With no restart slot left and the policy running out at the late look, the policy answers: no cap comes first.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task With_no_restart_left_and_a_policy_running_out_late_both_modes_answer_restart_cap(bool keepRunning)
+    public async Task With_no_restart_left_and_a_policy_running_out_late_the_policy_answers(bool keepRunning)
     {
         var (phone, ch) = await OpenAsync();
         await UpdateNowAsync(phone, ch);
@@ -950,7 +919,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
         policy = new(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow() - ReleaseDiscovery.GithubRevalidateEvery + TimeSpan.FromSeconds(1), true);
         composedOtherHosts = () => { time.Advance(TimeSpan.FromSeconds(2)); return null; };
 
-        Assert.Equal((UpdateDepartureOutcome.Refused, UpdateCode.RestartCap), Outcome(await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning)));
+        Assert.Equal((UpdateDepartureOutcome.Refused, UpdateCode.PolicyUnreadable), Outcome(await updates.DepartAsync(RequestOf(press), keepRunning: keepRunning)));
     }
 
     [Fact]
@@ -1424,24 +1393,6 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Compose();
         Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
         AssertServing();
-    }
-
-    [Fact]
-    public async Task A_departure_whose_restart_slot_cant_be_recorded_is_refused_and_commits_nothing()
-    {
-        var (phone, ch) = await OpenAsync();
-        var press = Press(phone);
-        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
-        BlockWrites(ManageService.FileName);
-
-        var departure = await updates.DepartAsync(RequestOf(press));
-
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Unavailable), Outcome(departure));
-        AssertServing();
-        Assert.DoesNotContain(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
-        UnblockWrites(ManageService.FileName);
-        Compose();
-        Assert.Equal(Shared, (await ManageStateAsync(ch)).Restarts.Left);
     }
 
     [Fact]
