@@ -105,12 +105,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     InboxStore? Existing() =>
         enabled() || account() is { Length: > 0 } signedIn && File.Exists(InboxStore.FileOf(root, signedIn)) ? store() : null;
 
-    // At host start: composes over a store a launch already made (never making one), so a restart's starting rows are swept even if nothing
-    // launches or registers afterwards.
+    // At host start: composes over a store a launch already made (never making one, whatever the switch: an empty store of an account later
+    // signed out would make HostInbox.Owns fail closed), so a restart's starting rows are swept even if nothing launches or registers afterwards.
     // A store that cannot be opened (corrupt, locked, a newer schema) never stops the host starting: only this pass is lost, and the launch
     // and keeper ops that need the store refuse as before.
     public void Recover()
     {
+        if (account() is not { Length: > 0 } signedIn || !File.Exists(InboxStore.FileOf(root, signedIn))) { return; }
         try { Compose(); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: the inbox store could not be opened at host start ({e.GetType().Name}); restart recovery waits for the next composition"); }
     }

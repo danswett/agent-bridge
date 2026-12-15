@@ -304,6 +304,16 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Contains(lines, l => l.Contains("could not be opened at host start"));
     }
 
+    // With the switch on but no launch ever made, a host start makes no store (an account's empty store would outlive its sign-out).
+    [Fact]
+    public void A_host_start_with_no_store_makes_none_even_with_the_switch_on()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe", (_, _) => Keeper).Recover();
+        Assert.Null(store);
+        Assert.False(File.Exists(AgentBridge.Inbox.Store.InboxStore.FileOf(root, "acct")));
+    }
+
     // After a host restart no launch has run yet, but a keeper that outlived it is told the same details when it registers again.
     [Fact]
     public void A_keeper_after_a_host_restart_is_told_the_hosts_details_with_no_new_launch()
