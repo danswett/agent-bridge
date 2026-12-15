@@ -647,12 +647,25 @@ public sealed class CopilotAcpAdapterTests
         var held = adapter.SendAsync(Env("second"), default);
         var c = await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default);
         Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:prompt-error"), (c.Outcome, c.Reason));
-        Assert.True(await agent.Silent());
-        backoff.SetResult();
-        await Prompted("second");
+        await Prompted("second"); // without waiting out the withdrawn prompt's backoff
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
         Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-end:error", "turn-start"], await Events(5));
         Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, turn), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.NativeId) : default);
+        backoff.SetResult();
+        Assert.True(await agent.Silent());
+    }
+    // A response the client could not decode is not a stall: nothing more can show progress for it, so it is never faulted as one.
+    [Fact]
+    public async Task An_undecodable_response_cancels_the_stall_watch()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        var prompt = await Prompted("first");
+        var stall = await clock.Pending(CopilotAcpAdapter.StallAfter);
+        agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}""");
+        Assert.Equal("unknown", (await Events(3))[^1]);
+        Assert.True(stall.Task.IsCanceled);
     }
     // While it is being written again it can be neither withdrawn nor yet cancelled; a cancel then is unknown and not kept, so the next reaches it.
     [Fact]
@@ -672,25 +685,25 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(again, """{"stopReason":"cancelled"}""");
         Assert.Equal(Outcome.CancelUnknown, (await cancel.WaitAsync(HangGuard)).Outcome);
     }
-    // A prompt gone again keeps its turn id, so a question asked in an earlier attempt, even under the same native id, is never the new one.
+    // A permission request, even with no turn content before it, shows the prompt running: a tool a person allowed may have run, so an
+    // error answering that prompt ends it and never sends it again (nor does waiting on a person count as a stall).
     [Fact]
-    public async Task A_question_from_an_attempt_that_errored_never_answers_the_attempt_after_it()
+    public async Task A_prompt_that_asked_permission_is_never_sent_again_after_an_error()
     {
         Clocked();
         await Ready();
         await adapter.SendAsync(Env("first"), default);
         var prompt = await Prompted("first");
+        var stall = await clock.Pending(CopilotAcpAdapter.StallAfter);
         AskPermission();
-        var old = await Asked();
+        var q = await Asked();
+        Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(q, Answer(q, "allow_once"), default)).Outcome);
+        Assert.Equal("allow_once", (await agent.Next()).GetProperty("result").GetProperty("outcome").GetProperty("optionId").GetString());
+        stall.SetResult();
         Fail(prompt);
-        (await clock.Pending(TimeSpan.FromSeconds(2))).SetResult();
-        Assert.Equal("cancelled", (await agent.Next()).GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString());
-        await Prompted("first");
-        AskPermission();
-        var fresh = (await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "question").Take(2).ToListAsync().AsTask().WaitAsync(HangGuard))[1].QuestionId!.Value;
-        Assert.NotEqual(old, fresh);
-        Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(old, Answer(old, "allow_once"), default)).Outcome);
-        Assert.NotNull(adapter.Question(fresh));
+        Assert.Equal("turn-end:error", (await Events(5))[^1]);
+        await adapter.SendAsync(Env("second"), default);
+        await Prompted("second");
     }
     // An error answering a prompt being cancelled (it may come instead of "cancelled") ends it: the cancel is not undone by sending it again.
     [Fact]
