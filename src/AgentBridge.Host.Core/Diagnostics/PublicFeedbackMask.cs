@@ -20,7 +20,7 @@ public static partial class PublicFeedbackCheck
         // Placeholders the first passes write carry a sentinel (\u0001, never in the input: control characters other than line breaks
         // are dropped), so the word pass masks around them but never them.
         text = new string([.. text.Where(c => c is '\n' or '\t' || !char.IsControl(c))]);
-        // A credential's whole quoted value first ("password": "a b c"), so a value with spaces or line breaks is never split into
+        // A credential's whole quoted value first ("password": "a b c", or after "Bearer"), so a value with spaces or line breaks is never split into
         // words. Quoted spans have no length bound (the text has one), and a quote the note's end cuts off runs to that end, so a long
         // or cut-off value is still masked whole, never word by word.
         text = QuotedCredential().Replace(text, m => m.Groups["head"].Value + m.Value[m.Groups["head"].Length] + Mark("secret") + m.Groups["close"].Value);
@@ -123,7 +123,8 @@ public static partial class PublicFeedbackCheck
     [GeneratedRegex("\u0001([a-z]+)\u0001")] private static partial Regex Marked();
     [GeneratedRegex(@"""[^""\n]+(?<close>""|\z)|(?<![A-Za-z])'[^'\n]+(?<close>'|\z)")] private static partial Regex QuotedSpan();
     [GeneratedRegex(@"^[A-Za-z][A-Za-z0-9+.-]*://|^www\.", RegexOptions.IgnoreCase)] private static partial Regex UrlStart();
-    [GeneratedRegex(@"(?<head>[""']?[A-Za-z_-]{0,32}(token|key|secret|password|passwd|pwd|auth|authorization|sig|signature|credential|credentials)[A-Za-z_-]{0,16}[""']?[ \t]{0,64}[:=][ \t]{0,64})(""(?:\\[\s\S]|[^""\\])*(?<close>""|\z)|'(?:\\[\s\S]|[^'\\])*(?<close>'|\z))",
+    // The label and its separator, or "Bearer"/"Basic", then any whitespace, line breaks included, before the quoted value.
+    [GeneratedRegex(@"(?<head>(?:[""']?[A-Za-z_-]{0,32}(token|key|secret|password|passwd|pwd|auth|authorization|sig|signature|credential|credentials)[A-Za-z_-]{0,16}[""']?\s{0,64}[:=]|\b(?:bearer|basic))\s{0,64})(""(?:\\[\s\S]|[^""\\])*(?<close>""|\z)|'(?:\\[\s\S]|[^'\\])*(?<close>'|\z))",
         RegexOptions.IgnoreCase, 1000)]
     private static partial Regex QuotedCredential();
     [GeneratedRegex(@"^[A-Za-z_-]{0,32}(token|key|secret|password|passwd|pwd|auth|authorization|sig|signature|credential|credentials)[A-Za-z_-]{0,16}$",
