@@ -395,12 +395,14 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
 
     // AppLog starts an entry with its time and continues a long one on lines without it, so a name and its value
     // can sit on different lines. An entry that names a credential anywhere, even across its lines, is masked in place
-    // as one LineMasked line; the entries around it are masked line by line like the rest (Eng ruling m266).
+    // as one LineMasked line, and so is the entry after it, since a bare value can be logged as its own entry (or on a
+    // continuation line that starts with a time). Other entries are masked line by line like the rest (Eng ruling m266).
     IReadOnlyList<string> MaskEntries(IReadOnlyList<string> lines)
     {
         if (lines is [JournalOmitted]) { return lines; }
         var kept = new List<string>();
         var start = 0;
+        var afterName = false;
         while (start < lines.Count)
         {
             var end = start + 1;
@@ -408,8 +410,10 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
             // A line the source already masked or left out stands alone.
             if (lines[start] is TextOmitted or LineMasked) { kept.Add(lines[start]); start++; continue; }
             var entry = lines.Skip(start).Take(end - start).ToList();
-            if (NamesCredential(entry)) { kept.Add(LineMasked); }
+            var names = NamesCredential(entry);
+            if (names || afterName) { kept.Add(LineMasked); }
             else { kept.AddRange(entry.Select(MaskLine)); }
+            afterName = names;
             start = end;
         }
         return kept;
