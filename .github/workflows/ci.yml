@@ -1219,7 +1219,13 @@ jobs:
       - name: The published app's self-test passed across its three shards, every stage once
         if: env.SHARDED == 'true'
         shell: pwsh
-        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 3 --results "$env:RUNNER_TEMP/shards/shard-1.json" --results "$env:RUNNER_TEMP/shards/shard-2.json" --results "$env:RUNNER_TEMP/shards/shard-3.json"
+        env:
+          SHARDS: ${{ needs.app-shards.result }}
+        # Every shard job succeeded, not only uploaded a result: a leg that failed after its upload still fails app (win-x64).
+        run: |
+          if ($env:SHARDS -ne 'success') { Write-Output "::error title=app (win-x64)::app-shards ended $env:SHARDS"; exit 1 }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 3 --results "$env:RUNNER_TEMP/shards/shard-1.json" --results "$env:RUNNER_TEMP/shards/shard-2.json" --results "$env:RUNNER_TEMP/shards/shard-3.json"
+          exit $LASTEXITCODE
       - name: The published app draws the demo's cards and answers one
         id: selftest
         if: env.SHARDED != 'true'

@@ -119,6 +119,8 @@ public sealed class CiMainPathTests
         var joined = Assert.Single(appSteps, s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("app-self-test-join --count 3", StringComparison.Ordinal));
         Assert.Equal("env.SHARDED == 'true'", joined["if"].ToString());
         Assert.False(joined.Children.ContainsKey("continue-on-error"));
+        Assert.Equal("${{ needs.app-shards.result }}", joined["env"]["SHARDS"].ToString());
+        Assert.Contains("if ($env:SHARDS -ne 'success')", joined["run"].ToString(), StringComparison.Ordinal);
         Assert.Equal("env.SHARDED != 'true'", appSteps.Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "selftest")["if"].ToString());
         Assert.Contains(((YamlSequenceNode)app["steps"]).Children.Cast<YamlMappingNode>(), s =>
             s.Children.TryGetValue("run", out var run) && run.ToString().StartsWith("./build/app-ci-self-test.ps1 ", StringComparison.Ordinal));
