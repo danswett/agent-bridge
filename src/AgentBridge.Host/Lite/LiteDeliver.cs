@@ -198,7 +198,9 @@ public sealed class LiteDeliver(
                 body.Account, incarnation, time.GetUtcNow());
             // #5876: the first answer is all this sender hears, so every new offer reads the composer now; a cached size missed cold targets
             // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer; an unreadable one (null) never does. Offer rechecks every fence after this await.
-            var fit = await ComposerFitAsync(pid, ct);
+            // Owner P0, messages never time out: mail the mailbox files skips the read (Offer never sizes filed mail). It waited on the
+            // injector's One behind typing and screen reads, gate allowed to queued up to 21 s (Dec 14), past the sender's ack timeout.
+            var fit = lane.Files(durable, sender, priority) ? null : await ComposerFitAsync(pid, ct);
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
