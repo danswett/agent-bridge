@@ -21,7 +21,7 @@ public sealed class KeeperDrain : IDisposable
     readonly InboxStore store;
     readonly string session;
     readonly FileStream held;
-    readonly SemaphoreSlim pass = new(1, 1);
+    readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1);
     int again;
 
     KeeperDrain(InboxHost host, InboxStore store, string session, FileStream held) => (this.host, this.store, this.session, this.held) = (host, store, session, held);
@@ -55,6 +55,9 @@ public sealed class KeeperDrain : IDisposable
     public async Task DrainAsync(CancellationToken ct = default)
     {
         Volatile.Write(ref again, 1);
+        // #7218 F1: a running pass can wait long on one admission (ACP holds a prompt until the running turn ends), so a call meanwhile persists
+        // the progress of work already handed off now; the pass's own claim is live and skipped, and nothing is dispatched here.
+        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); }
         while (Volatile.Read(ref again) == 1 && await pass.WaitAsync(0, ct))
         {
             try
@@ -63,7 +66,7 @@ public sealed class KeeperDrain : IDisposable
                 Fault?.Invoke();
                 // Retained claims the start could not reconcile (its negotiation or a query failed) are retried first; an unreachable runtime
                 // hands nothing off this pass, so a later pass retries both.
-                if (!await host.ReconcileAsync(ct)) { continue; }
+                if (!await ReconcileAsync(ct)) { continue; }
                 foreach (var id in Queued())
                 {
                     ct.ThrowIfCancellationRequested();
@@ -72,6 +75,14 @@ public sealed class KeeperDrain : IDisposable
             }
             finally { pass.Release(); }
         }
+    }
+
+    // One reconciliation at a time; one already running answers for this call (its own negotiation decides that pass).
+    async Task<bool> ReconcileAsync(CancellationToken ct)
+    {
+        if (!await reconciling.WaitAsync(0, ct)) { return true; }
+        try { return await host.ReconcileAsync(ct); }
+        finally { reconciling.Release(); }
     }
 
     // Mail still queued for a retry (a failed negotiation, a no-effect refusal, a sequence gap) holds back everything after it, so nothing
@@ -108,5 +119,6 @@ public sealed class KeeperDrain : IDisposable
         host.Dispose();
         held.Dispose();
         pass.Dispose();
+        reconciling.Dispose();
     }
 }

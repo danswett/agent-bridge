@@ -296,6 +296,35 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(S.Processed, (await keeper.QueryOutcomeAsync(id, default)).State);
     }
 
+    // Self-review: ACP holds the next prompt's admission until the running turn ends, so a pass waits on it. A wake meanwhile still persists
+    // the running turn's progress; the held send is not resent and stays the pass's own.
+    [Fact]
+    public async Task Progress_is_persisted_while_a_pass_waits_on_the_next_prompts_admission()
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, E()), Admit(host, E()));
+        live.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var drain = Drain(Store(), runtime: live)!;
+        var started = drain.StartAsync();
+        await WaitUntil(() => live.Sends == 2);
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(a)!.Value.Receipt.State);
+
+        live.Progress[a] = S.Processed;
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(S.Processed, host.Outcome(a)!.Value.Receipt.State);
+        Assert.False(started.IsCompleted);
+
+        live.Hold.SetResult(new(Outcome.Admitted, live.Turn, State: S.ProviderAdmitted));
+        await started.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((S.ProviderAdmitted, 2), (host.Outcome(b)!.Value.Receipt.State, live.Sends));
+    }
+
+    static async Task WaitUntil(Func<bool> done)
+    {
+        for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(20); }
+        Assert.True(done());
+    }
+
     readonly LiveRuntime live = new();
 
     // Like Copilot over ACP: admission on the prompt write, then the adapter-lifetime, ID-correlated progress of that turn; no durable query.
@@ -305,12 +334,14 @@ public sealed class KeeperDrainTests : IDisposable
         readonly HashSet<Guid> took = [];
         public string Turn = "turn-1";
         public int Sends;
+        // The second send waits for it, as ACP holds a prompt until the running turn ends.
+        public TaskCompletionSource<AdapterResult>? Hold;
         public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>().ToDictionary(c => c,
             c => c == Cap.DurableIngestionQuery ? new Capability(Support.Unsupported, "adapter-lifetime-only") : Capability.Supported), 256 * 1024), E1, new(null, new HashSet<Guid>())));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
             Sends++; took.Add(e.Fields.OperationId);
-            return Task.FromResult(new AdapterResult(Outcome.Admitted, Turn, State: S.ProviderAdmitted));
+            return Sends > 1 && Hold is { } hold ? hold.Task : Task.FromResult(new AdapterResult(Outcome.Admitted, Turn, State: S.ProviderAdmitted));
         }
         public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => Task.FromResult(!took.Contains(id) && !Progress.ContainsKey(id)
             ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new AdapterResult(Outcome.Evidence, Turn, State: Progress.GetValueOrDefault(id, S.ProviderAdmitted)));
