@@ -4,9 +4,12 @@ namespace AgentBridge.Quality.Tests;
 public partial class MergeRuleTests
 {
     // Main went red after this run last read it, and a sweep may already have posted failure here: after posting a success,
-    // the run reads main again and judges the head again, so the older read never outlasts the newer verdict.
-    [Fact]
-    public void A_head_locked_success_is_judged_again_when_main_changed_while_it_was_posted()
+    // the run reads main again and judges the head again, so the older read never outlasts the newer verdict. Without
+    // the head lock (barrier slice 2, under the global lock) the new generation isn't drained, so a sweep judges it again.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_scoped_success_is_judged_again_when_main_changed_while_it_was_posted(bool headLock)
     {
         FakeGitHub? github = null;
         var red = MainRuns((5, "completed", "failure", 1));
@@ -18,12 +21,16 @@ public partial class MergeRuleTests
         try
         {
             var output = new StringWriter();
-            MergeRuleCommand.Run(["--sha", Head, "--coalesce", "--head-lock", "--post", "--config", config], output, github, OnMain);
+            string[] args = ["--sha", Head, "--coalesce", .. headLock ? ["--head-lock"] : Array.Empty<string>(), "--post", "--config", config];
+            MergeRuleCommand.Run(args, output, github, OnMain);
             Assert.Equal(2, github.Posted.Count);
             Assert.StartsWith($"{Head} success merge-rule ", github.Posted[0], StringComparison.Ordinal);
             Assert.StartsWith($"{Head} failure merge-rule ", github.Posted[1], StringComparison.Ordinal);
-            Assert.Contains("judging it again", output.ToString(), StringComparison.Ordinal);
-            Assert.Empty(github.Checkpoints);
+            if (headLock)
+            {
+                Assert.Contains("judging it again", output.ToString(), StringComparison.Ordinal);
+                Assert.Empty(github.Checkpoints);
+            }
         }
         finally { File.Delete(config); }
     }
@@ -74,6 +81,44 @@ public partial class MergeRuleTests
             Assert.Empty(github.Checkpoints);
         }
         finally { File.Delete(config); }
+    }
+
+    // Barrier slice 2: a success names its main generation in its target_url; the same success judged against another
+    // generation is posted again, never skipped as unchanged.
+    [Fact]
+    public void A_success_tagged_with_another_generation_is_posted_again()
+    {
+        const string Success = "Copilot reviewed abcdef0; every check passed; independent review on file";
+        static string With(string? url) => GraphQLPullRequest(Head, extraStatuses: url is null ? null :
+            [new { context = "merge-rule", state = "SUCCESS", description = Success, createdAt = "2026-11-03T20:09:00Z", targetUrl = url, creator = new { login = "github-actions" } }]);
+        var config = WriteConfig();
+        try
+        {
+            string[] args = ["--sha", Head, "--post", "--target-url", "https://run/1", "--config", config];
+            var first = new FakeGitHub(With(null));
+            MergeRuleCommand.Run(args, new StringWriter(), first, OnMain);
+            var url = Assert.Single(first.Posted).Split(' ').Last();
+            Assert.NotNull(MergeRuleCommand.GenerationTag(url));
+
+            var same = new FakeGitHub(With(url));
+            MergeRuleCommand.Run(args, new StringWriter(), same, OnMain);
+            Assert.Empty(same.Posted);
+
+            var stale = new FakeGitHub(With("https://run/0?generation=0123456789abcdef"));
+            MergeRuleCommand.Run(args, new StringWriter(), stale, OnMain);
+            Assert.EndsWith(url, Assert.Single(stale.Posted), StringComparison.Ordinal);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Theory]
+    [InlineData("https://run/1", "https://run/1?generation=fedcba9876543210")]
+    [InlineData("https://run/1?generation=0123456789abcdef", "https://run/1?generation=fedcba9876543210")]
+    [InlineData("https://run/1?a=1&generation=0123456789abcdef&b=2#logs", "https://run/1?a=1&b=2&generation=fedcba9876543210#logs")]
+    public void A_target_url_carries_exactly_one_generation_before_its_fragment(string url, string tagged)
+    {
+        Assert.Equal(tagged, MergeRuleCommand.WithGeneration(url, "fedcba9876543210" + new string('0', 48)));
+        Assert.Equal("fedcba9876543210", MergeRuleCommand.GenerationTag(tagged));
     }
 
     // Writers of one head can now run beside each other: a sweep's success read before a hold landed is replaced by

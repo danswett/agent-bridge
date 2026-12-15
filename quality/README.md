@@ -1093,7 +1093,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Accepted residual, against the publication-barrier bar below: a re-read is not an atomic compare-and-post, so a
      success read just before main or a pull request changed can stand for one POST and one re-read (seconds) after
      a newer verdict; a writer lost in that window leaves it until the next event or sweep. Under the global lock the
-     same success stood until the queued sweep ran. No arming is added; exact-head publication, main-only
+     same success stood until the queued sweep ran.
+     Barrier slice 2 (Engineering ruling A, Dec 14): every head verdict a run posts with `--target-url` names the main
+     generation it was judged against, as `generation=<16 hex>` in the status's target_url. A success whose tag differs
+     from this run's generation is posted again, never skipped as unchanged. The 3-judgement hold covers every coalesced
+     scoped writer, head-locked or not; without the head lock, a moved main is usually not yet drained, so the next pass
+     is a sweep under the global lock. Residual (c) above is accepted only under the global lock: it is the pre-head-lock
+     baseline, bounded by the sweep main's CI finishing queues. The head lock stays off until the merge step of slice 4.
+     Reading the tag (a stale-generation success counts as stale, a sweep never overwrites a newer hold, arming only on a
+     current-generation success) is slice 3. No arming is added; exact-head publication, main-only
      evaluator, admission slots and kill switch are unchanged.
      The first [publication-barrier](../docs/design/merge-rule-publication-barrier.md) code stage
      extracts final revalidation and immutable-SHA publication into `MergeRulePublication.cs`.
