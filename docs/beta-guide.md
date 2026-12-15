@@ -652,8 +652,11 @@ check the preview yourself. The app shows this warning:
 
 To send feedback, open **Settings > Send feedback**, write what happened and choose **Send**. A
 report holds the app and host versions, the agents found and their versions, a short list of safe
-settings, the app's recent activity log and crash records (redacted, or left out if they may hold a
-secret), and your note. A screenshot and the last turns of one session are added only if you choose
+settings, the app's activity log from a minute before the report (paths, names, emails, addresses,
+ids and secrets masked; a log entry that names a password or token is masked whole), the last UI state
+the app recorded before a freeze, recent crashes (when, the error type and code, and where in the
+app's own code; no messages or paths),
+and your note. A screenshot and the last turns of one session are added only if you choose
 them. "What's included" lists each part, and the preview shows exactly what is sent.
 
 When the app did not close cleanly, the next launch opens a crash report and sends it once without a

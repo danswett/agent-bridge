@@ -58,16 +58,66 @@ public sealed class AppFeedbackSourcesTests : IDisposable
         Assert.Equal([FeedbackBundleSource.JournalOmitted], tail);
     }
 
+    static readonly DateTimeOffset At = new(2026, 11, 8, 10, 0, 0, TimeSpan.FromHours(-8));
+
+    static string Line(int secondsFromAt, string text) => $"{At.AddSeconds(secondsFromAt):O} {text}\n";
+
     [Fact]
-    public async Task Sensitive_names_before_the_tail_in_real_log_files_omit_the_journal()
+    public async Task The_log_window_keeps_the_entries_from_a_minute_before_to_ten_seconds_after_with_their_continuations()
     {
-        File.WriteAllText(Path.Combine(dir, "app.log.1"), "password=\n" + new string('x', 300 * 1024) + "\n");
-        File.WriteAllText(Path.Combine(dir, "app.log"), "MapleBoat7!\n" + string.Concat(Enumerable.Repeat("connected\n", 199)));
-        var source = Sources();
-        var result = await new FeedbackBundleSource(source).GatherAsync(new FeedbackRequest(), null, default);
+        File.WriteAllText(Path.Combine(dir, "app.log.1"), Line(-120, "too old") + Line(-60, "first kept") + "  continued\n");
+        File.WriteAllText(Path.Combine(dir, "app.log"),
+            Line(-5, "UI hang: the last UI state, 2 s before the freeze was seen: Settings") + Line(10, "last kept") + Line(11, "too late") + "  late continuation\n" + "2026-11-08T10:00:00 being writ");
+
+        var window = (await Sources().LogWindowAsync(At, default))!;
+
+        Assert.Equal([Line(-60, "first kept").TrimEnd(), "  continued", Line(-5, "UI hang: the last UI state, 2 s before the freeze was seen: Settings").TrimEnd(), Line(10, "last kept").TrimEnd()], window.Lines);
+        Assert.Equal("UI hang: the last UI state, 2 s before the freeze was seen: Settings", window.LastState);
+    }
+
+    [Fact]
+    public async Task The_log_window_keeps_at_most_the_newest_200_lines_and_the_newest_last_state_outside_it()
+    {
+        File.WriteAllText(Path.Combine(dir, "app.log"),
+            Line(-600, "UI hang: the last UI state: none was recorded (no ping was ever answered)") + Line(-300, "UI hang: the last UI state, 1 s before the freeze was seen: Chat")
+            + string.Concat(Enumerable.Range(0, 300).Select(i => Line(-30, $"line {i}"))));
+
+        var window = (await Sources().LogWindowAsync(At, default))!;
+
+        Assert.Equal(FeedbackLimits.MaxJournalLines, window.Lines.Count);
+        Assert.EndsWith("line 100", window.Lines[0]);
+        Assert.EndsWith("line 299", window.Lines[^1]);
+        Assert.Equal("UI hang: the last UI state, 1 s before the freeze was seen: Chat", window.LastState);
+    }
+
+    [Fact]
+    public async Task A_credential_entry_and_its_continuations_are_masked_in_place_and_the_next_entry_is_kept()
+    {
+        File.WriteAllText(Path.Combine(dir, "app.log.1"), Line(-61, "password=") + Line(-50, "UI hang: the last UI state, 1 s before the freeze was seen: token=MapleBoat7!"));
+        File.WriteAllText(Path.Combine(dir, "app.log"), Line(-40, "token:") + "  MapleBoat8!\n" + Line(-30, "relay connected"));
+
+        var window = (await Sources().LogWindowAsync(At, default))!;
+
+        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, Line(-30, "relay connected").TrimEnd()], window.Lines);
+        Assert.Equal(FeedbackBundleSource.LineMasked, window.LastState);
+    }
+
+    [Fact]
+    public async Task A_credential_in_a_real_log_window_is_not_sent_but_the_rest_of_the_log_is()
+    {
+        var now = DateTimeOffset.Now;
+        string L(int s, string t) => $"{now.AddSeconds(s):O} {t}\n";
+        File.WriteAllText(Path.Combine(dir, "app.log"), L(-20, "relay connected") + L(-10, "password=") + "MapleBoat7!\n" + L(-9, "relay retried") + L(-5, @"opened C:\Users\alice\repos\x"));
+
+        var result = await new FeedbackBundleSource(Sources(), () => now, null, ["alice"]).GatherAsync(new FeedbackRequest(), null, default);
         var bundle = Assert.IsType<FeedbackGatherResult.Ready>(result).Bundle;
-        Assert.Contains(FeedbackBundleSource.JournalOmitted, bundle.Text);
-        Assert.DoesNotContain("MapleBoat7!", bundle.Text);
+
+        Assert.Contains("relay connected", bundle.Text);
+        Assert.Contains("opened <path>", bundle.Text);
+        Assert.Contains("relay retried", bundle.Text);
+        Assert.Contains(FeedbackBundleSource.LineMasked, bundle.Text);
+        Assert.DoesNotContain("MapleBoat", bundle.Text);
+        Assert.DoesNotContain("alice", bundle.Text);
     }
 
     [Fact]
@@ -91,7 +141,9 @@ public sealed class AppFeedbackSourcesTests : IDisposable
         Assert.Contains("third", records[0]);
         Assert.Contains("second", records[1]);
         Assert.Contains("at C()", records[1]);
-        Assert.Equal([FeedbackBundleSource.CrashOmitted], await Sources().CrashRecordsAsync(2, default));
+        var newest = await Sources().CrashRecordsAsync(2, default);
+        Assert.Equal(2, newest.Count);
+        Assert.Contains("third", newest[0]);
     }
 
     [Fact]
@@ -116,12 +168,14 @@ public sealed class AppFeedbackSourcesTests : IDisposable
     }
 
     [Fact]
-    public async Task Crash_continuations_across_records_omit_the_class()
+    public async Task Crash_records_that_name_a_credential_are_still_read_for_their_closed_fields()
     {
         File.WriteAllText(Path.Combine(dir, "crash.log"),
-            "2026-11-01T10:00:00.0000000-07:00 password=\n" +
+            "2026-11-01T10:00:00.0000000-07:00 System.OperationCanceledException 0x8013153B\n   at AgentBridge.App.Probe.Wait(CancellationToken ct)\n" +
             "2026-11-02T10:00:00.0000000-07:00 MapleBoat7!\n");
-        Assert.Equal([FeedbackBundleSource.CrashOmitted], await Sources().CrashRecordsAsync(5, default));
+        var records = await Sources().CrashRecordsAsync(5, default);
+        Assert.Equal(2, records.Count);
+        Assert.Equal("2026-11-01T17:00:00Z\nSystem.OperationCanceledException 0x8013153B\n  at AgentBridge.App.Probe.Wait", FeedbackBundleSource.CrashFields(records[1]));
     }
 
     [Fact]

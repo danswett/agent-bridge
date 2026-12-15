@@ -60,7 +60,12 @@ screen text/pixels, account/device/session IDs or hashes of those values.
 
 **Current gap:** the documented Windows sender gathers redacted journal/crash
 lines and accepts some redacted string settings. Pattern replacement cannot make
-these fields a structural allowlist. Their limits above do not approve their raw
+these fields a structural allowlist. Eng ruling m266 sets the default report's
+log: the app.log lines from 60 s before to 10 s after the report (at most 200)
+and the newest last-state line, every line masked with the m242 typed
+placeholders, a log entry naming a credential masked in place, and nothing
+sent if masking fails; crash records go as closed fields only (time, exception
+type and code, the app's own frames). Their limits above do not approve their raw
 contents. Replace them with reviewed typed projections and pin their absence of
 private content, an open gap while real reports send for the beta; do not describe the current bundle
 as meeting this target solely because it has a preview or a redactor.
