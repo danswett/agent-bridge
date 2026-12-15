@@ -318,14 +318,14 @@ public sealed class FeedbackGitHubPrivateStoreTests
     public async Task A_notes_identifying_words_are_masked_by_type_and_its_sentence_still_reads()
     {
         var api = new FakeGitHub();
-        using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api, ["dswett"], ["DESK7"]);
-        var note = "It froze after I opened C:\\Users\\dswett\\repo\\a.txt on DSWETT-HOME. Mail dana@example.com; "
-            + "Authorization: Bearer s3cr3tv4l; api_key=zz9; see https://x.test/a?sig=1 from 10.0.0.12, session 0f0e0d0c0b0a4908. dswett on desk7 too.";
+        using var store = new FeedbackGitHubPrivateStore(new FakeTokens(), api, ["zelda"], ["DESK7"]);
+        var note = "It froze after I opened C:\\Users\\zelda\\repo\\a.txt on ZELDA-HOME. Mail dana@example.com; "
+            + "Authorization: Bearer s3cr3tv4l; api_key=zz9; see https://x.test/a?sig=1 from 10.0.0.12, session 0f0e0d0c0b0a4908. zelda on desk7 too.";
         await store.StoreUnclassifiedAsync(Record(JsonSerializer.Serialize(new { createdAt = "2026-12-15T05:09:12Z", note })), CancellationToken.None);
         var body = Assert.Single(api.Issues).Body;
         Assert.Contains("It froze after I opened <path> on <machine>. Mail <email>; Authorization: Bearer <secret>; api_key=<secret>; "
             + "see <url> from <ip>, session <id>. <user> on <machine> too.", body);
-        foreach (var original in new[] { "dswett", "DSWETT", "desk7", "DESK7", "dana@", "s3cr3t", "zz9", "sig=1", "10.0.0.12", "0f0e0d0c" })
+        foreach (var original in new[] { "zelda", "ZELDA", "desk7", "DESK7", "dana@", "s3cr3t", "zz9", "sig=1", "10.0.0.12", "0f0e0d0c" })
         { Assert.DoesNotContain(original, body); }
         Assert.Contains("version 0.1.13795 at 2026-12-15 10:30:00",
             AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask("version 0.1.13795 at 2026-12-15 10:30:00", [], []));
