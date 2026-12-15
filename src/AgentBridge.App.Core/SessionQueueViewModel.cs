@@ -88,15 +88,21 @@ public sealed class SessionQueueViewModel(
         await done.Task.ConfigureAwait(false);
     }
 
+    const string Unavailable = "Queue unavailable: the session is not current or connected.";
+
     public void RefreshAvailability()
     {
-        if (!Current || snapshotConnection != Version)
+        // Reached from every list layout pass (SessionsPage.SyncQueueRows) while the session's host is away: a reset
+        // already made raises nothing, as each raise gave the inspector's queue list a new source to lay out, and
+        // that pass asked again, a layout cycle (0x802B0014) whenever a host left or reconnected.
+        if ((!Current || snapshotConnection != Version)
+            && (snapshot is not null || snapshotConnection != Version || Messages.Count > 0 || attempted || Note != Unavailable))
         {
             snapshot = null;
             snapshotConnection = Version;
             Messages = [];
             attempted = false;
-            Note = "Queue unavailable: the session is not current or connected.";
+            Note = Unavailable;
             RaiseAll();
         }
         if (RailVisible && Current && !attempted) { _ = RefreshAsync(); }
