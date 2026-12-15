@@ -65,7 +65,7 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal(original, File.ReadAllBytes(Config));
     }
 
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
     public async Task An_installed_hosts_start_moves_its_owned_direct_registration_to_the_shim_copy()
     {
         Assert.True((await Install()).Completed);
@@ -78,7 +78,7 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Null(installed.McpShimProblem);
     }
 
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("the MCP shim is registered only on Windows")]
     public void Installed_setup_adopts_an_unowned_direct_registration_as_it_did_before_the_shim()
     {
         var (installed, install) = Installed();

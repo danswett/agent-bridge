@@ -4,6 +4,7 @@ using System.Security.Principal;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery.Staging;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 // #7455 P2: an installed host registers a private copy of the MCP shim, outside the installation, and points it at itself.
@@ -32,7 +33,18 @@ public sealed class McpShimStageTests : IDisposable
 
     static string Hex(string text) => Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
 
-    [Fact]
+    [NotWindowsFact("off Windows the host is registered directly")]
+    public void Off_windows_an_installed_host_registers_itself_and_stages_nothing()
+    {
+        var command = Prepare();
+
+        Assert.Equal(Path.Combine(Current, "agent-bridge-host.exe"), command.Command);
+        Assert.Equal(["mcp"], command.Args);
+        Assert.False(Directory.Exists(Path.Combine(Profile, "runtime", "mcp")));
+        Assert.Empty(problems);
+    }
+
+    [WindowsFact("the MCP shim is staged only on Windows")]
     public void An_installed_host_registers_a_private_hash_named_copy_of_the_shim_pointed_at_itself()
     {
         var command = Prepare();
@@ -52,7 +64,7 @@ public sealed class McpShimStageTests : IDisposable
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(command.Command)!, "*.tmp"));
     }
 
-    [Fact]
+    [WindowsFact("the MCP shim is staged only on Windows")]
     public void A_slots_host_names_the_installation_above_the_slots_and_anything_uninstalled_registers_itself()
     {
         var slot = Path.Combine(Install, "slots", "1.2.3-" + new string('a', 64));
@@ -68,7 +80,7 @@ public sealed class McpShimStageTests : IDisposable
         Assert.Equal(["mcp"], Prepare().Args);
     }
 
-    [Fact]
+    [WindowsFact("the MCP shim is staged only on Windows")]
     public void A_copy_that_does_not_match_its_name_or_that_others_may_write_is_replaced_and_one_that_cannot_be_is_never_used()
     {
         var copy = Prepare().Command;
@@ -95,7 +107,7 @@ public sealed class McpShimStageTests : IDisposable
         Assert.Contains(problems, p => p.Contains("cannot be replaced"));
     }
 
-    [Fact]
+    [WindowsFact("the MCP shim is staged only on Windows")]
     public void An_older_copy_goes_unless_a_registration_still_names_it_or_one_cannot_be_read()
     {
         var first = Prepare().Command;
