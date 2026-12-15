@@ -61,6 +61,11 @@ internal static class ProductTestShards
                 { shard, of = plan.Shards, selectedProjects = projects.Keys, runningProjects = jobs.Count }));
             var failed = 0;
             var summaryLock = new object();
+            var knownFlakeBudget = KnownFlakes.MaxRetried;
+            bool ReserveKnownFlakes(int count)
+            {
+                lock (summaryLock) { if (count > knownFlakeBudget) return false; knownFlakeBudget -= count; return true; }
+            }
             var coverage = new ConcurrentBag<string>();
             var pending = new ConcurrentQueue<(string Target, string Filter, string Assembly, string Results)>(jobs);
             // Dedicated workers keep draining the queue even when every other worker is blocked.
@@ -80,8 +85,9 @@ internal static class ProductTestShards
                         }
                         try
                         {
-                            var code = windows ? ProductTestRetry.Run(["--target", job.Target, "--filter", job.Filter, "--results", job.Results],
-                                output, ChildEnv, Execute, physicalCores, windowsArm64) : Execute(Coverage(job.Target, job.Filter, job.Results)).Exit;
+                            // Linux retries only on main, where the plan lists the known flakes; elsewhere it runs once.
+                            var code = windows || env(KnownFlakes.Variable) is { Length: > 0 } ? ProductTestRetry.Run(["--target", job.Target, "--filter", job.Filter, "--results", job.Results],
+                                output, ChildEnv, Execute, physicalCores, windowsArm64, ReserveKnownFlakes) : Execute(Coverage(job.Target, job.Filter, job.Results)).Exit;
                             if (code != 0) Interlocked.Increment(ref failed);
                             var rows = ProductTrx.Read(job.Results, allowEmpty: true).ToArray();
                             Require(rows.Length > 0 && rows.All(r => r.Empty || r.Assembly.Equals(job.Assembly, StringComparison.OrdinalIgnoreCase)),

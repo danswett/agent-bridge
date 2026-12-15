@@ -46,6 +46,82 @@ public sealed class RerunKnownFlakesTests
     public void Each_legacy_trusted_author_and_a_body_match_are_preserved(string author) =>
         Assert.NotNull(RerunKnownFlakesCommand.FindIssue("A.B.C.Method", [new(1, "", "`A.B.C.Method`", [], author)]));
 
+    // The hunt's own form, and texts that path-qualify, hyphenate, extend, bracket or nest a name.
+    static readonly OpenIssue[] Hunted = [
+        new(10, "Flaky on ubuntu-latest: HomeAssistant.Tests LaunchTests.Grace",
+            "<!-- flake-hunt: flaky AgentBridge.HomeAssistant.Tests LaunchTests.Grace -->\n- **Test:** `LaunchTests.Grace`", [], "app/github-actions"),
+        new(11, "flaky", "see src/Ns.Cls.Path and x-Ns.Cls.Dash, Ns.Cls.Longer.More, Ns.Cls.Word2, Ns.Cls.Slash/x", [], "danswett"),
+        new(12, "flaky (Ns.Cls.Paren) [Ns.Cls.Bracket]", "Outer+Inner.Nested; --Ns.Cls.Option ns.cls.case", [], "github-actions"),
+        new(13, "flaky: Ns.Cls.Untrusted", "", [], "stranger")];
+
+    [Theory]
+    [InlineData("LaunchTests.Grace", 10)] [InlineData("AgentBridge.HomeAssistant.Tests.LaunchTests.Grace", null)]
+    [InlineData("Ns.Cls.Path", null)] [InlineData("Cls.Path", null)] [InlineData("Ns.Cls.Dash", null)] [InlineData("Ns.Cls.Longer", null)]
+    [InlineData("Ns.Cls.Word", null)] [InlineData("Ns.Cls.Slash", null)] [InlineData("Ns.Cls.Paren", 12)] [InlineData("Ns.Cls.Bracket", 12)]
+    [InlineData("Outer+Inner.Nested", 12)] [InlineData("Inner.Nested", 12)] [InlineData("Ns.Cls.Option", 12)] [InlineData("Ns.Cls.Case", 12)]
+    [InlineData("Ns.Cls.Untrusted", null)] [InlineData("A.B.C.Method", 1)]
+    public void The_known_flake_list_names_a_test_exactly_where_the_whole_issue_does(string test, int? issue)
+    {
+        OpenIssue[] all = [.. Hunted, .. Issues];
+        var listed = KnownFlakes.Decode(KnownFlakes.Encode(all.Where(i => RerunKnownFlakesCommand.Trusted(i.Author))));
+        Assert.Equal(issue, RerunKnownFlakesCommand.FindIssue(test, all)?.Number);
+        Assert.Equal(issue, KnownFlakes.Find(test, listed));
+    }
+
+    [Theory]
+    [InlineData("listed", 0)] [InlineData("too-many", 1)] [InlineData("no-output", 1)] [InlineData("bad-repository", 1)] [InlineData("gh-fails", 1)]
+    public void The_plan_lists_only_trusted_issues_once_and_writes_nothing_it_cannot_complete(string scenario, int exit)
+    {
+        var root = Fixture.ScratchFolder();
+        try
+        {
+            var outputFile = Path.Combine(root, "github-output");
+            OpenIssue[] open = scenario == "too-many" ? [.. Enumerable.Range(1, 1000).Select(n => new OpenIssue(n, "flaky", "", [], "danswett"))] : [.. Hunted, .. Issues];
+            var asked = new List<IReadOnlyList<string>>();
+            string Gh(IReadOnlyList<string> args)
+            {
+                asked.Add(args);
+                if (scenario == "gh-fails") throw new InvalidOperationException("gh issue failed (1); no retry was attempted.");
+                return JsonSerializer.Serialize(open.Select(i => new { number = i.Number, title = i.Title, body = i.Body, author = new { login = i.Author } }));
+            }
+            string? Env(string name) => name switch
+            {
+                "GITHUB_OUTPUT" => scenario == "no-output" ? null : outputFile,
+                "GITHUB_REPOSITORY" => scenario == "bad-repository" ? "not a repo" : "danswett/agent-bridge",
+                _ => null,
+            };
+            var output = new StringWriter();
+            Assert.Equal(exit, KnownFlakes.Run([], output, Gh, Env));
+            if (exit != 0)
+            {
+                Assert.False(File.Exists(outputFile));
+                Assert.Contains("No known-flake retry on this run.", output.ToString());
+                return;
+            }
+            var asks = Assert.Single(asked);
+            Assert.Equal("1000", asks[asks.ToList().IndexOf("--limit") + 1]);
+            var line = Assert.Single(File.ReadAllLines(outputFile));
+            Assert.StartsWith("known-flakes=", line);
+            Assert.Equal([10, 11, 12, 1, 2, 4], KnownFlakes.Decode(line["known-flakes=".Length..]).Select(i => i.Number));
+        }
+        finally { Fixture.Delete(root); }
+    }
+
+    [Theory]
+    [InlineData("%%%")] [InlineData("bm90IGd6aXA=")] [InlineData("malformed")]
+    public void An_unreadable_known_flake_list_throws_instead_of_reading_as_empty(string encoded)
+    {
+        if (encoded == "malformed")
+        {
+            using var buffer = new MemoryStream();
+            using (var zip = new System.IO.Compression.GZipStream(buffer, System.IO.Compression.CompressionLevel.Fastest))
+                zip.Write(System.Text.Encoding.UTF8.GetBytes("7422 LaunchTests.Grace"));
+            encoded = Convert.ToBase64String(buffer.ToArray());
+        }
+        Assert.Throws<InvalidDataException>(() => KnownFlakes.Decode(encoded));
+        Assert.Empty(KnownFlakes.Decode(KnownFlakes.Encode([])));
+    }
+
     [Theory]
     [InlineData(0, false)] [InlineData(1, true)] [InlineData(2, true)] [InlineData(3, false)] [InlineData(4, false)]
     public void Every_failed_job_and_test_must_be_covered(int scenario, bool rerun)

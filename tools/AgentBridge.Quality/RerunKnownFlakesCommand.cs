@@ -52,14 +52,16 @@ static class RerunKnownFlakesCommand
             ? $"job '{job}' has an unparsed typed-delivery contract failure line" : null;
     }
 
-    internal static OpenIssue? FindIssue(string test, IReadOnlyList<OpenIssue> issues)
-    {
-        var trust = new FlakeContext("", "", DateTimeOffset.UtcNow, "danswett");
-        var pattern = @"(?<![\w.:/])(?<!\w-)" + Regex.Escape(test) + @"(?!\w|[-/]\w|\.\w)";
-        return issues.FirstOrDefault(issue => (trust.Trusts(issue.Author.ToLowerInvariant()) ||
-            string.Equals(issue.Author, "github-actions", StringComparison.OrdinalIgnoreCase)) &&
-            Regex.IsMatch(issue.Title + "\n" + issue.Body, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
-    }
+    internal static OpenIssue? FindIssue(string test, IReadOnlyList<OpenIssue> issues) =>
+        issues.FirstOrDefault(issue => Trusted(issue.Author) && Names(test, issue.Title + "\n" + issue.Body));
+
+    internal static bool Trusted(string author) =>
+        new FlakeContext("", "", DateTimeOffset.UtcNow, "danswett").Trusts(author.ToLowerInvariant()) ||
+        string.Equals(author, "github-actions", StringComparison.OrdinalIgnoreCase);
+
+    // Whether the text names the test on its own, not as part of a longer name, file or path.
+    internal static bool Names(string test, string text) =>
+        Regex.IsMatch(text, @"(?<![\w.:/])(?<!\w-)" + Regex.Escape(test) + @"(?!\w|[-/]\w|\.\w)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     internal static Decision Decide(IReadOnlyDictionary<string, string[]> failed, IReadOnlyList<OpenIssue> issues)
     {
@@ -174,7 +176,7 @@ static class RerunKnownFlakesCommand
         { output.WriteLine($"rerun-known-flakes: {e.Message}"); return 2; }
     }
 
-    static string ExecuteGh(IReadOnlyList<string> args)
+    internal static string ExecuteGh(IReadOnlyList<string> args)
     {
         var result = GhCli.RunProcess(args, null);
         if (result.Exit != 0) throw new InvalidOperationException($"gh {args[0]} failed ({result.Exit}); no retry was attempted.");
