@@ -252,7 +252,8 @@ public static class RelayApp
         app.MapPost("/v1/auth/token", async (TokenRequest req, IHttpClientFactory f, Tokens tokens, RelayMetrics metrics, ILoggerFactory lf) =>
         {
             var log = lf.CreateLogger("auth");
-            if (string.IsNullOrEmpty(req.DeviceCode) || req.DeviceCode.Length > 200) { return Results.BadRequest(new { error = "bad_request" }); }
+            if (string.IsNullOrEmpty(req.DeviceCode) || req.DeviceCode.Length > 200 || req.Device is not null && !Wire.IsDeviceId(req.Device))
+            { return Results.BadRequest(new { error = "bad_request" }); }
             var gh = f.CreateClient("github");
             using var r = await gh.PostAsync($"{options.GitHubBaseUrl}/login/oauth/access_token", new FormUrlEncodedContent(new Dictionary<string, string>
             {
@@ -279,7 +280,8 @@ public static class RelayApp
             var user = JsonDocument.Parse(await ur.Content.ReadAsStringAsync()).RootElement;
             var account = new Account(user.GetProperty("id").GetInt64().ToString(), user.GetProperty("login").GetString()!);
             await RevokeAsync(gh, githubToken, log);
-            var (token, expires) = tokens.Issue(account);
+            // A sign-in that names the device signing in gets a token bound to it (A3): only that device's key can use it.
+            var (token, expires) = tokens.Issue(account, device: req.Device?.ToLowerInvariant());
             // No login or id: logs carry no identities (design §5.10).
             metrics.SignedIn("ok");
             log.LogInformation("sign-in completed");
@@ -364,5 +366,6 @@ public static class RelayApp
         }).RequireCors("dev-blobs");
     }
 
-    public sealed record TokenRequest(string? DeviceCode);
+    // Device: optional; the device id of the device signing in, to bind its token to (A3).
+public sealed record TokenRequest(string? DeviceCode, string? Device = null);
 }

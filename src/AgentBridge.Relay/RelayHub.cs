@@ -110,6 +110,11 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // challenge it was last sent (TokenRenewal; one connection's frames are read in turn, so these are never raced).
         public DateTimeOffset TokenExpires { get; set; }
         public bool TokenRenewed { get; init; }
+        // The device its token is bound to (TokenClaims.Device; checked against the proven key at admission), and whether it said in
+        // hello that it understands bound tokens (boundTokens), so its renewals are bound and its app gets a token of its own.
+        public string? TokenDevice { get; set; }
+        public bool BoundTokens { get; init; }
+        public int AppTokensIssued { get; set; }
         public byte[] PublicKey { get; init; } = [];
         public bool KnownBefore { get; set; }
         public (long Id, P256KeyPair Eph, byte[] Nonce)? RenewChallenge { get; set; }
@@ -301,8 +306,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // registry: the negotiated caps (docs/protocol/roster.md, "Negotiated registry caps").
         conn.RegistryOffered = RegistryFitsReader(conn);
         // A host past its token and key proof whose token ends within the window: its fresh token, in this frame only (TokenRenewal).
-        var renewed = tokenRenewal.Offer(conn.Account, conn.DeviceId, conn.Kind, conn.TokenExpires, knownBefore, admission);
-        if (renewed is { } fresh) { conn.TokenExpires = fresh.ExpiresAt; }
+        var renewed = tokenRenewal.Offer(conn.Account, conn.DeviceId, conn.Kind, conn.TokenExpires, knownBefore, admission, conn.TokenDevice is not null || conn.BoundTokens);
+        if (renewed is { } fresh) { conn.TokenExpires = fresh.ExpiresAt; if (conn.BoundTokens) { conn.TokenDevice = conn.DeviceId; } }
         var renewal = renewed is { } r ? new { token = r.Token, expiresAt = r.ExpiresAt } : null;
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised, renewal,
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, FleetLaunchOffers.SeatRolesCapability, MachineHealth.RelayCapability,
@@ -359,13 +364,16 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         if (early) { await SendJsonAsync(ws, new { t = "challenge", eph = Wire.Hex(eph.Public), nonce = Wire.Hex(nonce), early = true }, ct); }
         var hello = await ReceiveControlAsync(ws, ct);
         if (hello.GetProperty("t").GetString() != "hello") { await RefuseAsync(ws, CloseCodes.Protocol, "expected-hello"); return null; }
-        var account = tokens.Validate(hello.GetProperty("token").GetString(), out var tokenExpires, out var tokenRenewed);
-        if (account is null) { await RefuseAsync(ws, CloseCodes.AuthFailed, "bad-token"); return null; }
+        var account = tokens.Validate(hello.GetProperty("token").GetString(), out TokenClaims? claims);
+        if (account is null || claims is null) { await RefuseAsync(ws, CloseCodes.AuthFailed, "bad-token"); return null; }
         var pub = Wire.Unhex(hello.GetProperty("pub").GetString()!);
         try { P256KeyPair.AssertOnCurve(pub); }
         catch (CryptographicException) { await RefuseAsync(ws, CloseCodes.Protocol, "bad-key"); return null; }
         var kind = hello.GetProperty("kind").GetString() ?? "";
         if (!Kinds.Contains(kind)) { await RefuseAsync(ws, CloseCodes.Protocol, "bad-kind"); return null; }
+        // A bound token is only for the device its key derives (the proof below proves that key), and an app's only for kind app:
+        // anything else is refused as a bad token is, before any challenge, so a refusal says nothing of the device it is bound to.
+        if (claims.Device is { } bound && bound != Wire.DeviceId(pub) || claims.App && kind != "app") { await RefuseAsync(ws, CloseCodes.AuthFailed, "bad-token"); return null; }
         var name = Clean(hello.GetProperty("name").GetString());
         // Only a host records how it starts, and only the two known words are kept.
         var start = kind == "host" && hello.TryGetProperty("start", out var st) && st.ValueKind == JsonValueKind.String ? st.GetString() : null;
@@ -382,7 +390,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
 
         return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello))
-            { TokenExpires = tokenExpires, TokenRenewed = tokenRenewed, PublicKey = pub };
+            { TokenExpires = claims.Expires, TokenRenewed = claims.Renewed, TokenDevice = claims.Device, PublicKey = pub,
+              BoundTokens = kind == "host" && hello.TryGetProperty("boundTokens", out var boundTokens) && boundTokens.ValueKind == JsonValueKind.True };
     }
 
     // Token renewal on an open connection (TokenRenewal; Eng m197): token-renew is answered with a fresh challenge (a new ephemeral and
@@ -411,9 +420,30 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             if (!CryptographicOperations.FixedTimeEquals(mac, Wire.RenewProofMac(challenge.Eph.Dh(conn.PublicKey), challenge.Nonce, conn.Account.Id))) { return Refused("proof-failed"); }
         }
         var admission = await deviceRoster.AdmissionAsync(conn.Account.Id, conn.DeviceId);
-        if (tokenRenewal.Offer(conn.Account, conn.DeviceId, conn.Kind, conn.TokenExpires, conn.KnownBefore, admission) is not { } renewed) { return Refused("not-renewed"); }
+        if (tokenRenewal.Offer(conn.Account, conn.DeviceId, conn.Kind, conn.TokenExpires, conn.KnownBefore, admission, conn.TokenDevice is not null || conn.BoundTokens) is not { } renewed) { return Refused("not-renewed"); }
         conn.TokenExpires = renewed.ExpiresAt;
+        // The token it now holds is bound to it (Offer binds for such a host), so its app may have one of its own at once.
+        if (conn.BoundTokens) { conn.TokenDevice = conn.DeviceId; }
         return new { t = "token-renew-result", id, token = renewed.Token, expiresAt = renewed.ExpiresAt };
+    }
+
+    // A token for the app beside this host (TokenRenewal.AppToken; A3): app-token {id, device} from a host whose own token is bound to
+    // it, answered app-token-result {id, token, expiresAt} or a fixed refused code. At most MaxAppTokens per connection.
+    const int MaxAppTokens = 16;
+
+    async Task<object> AppTokenAsync(Connection conn, JsonElement m)
+    {
+        if (!m.TryGetProperty("id", out var idElement) || !idElement.TryGetInt64(out var id)) { return new { t = "app-token-result", refused = "bad-request" }; }
+        object Refused(string code) => new { t = "app-token-result", id, refused = code };
+        if (conn.Kind != "host") { return Refused("not-host"); }
+        if (conn.TokenDevice is null) { return Refused("not-bound"); }
+        var device = m.TryGetProperty("device", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
+        if (!Wire.IsDeviceId(device)) { return Refused("bad-request"); }
+        if (conn.AppTokensIssued >= MaxAppTokens) { return Refused("rate-limited"); }
+        var admission = await deviceRoster.AdmissionAsync(conn.Account.Id, conn.DeviceId);
+        if (tokenRenewal.AppToken(conn.Account, conn.DeviceId, conn.TokenDevice, conn.TokenExpires, device!.ToLowerInvariant(), admission) is not { } issued) { return Refused("not-issued"); }
+        conn.AppTokensIssued++;
+        return new { t = "app-token-result", id, token = issued.Token, expiresAt = issued.ExpiresAt };
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, RelayMessageSocket messageSocket, CancellationToken aborted)
@@ -462,6 +492,11 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     && renewType.ValueKind == JsonValueKind.String && renewType.GetString() is "token-renew" or "token-proof")
                 {
                     await conn.SendJsonAsync(await RenewTokenAsync(conn, renewType.GetString()!, m));
+                    continue;
+                }
+                if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var appTokenType) && appTokenType.ValueKind == JsonValueKind.String && appTokenType.GetString() == "app-token")
+                {
+                    await conn.SendJsonAsync(await AppTokenAsync(conn, m));
                     continue;
                 }
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var recordType)

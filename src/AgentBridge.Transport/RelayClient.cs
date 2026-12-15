@@ -342,6 +342,24 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         finally { renewRequests.TryRemove(id, out _); }
     }
 
+    // A token for the app beside this host, bound to the app's device id (A3; the relay's TokenRenewal.AppToken): only for a host whose
+    // own token is bound. Null when refused or unanswered (an older relay never answers).
+    public async Task<(string Token, DateTimeOffset ExpiresAt)?> AppTokenAsync(string appDevice, CancellationToken ct = default)
+    {
+        var id = Interlocked.Increment(ref nextPush);
+        try
+        {
+            var result = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            renewRequests[id] = result;
+            await SendTextAsync(new { t = "app-token", id, device = appDevice }, ct);
+            var r = await result.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            return r.TryGetProperty("token", out var token) && token.ValueKind == JsonValueKind.String && token.GetString() is { Length: > 0 and <= 4096 } fresh
+                && r.TryGetProperty("expiresAt", out var until) && until.ValueKind == JsonValueKind.String && until.TryGetDateTimeOffset(out var at) ? (fresh, at) : null;
+        }
+        catch (Exception e) when (e is TimeoutException or InvalidOperationException) { return null; }
+        finally { renewRequests.TryRemove(id, out _); }
+    }
+
     // Ends, never faults, when the connection does; the caller then reconnects.
     public Task Completion => loop;
     public WebSocketCloseStatus? CloseStatus => ws.CloseStatus;
@@ -362,7 +380,8 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     }.Uri;
 
     // kind is one of the relay's device kinds: host, app, pwa, phone or test.
-    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false)
+    // boundTokens: a host that gives its app a token of the app's own (AppTokenAsync), so the relay binds its renewals to it (A3).
+    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false, bool boundTokens = false)
     {
         var ws = new ClientWebSocket();
         // Keeps NATs, proxies and the hosting ingress from timing out an idle host. The timeout
@@ -378,7 +397,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             // challenge after the hello, as always.
             await ws.ConnectAsync(new UriBuilder(SocketUri(relay)) { Query = "admit=1" }.Uri, ct);
             c = new RelayClient(ws, Wire.DeviceId(key.Public), relay);
-            await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start),
+            await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start), boundTokens = boundTokens ? true : (bool?)null,
                 // Shard-carrier pages (cut 4, #6128) only for a reader that says it assembles them: the host's serving connection (cut 6).
                 registry = registryShards ? (object)new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true, shards = true }
                     : new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } }, ct);
@@ -574,7 +593,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                         case "feedback-result":
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
                             break;
-                        case "token-challenge" or "token-renew-result":
+                        case "token-challenge" or "token-renew-result" or "app-token-result":
                             if (j.TryGetProperty("id", out var renewId) && renewId.TryGetInt64(out var renewKey) && renewRequests.TryGetValue(renewKey, out var renew)) { renew.TrySetResult(j.Clone()); }
                             break;
                         case "seat-result":

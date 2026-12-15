@@ -489,8 +489,8 @@ Each connection tries, in order:
    pending until an approved one adds it, and a pending device is never renewed. The exception is a relay
    that has not yet seen the account's enforcement and cannot read its device log (a store outage as it
    starts), which admits as for an open account until it can. The kill switch above
-   ends all renewal. The host/app token pair, with each token bound to the device that proved it (A3), is
-   what closes it.
+   ends all renewal. The host/app token pair, with each token bound to the device that proved it (A3,
+   below), is what closes it, for every host that has updated.
 
    A host whose connection stays open into the window asks for renewal on it: `token-renew` (with an
    `id`) is answered by `token-challenge` (`id`, a fresh `eph` and 32-byte `nonce`, never the
@@ -500,6 +500,25 @@ Each connection tries, in order:
    replies `token-renew-result` with `token` and `expiresAt`, or a fixed `refused` code. A proof spends
    its challenge; the device's roster admission is read again; the rules above apply, the once-a-day
    limit included. The host looks every 6 hours and asks with under 9 days left.
+
+   **Device-bound tokens and the host/app token pair (A3; Eng m200, m201).** A token may be bound to
+   a device (`d`, its device id, which is SHA-256 of the device's public key): the relay admits it only
+   for that key, checked against the `hello` key before the challenge whose proof then proves it, and
+   refuses anything else with `4001 bad-token`, as it refuses a token that is not one, so a refusal says
+   nothing of the device it is bound to. A sign-in (`POST /v1/auth/token`) that names its `device` gets
+   a bound token. A host that says in `hello` it understands them (`boundTokens: true`) has its renewals
+   bound to its device; an unbound token still renews only on a device the account knew before, in
+   every admission mode. Such a host asks `app-token` (`id`, `device`: its app's device id) on its
+   connection and is answered `app-token-result` (`id`, `token`, `expiresAt`) or a fixed `refused`
+   code: only a host whose own token is bound to it, admitted (open or approved), at most 16 a
+   connection. An app's token (`k: "app"`) is bound to the app's device, admitted only as kind `app`,
+   ends when the host's token does and is never renewed: the app asks its host again.
+
+   *Transition window.* Tokens issued before this, and those of hosts that have not updated, stay
+   unbound and keep working until they end; an older host's renewals stay unbound, so the residual
+   above holds for it until it updates or its person signs in again. An updated host binds at its next
+   sign-in or renewal, after which its app uses a token of its own. The relay accepts both kinds
+   throughout; nothing is cut off on a date.
 
 The WebRTC data channel (step 4 of §5.8) is a **core latency path, not a later
 optimization**. It uses the relay for signaling and STUN, connects directly through NAT,

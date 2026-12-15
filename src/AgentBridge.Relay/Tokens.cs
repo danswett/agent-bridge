@@ -1,10 +1,15 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using AgentBridge.Transport;
 
 namespace AgentBridge.Relay;
 
 public sealed record Account(string Id, string Login);
+
+// What a valid token says besides its account (A3, Eng m200/m201). Device: the device id it is bound to (d), whose key alone may use
+// it; null for a token from before binding. App: issued to a host's app (k = "app"), for kind app only, and never renewed.
+public sealed record TokenClaims(DateTimeOffset Expires, bool Renewed = false, string? Device = null, bool App = false);
 
 // Relay account tokens: HMAC-signed, stateless. The relay never stores GitHub tokens.
 public sealed class Tokens
@@ -25,11 +30,16 @@ public sealed class Tokens
 
     // renewed: issued by TokenRenewal rather than a sign-in, which the token then says (r), so a machine that first connects with one
     // is marked in the account's machine list (Eng m201).
-    public (string Token, DateTimeOffset Expires) Issue(Account a, bool renewed = false)
+    // device: bind it to that device id. app: an app's token. until: an earlier end than TokenLifetime (an app's never outlasts its host's).
+    public (string Token, DateTimeOffset Expires) Issue(Account a, bool renewed = false, string? device = null, bool app = false, DateTimeOffset? until = null)
     {
         var expires = DateTimeOffset.UtcNow + lifetime;
-        var body = B64(renewed ? JsonSerializer.SerializeToUtf8Bytes(new { a = a.Id, l = a.Login, e = expires.ToUnixTimeSeconds(), r = 1 })
-            : JsonSerializer.SerializeToUtf8Bytes(new { a = a.Id, l = a.Login, e = expires.ToUnixTimeSeconds() }));
+        if (until < expires) { expires = until.Value; }
+        var claims = new Dictionary<string, object> { ["a"] = a.Id, ["l"] = a.Login, ["e"] = expires.ToUnixTimeSeconds() };
+        if (renewed) { claims["r"] = 1; }
+        if (device is not null) { claims["d"] = device; }
+        if (app) { claims["k"] = "app"; }
+        var body = B64(JsonSerializer.SerializeToUtf8Bytes(claims));
         return ($"{body}.{B64(HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(body)))}", expires);
     }
 
@@ -37,11 +47,18 @@ public sealed class Tokens
 
     public Account? Validate(string? token, out DateTimeOffset expires) => Validate(token, out expires, out _);
 
-    // expires: the valid token's end, for renewal (TokenRenewal); default when it is not valid. renewed: TokenRenewal issued it.
     public Account? Validate(string? token, out DateTimeOffset expires, out bool renewed)
     {
-        expires = default;
-        renewed = false;
+        var account = Validate(token, out TokenClaims? claims);
+        (expires, renewed) = claims is null ? (default, false) : (claims.Expires, claims.Renewed);
+        return account;
+    }
+
+    // claims: the valid token's end and what else it says (TokenClaims); null when it is not valid. A d that is not a device id, or a k
+    // other than "app", is not a token this relay issued in that shape, so the token is not valid.
+    public Account? Validate(string? token, out TokenClaims? claims)
+    {
+        claims = null;
         var parts = token?.Split('.');
         if (parts is not { Length: 2 }) { return null; }
         try
@@ -51,8 +68,12 @@ public sealed class Tokens
             var j = JsonDocument.Parse(Unb64(parts[0])).RootElement;
             var ends = DateTimeOffset.FromUnixTimeSeconds(j.GetProperty("e").GetInt64());
             if (ends < DateTimeOffset.UtcNow) { return null; }
-            expires = ends;
-            renewed = j.TryGetProperty("r", out var r) && r.ValueKind == JsonValueKind.Number && r.GetInt32() == 1;
+            var renewed = j.TryGetProperty("r", out var r) && r.ValueKind == JsonValueKind.Number && r.GetInt32() == 1;
+            string? device = null;
+            if (j.TryGetProperty("d", out var d) && !(d.ValueKind == JsonValueKind.String && Wire.IsDeviceId(device = d.GetString()))) { return null; }
+            var app = j.TryGetProperty("k", out var k);
+            if (app && !(k.ValueKind == JsonValueKind.String && k.GetString() == "app")) { return null; }
+            claims = new TokenClaims(ends, renewed, device, app);
             return new Account(j.GetProperty("a").GetString()!, j.GetProperty("l").GetString()!);
         }
         catch (Exception e) when (e is FormatException or JsonException or KeyNotFoundException) { return null; }
