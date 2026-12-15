@@ -190,6 +190,7 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
         run: |
           $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^src/AgentBridge\.App\.Core/SelfTestShard\.cs$|^(\.github|quality|tools/AgentBridge\.Quality(?:Bootstrap)?|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
           $odd = '^"|[\x00-\x1f\x7f\uFFFD]'
@@ -262,14 +263,19 @@ jobs:
                 if ($LASTEXITCODE -eq 0 -and (Test-Covered $sha)) { $base = $sha; $known = $true; break }
               }
             }
+            # With the release train on (vars.AB_CI_RELEASE_TRAIN, docs/design/validation-rings-and-release-train.md §3.10) a push never
+            # publishes: the release dispatch runs the whole ring at the commit it releases, so a push owes no release debt and diffs
+            # from its covered passed base, or from the running first parent it relied on.
+            $train = $env:RELEASE_TRAIN -eq 'true'
+            if ($train -and $known -and $relied) { $base = $relied; $reliedOn = $relied }
             # A green run may have skipped publishing because main changed the app again.
             # Never discard that release debt: include everything since the latest published
             # version, not a draft or a retained tag whose release has been deleted.
-            $published = @(gh api "repos/$env:REPO/releases?per_page=100" --paginate --jq '.[] | select(.draft == false) | .tag_name')
+            $published = @(if (-not $train) { gh api "repos/$env:REPO/releases?per_page=100" --paginate --jq '.[] | select(.draft == false) | .tag_name' })
             $readable = $LASTEXITCODE -eq 0
             $latest = @($published | Where-Object { $_ -cmatch '^v\d+\.\d+\.\d+$' } | Sort-Object { [semver]$_.Substring(1) } -Descending | Select-Object -First 1)
-            $releaseKnown = $false
-            if ($readable -and $latest.Count -eq 1) {
+            $releaseKnown = $train
+            if (-not $train -and $readable -and $latest.Count -eq 1) {
               $releaseBase = git rev-parse "$($latest[0])^{commit}"
               if ($LASTEXITCODE -eq 0 -and $releaseBase -cmatch '^[0-9a-f]{40}$') {
                 git merge-base --is-ancestor $releaseBase HEAD
@@ -289,7 +295,8 @@ jobs:
               $known = $false; $base = 'HEAD^1'
               "::warning title=plan::no proven CI/released ancestor for $env:SHA; the whole ring includes app packaging"
             }
-            $said = if ($known) { "Main's change since ``$base``, $(if ($reliedOn -eq 'none') { 'covering passed CI and' } else { 'relying on the running first parent,' }) published $($latest[0]); unpaid app changes publish from this head." } else { "**No proven CI/released base**, so the whole ring runs." }
+            $paid = if ($train) { 'on the release train: the release dispatch publishes, so no release debt.' } else { "published $($latest[0]); unpaid app changes publish from this head." }
+            $said = if ($known) { "Main's change since ``$base``, $(if ($reliedOn -eq 'none') { 'covering passed CI and' } else { 'relying on the running first parent,' }) $paid" } else { "**No proven CI/released base**, so the whole ring runs." }
             $said | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
           }
           $out = git diff -z --name-only --no-renames $base HEAD
@@ -363,6 +370,7 @@ jobs:
           # HEAD^1 on a pull request (its merge commit's base); on main, its last passed commit.
           BASE: ${{ steps.whole-ring.outputs.base }}
           BASE_KNOWN: ${{ steps.whole-ring.outputs.base-known }}
+          RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
           # The jobs gated below; the native plan gives each a true or false output. The catalog check
           # fails when this list, the jobs whose if: reads the plan, the plan's outputs and
           # quality-gate's needs disagree (quality/README.md §4.7).
@@ -380,7 +388,9 @@ jobs:
             dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --pull-request --ring $ring --base $env:BASE --head HEAD @compare --narrow app-pack,app,app-installer --exclude-platform win-arm64 --jobs $jobs
           } elseif ($env:EVENT -eq 'push' -and $env:BASE_KNOWN -eq 'true') {
             # Main leaves the windows-11-arm product leg to the daily schedule (#6331 R2); proven docs/ordinary tests need no product run.
-            dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --main-push --ring $ring --base $env:BASE --head HEAD @compare --narrow app-pack,app,app-installer --exclude-platform win-arm64 --jobs $jobs
+            # On the release train the installers wait for the release dispatch unless this change touches what they run.
+            $train = @(if ($env:RELEASE_TRAIN -eq 'true') { '--release-train' })
+            dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --main-push --ring $ring --base $env:BASE --head HEAD @compare --narrow app-pack,app,app-installer --exclude-platform win-arm64 @train --jobs $jobs
           } else {
             # Unknown main base: HEAD^1 alone cannot prove earlier app changes were packaged.
             # Keep full packaging, as on a manual whole-ring run.
@@ -1026,11 +1036,13 @@ jobs:
     strategy: &app-strategy
       fail-fast: false
       matrix:
-        # The Arm64 leg is post-merge (quality/catalog.yml app suite, #3209): only main builds it.
+        # The Arm64 leg is post-merge (quality/catalog.yml app suite, #3209): only main builds it. On the release train
+        # (vars.AB_CI_RELEASE_TRAIN) a push leaves it to the release dispatch and the daily run, unless the plan runs the
+        # installers, whose Arm64 leg installs this leg's package.
         include: >-
           ${{ fromJSON(format('[{0}{1}]',
           '{"runtime":"win-x64","runner":"windows-latest","out":"out/app","artifact":"agent-bridge-windows"}',
-          github.event_name != 'pull_request' && ',{"runtime":"win-arm64","runner":"windows-11-arm","out":"out/app-arm64","artifact":"agent-bridge-windows-arm64"}' || '')) }}
+          github.event_name != 'pull_request' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true' && needs.plan.outputs.app-installer != 'true') && ',{"runtime":"win-arm64","runner":"windows-11-arm","out":"out/app-arm64","artifact":"agent-bridge-windows-arm64"}' || '')) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - &app-checkout
@@ -1496,13 +1508,14 @@ jobs:
     # publishes while main's head follows its commit, and main's later run publishes its own higher
     # version over it (#4104). Releases are 15 minutes apart: a run inside that is deferred, and
     # publish-pending.yml re-runs its publish (docs/app-windows.md, "Spacing"). A critical-release
-    # dispatch on main, with a reason, is a publish path too.
+    # dispatch on main, with a reason, is a publish path too. On the release train (vars.AB_CI_RELEASE_TRAIN) a push publishes
+    # nothing: it has no Arm64 packages, and the release dispatch publishes (docs/design/validation-rings-and-release-train.md §3.10).
     # Both gates must pass: the shorter product/HA/light path and the app/installer path.
     # CodeQL, perf and the relay workflow run apart and don't hold a release.
     # The catalog check pins both links; !cancelled() replaces the implicit success().
     needs: [quality-gate, app-gate]
     if: >-
-      !cancelled() && github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
+      !cancelled() && github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
       && needs.quality-gate.result == 'success' && needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'
     runs-on: ubuntu-latest
     permissions:
