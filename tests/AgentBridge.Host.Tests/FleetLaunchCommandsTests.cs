@@ -212,6 +212,52 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Fact]
+    public async Task A_resolve_after_the_full_caller_wait_gets_its_own_reply_budget()
+    {
+        string[] flags = [.. Flags];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var time = new FakeTimeProvider();
+        var answer = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recorded = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var watched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = Run(flags, (op, _) =>
+        {
+            if (op == LaunchProtocol.Launch) { return answer.Task; }
+            if (op == FleetLaunchCommands.WatchOp) { watched.TrySetResult(); return recorded.Task; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+        }, time: time);
+        time.Advance(AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait);
+        answer.SetException(new TimeoutException());
+        await watched.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.False(running.IsCompleted);
+        recorded.SetResult(JsonSerializer.SerializeToElement(new FleetLaunchReceipt(Request, Guid.Empty, 0,
+            new(LaunchOutcome.Started) { Session = Session.ToString("D") }, "ask", true, null, null), ProtocolJson.Options));
+        var result = await running.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal((0, "started"), (result.Exit, result.Json.GetProperty("outcome").GetString()));
+    }
+
+    // The machine an auto launch chose came only in the lost answer: watching "auto" could not find it, so it stays uncertain.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_lost_auto_launch_answer_stays_uncertain_without_a_watch(bool wait)
+    {
+        string[] flags = [.. Flags, "--target", "auto", .. wait ? new[] { "--wait" } : []];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var operations = new List<string>();
+        var result = await Run(flags, (op, _) =>
+        {
+            operations.Add(op);
+            return op == LaunchProtocol.Launch ? Task.FromException<JsonElement>(new IOException("the peer closed the pipe"))
+                : Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+        });
+        Assert.Equal((7, wait ? "pending" : "unconfirmed", "unavailable"),
+            (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch }, operations);
+    }
+
+    [Fact]
     public async Task A_launch_whose_pipe_breaks_reconnects_and_reads_its_outcome_once()
     {
         string[] flags = [.. Flags];

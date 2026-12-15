@@ -77,7 +77,7 @@ public static class FleetLaunchCommands
                 var deadline = time.GetUtcNow() + (wait ?? TimeSpan.Zero);
                 sent = true;
                 var submitting = exchange(LaunchProtocol.Launch, launch);
-                var lost = false;
+                var (lost, unplaced) = (false, false);
                 try
                 {
                     var response = wait is null ? await submitting : await LaunchWatch.UntilAsync(submitting, deadline, time);
@@ -87,10 +87,11 @@ public static class FleetLaunchCommands
                 {
                     // Eng m47 step 2: the launch went out but its answer was lost (pipe broken or no reply in time). Ask once by this
                     // request id; a watch never launches, so a host that never got the request answers "not kept", never a second start.
-                    error.WriteLine($"fleet launch: stage={stage} error={e.GetType().Name}; resolving by request id");
-                    (lost, exit) = (true, 7);
-                    view = view with { Outcome = "unconfirmed", Reason = "unavailable", Uncertain = true };
-                    if (piped && channel is { IsOpen: false })
+                    // An auto launch's chosen machine came only in the lost answer, so it stays uncertain: resolve it on that machine.
+                    (lost, unplaced, exit) = (launch.Target != "auto", launch.Target == "auto", 7);
+                    error.WriteLine($"fleet launch: stage={stage} error={e.GetType().Name}" + (lost ? "; resolving by request id" : ""));
+                    view = view with { Outcome = wait is null ? "unconfirmed" : "pending", Reason = "unavailable", Uncertain = true };
+                    if (lost && piped && channel is { IsOpen: false })
                     {
                         await channel.DisposeAsync();
                         channel = null;
@@ -99,15 +100,17 @@ public static class FleetLaunchCommands
                         await Greet();
                     }
                 }
-                if ((wait is not null || lost) && exit == 7)
+                if ((wait is not null || lost) && !unplaced && exit == 7)
                 {
                     view = view with { Outcome = wait is null ? "unconfirmed" : "pending" };
                     stage = LaunchWatch.Op;
                     var ungranted = launch.Grant == Guid.Empty;
-                    var selected = launch with { Target = launch.Target is null ? null : view.Target, WatchUntil = deadline };
+                    // Without --wait the resolve reads the record as it is now, with its own reply budget from now.
+                    var until = wait is null ? time.GetUtcNow() : deadline;
+                    var selected = launch with { Target = launch.Target is null ? null : view.Target, WatchUntil = until };
                     var watching = ungranted ? exchange(WatchOp, selected)
-                        : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline });
-                    var status = await LaunchWatch.UntilAsync(watching, deadline + (wait is null
+                        : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline = until });
+                    var status = await LaunchWatch.UntilAsync(watching, until + (wait is null
                         ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : LaunchWatch.ReplyMargin), time);
                     // Keep the first receipt's machine and placement; a refusal with no reason code is the launch's recorded (terminal) outcome.
                     var placed = view.PlacementReason;

@@ -327,6 +327,8 @@ lost after the launch was sent (the pipe broke, or no answer came within the bou
 itself asks once by request id, reconnecting if the pipe closed: the grantless `fleet.launch.watch` or the granted
 `launch.watch`, which never launch. It reports the recorded outcome (`started`, a recorded refusal or failure); a
 request the host does not keep, or a read that fails too, stays exit 7 with reason `unconfirmed` or `unavailable`.
+A lost `--target auto` answer is not resolved this way (the chosen machine came only in that answer) and stays
+exit 7 `unavailable`.
 The reservation stays held and consumes hour and
 day capacity. Rules:
 
