@@ -73,6 +73,7 @@ public sealed partial class LaunchViewModel : Observable
     string prompt = "";
     string coordinatorRole = "";
     bool mayStartAgents = true;
+    bool mayStartAgentsEdited;
     // What stops the form being launched now (no prompt for Codex, too long...): about the form,
     // not the last launch, so it is said apart from that launch's outcome and its Try again.
     string problem = "";
@@ -243,8 +244,9 @@ public sealed partial class LaunchViewModel : Observable
     public bool ShowCoordinatorRole => Resumed is null && Brought is null;
     // The "May start agents" tick (#2777): the launched session gets the agent launch scope. Shown only while the host says its agent launch switch is
     // on, for a new session. Ticked by default on every new launch (owner ruling, Dec 14: a coordinator launched without it had only read tools); the
-    // person may untick it, and it is ticked again after a launch starts or is unconfirmed. A failed send keeps the person's choice.
-    public bool MayStartAgents { get => mayStartAgents; set => Set(ref mayStartAgents, value); }
+    // person may untick it, and it is ticked again after a launch starts or is unconfirmed unless the person changed it since that launch went (the
+    // next launch's choice). A failed send keeps the person's choice.
+    public bool MayStartAgents { get => mayStartAgents; set { if (Set(ref mayStartAgents, value)) { mayStartAgentsEdited = true; } } }
     public bool ShowMayStartAgents => options?.AgentLaunch == true && Resumed is null && Brought is null && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex };
     public string CountText
     {
@@ -709,6 +711,7 @@ public sealed partial class LaunchViewModel : Observable
         lastSource = from;
         lastName = m.Name;
         last = null;
+        mayStartAgentsEdited = false;
         // No request is ever replayed to a host that restarted meanwhile: it remembers requests in
         // memory only, so a second copy could start a second session.
         Submit(via, launch);
@@ -776,7 +779,7 @@ public sealed partial class LaunchViewModel : Observable
         // that went with it. A later busy launch naming it does not replace it.
         if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, d.Request); }
         FollowLate(m, d);
-        if (outcome is "started" or "unconfirmed") { MayStartAgents = true; }
+        if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.

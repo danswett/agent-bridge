@@ -470,6 +470,26 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, Sent()[2].GetProperty("agentScope").GetString());
     }
 
+    // gpt-6.1-sol review: an earlier launch's late outcome does not tick again a box the person unticked for the next launch.
+    [Fact]
+    public async Task A_late_outcome_keeps_an_untick_made_after_its_launch_went()
+    {
+        options = options with { AgentLaunch = true };
+        ui.Post(launch.Opened);
+        await Wait.UntilAsync(() => launch.ShowMayStartAgents, "the tick");
+        ui.Hold();
+        launch.Prompt = "first";
+        launch.Launch();
+        await Wait.UntilAsync(() => Sent().Length == 1, "the first launch");
+        launch.MayStartAgents = false;
+        ui.Release();
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.False(launch.MayStartAgents);
+        ui.Post(() => { launch.Prompt = "next"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 2, "the next launch");
+        Assert.False(Sent()[1].TryGetProperty("agentScope", out _));
+    }
+
     [Fact]
     public async Task A_failed_send_keeps_the_persons_untick()
     {
