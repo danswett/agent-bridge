@@ -21,8 +21,9 @@ static class MainSpill
               product shards and product-complete run hosted, not on ab-ci-main.
         """;
     public const string Variable = "AB_CI_MAIN_SPILL_AHEAD";
-    // One page: in a backlog over 100 the newest earlier runs alone reach any useful threshold.
+    // One page of the newest 100 runs, which holds this run and any newer ones too: a threshold up to 20 leaves room for 79 newer.
     const int Page = 100;
+    const int MaxAhead = 20;
 
     [QualityCommand("main-spill", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
@@ -37,8 +38,8 @@ static class MainSpill
                 _ => throw new ArgumentException("Expected only --repository OWNER/REPO.") };
             if (!Regex.IsMatch(repository, @"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z"))
                 throw new ArgumentException("Give --repository OWNER/REPO (or GITHUB_REPOSITORY).");
-            if (!int.TryParse(env(Variable), NumberStyles.None, CultureInfo.InvariantCulture, out var ahead) || ahead is < 1 or > Page)
-                throw new ArgumentException($"{Variable} must be a whole number from 1 to {Page}.");
+            if (!int.TryParse(env(Variable), NumberStyles.None, CultureInfo.InvariantCulture, out var ahead) || ahead is < 1 or > MaxAhead)
+                throw new ArgumentException($"{Variable} must be a whole number from 1 to {MaxAhead}.");
             if (!long.TryParse(env("GITHUB_RUN_ID"), NumberStyles.None, CultureInfo.InvariantCulture, out var runId) || runId <= 0)
                 throw new ArgumentException("GITHUB_RUN_ID is required.");
             var destination = env("GITHUB_OUTPUT");

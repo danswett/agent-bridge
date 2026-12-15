@@ -50,7 +50,7 @@ public sealed class MainSpillTests
     [Theory]
     [InlineData("", "valid")]
     [InlineData("0", "valid")]
-    [InlineData("101", "valid")]
+    [InlineData("21", "valid")]
     [InlineData("two", "valid")]
     [InlineData("2", "gh-fails")]
     [InlineData("2", "malformed")]
@@ -74,9 +74,9 @@ public sealed class MainSpillTests
         finally { File.Delete(outputFile); }
     }
 
-    // A spilled run's Windows list and product-complete leave ab-ci-main; the routing pin (ProductHybrid) holds product's half.
+    // The routing itself is evaluated in CiRunnerRoutingTests; the routing pin (ProductHybrid) holds product's expression.
     [Fact]
-    public void The_plan_feeds_main_spill_to_product_complete_only_from_a_gated_fail_open_step()
+    public void The_plan_computes_main_spill_only_in_a_gated_fail_open_step()
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
@@ -88,8 +88,7 @@ public sealed class MainSpillTests
         Assert.Equal("github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != ''", step["if"].ToString());
         Assert.Equal("true", step["continue-on-error"].ToString());
         Assert.Contains("needs.plan.outputs.main-spill != 'true'", RunnerRouting.MainPushShards, StringComparison.Ordinal);
-        var complete = ((YamlMappingNode)jobs["product-complete"])["runs-on"].ToString();
-        Assert.Contains("github.ref == 'refs/heads/main' && needs.plan.outputs.main-spill != 'true' && fromJSON(", complete, StringComparison.Ordinal);
+        Assert.StartsWith("((vars.AB_CI_RUNNER_POOLS != 'true' && needs.plan.outputs.main-spill != 'true') || ", RunnerRouting.ProductCapacity, StringComparison.Ordinal);
     }
 
     static Func<string, string?> Env(string ahead, string outputFile) => name => name switch
