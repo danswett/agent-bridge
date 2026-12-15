@@ -87,9 +87,14 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         delivery.Durable = true;
         Assert.Equal(("queued", (string?)null), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
         Assert.Contains("unknownRequest", (await Assert.ThrowsAsync<ArgumentException>(() => Ask(Guid.NewGuid().ToString("D")))).Message);
+        // A receiver refusing before it reads the envelope (messaging off there) names no request: its refusal code is still the reason.
+        var answering = link.Reply;
+        link.Reply = (_, _) => { link.Probes++; return Task.FromResult(new LiteAck("refused", "off", "", 0)); };
+        Assert.Equal(("unknown", "lookup:off"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        link.Reply = answering;
         mode.On = false;
         Assert.Equal(("unknown", "lookup:off"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
-        AssertSingleDelivery(probes: 5);
+        AssertSingleDelivery(probes: 6);
 
         static (string, string?) Shape(LiteReceiptReply reply) => (reply.Outcome, reply.Code);
     }

@@ -110,10 +110,12 @@ public sealed class AgentLiteSender(
         {
             // Signed only when the outbox prepares a new capsule: a retry of one it holds re-puts that capsule without the key.
             var relayFrom = From(account, caller, script);
-            return await relay.SendAsync(account, machine, caller.Session, input, request,
+            var put = await relay.SendAsync(account, machine, caller.Session, input, request,
                 (text, issuedAt) => LiteProfile.Seal(relayFrom, new LiteTarget(input.Machine, input.Session, Zero12), request, text, issuedAt,
                     (signer() ?? throw new RelayMessageSender.NoSignerException()).Sign),
                 Open, () => credentialLive(caller), ct).ConfigureAwait(false);
+            if (put.Kind == LiteKind.Unconfirmed) { Remember(new(caller.Id, relayFrom, input.Machine, input.Session, account, time.GetUtcNow()), put.Request); }
+            return put;
         }
         Observe();
         var ids = input.Machine == link.Self ? [link.Self]
@@ -333,13 +335,15 @@ public sealed class AgentLiteSender(
         if (signer() is not { } key) { return new("unknown", "lookup:" + NoSigner, request); }
         var (ack, failure) = await ProbeAsync(sent.From, sent.Peer, sent.Session, request, sent.Account, key, Open, ct).ConfigureAwait(false);
         if (ack is null) { return new("unknown", "lookup:" + failure, request); }
+        // A receiver may refuse before it reads the envelope (off, rate) and name no request: its code is still the reason.
+        if (ack.Status == "refused" && (ack.Request == request || string.IsNullOrEmpty(ack.Request))) { return new("unknown", "lookup:" + (string.IsNullOrEmpty(ack.Code) ? "refused" : ack.Code), request); }
         if (ack.Request != request) { return new("unknown", "lookup:" + BadAck, request); }
         return ack.Status switch
         {
             "receipt" when ack.Code is "delivered" or "pending" or "queued" or "unconfirmed" or "in-flight" => new(ack.Code, null, request),
             "receipt-refused" when !string.IsNullOrEmpty(ack.Code) => new("refused", ack.Code, request),
             "unknown" => new("unknown", null, request),
-            _ => new("unknown", "lookup:" + (ack.Status == "refused" ? ack.Code ?? "refused" : BadAck), request),
+            _ => new("unknown", "lookup:" + BadAck, request),
         };
     }
 

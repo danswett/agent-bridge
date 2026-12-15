@@ -138,6 +138,22 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         Assert.Equal(1, resolved);
     }
 
+    // agent.receipt can ask about a relay-route send left unconfirmed, as about a direct one: one probe, never a re-put.
+    [WindowsFact(WindowsOnly)]
+    public async Task A_relay_route_send_left_unconfirmed_can_be_asked_about_later()
+    {
+        using var outbox = Outbox();
+        relay.Answer = _ => throw new IOException("socket lost after the put left");
+        var sender = Sender(outbox);
+        var sent = await sender.SendAsync(Caller, Input(), default);
+        Assert.Equal(LiteKind.Unconfirmed, sent.Kind);
+
+        var reply = await sender.ReceiptAsync(Caller, sent.Request, default);
+
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup:channel", sent.Request), reply);
+        Assert.Equal((1, 1), (link.Opened, relay.Puts.Count));
+    }
+
     [WindowsFact(WindowsOnly)]
     public async Task A_request_id_reused_for_other_text_is_refused_before_anything_is_put()
     {
