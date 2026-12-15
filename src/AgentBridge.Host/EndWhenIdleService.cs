@@ -20,7 +20,8 @@ namespace AgentBridge.Host;
 // #6783 (Chief S54 ruling, Dec 15): a reviewer whose last turn ended on an agent error (Error attention: a provider decline, a model
 // failure) never finishes alone and nobody answers it, so idle with that error it counts as quiet on the reviewer path only, held
 // ReviewerGrace whatever else it was launched with. A sign-in wait, a session not responding, and any session that is not a reviewer stay
-// unended. StopService's fleet end takes such a row by its recovery end.
+// unended. It is ended as a quiet reviewer is (StopService's ordinary audited end: its CLI is idle at its prompt, so /exit is typed), not
+// by the recovery end, which is for a hung tree.
 internal sealed class EndWhenIdleService(ISessionSource source, Func<string, bool> eligible, Func<Session, string?> veto, Func<bool> enabled,
     Func<StopRequest, Func<int, DateTimeOffset, bool>, Task<StopResult>> stop, AgentAuditLog? audit, TimeProvider time, Action<string> log,
     Func<string, bool>? idleReviewer = null, Func<bool>? reviewersOn = null)
