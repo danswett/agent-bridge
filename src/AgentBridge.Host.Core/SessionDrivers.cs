@@ -125,8 +125,8 @@ public sealed partial class SessionDriver
     long generation;
     // Inbox mail the host took custody of for an inbox-owned (headless) session, by its exact framed words, each with its sender's label:
     // the keeper delivers it later, in order, and nothing is typed for an arm to watch. A new prompt that is one of these words is the agent's;
-    // each is spent once. Bounded, oldest out, and forgotten after ExpectedFor.
-    readonly List<(string Words, string? Label, DateTimeOffset At)> expectedMail = [];
+    // each is spent once (the same words mailed twice are expected twice). Bounded, oldest out, and forgotten after ExpectedFor.
+    readonly List<(string Words, string? Label, DateTimeOffset At, object Mail)> expectedMail = [];
     internal const int MaxExpectedMail = 64;
     internal static readonly TimeSpan ExpectedFor = TimeSpan.FromHours(6);
 
@@ -186,15 +186,26 @@ public sealed partial class SessionDriver
 
     // An agent's mail the inbox took custody of (LiteDeliver's inbox path): its prompt, when the keeper delivers it, is the agent's. The driver
     // shown is not changed: no keys go, and the person may type at the machine meanwhile.
-    public void ExpectAgentPrompt(DateTimeOffset now, string words, string? agentPrincipal, string? label)
+    // Returns this mail's handle, for WithdrawAgentPrompt.
+    public object? ExpectAgentPrompt(DateTimeOffset now, string words, string? agentPrincipal, string? label)
     {
-        if (Collapse(words) is not { Length: > 0 } said) { return; }
+        if (Collapse(words) is not { Length: > 0 } said) { return null; }
+        var mail = new object();
         lock (gate)
         {
-            expectedMail.RemoveAll(e => e.Words == said || now - e.At >= ExpectedFor);
-            expectedMail.Add((said, Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel), now));
+            expectedMail.RemoveAll(e => now - e.At >= ExpectedFor);
+            expectedMail.Add((said, Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel), now, mail));
             if (expectedMail.Count > MaxExpectedMail) { expectedMail.RemoveAt(0); }
         }
+        return mail;
+    }
+
+    // Mail expected before the inbox answered that the inbox then refused (no custody): it will never be delivered, so it is not expected.
+    // Only that mail: the same words still in custody stay expected.
+    public void WithdrawAgentPrompt(object? mail)
+    {
+        if (mail is null) { return; }
+        lock (gate) { expectedMail.RemoveAll(e => ReferenceEquals(e.Mail, mail)); }
     }
 
     // An answer continues the turn it was asked in: that turn is the answerer's from now on, and

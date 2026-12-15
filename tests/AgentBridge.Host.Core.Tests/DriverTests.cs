@@ -66,6 +66,23 @@ public class DriverTests
         Assert.Equal((true, "s3 on C"), d.PromptSender);
     }
 
+    // The same words mailed twice are two expectations; the inbox refusing one withdraws only that one.
+    [Fact]
+    public void Withdrawn_inbox_mail_leaves_the_same_words_still_in_custody_expected()
+    {
+        var drivers = new SessionDrivers();
+        var d = drivers.For(Id);
+        d.Observe(At(1, SessionStatus.Idle, "first"), Fixture.T0, drivers.Arm);
+        d.ExpectAgentPrompt(Fixture.T0, "[Slipgates · from an agent on A] ping", "agent:a/s1", "s1 on A");
+        var refused = d.ExpectAgentPrompt(Fixture.T0, "[Slipgates · from an agent on A] ping", "agent:a/s1", "s1 on A");
+        d.WithdrawAgentPrompt(refused);
+
+        d.Observe(At(2, SessionStatus.Working, "[Slipgates · from an agent on A] ping"), Fixture.T0.AddMinutes(1), drivers.Arm);
+        Assert.Equal((true, "s1 on A"), d.PromptSender);
+        d.Observe(At(3, SessionStatus.Working, "[Slipgates · from an agent on A] ping"), Fixture.T0.AddMinutes(2), drivers.Arm, prompt: "record-3");
+        Assert.False(d.PromptIsAgents);
+    }
+
     [Fact]
     public void A_prompt_whose_text_is_read_after_its_count_is_one_turn_not_two()
     {
