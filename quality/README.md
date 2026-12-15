@@ -230,6 +230,9 @@ progress pushes often. So a push to a draft PR runs, in CI:
   `Network` or `HomeAssistantIntegration` tests);
 - the catalog check (the plan job);
 - the silent-revert guard (#4465), a warning-only step of that job;
+- the machine-name scan (`machine-name-scan`, Chief rule Dec 15), a step of that job on every pull request and main
+  push: a line the change adds that names a fleet machine (MachineNameScanTests' and NeutralMachineNameTests' rules)
+  fails the plan with its file:line, in about a minute;
 - actionlint (Workflow lint) when a workflow changes.
 
 There's nothing on Windows, no browsers, no CodeQL and no dependency review, and the
