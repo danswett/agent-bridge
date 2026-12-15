@@ -941,6 +941,18 @@ async Task<int> ServeAsync(HostHandover handover)
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
     var recentFleetActivity = new AgentBridge.Host.Fleet.RecentFleetActivity(() => identity.Account?.AccountId, samePcPin.AccountGate);
+    // Owner P0 (Dec 14): the person's remote clear of a Copilot input box. Its own composer (the mailbox's opens with the lane), under the
+    // inbox fence, the delivery gate and a reply's final fences: not read-only, no launch holding the window, the same live incarnation.
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    Func<ClearInputRequest, Task<ClearInputResult>> InputClearer()
+    {
+        var guard = new TargetGuard();
+        var composer = new CopilotDoorbellComposer(s => ServeReadOnly() is null && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null,
+            source.ProcessOf, new GateTrackedInjector(Fenced(new WorkerInjector(log: Log)), deliveryGate),
+            effect: (s, p, _) => launcher.HeldForReply(s) is null && guard.Refuse(p.Id) is null
+                && processes.GetAgentProcesses(AgentKind.Copilot).Any(a => a.Id == p.Id && a.StartedAt == p.StartedAt));
+        return new SessionInputClear(composer, deliveryGate, Log).ClearAsync;
+    }
     var service = new SessionService(source, machine, Log, answers, replies, push, attachments, stops, usageMonitor is null ? null : new UsageService(usageMonitor, Log, peerUsage), launcher, transfers)
     {
         FleetLaunchSwitch = () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null } fleet && fleet.Policy.FleetLaunchEnabled,
@@ -948,6 +960,7 @@ async Task<int> ServeAsync(HostHandover handover)
         LoadEnabled = () => settings.LoadEnabled,
         Load = loadService,
         ShowSessionWindow = OperatingSystem.IsWindows() ? new SessionWindowControl(Log).ShowAsync : null,
+        ClearInput = OperatingSystem.IsWindows() ? InputClearer() : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
         OwnerReplies = ownerReplies,
         OwnerAuthority = (channel, intent) => OwnerReplyAuthority.Capture(channel, intent, trustedPeers),
