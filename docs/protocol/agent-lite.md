@@ -342,7 +342,7 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    a proven refusal code; `unknown` has no code. `request` is the asked id; no session or text is exposed. Unproven refusals, including
    legacy restart/reoffers without history, stay `unconfirmed`. Answers carry the original signed `dataSha256`, unchanged by reoffers
    or completion, so a sender can require it to match the text it sent.
-4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
+4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed` (including an expects-reply send a receiver refused, which `agent.send` reports so), the sender's host must keep the request id, target
    machine, session and credential in memory for 24 h, because the receiver's durable record answers long after its 150 s replay memory
    (at most 64 entries per credential, 256 total; all credentials' expired records pruned on insert/lookup, oldest evicted at capacity,
    all lost on restart) and serve `agent.receipt { request }` with one bounded probe (3 s) per ask. Caller rules are

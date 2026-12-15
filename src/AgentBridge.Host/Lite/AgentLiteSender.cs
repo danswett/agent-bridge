@@ -114,7 +114,7 @@ public sealed class AgentLiteSender(
                 (text, issuedAt) => LiteProfile.Seal(relayFrom, new LiteTarget(input.Machine, input.Session, Zero12), request, text, issuedAt,
                     (signer() ?? throw new RelayMessageSender.NoSignerException()).Sign),
                 Open, () => credentialLive(caller), ct).ConfigureAwait(false);
-            if (put.Kind == LiteKind.Unconfirmed) { Remember(new(caller.Id, relayFrom, input.Machine, input.Session, account, time.GetUtcNow()), put.Request); }
+            if (Uncertain(put, input)) { Remember(new(caller.Id, relayFrom, input.Machine, input.Session, account, time.GetUtcNow()), put.Request); }
             return put;
         }
         Observe();
@@ -145,7 +145,7 @@ public sealed class AgentLiteSender(
         var from = From(account, caller, script);
         var outcome = await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter).ConfigureAwait(false);
         // agent.receipt asks about this send later: the sender's own small record, never its text (docs/protocol/agent-lite.md, sender B).
-        if (outcome.Kind == LiteKind.Unconfirmed && !script) { Remember(new(caller.Id, from, peerId, input.Session, account, time.GetUtcNow()), request); }
+        if (Uncertain(outcome, input) && !script) { Remember(new(caller.Id, from, peerId, input.Session, account, time.GetUtcNow()), request); }
         return outcome;
     }
 
@@ -305,6 +305,10 @@ public sealed class AgentLiteSender(
     readonly Dictionary<string, Retained> retained = new(StringComparer.Ordinal);
     readonly Lock retainedGate = new();
     internal static readonly TimeSpan ReceiptKept = TimeSpan.FromDays(1);
+
+    // What the caller is told is unconfirmed: an unconfirmed send, or an expects-reply send a receiver refused (LiteAgentSend reports it so).
+    static bool Uncertain(LiteOutcome outcome, LiteSendInput input) =>
+        outcome.Kind == LiteKind.Unconfirmed || input.ExpectsReply && outcome is { Kind: LiteKind.Refused, NothingSent: false };
 
     void Remember(Retained sent, string request)
     {

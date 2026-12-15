@@ -154,6 +154,24 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         Assert.Equal((1, 1), (link.Opened, relay.Puts.Count));
     }
 
+    // An expects-reply send the receiver refused is reported unconfirmed (keys may have gone), so it is kept for agent.receipt too;
+    // the same refusal without expects-reply is final and is not.
+    [WindowsTheory(WindowsOnly)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_expects_reply_send_a_receiver_refused_can_be_asked_about_later(bool expects)
+    {
+        using var outbox = Outbox();
+        relay.Answer = c => new RelayMessageRefused(c, "quota");
+        var sender = Sender(outbox);
+        var sent = await sender.SendAsync(Caller, Input() with { ExpectsReply = expects }, default);
+        Assert.Equal((LiteKind.Refused, false), (sent.Kind, sent.NothingSent));
+
+        var reply = await sender.ReceiptAsync(Caller, sent.Request, default);
+
+        Assert.Equal(expects ? new LiteReceiptReply("unknown", "lookup:channel", sent.Request) : null, reply);
+    }
+
     [WindowsFact(WindowsOnly)]
     public async Task A_request_id_reused_for_other_text_is_refused_before_anything_is_put()
     {
