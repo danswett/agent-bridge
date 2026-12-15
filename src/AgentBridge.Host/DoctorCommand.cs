@@ -102,7 +102,9 @@ public static class DoctorCommand
     // The program's file name, without its quotes or folder; a bare name is taken as an .exe, as Windows runs it.
     static string Program(string command)
     {
-        var file = Path.GetFileName(command.Trim().Trim('"').Trim());
+        // A task's command is a Windows path on any OS this reads it on: split on either separator, not Path's own.
+        var path = command.Trim().Trim('"').Trim();
+        var file = path[(path.LastIndexOfAny(['\\', '/']) + 1)..];
         return file.Length == 0 ? "(none)" : Path.HasExtension(file) ? file : file + ".exe";
     }
 
