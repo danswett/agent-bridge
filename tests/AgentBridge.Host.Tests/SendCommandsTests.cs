@@ -1373,6 +1373,11 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain(spaced, note);
         Assert.Contains(new Uri(spaced).AbsoluteUri, note);
         Assert.Equal(note, DeliveryEnvelope.NormalizeBody(note));
+        var marked = Path.Combine(Path.GetTempPath(), "Jane [ab:Work", "a.md");
+        var markedNote = LongMessages.Note(marked, 5000);
+        Assert.DoesNotContain(marked, markedNote);
+        Assert.Equal(markedNote, DeliveryEnvelope.NormalizeBody(markedNote));
+        Assert.Equal(marked, new Uri(markedNote.Split(" in ")[1].Split(". Read")[0]).LocalPath);
     }
     [Fact]
     public async Task Reading_long_input_stops_one_character_past_the_cap()
