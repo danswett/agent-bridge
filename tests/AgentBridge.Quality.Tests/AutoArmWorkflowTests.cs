@@ -201,4 +201,58 @@ public class AutoArmWorkflowTests
         Assert.Equal(succeeds, process.ExitCode == 0);
         Assert.Contains(logged, output, StringComparison.Ordinal);
     }
+
+    const string Main = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+
+    // Barrier slice 4 (Engineering, Dec 14): with MERGE_STEP on, GitHub's auto-merge never merges (it would on a success main
+    // has since left): any armed pull request is disarmed, and this step merges, pinned to the head, only on arm-check's yes
+    // (a success tagged with main's current generation), all requirements met, and main still the commit the snapshot judged.
+    [Theory]
+    [InlineData("false", "CLEAN", true, Main, "", "ref merge", true, "#7 merged at " + Oid + " on main " + Main)]
+    [InlineData("false", "UNSTABLE", true, Main, "", "ref merge", true, "#7 merged at " + Oid)]
+    [InlineData("true", "CLEAN", true, Main, "", "disable ref merge", true, "#7 disarmed at " + Oid + ": the merge step merges")]
+    [InlineData("false", "CLEAN", true, "fedcbafedcbafedcbafedcbafedcbafedcbafedc", "", "ref", true, "main moved from " + Main)]
+    [InlineData("false", "BLOCKED", true, Main, "", "", true, "#7 waiting at " + Oid + ": BLOCKED")]
+    [InlineData("true", "BLOCKED", true, Main, "", "disable", true, "disarmed")]
+    [InlineData("false", "CLEAN", false, Main, "", "", true, "")]
+    [InlineData("true", "CLEAN", false, Main, "", "disable", true, "disarmed")]
+    [InlineData("false", "CLEAN", true, "unreadable", "", "ref", false, "main unreadable")]
+    [InlineData("false", "CLEAN", true, Main, "none", "", false, "the snapshot names no main commit")]
+    public void With_the_merge_step_on_it_merges_itself_only_on_mains_judged_commit_and_never_arms(
+        string armed, string state, bool yes, string mainNow, string snapshotMain, string calls, bool succeeds, string logged)
+    {
+        var step = Steps(Jobs).Single(s => s.Step.Children.ContainsKey("name") && Scalar(s.Step, "name").StartsWith("Merge, arm or disarm", StringComparison.Ordinal)).Step;
+        Assert.Equal("${{ vars.MERGE_STEP }}", Scalar((YamlMappingNode)step.Children[new YamlScalarNode("env")], "MERGE_STEP"));
+        var script = Scalar(step, "run").ReplaceLineEndings("\n");
+        const string Stub = """
+            exec 3>&1
+            gh() {
+              local m e=""
+              case "$*" in *'mergePullRequest('*) m=merge ;; *enablePullRequestAutoMerge*) m=enable ;; *git/ref/heads/main*) m=ref ;; *) m=disable ;; esac
+              echo "CALL $m $(tr '\n' ' ' <<< "$*")" >&3
+              if [ "$m" = ref ]; then [ "$MAIN_NOW" = unreadable ] && return 1; echo "$MAIN_NOW"; fi
+              return 0
+            }
+
+            """;
+        var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true };
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
+            + $"act 7 PR_x {armed} {state} {(yes ? 0 : 1)} \"$VERDICT\" {Oid} \"$SNAPSHOT_MAIN\"").ReplaceLineEndings("\n"));
+        foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["MERGE_STEP"] = "on",
+            ["MAIN_NOW"] = mainNow, ["SNAPSHOT_MAIN"] = snapshotMain == "none" ? "" : snapshotMain.Length > 0 ? snapshotMain : Main,
+            ["VERDICT"] = yes ? $"arm: yes head={Oid}" : "arm: no reason=merge-rule success on x was judged against generation a, not main's current b" })
+            start.Environment[key] = value;
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+
+        var made = output.Split('\n').Where(l => l.StartsWith("CALL ", StringComparison.Ordinal)).ToList();
+        Assert.Equal(calls, string.Join(" ", made.Select(l => l.Split(' ')[1])));
+        Assert.DoesNotContain(made, l => l.Split(' ')[1] == "enable");
+        Assert.All(made.Where(l => l.Split(' ')[1] == "merge"), l => Assert.Contains($"-f head={Oid} ", l, StringComparison.Ordinal));
+        Assert.Equal(succeeds, process.ExitCode == 0);
+        Assert.Contains(logged, output, StringComparison.Ordinal);
+    }
 }

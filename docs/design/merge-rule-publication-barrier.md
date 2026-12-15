@@ -191,6 +191,15 @@ Residual (c), a success read just before main moved standing for one POST and re
 global lock, where it equals the pre-head-lock baseline and is bounded by the sweep main's CI finishing queues.
 `MERGE_RULE_HEAD_LOCK` stays off; slice 4 (the merge step itself) is decided after the evaluator-cache measurements.
 
+Slice 4 (Engineering, Dec 14: yes, after the (C) measurement showed global-lock waits of 1-3 h): `auto-arm.yml`, with
+`MERGE_STEP` on, is our own merge step. GitHub's auto-merge is never used (it merges on whatever success stands, stale
+or not); the step merges through the API pinned to the verdict's head, only on arm-check's yes (a success tagged with
+the generation main's head checkpoint names) and only while main is still the commit the snapshot judged, and
+otherwise merges nothing (fail closed). `MERGE_STEP` unset is the kill switch (back to arming). merge-rule's scoped
+writers take head locks only while `MERGE_STEP` is on, so the head lock can't return without the merge step. Rollout:
+this slice and slices 2-3 on main, a sweep re-tags every success, owner turns off "Allow auto-merge", `MERGE_STEP=on`,
+then `FLEET_MERGERULE` and `MERGE_RULE_HEAD_LOCK` unset.
+
 ## Code slice and activation boundary
 
 The safe implementation is not a concurrency-expression-only edit. Moving the

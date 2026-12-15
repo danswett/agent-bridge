@@ -4107,6 +4107,8 @@ public partial class MergeRuleTests
         var lockedHead = ((YamlMappingNode)judgeStep.Children[new YamlScalarNode("env")]).Children[new YamlScalarNode("LOCKED_HEAD")].ToString().Trim();
         Assert.Equal("false", Scalar(writer, "cancel-in-progress"));
         Assert.Equal("max", Scalar(writer, "queue"));
+        // Head locks only with the merge step on (barrier slice 4).
+        github["vars.MERGE_STEP"] = "on";
         foreach (var head in new[] { "head-a", "head-b" })
         {
             github["github.run_id"] = "run-" + head;
@@ -4138,12 +4140,13 @@ public partial class MergeRuleTests
                 // Labels (holds) and the MERGE_RULE_HEAD_LOCK switch keep the global lock too. Two heads, two locks.
                 Assert.Equal(sweep is null ? "merge-rule-head-" + head : "merge-rule", IfExpression.Value(writerGroup[3..^2], github));
                 Assert.Equal(sweep is null ? head : "", IfExpression.Value(lockedHead[3..^2], github));
-                foreach (var (key, value) in new[] { ("vars.FLEET_MERGERULE", "off"), ("vars.MERGE_RULE_HEAD_LOCK", "off") })
+                foreach (var (key, value, restore) in new (string, string?, string?)[] { ("vars.FLEET_MERGERULE", "off", null),
+                    ("vars.MERGE_RULE_HEAD_LOCK", "off", null), ("vars.MERGE_STEP", null, "on"), ("vars.MERGE_STEP", "off", "on") })
                 {
                     github[key] = value;
                     Assert.Equal("merge-rule", IfExpression.Value(writerGroup[3..^2], github));
                     Assert.Equal("", IfExpression.Value(lockedHead[3..^2], github));
-                    github[key] = null;
+                    github[key] = restore;
                 }
                 if (eventName == "pull_request_target")
                 {

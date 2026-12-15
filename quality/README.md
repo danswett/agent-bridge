@@ -2025,6 +2025,15 @@ armed, and a "clean status" or "unstable status" refusal falls back to the merge
 pull request is skipped. A moved head makes GitHub refuse: a warning.
 On anything else, an armed pull request is disarmed with
 `disablePullRequestAutoMerge`. Each merge, arm or disarm is logged with the number and head.
+With the repository variable `MERGE_STEP` set to `on` (publication barrier slice 4, Engineering, Dec 14), the workflow is
+the merge step instead: it never arms, it disarms any armed pull request (GitHub's auto-merge would merge on a success
+main has since left), and it merges itself (`mergePullRequest`, SQUASH, `expectedHeadOid` the verdict's head) only on
+`arm: yes` (so a success tagged with main's current generation), `mergeStateStatus` `CLEAN` or `UNSTABLE`, and main's
+head re-read just before the merge still the commit the snapshot judged (`repository.main`). Anything else merges
+nothing until the next Merge rule run or sweep; an unreadable main fails the step. Unset or anything else keeps the
+arming above, which is the kill switch. Only with `MERGE_STEP` on do merge-rule's scoped writers take head locks (with
+`MERGE_RULE_HEAD_LOCK` not off and `FLEET_MERGERULE` not off). While it is on, an armer outside this workflow (the Chief
+watcher) has its arms removed on the next run; turn off the repository's "Allow auto-merge" so none is made.
 It checks out and builds main only, never the pull request, refuses a fork's event before
 anything runs, and mints the automation App's (6005029) token after the build with contents and pull
 requests write and nothing else. merge-rule leaves out its runs by file, not name

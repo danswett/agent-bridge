@@ -202,9 +202,11 @@ jobs:
     # displacing a waiting sweep. Main is read inside the lock, by the evaluator, not before admission.
     concurrency:
       # The same condition and key as LOCKED_HEAD below: the head this job locks is the head it judges (--sha).
-      # Labels (holds among them) keep the global lock, and MERGE_RULE_HEAD_LOCK=off restores it for every run.
+      # Labels (holds among them) keep the global lock, and MERGE_RULE_HEAD_LOCK=off restores it for every run. So does
+      # MERGE_STEP not on (barrier slice 4, Engineering, Dec 14): head locks only while auto-arm.yml merges itself, refusing a
+      # stale generation, and GitHub's auto-merge, which can't, never does.
       group: >-
-        ${{ vars.FLEET_MERGERULE != 'off' && vars.MERGE_RULE_HEAD_LOCK != 'off'
+        ${{ vars.FLEET_MERGERULE != 'off' && vars.MERGE_RULE_HEAD_LOCK != 'off' && vars.MERGE_STEP == 'on'
         && !(github.event_name == 'pull_request_target' && (github.event.action == 'labeled' || github.event.action == 'unlabeled'))
         && (github.event.pull_request.head.sha || github.event.sha
         || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
@@ -296,7 +298,7 @@ jobs:
           RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
           RUN_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
           LOCKED_HEAD: >-
-            ${{ vars.FLEET_MERGERULE != 'off' && vars.MERGE_RULE_HEAD_LOCK != 'off'
+            ${{ vars.FLEET_MERGERULE != 'off' && vars.MERGE_RULE_HEAD_LOCK != 'off' && vars.MERGE_STEP == 'on'
             && !(github.event_name == 'pull_request_target' && (github.event.action == 'labeled' || github.event.action == 'unlabeled'))
             && (github.event.pull_request.head.sha || github.event.sha
             || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
