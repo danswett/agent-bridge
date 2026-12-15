@@ -1294,7 +1294,7 @@ public partial class MergeRuleTests
             Assert.Contains($"repos/danswett/agent-bridge/compare/main...{Head}", github.RestPaths);
             Assert.Contains("sensitive: docs/old.md", dry.ToString(), StringComparison.Ordinal);
             Assert.Empty(github.Posted);
-            Assert.Equal([$"{Head} success merge-rule Copilot reviewed abcdef0; every check passed; independent review on file https://run"], changed.Posted);
+            Assert.Matches($"^{Head} success merge-rule Copilot reviewed abcdef0; every check passed; independent review on file https://run\\?generation=[0-9a-f]{{16}}$", Assert.Single(changed.Posted));
         }
         finally
         {
