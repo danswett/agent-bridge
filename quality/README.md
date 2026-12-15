@@ -2032,9 +2032,12 @@ main has since left), and it merges itself (`mergePullRequest`, SQUASH, `expecte
 head and its `merge-rule-generation` checkpoint, read again in one query just before the merge, still the commit and
 generation the snapshot judged (`repository.main`). Its runs share one group (`merge-step`), so its merges never race
 each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
-Residuals, for Engineering to accept: a merge outside the step in the second between that read and GitHub's merge
-(GitHub has no base-sha fence); and main's CI evidence changing (a run finishing red) before the sweep it starts records
-the new generation, as long as that sweep takes to begin, the same exposure GitHub's auto-merge has today. Unset or anything else keeps the
+Residuals, both accepted by Engineering on Dec 15 (00:57 PT): a merge outside the step in the second between that read
+and GitHub's merge (GitHub has no base-sha fence; the expected head still fences the pull request); and main's CI
+evidence changing (a run finishing red) before the sweep it starts records the new generation, as long as that sweep
+takes to begin, the same exposure GitHub's auto-merge has today (that sweep re-judges, and arm-check then refuses).
+The kill switch stays. After the step's first merges, the CI lane records in its status that main's CI on those
+commits went green. Unset or anything else keeps the
 arming above, which is the kill switch. Only with `MERGE_STEP` on do merge-rule's scoped writers take head locks (with
 `MERGE_RULE_HEAD_LOCK` not off and `FLEET_MERGERULE` not off). While it is on, an armer outside this workflow (the Chief
 watcher) has its arms removed on the next run; turn off the repository's "Allow auto-merge" so none is made.

@@ -198,11 +198,15 @@ the generation main's head checkpoint names) and only while main's head and that
 merge, are still the commit and generation the snapshot judged, and otherwise merges nothing (fail closed). Its runs
 are serialized in one group, so main moves under it only by a merge outside the step, in the second between that read
 and the merge (GitHub offers no base-sha fence). Main's CI evidence can also change (a run finishing red) before the sweep
-it starts records the new generation; until then the checkpoint still names the old one. Both residuals are for
-Engineering to accept; the second is the exposure GitHub's auto-merge has today. `MERGE_STEP` unset is the kill switch (back to arming). merge-rule's scoped
+it starts records the new generation; until then the checkpoint still names the old one. Engineering accepted both
+residuals on Dec 15 (00:57 PT): the first is no worse than GitHub's auto-merge and the expected head still fences the
+pull request; for the second, the next sweep re-judges and arm-check refuses a success not on the current generation.
+Conditions: the kill switch stays, a post-merge check that main stayed green is recorded after the step's first merges,
+and the head lock returns only once this slice is live. `MERGE_STEP` unset is the kill switch (back to arming). merge-rule's scoped
 writers take head locks only while `MERGE_STEP` is on, so the head lock can't return without the merge step. Rollout:
-this slice and slices 2-3 on main, a sweep re-tags every success, owner turns off "Allow auto-merge", `MERGE_STEP=on`,
-then `FLEET_MERGERULE` and `MERGE_RULE_HEAD_LOCK` unset.
+this slice and slices 2-3 on main, a sweep re-tags every success, the Chief turns off "Allow auto-merge", `MERGE_STEP=on`,
+the CI lane records that main's CI stayed green on the step's first merges, then `FLEET_MERGERULE` and
+`MERGE_RULE_HEAD_LOCK` unset.
 
 ## Code slice and activation boundary
 
