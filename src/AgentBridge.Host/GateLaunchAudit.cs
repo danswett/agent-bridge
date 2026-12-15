@@ -51,7 +51,7 @@ internal static class GateLaunchAudit
             if (launcher.ReplayAuditedAsync(request, peer) is { } remembered)
             {
                 var result = await remembered;
-                if (ingress.Grant is not null && terminal is null && result.Outcome == LaunchOutcome.Started)
+                if (ingress.Grant is not null && ingress.Grant != Ungranted && terminal is null && result.Outcome == LaunchOutcome.Started)
                 { return new(LaunchOutcome.Unconfirmed, "audit-unavailable"); }
                 if (terminal is null || result.Outcome == LaunchOutcome.Started && result.Session == terminal.Target) { return result; }
             }
@@ -89,25 +89,32 @@ internal static class GateLaunchAudit
             : ingress.Grant is not null ? await launcher.LaunchAuditedAsync(request, peer, Prepare, () => refusal?.Invoke(), ct)
             : dispatch is not null ? await launcher.LaunchAuditedAsync(request, peer, Prepare, dispatch, ct)
             : await launcher.LaunchAuditedAsync(request, peer, Prepare, ct);
-        if (ingress.Grant is not null && outcome.Outcome == LaunchOutcome.Started && terminalWritten != true)
+        // A granted start is counted only on its terminal row. An ungranted one that started stays started (Phase 1): the fleet
+        // launch reports its audit proof pending and checks it again later (FleetGrantLaunch.Finish).
+        if (ingress.Grant is not null && ingress.Grant != Ungranted && outcome.Outcome == LaunchOutcome.Started && terminalWritten != true)
         { return new(LaunchOutcome.Unconfirmed, "audit-unavailable"); }
         return denied is null ? outcome : Refused(denied);
     }
 
-    internal static StopTarget? Started(string folder, string request, string principal, string grant, string? session)
+    // Null when the start is not proven by its process-bound terminal row; why, if asked, hears the first missing proof as a fixed code.
+    internal static StopTarget? Started(string folder, string request, string principal, string grant, string? session, Action<string>? why = null)
     {
+        StopTarget? No(string code) { why?.Invoke(code); return null; }
         long retained = 0;
         var adopted = false;
         var (rows, complete) = GateAuditProjection.Load(folder, boundary: (floor, unproven) => { retained = floor; adopted = unproven; });
         var matching = rows.Where(r => r.Action == "session.launch" && r.Request == request).ToArray();
-        if (!complete || adopted || matching.FirstOrDefault() is not { Gate: { Phase: "intent", Path: "local", ActorKind: "agent" } gate } first
-            || first.Target != request || gate.Incarnation != gate.Operation || gate.LaunchBinding is null) { return null; }
+        if (!complete) { return No("audit-incomplete"); }
+        if (adopted) { return No("audit-adopted"); }
+        if (matching.FirstOrDefault() is not { Gate: { Phase: "intent", Path: "local", ActorKind: "agent" } gate } first
+            || first.Target != request || gate.Incarnation != gate.Operation || gate.LaunchBinding is null) { return No("intent-missing"); }
         var report = GateAuditProjection.Project(rows, complete, gate.Run, gate.Operation, retainedThrough: retained);
+        if (report.Invalidated || report.IncompleteReasons.Contains("sequence-break")) { return No("audit-invalidated"); }
+        if (!matching.All(r => r.Principal == principal && r.Grant == grant && r.Gate?.Operation == gate.Operation
+            && r.Gate.LaunchBinding == gate.LaunchBinding)) { return No("rows-mismatch"); }
         var terminal = matching.FirstOrDefault(r => r.Gate?.Phase == "terminal" && r.Outcome == "started" && (session is null || r.Target == session));
-        return !report.Invalidated && !report.IncompleteReasons.Contains("sequence-break")
-            && matching.All(r => r.Principal == principal && r.Grant == grant && r.Gate?.Operation == gate.Operation
-                && r.Gate.LaunchBinding == gate.LaunchBinding)
-            && terminal is { Target: { } target, Gate.LaunchProcess: { } process } ? new(target, process) : null;
+        if (terminal is not { Target: { } target }) { return No("terminal-missing"); }
+        return terminal.Gate?.LaunchProcess is { } process ? new(target, process) : No("process-missing");
     }
 
     static LaunchResult Refused(string reason) => new(LaunchOutcome.Refused, reason);

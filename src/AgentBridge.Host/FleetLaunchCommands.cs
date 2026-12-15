@@ -18,7 +18,9 @@ public static class FleetLaunchCommands
         bool Registered = false, string? Reason = "bad-argument", bool Uncertain = false,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Remaining? Remaining = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PlacementReason = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? State = null)
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? State = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Audit = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Field = null)
     {
         public int Version => 1;
         public string Action => "launch";
@@ -105,13 +107,15 @@ public static class FleetLaunchCommands
         {
             error.WriteLine($"fleet launch: stage={stage} error={e.GetType().Name}");
             if (e is ArgumentRefused) { error.WriteLine("fleet launch: " + e.Message); }
+            var field = (e as FleetLaunchDenied)?.Field ?? (e as ArgumentRefused)?.Field;
+            if (stage == "arguments" && field is not null) { error.WriteLine($"fleet launch: bad field {field}"); }
             if (stage != "complete")
             {
                 var invalid = stage == "arguments" && e is JsonException or ArgumentException or FleetLaunchDenied;
                 var caller = !sent && (e is LocalRefusedException || stage == AgentProtocol.Hello && e is HostErrorException);
                 exit = sent ? 7 : invalid ? 2 : caller ? 4 : 6;
                 view = view with { Outcome = sent ? wait is null ? "unconfirmed" : "pending" : invalid || caller ? "refused" : "failed",
-                    Reason = invalid ? "bad-argument" : caller ? "person-required" : "unavailable", Uncertain = sent };
+                    Reason = invalid ? "bad-argument" : caller ? "person-required" : "unavailable", Uncertain = sent, Field = invalid ? field : null };
             }
         }
         if (exit != 0) { error.WriteLine($"fleet launch: stage={stage} reason={view.Reason}"); }
@@ -119,12 +123,32 @@ public static class FleetLaunchCommands
         return exit;
     }
 
-    sealed class ArgumentRefused(string why) : ArgumentException(why);
+    // The JSON form defaults exactly as the flags do: no grant is the all-zero grant (Phase 1, #6381), and version 1. Every member,
+    // duplicates included, is copied as written so the shared parser still names the offending field.
+    static JsonElement Defaulted(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) { return root.Clone(); }
+        bool Has(string name) => root.EnumerateObject().Any(p => p.NameEquals(name));
+        if (Has("grant") && Has("version")) { return root.Clone(); }
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            if (!Has("version")) { writer.WriteNumber("version", 1); }
+            if (!Has("grant")) { writer.WriteString("grant", Guid.Empty); }
+            foreach (var p in root.EnumerateObject()) { p.WriteTo(writer); }
+            writer.WriteEndObject();
+        }
+        using var defaulted = JsonDocument.Parse(buffer.WrittenMemory);
+        return defaulted.RootElement.Clone();
+    }
+
+    sealed class ArgumentRefused(string why, string? field = null) : ArgumentException(why) { public string? Field { get; } = field; }
 
     static async Task<(FleetLaunchInput Input, string Profile, TimeSpan? Wait)> ParseAsync(IReadOnlyList<string> args, TextReader input,
         Func<string, Stream>? openPromptFile, Func<Stream>? standardInput, string root)
     {
-        void Invalid() => throw new FleetLaunchDenied("bad-argument");
+        void Invalid(string? field = null) => throw new FleetLaunchDenied("bad-argument", field);
         if (args.Count < 2 || args[0] != "fleet" || args[1] != "launch") { Invalid(); }
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var values = new Dictionary<string, object?> { ["version"] = 1 };
@@ -136,7 +160,7 @@ public static class FleetLaunchCommands
         for (var i = 2; i < args.Count; i++)
         {
             var flag = args[i];
-            if (!seen.Add(flag)) { Invalid(); }
+            if (!seen.Add(flag)) { Invalid(flag); }
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
             if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
             if (flag == "--wait")
@@ -145,33 +169,35 @@ public static class FleetLaunchCommands
                 if (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 {
                     if (!int.TryParse(args[++i], System.Globalization.NumberStyles.None,
-                        System.Globalization.CultureInfo.InvariantCulture, out seconds) || seconds <= 0) { Invalid(); }
+                        System.Globalization.CultureInfo.InvariantCulture, out seconds) || seconds <= 0) { Invalid(flag); }
                 }
                 wait = TimeSpan.FromSeconds(seconds);
                 continue;
             }
-            if (i + 1 >= args.Count) { Invalid(); }
+            if (i + 1 >= args.Count) { Invalid(flag); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
             else if (flag == "--role") { role = value; }
-            else if (flag == "--json") { if (value.Length == 0) { Invalid(); } file = value; }
+            else if (flag == "--json") { if (value.Length == 0) { Invalid(flag); } file = value; }
             else if (flag == "--prompt-file")
             {
-                if (value.Length == 0 || value.Contains('\0')) { Invalid(); }
+                if (value.Length == 0 || value.Contains('\0')) { Invalid(flag); }
                 promptFile = value;
             }
             else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent"
                 or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role" or "--claim")
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
-            else { Invalid(); }
+            else { Invalid(flag); }
         }
         if (file is null)
         {
             // Phase 1 is grantless (#6381): no --grant is the all-zero grant. A missing required flag is named, not a bare JsonException.
             values.TryAdd("grant", Guid.Empty);
-            if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}"); }
-        }        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null)
-            || promptFile is not null && values.ContainsKey("prompt")) { Invalid(); }
+            if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}", "--" + missing); }
+        }
+        if (!Identity.IsValidProfile(profile)) { Invalid("--profile"); }
+        if (file is not null && (values.Count != 1 || promptFile is not null || role is not null)) { Invalid("--json"); }
+        if (promptFile is not null && values.ContainsKey("prompt")) { Invalid("--prompt"); }
         FleetRoleLaunch? roleLaunch = null;
         if (role is not null)
         {
@@ -195,7 +221,7 @@ public static class FleetLaunchCommands
             var count = await reader.ReadBlockAsync(buffer.AsMemory());
             var start = count > 0 && buffer[0] == '\ufeff' ? 1 : 0;
             var prompt = new string(buffer, start, count - start);
-            if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { Invalid(); }
+            if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { Invalid("--prompt-file"); }
             values.Add("prompt", prompt);
         }
         if (roleLaunch?.Brief is { Length: > 0 })
@@ -213,16 +239,18 @@ public static class FleetLaunchCommands
             {
                 var buffer = new char[LaunchProtocol.MaxRequest + 1];
                 var count = await reader.ReadBlockAsync(buffer.AsMemory());
-                if (count > LaunchProtocol.MaxRequest) { Invalid(); }
-                using var document = JsonDocument.Parse(new string(buffer, 0, count));
-                data = document.RootElement.Clone();
+                if (count > LaunchProtocol.MaxRequest) { Invalid("--json"); }
+                JsonDocument document;
+                try { document = JsonDocument.Parse(new string(buffer, 0, count)); }
+                catch (JsonException) { throw new FleetLaunchDenied("bad-argument", "--json"); }
+                using (document) { data = Defaulted(document.RootElement); }
             }
             finally { if (file != "-") { reader.Dispose(); } }
         }
         var launch = FleetGrantLaunch.Parse(data);
         if (launch.Target is { } target && !(target == "auto" || target.Length == 32 && target.All(char.IsAsciiHexDigit)
             || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
-                && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))) { Invalid(); }
+                && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))) { Invalid("target"); }
         return (launch, profile, wait);
     }
 
@@ -274,6 +302,7 @@ public static class FleetLaunchCommands
             || input.Target == "auto" && (receipt.Target is not null && !Wire.IsDeviceId(receipt.Target)
                 || receipt.Registered && (receipt.Target is null || string.IsNullOrWhiteSpace(receipt.PlacementReason)))
             || receipt.PlacementReason is { } placement && (placement.Length > 200 || placement.Any(char.IsControl))
+            || receipt.Audit is not (null or "pending") || receipt.Audit is not null && !receipt.Registered
             || receipt.Reason is { } reason && !Reasons.Contains(reason, StringComparer.Ordinal)
             || receipt.Caps is { } caps && (!GrantValidator.Positive(caps) || caps.Hourly > 1000 || caps.Daily > 5000 || caps.Live > 100)
             || receipt.Usage is { } usage && (usage.Hourly < 0 || usage.Daily < 0 || usage.Live < 0))
@@ -298,7 +327,7 @@ public static class FleetLaunchCommands
         return (new(input.Request, input.Grant, receipt.Generation > 0 ? receipt.Generation : null,
             input.Target == "auto" ? receipt.Target ?? "auto" : input.Target ?? "local",
             outcome, session is null ? null : Guid.Parse(session).ToString("N")[..16], session, receipt.Permissions,
-            confirmed, confirmed ? null : receipt.Reason ?? "policy", uncertain, remaining, receipt.PlacementReason),
+            confirmed, confirmed ? null : receipt.Reason ?? "policy", uncertain, remaining, receipt.PlacementReason, Audit: receipt.Audit),
             confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
     }
 

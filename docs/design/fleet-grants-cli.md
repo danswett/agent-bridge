@@ -118,6 +118,11 @@ error too, so an ordinary end never terminates a parked lane.
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
 fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
 emits a structured `bad-argument` refusal (exit 2) without contacting the host.
+The JSON form defaults like the flags: an absent `grant` is the all-zero grant (the
+Phase 1 grantless launch) and an absent `version` is 1. Every `bad-argument` refusal
+names what was wrong in `field` (a JSON member such as `name`, or a flag such as
+`--wait`; `--json` for unreadable JSON) and on stderr as `fleet launch: bad field <field>`;
+serializer text is never shown.
 
 With flags, `--prompt-file <path|->` supplies the opening prompt instead of
 `--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.
@@ -255,6 +260,10 @@ including refusals. Batch end uses the text/`--json` shapes above.
   or `unconfirmed`.
 - `registered` (launch only, else false) is true once the receiver's launch record
   shows the session registered; confirmed means `started` and `registered` true.
+- `audit` is present only as `"pending"`: a grantless session started and registered,
+  but its process-bound audit row is not proven yet (for example an adopted audit head).
+  The launch is still `started` (exit 0); the receiver's host log names the missing
+  proof. A granted launch never answers `started` without that proof.
 - `sessionId` is the full id from the receiver's own launch record, next to the
   16-hex `session`; both are null until started. `fleet end` takes either.
 - Exits 2 and 6 emit the same object with `outcome` `refused` or `failed` and a

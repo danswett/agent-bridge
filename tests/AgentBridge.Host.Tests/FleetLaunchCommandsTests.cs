@@ -672,21 +672,65 @@ public sealed class FleetLaunchCommandsTests
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
     }
 
+    // P0 (Eng m59 rule 4): every JSON refusal is bad-argument naming the offending field, never bare JsonException text.
     [Theory]
     [InlineData("version")]
     [InlineData("permissions")]
     [InlineData("resume")]
     [InlineData("displayRole")]
     [InlineData("request")]
-    public async Task Strict_json_refuses_quoted_versions_unknown_modes_fields_and_missing_uuid(string field)
+    [InlineData("name")]
+    [InlineData("agent", "duplicate")]
+    [InlineData("--json", "malformed")]
+    public async Task Strict_json_refuses_quoted_versions_unknown_modes_fields_and_missing_uuid(string field, string? damage = null)
     {
         var json = JsonSerializer.SerializeToNode(Input, ProtocolJson.Options)!.AsObject();
-        if (field == "request") { json.Remove(field); }
-        else { json[field] = field == "version" ? "1" : field == "permissions" ? "bogus" : "unsupported"; }
-        var result = await Run(["fleet", "launch", "--json", "-"], (_, _) => throw new Exception("must not connect"),
-            input: json.ToJsonString());
+        if (field is "request" or "name") { json.Remove(field); }
+        else if (damage is null) { json[field] = field == "version" ? "1" : field == "permissions" ? "bogus" : "unsupported"; }
+        var text = damage switch { "duplicate" => json.ToJsonString()[..^1] + ",\"agent\":\"claude\"}", "malformed" => "{\"name\":", _ => json.ToJsonString() };
+        var result = await Run(["fleet", "launch", "--json", "-"], (_, _) => throw new Exception("must not connect"), input: text);
         Assert.Equal(2, result.Exit);
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
+        Assert.Equal(("refused", "bad-argument", field),
+            (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString(), result.Json.GetProperty("field").GetString()));
+        Assert.Contains($"bad field {field}", result.Error);
+        Assert.DoesNotContain("Path:", result.Error);
+    }
+
+    // P0 (Chief m57 bug 1): the JSON form defaults the grant and version exactly as the flags do.
+    [Fact]
+    public async Task Json_without_a_grant_or_version_is_the_grantless_launch()
+    {
+        var json = JsonSerializer.SerializeToNode(Input, ProtocolJson.Options)!.AsObject();
+        json.Remove("grant");
+        json.Remove("version");
+        var launches = 0;
+        var result = await Run(["fleet", "launch", "--json", "-"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch)
+            {
+                launches++;
+                Assert.Equal(Input with { Grant = Guid.Empty }, Assert.IsType<FleetLaunchInput>(data));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch
+                ? (object)(Receipt(true) with { Grant = Guid.Empty, Generation = 0, Caps = null, Usage = null }) : new { }, ProtocolJson.Options));
+        }, input: json.ToJsonString());
+        Assert.Equal((0, 1, "started"), (result.Exit, launches, result.Json.GetProperty("outcome").GetString()));
+    }
+
+    // P0 (Chief m57 bug 2): a started session whose audit proof is still being written is started, with the audit noted as pending.
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 7)]
+    public async Task A_started_receipt_with_the_audit_pending_is_started_only_when_registered(bool registered, int exit)
+    {
+        var receipt = Receipt(registered) with { Grant = Guid.Empty, Generation = 0, Caps = null, Usage = null, Audit = "pending" };
+        var result = await Run([.. Flags.Select(f => f == Grant.ToString() ? Guid.Empty.ToString() : f)], (op, _) => Task.FromResult(
+            JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(exit, result.Exit);
+        Assert.Equal(registered ? "started" : "unconfirmed", result.Json.GetProperty("outcome").GetString());
+        Assert.Equal(registered, result.Json.TryGetProperty("audit", out var audit) && audit.GetString() == "pending");
+        Assert.Equal(!registered, result.Json.GetProperty("uncertain").GetBoolean());
     }
 
     [Theory]

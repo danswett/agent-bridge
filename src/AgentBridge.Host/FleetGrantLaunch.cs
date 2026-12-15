@@ -23,6 +23,8 @@ public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generatio
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Target { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? PlacementReason { get; init; }
+    // "pending": an ungranted session started and registered, but its process-bound audit row is not proven yet.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Audit { get; init; }
 }
 internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject Subject, string Binding,
     GrantDocument? Grant = null, LaunchRequest? Request = null, LaunchOptions? Offered = null, FleetLaunchReceipt? Replay = null,
@@ -32,7 +34,12 @@ internal sealed record FleetLaunchContext(FleetLaunchInput Input, GrantSubject S
     // Phase 1 (#6382): no grant named; admitted only while agents.restrictions is off, with no grant counters.
     public bool Ungranted => Input.Grant == Guid.Empty;
 }
-internal sealed class FleetLaunchDenied(string reason) : InvalidOperationException(reason);
+// Field names the offending launch field or flag of a bad-argument refusal, when one is known.
+internal sealed class FleetLaunchDenied(string reason, string? field = null) : InvalidOperationException(reason)
+{
+    public string? Field { get; } = field is { Length: > 0 and <= 40 } && field.TrimStart('-').Length > 0
+        && field.TrimStart('-').All(char.IsAsciiLetterOrDigit) ? field : null;
+}
 
 public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string?> account, string device,
     AgentCredentials credentials, ISessionLauncher launcher, ProfileDisk? disk = null, Func<int, GrantProcessObservation>? inspect = null)
@@ -72,24 +79,34 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         catch (Exception e) when (e is FleetLaunchDenied or JsonException) { return null; }
     }
 
+    static readonly string[] Required = ["version", "request", "grant", "name", "workspace", "agent"];
+    // A bad launch is refused bad-argument naming its first offending field, never with a serializer's own text.
     internal static FleetLaunchInput Parse(JsonElement data)
     {
-        if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > LaunchProtocol.MaxRequest
-            || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)) { throw new FleetLaunchDenied("bad-argument"); }
-        var input = data.Deserialize<FleetLaunchInput>(Json);
-        if (input is null || input.Version != 1 || input.Request == Guid.Empty || input.WatchUntil is not null && input.Grant != Guid.Empty
-            || string.IsNullOrWhiteSpace(input.Name) || string.IsNullOrWhiteSpace(input.Workspace)
-            || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
-            || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
-            || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
-            || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
-            || input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)
-            || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
-                Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
-        { throw new FleetLaunchDenied("bad-argument"); }
-        if (LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
-            EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null) { throw new FleetLaunchDenied("bad-argument"); }
-        return input;
+        static FleetLaunchDenied Bad(string field) => new("bad-argument", field);
+        if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > LaunchProtocol.MaxRequest) { throw Bad("launch"); }
+        if (data.EnumerateObject().GroupBy(p => p.Name).FirstOrDefault(g => g.Count() != 1) is { } twice) { throw Bad(twice.Key); }
+        if (Required.FirstOrDefault(name => !data.TryGetProperty(name, out _)) is { } absent) { throw Bad(absent); }
+        FleetLaunchInput? input;
+        try { input = data.Deserialize<FleetLaunchInput>(Json); }
+        catch (JsonException e) { throw Bad(e.Path is ['$', '.', .. var rest] ? rest.Split('.', '[')[0] : "launch"); }
+        if (input is null) { throw Bad("launch"); }
+        var field = input.Version != 1 ? "version" : input.Request == Guid.Empty ? "request"
+            : input.WatchUntil is not null && input.Grant != Guid.Empty ? "watchUntil"
+            : string.IsNullOrWhiteSpace(input.Name) ? "name" : string.IsNullOrWhiteSpace(input.Workspace) ? "workspace"
+            : !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) ? "agent"
+            : input.Permissions is not (null or "ask" or "allowAll") ? "permissions"
+            : input.Model is not null && !LaunchProtocol.IsTuning(input.Model) ? "model"
+            : input.Effort is not null && !LaunchProtocol.IsTuning(input.Effort) ? "effort"
+            : input.Context is not null && !LaunchProtocol.IsTuning(input.Context) ? "context"
+            : input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile) ? "launchProfile"
+            : input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null ? "displayRole"
+            : input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null) ? "seatRole"
+            : LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
+                Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null ? "claim"
+            : LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
+                EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null ? "endWhenIdle" : null;
+        return field is null ? input : throw Bad(field);
     }
     internal Task<FleetLaunchContext> PrepareAsync(AgentCredential caller, FleetLaunchInput input) =>
         PrepareAsync(Subject(credentials, account() ?? "", device, caller, input.Grant == Guid.Empty
@@ -252,16 +269,20 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     {
         if (context.Ungranted)
         {
-            // Registered only on the same process-bound terminal audit row the granted path requires; an unresolved process is not proven.
+            // A session that started answers started (Phase 1). Only the process-bound terminal audit row the granted path requires
+            // tracks it here for an early slot release; without that proof the receipt says the audit is pending and the host log
+            // names the missing check, but the start is never called unconfirmed. Its slot still frees when the session ends.
             var principal = Principal(context.Subject);
             var sourceRequest = AgentPipeLaunch.LaunchId(principal, context.Input.Request.ToString("D")).ToString("D");
-            var target = result is { Outcome: LaunchOutcome.Started, Session: { } id }
-                ? GateLaunchAudit.Started(folder, sourceRequest, principal, GateLaunchAudit.Ungranted, id) : null;
-            var started = target is not null;
+            string? missing = null;
+            var started = result is { Outcome: LaunchOutcome.Started, Session: not null };
+            var target = started ? GateLaunchAudit.Started(folder, sourceRequest, principal, GateLaunchAudit.Ungranted, result.Session, code => missing = code) : null;
             if (target is not null) { lock (workers) { workers[target.Session] = target.ProcessInstance; } }
+            else if (started)
+            { HostLog.Write($"fleet launch {context.Input.Request.ToString("N")[..8]}: started session {Short(result.Session!)}; audit proof pending ({missing ?? "unknown"})"); }
             if (!started && result.Outcome == LaunchOutcome.Started) { return Receipt(context, new(LaunchOutcome.Unconfirmed), null, "audit-unavailable"); }
             return new(context.Input.Request, Guid.Empty, 0, result, started ? result.Launched?.Permissions ?? context.Request?.Permissions : null,
-                started, null, null, started ? null : Reason(result));
+                started, null, null, started ? null : Reason(result)) { Audit = started && target is null ? "pending" : null };
         }
         if (context.Admitted)
         {
@@ -280,6 +301,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         var recorded = counters.Lookup(context.Input.Grant, context.Input.Request, context.Subject, context.Binding);
         return recorded.Problem == GrantCounterProblem.Duplicate ? Recorded(context, recorded) : Receipt(context, result, null, Reason(result));
     }
+    static string Short(string session) => session.Length > 8 ? session[..8] : session;
     FleetLaunchReceipt Recorded(FleetLaunchContext context, GrantCounterResult record)
     {
         var row = record.Reservation!;

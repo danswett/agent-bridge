@@ -656,18 +656,30 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal((false, "policy", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
     }
 
-    // #6382: an ungranted receipt reports a registered launch only with the audited process evidence a grant's receipt needs.
-    [Fact]
-    public async Task A_launch_with_no_grant_and_no_process_evidence_is_not_reported_registered()
+    // P0 (Eng m59 rule 1): a started ungranted session answers started even when its audit proof is not yet written; the receipt
+    // says the audit is pending instead of reporting the start as unconfirmed. An adopted audit head (VM4's agents.head) never proves
+    // a start, so before this fix every ungranted launch on such a host answered unconfirmed audit-unavailable.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_started_launch_with_no_grant_and_no_process_evidence_is_registered_with_the_audit_pending(bool adopted)
     {
         using var key = P256KeyPair.Generate();
         var source = new FleetPublisherTests.Source();
+        if (adopted)
+        {
+            var old = new AgentAuditLog(folder) { DeviceKey = key };
+            var id = Guid.NewGuid().ToString();
+            Assert.True(old.Bootstrap() && old.Append(new AgentAuditEntry("local", id, "person:local", [], "agent.send", id, "sent")));
+            foreach (var name in new[] { "agents.head", "launches.head" }) { File.Delete(Path.Combine(folder, AgentAuditLog.FolderName, name)); }
+            Assert.True(new AgentAuditLog(folder) { DeviceKey = key }.Bootstrap() && AgentAuditLog.Adopted(Path.Combine(folder, AgentAuditLog.FolderName)));
+        }
         var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
         RegistrationEvidence(pipe, source);
-        launcher.SkipTerminal = true;
+        launcher.SkipTerminal = !adopted;
         var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
             "SG Builder 6382", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
-        Assert.Equal((false, "audit-unavailable"), (receipt.Registered, receipt.Reason));
+        Assert.Equal((LaunchOutcome.Started, true, null, "pending"), (receipt.Result.Outcome, receipt.Registered, receipt.Reason, receipt.Audit));
         Assert.Equal(1, launcher.Launches);
     }
 
@@ -1721,9 +1733,9 @@ public sealed class AgentPipeLaunchTests : IDisposable
         for (var i = 0; i < 7; i++)
         {
             var input = RemoteInput(r.Grant) with { Grant = Guid.Empty, Request = Guid.NewGuid() };
-            Assert.Equal(LaunchOutcome.Unconfirmed, (await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject))).Result.Outcome);
-            Assert.Equal(LaunchOutcome.Unconfirmed, (await r.Receiver.ReceiveAsync(r.Channel,
-                r.Data(input with { WatchUntil = DateTimeOffset.UtcNow }, stated: r.Subject))).Result.Outcome);
+            Assert.Equal(LaunchOutcome.Started, (await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject))).Result.Outcome);
+            var watched = await r.Receiver.ReceiveAsync(r.Channel, r.Data(input with { WatchUntil = DateTimeOffset.UtcNow }, stated: r.Subject));
+            Assert.Equal((LaunchOutcome.Started, true, "pending"), (watched.Result.Outcome, watched.Registered, watched.Audit));
         }
         Assert.Equal(7, launcher.Launches);
     }
