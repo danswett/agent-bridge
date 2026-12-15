@@ -61,7 +61,7 @@ static partial class CiPlan
     const string AppStepNeeds = "${{ steps.waiver.outputs.needs || toJSON(needs) }}";
     // The step's whole command, compared exactly: a shell comment or another command in the script that
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
-    const string AppStepRun = "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"";
+    const string AppStepRun = "\"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? 'null')\" | Add-Content $env:GITHUB_OUTPUT";
     const string ConcurrencyGroup =
         "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
     const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
