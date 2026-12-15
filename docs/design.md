@@ -479,8 +479,16 @@ Each connection tries, in order:
    `Relay:TokenRenewal:Enabled` turns it off. Tokens are not bound to a device (a machine's app connects
    with its host's token and its own key), so a token taken from a machine and used as a new host is
    renewed after that new machine's first connection, which shows it in the account's machine list;
-   binding the token to the host and its app together is Eng's to rule on. Renewal on a connection that
-   stays open past the window (a fresh in-session challenge) is the next slice.
+   binding the token to the host and its app together is Eng's to rule on.
+
+   A host whose connection stays open into the window asks for renewal on it: `token-renew` (with an
+   `id`) is answered by `token-challenge` (`id`, a fresh `eph` and 32-byte `nonce`, never the
+   admission's), the host answers `token-proof` (`id`, `mac` = HMAC-SHA256 keyed by ECDH(its key,
+   `eph`) over `agent-bridge-relay-renew-proof` ‖ nonce ‖ account, a label of its own so neither proof
+   is taken for the other), proved against the key the connection proved at admission, and the relay
+   replies `token-renew-result` with `token` and `expiresAt`, or a fixed `refused` code. A proof spends
+   its challenge; the device's roster admission is read again; the rules above apply, the once-a-day
+   limit included. The host looks every 6 hours and asks with under 9 days left.
 
 The WebRTC data channel (step 4 of §5.8) is a **core latency path, not a later
 optimization**. It uses the relay for signaling and STUN, connects directly through NAT,

@@ -1448,18 +1448,9 @@ async Task<int> ServeAsync(HostHandover handover)
             updates.Attach(relay);
             manage.Attach(relay);
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
-            // The relay renewed this connection's sign-in (TokenRenewal): kept like a sign-in, only while that sign-in, with the relay
-            // that issued it, is still this profile's; a sign-in since, here or in another process, wins.
-            if (relay.Renewal is { } renewal)
-            {
-                lock (samePcPin.AccountGate)
-                {
-                    var saved = identity.Account == account && ServeRelay() == relayUri && relay.AccountId == account.AccountId
-                        && identity.SaveRenewal(account.Token, renewal.Token);
-                    if (saved) { PublishCredential(); }
-                    Log(saved ? $"sign-in renewed until {renewal.ExpiresAt:yyyy-MM-dd} UTC" : "sign-in renewal not saved; the sign-in before it is kept");
-                }
-            }
+            // The relay renewed this connection's sign-in as it was admitted (TokenRenewal); one open past the window asks again.
+            if (relay.Renewal is { } renewal) { KeepRenewal(relay, account, relayUri, renewal); }
+            _ = Task.Run(() => RenewWhileConnectedAsync(relay, relayUri, current.Token));
             control.SetRelay(RelayState.Connected, $"as {relay.Login}");
             backoff.Reset();
             refusals = 0;
@@ -1574,6 +1565,35 @@ async Task<int> ServeAsync(HostHandover handover)
     finally { await liteRegistry.FlushCheckpointAsync(); diagnosticsJournal.Record(JournalEvents.HostStopped(stoppedBy, hostVersion)); }
     Log("stopped");
     return 0;
+
+    // A renewal is kept like a sign-in, only while the sign-in it renews, with the relay that issued it, is still this profile's; a
+    // sign-in since, here or in another process, wins.
+    void KeepRenewal(RelayClient relay, AgentBridge.Transport.SignInResult renewing, Uri relayUri, (string Token, DateTimeOffset ExpiresAt) renewal)
+    {
+        lock (samePcPin.AccountGate)
+        {
+            var saved = identity.Account == renewing && ServeRelay() == relayUri && relay.AccountId == renewing.AccountId
+                && identity.SaveRenewal(renewing.Token, renewal.Token);
+            if (saved) { PublishCredential(); }
+            Log(saved ? $"sign-in renewed until {renewal.ExpiresAt:yyyy-MM-dd} UTC" : "sign-in renewal not saved; the sign-in before it is kept");
+        }
+    }
+
+    // A connection open past its token's window (a host connected for weeks) asks for renewal with a fresh key proof
+    // (RelayClient.RenewTokenAsync), looked at every few hours; the relay renews at most once a day.
+    async Task RenewWhileConnectedAsync(RelayClient relay, Uri relayUri, CancellationToken ct)
+    {
+        while (!relay.Completion.IsCompleted)
+        {
+            // Ends with the connection, not six hours later: a connection's own token is not cancelled as it closes.
+            try { await Task.WhenAny(Task.Delay(HostRelayChoice.RenewCheck, ct), relay.Completion); }
+            catch (OperationCanceledException) { return; }
+            if (ct.IsCancellationRequested || relay.Completion.IsCompleted) { return; }
+            if (identity.Account is not { } held || RelayToken.ExpiresAt(held.Token) is not { } ends
+                || ends - DateTimeOffset.UtcNow >= HostRelayChoice.RenewWithin) { continue; }
+            if (await relay.RenewTokenAsync(identity.Key, ct) is { } renewal) { KeepRenewal(relay, held, relayUri, renewal); }
+        }
+    }
 
     // Until someone signs in: the app, through the pipe, wakes this at once; the CLI's sign-in
     // in another process only writes the profile's files, so they are looked at every few

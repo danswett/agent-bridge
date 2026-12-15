@@ -106,8 +106,12 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // Correlates one socket's log lines. Random and meaningless outside this process, so
         // logs carry no account, device or name (design §5.10).
         public string Tag { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
-        // When the token it was admitted with ends (TokenRenewal).
-        public DateTimeOffset TokenExpires { get; init; }
+        // When the token it holds ends, the public key it proved at admission, whether its account knew it before, and the renewal
+        // challenge it was last sent (TokenRenewal; one connection's frames are read in turn, so these are never raced).
+        public DateTimeOffset TokenExpires { get; set; }
+        public byte[] PublicKey { get; init; } = [];
+        public bool KnownBefore { get; set; }
+        public (long Id, P256KeyPair Eph, byte[] Nonce)? RenewChallenge { get; set; }
         readonly SemaphoreSlim sendLock = new(1, 1);
         public WebSocket Socket => ws;
         public Account Account => account;
@@ -282,7 +286,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
         if (replaced != null) { await replaced.CloseAsync(CloseCodes.Replaced, "replaced"); }
         // Whether the account knew this device before this connection (TokenRenewal).
-        var knownBefore = roster.Known(conn.Account.Id, _ => false)?.Any(m => m.Id == conn.DeviceId) == true;
+        var knownBefore = conn.KnownBefore = roster.Known(conn.Account.Id, _ => false)?.Any(m => m.Id == conn.DeviceId) == true;
         // A host is recorded as itself: the id it proved and the name it gave, nothing a message says.
         await roster.ConnectedAsync(conn.Account.Id, conn.DeviceId, conn.Name, conn.Kind, conn.Start);
 
@@ -294,8 +298,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // registry: the negotiated caps (docs/protocol/roster.md, "Negotiated registry caps").
         conn.RegistryOffered = RegistryFitsReader(conn);
         // A host past its token and key proof whose token ends within the window: its fresh token, in this frame only (TokenRenewal).
-        var renewal = tokenRenewal.Offer(conn.Account, conn.DeviceId, conn.Kind, conn.TokenExpires, knownBefore, admission) is { } renewed
-            ? new { token = renewed.Token, expiresAt = renewed.ExpiresAt } : null;
+        var renewed = tokenRenewal.Offer(conn.Account, conn.DeviceId, conn.Kind, conn.TokenExpires, knownBefore, admission);
+        if (renewed is { } fresh) { conn.TokenExpires = fresh.ExpiresAt; }
+        var renewal = renewed is { } r ? new { token = r.Token, expiresAt = r.ExpiresAt } : null;
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised, renewal,
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, FleetLaunchOffers.SeatRolesCapability, MachineHealth.RelayCapability,
                 RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RoleSeatIngress.CustodyCapability, RelayMessageIngress.RoleSendCapability, RosterExecutionIdentity.RelayCapability, RosterLaneHold.RelayCapability, RosterLastTool.RelayCapability, RosterTurn.RelayCapability }
@@ -374,7 +379,38 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
 
         return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello))
-            { TokenExpires = tokenExpires };
+            { TokenExpires = tokenExpires, PublicKey = pub };
+    }
+
+    // Token renewal on an open connection (TokenRenewal; Eng m197): token-renew is answered with a fresh challenge (a new ephemeral and
+    // nonce, never the admission's), which only the key the connection proved at admission can answer (Wire.RenewProofMac); a proof
+    // spends its challenge. The device's roster admission is read again, then TokenRenewal's own rules decide. Refusals are fixed codes.
+    async Task<object> RenewTokenAsync(Connection conn, string type, JsonElement m)
+    {
+        if (!m.TryGetProperty("id", out var idElement) || !idElement.TryGetInt64(out var id)) { return new { t = "token-renew-result", refused = "bad-request" }; }
+        object Refused(string code) => new { t = "token-renew-result", id, refused = code };
+        if (conn.Kind != "host") { return Refused("not-host"); }
+        if (type == "token-renew")
+        {
+            conn.RenewChallenge?.Eph.Dispose();
+            var eph = P256KeyPair.Generate();
+            var nonce = RandomNumberGenerator.GetBytes(32);
+            conn.RenewChallenge = (id, eph, nonce);
+            return new { t = "token-challenge", id, eph = Wire.Hex(eph.Public), nonce = Wire.Hex(nonce) };
+        }
+        if (conn.RenewChallenge is not { } challenge || challenge.Id != id) { return Refused("no-challenge"); }
+        conn.RenewChallenge = null;
+        using (challenge.Eph)
+        {
+            byte[] mac;
+            try { mac = m.TryGetProperty("mac", out var macElement) && macElement.ValueKind == JsonValueKind.String ? Wire.Unhex(macElement.GetString()!) : []; }
+            catch (FormatException) { mac = []; }
+            if (!CryptographicOperations.FixedTimeEquals(mac, Wire.RenewProofMac(challenge.Eph.Dh(conn.PublicKey), challenge.Nonce, conn.Account.Id))) { return Refused("proof-failed"); }
+        }
+        var admission = await deviceRoster.AdmissionAsync(conn.Account.Id, conn.DeviceId);
+        if (tokenRenewal.Offer(conn.Account, conn.DeviceId, conn.Kind, conn.TokenExpires, conn.KnownBefore, admission) is not { } renewed) { return Refused("not-renewed"); }
+        conn.TokenExpires = renewed.ExpiresAt;
+        return new { t = "token-renew-result", id, token = renewed.Token, expiresAt = renewed.ExpiresAt };
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, RelayMessageSocket messageSocket, CancellationToken aborted)
@@ -418,6 +454,12 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 {
                     await CloseAndDrainAsync(conn, CloseCodes.TooLarge, "frame-too-large");
                     return "frame too large";
+                }
+                if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var renewType)
+                    && renewType.ValueKind == JsonValueKind.String && renewType.GetString() is "token-renew" or "token-proof")
+                {
+                    await conn.SendJsonAsync(await RenewTokenAsync(conn, renewType.GetString()!, m));
+                    continue;
                 }
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var recordType)
                     && recordType.ValueKind == JsonValueKind.String && recordType.GetString() is "records.get" or "records.put")
