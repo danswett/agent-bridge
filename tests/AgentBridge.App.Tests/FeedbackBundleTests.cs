@@ -894,17 +894,23 @@ public class FeedbackBundleTests
     }
 
     [Fact]
-    public async Task A_credential_entry_is_masked_in_place_and_the_next_entry_is_kept_and_redacted()
+    public async Task A_credential_entry_and_the_entry_after_it_are_masked_in_place()
     {
         var f = new Fake { Journal = ["2026-11-08T09:59:01.0000000+00:00 password=", "  continued", $"2026-11-08T09:59:02.0000000+00:00 {Jwt}", "2026-11-08T09:59:03.0000000+00:00 connected"] };
         var bundle = Ready(await Gather(f));
         using var doc = JsonDocument.Parse(bundle.Text);
-        var journal = Journal(doc);
-        Assert.Equal(3, journal.Length);
-        Assert.Equal(FeedbackBundleSource.LineMasked, journal[0]);
-        Assert.StartsWith("2026-11-08T09:59:02.0000000+00:00 ", journal[1]);
+        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, "2026-11-08T09:59:03.0000000+00:00 connected"], Journal(doc));
         Assert.DoesNotContain(Jwt, bundle.Text);
-        Assert.Equal("2026-11-08T09:59:03.0000000+00:00 connected", journal[2]);
+    }
+
+    [Fact]
+    public async Task A_value_logged_as_its_own_entry_after_its_name_is_not_sent()
+    {
+        var f = new Fake { Journal = ["2026-11-08T09:59:01.0000000+00:00 password:", "2026-11-08T09:59:01.5000000+00:00 tulip-harbor-91", "2026-11-08T09:59:03.0000000+00:00 connected"] };
+        var bundle = Ready(await Gather(f));
+        using var doc = JsonDocument.Parse(bundle.Text);
+        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, "2026-11-08T09:59:03.0000000+00:00 connected"], Journal(doc));
+        Assert.DoesNotContain("tulip-harbor-91", bundle.Text);
     }
 
     [Fact]

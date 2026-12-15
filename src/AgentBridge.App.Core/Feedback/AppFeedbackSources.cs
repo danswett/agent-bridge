@@ -121,7 +121,8 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
     // the newest whole entries within MaxJournalLines lines, and the newest last-state line in the log. An entry is a timed
     // line and the untimed lines AppLog continued it on; a line still being written (no newline yet) is left out. The
     // gather does not wait: `at` is when the person asked to report. An entry that names a credential is masked in
-    // place as one LineMasked line, its continuations with it; the entries around it are kept (Eng ruling m266).
+    // place as one LineMasked line, its continuations with it, and so is the entry after it, since a bare value can be
+    // logged as its own entry; this is decided over the whole log before the window and line cap are cut (Eng ruling m266).
     // Raw: the gatherer masks every line before it is shown or sent.
     public Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, CancellationToken cancellationToken)
     {
@@ -147,9 +148,12 @@ public sealed partial class AppFeedbackSources : IFeedbackSources
         }
         var kept = new List<IReadOnlyList<string>>();
         string? lastState = null;
+        var afterName = false;
         foreach (var (when, lines) in entries)
         {
-            var omitted = FeedbackBundleSource.NamesCredential(lines);
+            var names = FeedbackBundleSource.NamesCredential(lines);
+            var omitted = names || afterName;
+            afterName = names;
             var body = lines[0][(lines[0].IndexOf(' ') + 1)..];
             if (when is not null && body.StartsWith(UiHangWatchdog.LastStateLine, StringComparison.Ordinal)) { lastState = omitted ? FeedbackBundleSource.LineMasked : body; }
             if (when is { } t && t >= from && t <= to) { kept.Add(omitted ? [FeedbackBundleSource.LineMasked] : lines); }

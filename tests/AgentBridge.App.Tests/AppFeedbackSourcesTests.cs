@@ -91,14 +91,26 @@ public sealed class AppFeedbackSourcesTests : IDisposable
     }
 
     [Fact]
-    public async Task A_credential_entry_and_its_continuations_are_masked_in_place_and_the_next_entry_is_kept()
+    public async Task A_credential_entry_and_its_continuations_are_masked_in_place()
     {
         File.WriteAllText(Path.Combine(dir, "app.log.1"), Line(-61, "password=") + Line(-50, "UI hang: the last UI state, 1 s before the freeze was seen: token=MapleBoat7!"));
-        File.WriteAllText(Path.Combine(dir, "app.log"), Line(-40, "token:") + "  MapleBoat8!\n" + Line(-30, "relay connected"));
+        File.WriteAllText(Path.Combine(dir, "app.log"), Line(-40, "token:") + "  MapleBoat8!\n" + Line(-35, "MapleBoat9!") + Line(-30, "relay connected"));
 
         var window = (await Sources().LogWindowAsync(At, default))!;
 
-        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, Line(-30, "relay connected").TrimEnd()], window.Lines);
+        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, Line(-30, "relay connected").TrimEnd()], window.Lines);
+        Assert.Equal(FeedbackBundleSource.LineMasked, window.LastState);
+    }
+
+    [Fact]
+    public async Task A_bare_value_logged_as_the_entry_after_its_name_is_masked_even_when_the_name_is_outside_the_window()
+    {
+        File.WriteAllText(Path.Combine(dir, "app.log.1"), Line(-61, "password:"));
+        File.WriteAllText(Path.Combine(dir, "app.log"), Line(-59, "tulip-harbor-91") + Line(-50, "api key") + Line(-49, "UI hang: the last UI state, 1 s before the freeze was seen: tulip-harbor-92") + Line(-30, "relay connected"));
+
+        var window = (await Sources().LogWindowAsync(At, default))!;
+
+        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, Line(-30, "relay connected").TrimEnd()], window.Lines);
         Assert.Equal(FeedbackBundleSource.LineMasked, window.LastState);
     }
 
@@ -114,7 +126,7 @@ public sealed class AppFeedbackSourcesTests : IDisposable
 
         Assert.Contains("relay connected", bundle.Text);
         Assert.Contains("opened <path>", bundle.Text);
-        Assert.Contains("relay retried", bundle.Text);
+        Assert.DoesNotContain("relay retried", bundle.Text);
         Assert.Contains(FeedbackBundleSource.LineMasked, bundle.Text);
         Assert.DoesNotContain("MapleBoat", bundle.Text);
         Assert.DoesNotContain("alice", bundle.Text);
