@@ -38,7 +38,8 @@ name: Merge rule
 #    below), and the next scheduled run posts instead.
 # An event about one pull request or head judges only that head (--pr or --sha); the schedule,
 # dispatch and main's own CI finishing sweep every open pull request into main. The run uses a
-# built evaluator cached per its source and doesn't wait for a burst to settle. Setting the
+# self-contained evaluator cached per main's exact commit and rules, from a sparse checkout of main's
+# quality/, and doesn't wait for a burst to settle. Setting the
 # repository variable FLEET_MERGERULE to `off` (read on every run) puts back the earlier path:
 # the 45 s wait, a build of main's evaluator, and every run judging every pull request, in one group.
 # The narrower triggers stay either way (#4104): CI's start on main and an unlisted status's success
@@ -223,30 +224,44 @@ jobs:
       - name: Let a burst of events settle
         if: always() && !failure() && vars.FLEET_MERGERULE == 'off' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
         run: sleep 45
+      # Main's rules only (quality/), whatever the event; never the pull request's. The whole tree is fetched below
+      # only to build the evaluator. Everything inside the global lock is per-run cost (#4104, Dec 14: about 30 s).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: always() && !failure()
         with:
-          # Main's evaluator and rules, whatever the event; never the pull request's.
           ref: main
           persist-credentials: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+          sparse-checkout: quality
+      - name: Main's commit, which the evaluator and its rules are pinned to
+        id: main
         if: always() && !failure()
-        with:
-          dotnet-version: '10.0.x'
-      # The built evaluator, kept per its own source: the key hashes everything the build reads
-      # from main's checkout, so a hit is exactly what building would produce. Only main's
-      # workflow runs here, in main's cache scope, so no pull request can plant a binary. A miss
-      # (main changed the evaluator) builds below, and the job saves it for the next run.
+        # An assignment, so bash -e stops the job if git can't name the commit (an echo would hide it).
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # The built evaluator, self-contained (no .NET install), kept per main's exact commit and its rules: a hit is
+      # what building that commit produces, so a pull request can't change how it is judged. Only main's workflow
+      # runs here, in main's cache scope, so no pull request can plant a binary. A miss builds below and saves it.
       - name: Restore main's built evaluator
         id: evaluator
         if: always() && !failure() && vars.FLEET_MERGERULE != 'off'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: tools/AgentBridge.Quality/bin/Release/net10.0
-          key: merge-rule-evaluator-${{ runner.os }}-${{ hashFiles('tools/AgentBridge.Quality/**/*.cs', 'tools/AgentBridge.Quality/*.csproj', 'src/AgentBridge.Transport/ProfileFolders.cs', 'src/AgentBridge.App.Core/SelfTestShard.cs', 'nuget.config', 'global.json') }}
+          path: ${{ runner.temp }}/merge-rule-evaluator
+          key: merge-rule-evaluator-sc-${{ runner.os }}-${{ steps.main.outputs.sha }}-${{ hashFiles('quality/merge-rule.yml', 'quality/catalog.yml') }}
+      # The sparse checkout is blobless; widening fetches main's blobs anonymously, which works because this
+      # repository is public (no credential is persisted above).
+      - name: Main's whole tree, to build its evaluator
+        if: always() && !failure() && (vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true')
+        run: git sparse-checkout disable
+      - name: The .NET SDK, to build main's evaluator
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: always() && !failure() && (vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true')
+        with:
+          dotnet-version: '10.0.x'
       - name: Build main's evaluator
         if: always() && !failure() && (vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true')
-        run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
+        run: dotnet publish tools/AgentBridge.Quality -c Release -r linux-x64 --self-contained --nologo -v q -o "$RUNNER_TEMP/merge-rule-evaluator"
       # Minted after the build, so nothing the build runs holds it. It reads as well as posts: the
       # evaluator's reads on GITHUB_TOKEN drew on the repository's small Actions bucket and ran it out
       # ("rate limit exceeded for installation", run 47743144237); the App's installation has its own.
@@ -309,5 +324,5 @@ jobs:
             if [ -n "$LOCKED_HEAD" ]; then scope=(--sha "$LOCKED_HEAD"); coalescing+=(--head-lock); fi
           fi
           echo "Judging: ${scope[*]}"
-          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule "${scope[@]}" \
+          "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-rule "${scope[@]}" \
             "${coalescing[@]}" --slug "$GITHUB_REPOSITORY" --post --target-url "$TARGET_URL" --summary "$GITHUB_STEP_SUMMARY"
