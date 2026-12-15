@@ -144,7 +144,7 @@ public static class HostCrashes
 
     public static IReadOnlyList<System.Text.Json.JsonElement> From(IEnumerable<JournalEntry> newestFirst, DateTimeOffset now) =>
         [.. newestFirst
-            .Where(e => (e.Kind == JournalKind.UnhandledException || e.Kind == JournalKind.HostStopped && e.Outcome == JournalOutcome.Failed)
+            .Where(e => (e.Kind is JournalKind.UnhandledException or JournalKind.HookFailed || e.Kind == JournalKind.HostStopped && e.Outcome == JournalOutcome.Failed)
                 && e.AtUtc <= now && now - e.AtUtc <= Within)
             .Take(Max)
             .Select(e => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(JournalCodec.Write(e)))];

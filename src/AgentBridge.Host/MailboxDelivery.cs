@@ -126,7 +126,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
         if (current is not null && current != rung)
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
-        if (current is null && !ended) { clearSince.TryRemove(session, out _); return Parked("binding-unknown"); } // #6191: unknown breaks the window
+        // #6191: unknown breaks the window. Chief S54: but it holds the ring no longer than the park bound.
+        if (current is null && !ended)
+        {
+            clearSince.TryRemove(session, out _);
+            if (ringer.Unbound(rung) is var unbound and not "doorbell-parked") { parkedBlockers.TryRemove(session, out _); return unbound; }
+            return Parked("binding-unknown");
+        }
         var (target, seen) = (rung, Seen?.Invoke(rung));
         if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position))
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return "ring-settled"; }

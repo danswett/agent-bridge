@@ -130,6 +130,35 @@ public sealed class UnpushedWorkDeadlineTests
         Assert.True(git.Disposed);
     }
 
+    // Only git's own "not a git repository" (exit 128) is a folder with no git work; any other failure, even with that exit code, is pending.
+    [Theory]
+    [InlineData(128, "fatal: not a git repository (or any of the parent directories): .git", false)]
+    [InlineData(128, "fatal: detected dubious ownership in repository at 'C:/x'", true)]
+    [InlineData(1, "fatal: not a git repository (or any of the parent directories): .git", true)]
+    [InlineData(128, "fatal: not a git repository: C:/gone/.git/worktrees/x", true)]
+    public void Only_a_folder_git_says_is_not_a_repository_is_clean(int exit, string error, bool pending)
+    {
+        var calls = 0;
+        // A folder outside this repository's checkout: with a .git above it, a failure is never "no repository".
+        var outside = Path.Combine(Path.GetTempPath(), "unpushed-none-" + Guid.NewGuid().ToString("N")[..8]);
+        Assert.Equal(pending, UnpushedWork.Pending(outside, null, deadlineExpired: () => throw new Xunit.Sdk.XunitException("not a deadline"),
+            startGit: _ => { calls++; return new GitProcess { ExitCode = exit, Error = Task.FromResult(error) }; }, elapsed: () => TimeSpan.Zero));
+        Assert.Equal(1, calls);
+    }
+
+    // Self-review: the walk for a .git above the folder spends the same one deadline; past it, "no repository" is never believed.
+    [Fact]
+    public void A_no_repository_answer_past_the_deadline_is_pending()
+    {
+        var expired = false;
+        var elapsed = TimeSpan.Zero;
+        var outside = Path.Combine(Path.GetTempPath(), "unpushed-none-" + Guid.NewGuid().ToString("N")[..8]);
+        Assert.True(UnpushedWork.Pending(outside, null, TimeSpan.FromSeconds(5), () => expired = true,
+            startGit: _ => { elapsed = TimeSpan.FromSeconds(6); return new GitProcess { ExitCode = 128, Error = Task.FromResult("fatal: not a git repository (or any of the parent directories): .git") }; },
+            elapsed: () => elapsed));
+        Assert.True(expired);
+    }
+
     [Fact]
     public void A_failed_pipe_is_pending_and_cleans_up_git()
     {

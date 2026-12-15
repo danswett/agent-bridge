@@ -90,7 +90,25 @@ public sealed class HostCrashOfferTests
             recovery.GetProperty("ExceptionType").GetString(), recovery.GetProperty("Component").GetString()));
         Assert.True(RecoveryFeedback.IsAllowed(doc.RootElement));
         Assert.Equal("Host crash", Assert.Single(bundle.Items).Label);
-        Assert.StartsWith($"The {Product.Name} host stopped unexpectedly. ", RecoveryOffer.Notice(true, FeedbackAvailability.Available, host: true));
+        Assert.StartsWith($"The {Product.Name} host stopped unexpectedly. ", RecoveryOffer.Notice(true, FeedbackAvailability.Available, HostCrashOffer.Component));
+    }
+
+    [Fact]
+    public async Task A_hook_failure_is_offered_as_the_hook_and_its_report_names_it()
+    {
+        var run = HostCrashOffer.Newest(new([Record(1, T0, kind: JournalKind.HookFailed)]), new HashSet<string>())!.Value.Run;
+        Assert.Equal((HostCrashOffer.HookComponent, "System.InvalidOperationException"), (run.Component, run.Crash));
+        // A hook failure beside a host crash is its own incident, not marked offered with the host's.
+        Assert.Equal([HostCrashOffer.Id(2, T0.AddSeconds(1))],
+            HostCrashOffer.Newest(new([Record(2, T0.AddSeconds(1), kind: JournalKind.HookFailed), Record(1, T0)]), new HashSet<string>())!.Value.Incident);
+
+        var bundle = Assert.IsType<FeedbackGatherResult.Ready>(await new RunRecoverySource(run).GatherAsync(new(), null, default)).Bundle;
+
+        using var doc = JsonDocument.Parse(bundle.CanonicalBytes);
+        Assert.Equal("hook", doc.RootElement.GetProperty("recovery").GetProperty("Component").GetString());
+        Assert.True(RecoveryFeedback.IsAllowed(doc.RootElement));
+        Assert.Equal("Hook crash", Assert.Single(bundle.Items).Label);
+        Assert.StartsWith($"The {Product.Name} agent hook failed. ", RecoveryOffer.Notice(true, FeedbackAvailability.Available, HostCrashOffer.HookComponent));
     }
 
     [Theory]
@@ -98,12 +116,14 @@ public sealed class HostCrashOfferTests
     [InlineData("\"Component\":1")]
     [InlineData("\"Component\":null")]
     [InlineData("\"Component\":\"host\",\"Component\":\"host\"")]
-    public void Only_the_host_component_is_allowed(string component)
+    public void Only_the_host_and_hook_components_are_allowed(string component)
     {
         var json = $$$"""{"schema":"{{{FeedbackLimits.Schema}}}","bundleId":"AAAAAAAAAAAAAAAAAAAAAA","createdAt":"2026-11-18T12:00:00Z","recovery":{"Version":"1.2.3","Stage":"crash","StartedAt":null,"HangAt":null,"SecondsStalled":null,"ExceptionType":null,"HResult":null,{{{component}}}}}""";
         using var doc = JsonDocument.Parse(json);
         Assert.False(RecoveryFeedback.IsAllowed(doc.RootElement));
         using var host = JsonDocument.Parse(json.Replace(component, "\"Component\":\"host\"", StringComparison.Ordinal));
         Assert.True(RecoveryFeedback.IsAllowed(host.RootElement));
+        using var hook = JsonDocument.Parse(json.Replace(component, "\"Component\":\"hook\"", StringComparison.Ordinal));
+        Assert.True(RecoveryFeedback.IsAllowed(hook.RootElement));
     }
 }

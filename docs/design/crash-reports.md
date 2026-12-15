@@ -176,8 +176,14 @@ offered before (remembered by its record id, the journal seq and time, with any 
 its dialog has opened, sending or not, so an offer that waited and was never seen comes again) and offers it through the
 same recovery dialog and send path as its own run: "The Slipgates host stopped unexpectedly", a report with the
 host's release, the allowlisted exception type and `Component: "host"`, nothing else. The app's own unclean run is
-offered first; the host's waits for a later start. Hook crash evidence is still reported unavailable until its
-slice ships.
+offered first; the host's waits for a later start.
+
+**Shipped for the hook (#742):** a hook run that fails unexpectedly still gives the agent its fixed reply and exits 0,
+and leaves the host a note in the runtime's `agent-bridge-hook-failures` folder ([host-hooks.md](../host-hooks.md)):
+the hook's release and the exception's type name, nothing else, in one of three fixed slots. The host's hook intake reads
+each note (strictly, at most 1 KiB, never through a link or a linked folder), removes it, fit or not, and journals it as `HookFailed`,
+whose release and type the journal keeps only from its closed sets. `host.crashes` carries it like a host crash, and
+the app offers it the same way, as "The Slipgates agent hook failed" with `Component: "hook"`. No hook uploads.
 
 ## Opt-in and automatic send
 

@@ -142,6 +142,52 @@ public sealed class SessionQueueTests
     }
 
     [Fact]
+    public async Task A_read_that_lands_while_the_host_is_away_settles_and_raises_no_more_however_many_passes_ask()
+    {
+        var gate = new TaskCompletionSource<SessionQueue?>();
+        var current = true;
+        var queue = new SessionQueueViewModel(() => gate.Task, () => current, () => 1);
+        var row = new object();
+        queue.SetRailVisible(row, true);
+        var read = queue.EnsureLoadedAsync();
+        current = false;
+        queue.RefreshAvailability();
+        gate.SetResult(Snapshot(2));
+        await read;
+        // The read lands on an old state and settles on the away note itself.
+        Assert.Equal("Queue unavailable: the session is not current or connected.", queue.Note);
+        var raised = 0;
+        queue.PropertyChanged += (_, _) => raised++;
+        for (var pass = 0; pass < 300; pass++) { queue.SetRailVisible(row, true); }
+        Assert.Equal(0, raised);
+        Assert.False(queue.ShowBadge);
+        Assert.Empty(queue.Messages);
+    }
+
+    [Fact]
+    public async Task A_new_connection_while_current_resets_once_and_reloads_once_however_many_passes_ask()
+    {
+        var calls = 0;
+        long connection = 1;
+        var queue = new SessionQueueViewModel(() => { calls++; return Task.FromResult<SessionQueue?>(Snapshot(2)); }, () => true, () => connection);
+        var row = new object();
+        queue.SetRailVisible(row, true);
+        await queue.EnsureLoadedAsync();
+        Assert.Equal(1, calls);
+        var raised = 0;
+        queue.PropertyChanged += (_, _) => raised++;
+        connection++;
+        queue.RefreshAvailability();
+        for (var pass = 0; pass < 300; pass++) { queue.SetRailVisible(row, true); }
+        await queue.EnsureLoadedAsync();
+        Assert.Equal(2, calls);
+        // The reset, then the new connection's read.
+        Assert.Equal(2, raised);
+        Assert.True(queue.ShowBadge);
+        Assert.Equal("2", queue.Badge);
+    }
+
+    [Fact]
     public async Task A_visible_rail_row_loads_when_confirmed_and_once_after_reconnect_but_not_while_hidden()
     {
         var calls = 0;

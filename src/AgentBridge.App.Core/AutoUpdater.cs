@@ -237,6 +237,9 @@ public sealed class AutoUpdater
     string? installTpmDeferred;
     bool installNeedsRevet;
     string? installStatusRecovered;
+    // The main link's connection whose status read failed (HostConnection.ConnectionNumber), until
+    // the main link answers one again.
+    long installStatusLostLink = -1;
     volatile bool checkNow;
     // From stopping the host for an install until it fails (success ends the app).
     volatile bool installing;
@@ -1475,14 +1478,16 @@ public sealed class AutoUpdater
         }
     }
 
-    // A successful independent status read does not mean the main link has reconnected.
+    // A successful independent status read does not mean the main link has reconnected. Nor does a
+    // link still Connected: the one whose read failed may not have seen its own closure yet.
     bool DeferInstallForReconnect(string? expected = null)
     {
         lock (asks)
         {
             if (installRequest is not { } request || installStatusRecovered != request
                 || expected is not null && expected != request
-                || host.State is not (LinkState.Connecting or LinkState.NotRunning)) { return false; }
+                || host.State is not (LinkState.Connecting or LinkState.NotRunning)
+                    && !(host.State == LinkState.Connected && host.ConnectionNumber == installStatusLostLink)) { return false; }
             installNeedsRevet = true;
             return true;
         }
@@ -1490,12 +1495,18 @@ public sealed class AutoUpdater
 
     async Task<HostStatus> ReadInstallStatusAsync(string? request)
     {
-        try { return await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10)); }
+        var link = host.ConnectionNumber;
+        try
+        {
+            var status = await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10));
+            lock (asks) { installStatusLostLink = -1; }
+            return status;
+        }
         catch (Exception e) when (e is IOException and not LocalRefusedException or TimeoutException)
         {
             log($"update status: {e.GetType().Name}; reconciling on a fresh local pipe");
             var fresh = await manager.ReadStatusForUpdateAsync();
-            lock (asks) { if (request is not null && installRequest == request) { installStatusRecovered = request; } }
+            lock (asks) { if (request is not null && installRequest == request) { (installStatusRecovered, installStatusLostLink) = (request, link); } }
             return fresh;
         }
     }
