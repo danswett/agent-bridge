@@ -368,6 +368,9 @@ public sealed class FeedbackGitHubPrivateStoreTests
             ("{\"password\": " + Quoted("horse battery staple ", " zzcorrect", inside) + "}", ["horse", "battery", "zzcorrect"]),
             ("See " + Quoted("https://contoso-private.example/share/My Files/", "/Merger Plan.docx?sig=zzsig", inside) + " now.",
                 ["contoso-private", "Merger", "zzsig"]),
+            ("See " + Quoted(" https://contoso-private.example/My ", " Merger Plan.docx?sig=zzsig", inside) + " now.",
+                ["contoso-private", "Merger", "zzsig"]),
+            ("password=" + Quoted("horse battery\nstaple ", " zzcorrect", inside) + " ok", ["horse", "battery", "staple", "zzcorrect"]),
         };
         foreach (var (note, fragments) in cases)
         {
