@@ -593,6 +593,12 @@ Azure Storage on URLs the relay signs; no blob byte passes through a relay node.
 
   Until then the accepted risk is account-owner tampering; record the lock on #731.
 
+  Once locked, ARM refuses even an identical PUT of the policy (`ContainerImmutabilityPolicyFailure`), so
+  that app's config sets `feedbackRetentionLocked: true` and the deploy leaves the policy alone; production
+  does (#7446). Production's create-only feedback assignment also predates the template's name for it, and ARM
+  refuses a second one (`RoleAssignmentExists`): its config sets `feedbackAccessName` to the existing
+  assignment's name, so the deploy updates that one rather than adding another.
+
 Staging has its account (`abblobstgwus2`, applied with `./infra/deploy.ps1` on 2026-10-29,
 which also registered `Microsoft.Storage` in the subscription). Production gets
 `abblobprodwus2` the first time infra is applied with `-Production` after this change, as
