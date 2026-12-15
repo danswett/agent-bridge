@@ -1610,9 +1610,11 @@ public sealed partial class FleetStopTests : IDisposable
     {
         var receipt = await EndByRecord(Provenance((_, _) => true, pending: true));
         Assert.Equal(("refused", "policy", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        // git decides by default: a folder it cannot read is pending; one it says is in no repository is not (Chief ruling, Dec 15).
         var folder = Path.Combine(f.Root, "work");
-        Directory.CreateDirectory(folder);
         Assert.True(UnpushedWork.Pending(folder));
+        Directory.CreateDirectory(folder);
+        Assert.False(UnpushedWork.Pending(folder));
     }
     sealed class Worker(Func<string, SessionProcess?, bool> fleetWorker) : ISessionLauncher
     {

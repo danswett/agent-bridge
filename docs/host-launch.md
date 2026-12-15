@@ -202,7 +202,9 @@ one. It cannot end its own session.
 Work is never ended over: the host reads git in the session's folder, once per request, and refuses with
 `policy` on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit
 on any local branch that has not been pushed, a local branch with no upstream, or git that cannot be read
-or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer). An open pull request is GitHub's to say and the host
+or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer).
+A folder git itself says is in no repository (exit 128, "not a git repository") has no git work to lose and is not refused for it
+(Chief ruling, Dec 15: reviewers run in a plain workspace folder); any other git failure still refuses. An open pull request is GitHub's to say and the host
 makes no GitHub call, so the caller checks it first: `agent-bridge-quality end-check --repository OWNER/REPO
 --folder PATH` reads the folder's branch and its upstream name, asks GitHub in one GraphQL read for open pull
 requests headed by either name from any fork, and exits 0 only when there are none (a detached HEAD owns no branch).
