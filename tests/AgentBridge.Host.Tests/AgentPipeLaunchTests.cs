@@ -1430,6 +1430,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(1, launcher.Launches);
     }
 
+    // A granted start that failed completes its grant once, as start-failed, and a repeat is told the same.
+    [Fact]
+    public async Task A_granted_launch_that_failed_to_start_is_start_failed_and_its_repeat_too()
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key);
+        launcher.Answer = new(LaunchOutcome.Failed, "Access is denied.") { Code = "accessDenied" };
+        var receipt = await GrantedLaunch(pipe, GrantBody(grant));
+        Assert.Equal((LaunchOutcome.Failed, "start-failed"), (receipt.Result.Outcome, receipt.Reason));
+        launcher.Answer = null;
+        var again = await GrantedLaunch(pipe, GrantBody(grant));
+        Assert.Equal((LaunchOutcome.Failed, "start-failed"), (again.Result.Outcome, again.Reason));
+        Assert.Equal(0, launcher.Launches); // the repeat is told from the record, never launched
+    }
+
     sealed class FrozenAuditClock : TimeProvider
     {
         public override long GetTimestamp() => 0;

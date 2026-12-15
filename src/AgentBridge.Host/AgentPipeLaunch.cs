@@ -254,7 +254,8 @@ public sealed class AgentPipeLaunch
         }
         // Nothing started for a launch whose start turn never came (#5551): settled failed with its code, its slot let go.
         else if (result is { Outcome: LaunchOutcome.Failed, Code: "queue-timeout" }) { Finish(id, "queue-timeout", result); }
-        else if (result.Outcome == LaunchOutcome.Failed) { Failed(id); }
+        // The grant's counter is completed with this same result, as the fleet receipt's own completion will be, so both agree.
+        else if (result.Outcome == LaunchOutcome.Failed) { Finish(id, "failed", result); }
         // Unconfirmed holds its slot only while followed. Registration, failure, or the end of following settles it.
         return result;
     }
@@ -300,7 +301,7 @@ public sealed class AgentPipeLaunch
         if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Started) { Session = session }); }
     }
 
-    public void Failed(Guid id) => Finish(id, "failed", new(LaunchOutcome.Failed, "policy"));
+    public void Failed(Guid id) => Finish(id, "failed", new(LaunchOutcome.Failed) { Code = LaunchService.StartFailedCode });
     internal void FollowingEnded(Guid id, string? observed) => Finish(id, "unconfirmed", new(LaunchOutcome.Unconfirmed), observed);
 
     void Finish(Guid id, string code, LaunchResult result, string? observed = null)
