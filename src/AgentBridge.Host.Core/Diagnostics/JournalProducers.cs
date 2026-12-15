@@ -44,6 +44,38 @@ public static class ExceptionShape
 // UpdateStep's code: the step of the app's update flow (AutoUpdater). Numbers are kept as they are once shipped.
 public enum UpdateStepCode { Check = 1, Download = 2, Install = 3, HostRestart = 4 }
 
+// A delivery record's code is lane * 100 + reason (#737 S3). Numbers are kept as they are once shipped.
+public enum DeliveryLaneCode { Typed = 1, Mailbox = 2, Doorbell = 3 }
+
+public enum DeliveryReasonCode
+{
+    None = 0,
+    Unconfirmed = 1,
+    JournalUnavailable = 2,
+    Ttl = 3,
+    Superseded = 4,
+    TargetEnded = 5,
+    Revoked = 6,
+    PayloadUnavailable = 7,
+    InvalidBody = 8,
+    NoDispatcher = 9,
+    AuthorityChanged = 10,
+    LaneStopped = 11,
+    InvalidDurableBinding = 12,
+    QueueUnavailable = 13,
+    PriorityRefused = 14,
+    TooLargeToVerify = 15,
+    Purged = 16,
+    AccountChanged = 17,
+    StaleRetry = 18,
+    LaneClear = 19,
+    NotTyped = 20,
+    LowDisk = 21,
+    StoreFull = 22,
+    MailboxUnavailable = 23,
+    Other = 99,
+}
+
 // Records for the journal's producers, from typed values only.
 public static class JournalEvents
 {
@@ -113,6 +145,21 @@ public static class JournalEvents
     public static JournalEntry UpdateStep(UpdateStepCode step, JournalOutcome outcome, TimeSpan took, string? version, Exception? failure = null) =>
         JournalContract.Draft(JournalKind.UpdateStep, outcome, (int)step, JournalContract.IsVersion(version) ? version : null, Millis(took),
             exception: failure is null ? null : ExceptionShape.Project(failure));
+
+    // A message's delivery reaching a stage (#737 S3): queued, typed, confirmed (Ok) or left unconfirmed (TimedOut),
+    // with its lane and reason as the code and how long since it was accepted. Never the session, sender or text.
+    public static JournalEntry DeliveryStage(JournalStageName stage, JournalOutcome outcome, DeliveryLaneCode lane, DeliveryReasonCode reason, TimeSpan? took)
+    {
+        var ms = took is { } t ? Math.Max(0, Millis(t)) : (long?)null;
+        return JournalContract.Draft(JournalKind.DeliveryStage, outcome, DeliveryCode(lane, reason), durationMs: ms,
+            stages: [new JournalStage(stage, ms ?? 0)]);
+    }
+
+    // A message refused (Refused) or given up (Cancelled): its lane and closed reason, and how long it had waited.
+    public static JournalEntry DeliveryRefused(JournalOutcome outcome, DeliveryLaneCode lane, DeliveryReasonCode reason, TimeSpan? took) =>
+        JournalContract.Draft(JournalKind.DeliveryRefused, outcome, DeliveryCode(lane, reason), durationMs: took is { } t ? Math.Max(0, Millis(t)) : null);
+
+    static int DeliveryCode(DeliveryLaneCode lane, DeliveryReasonCode reason) => (int)lane * 100 + (int)reason;
 
     // An assembly's release, as its informational version without build metadata; null when it
     // has none the journal can keep.
