@@ -117,8 +117,10 @@ client constant, bound to the private key in the feedback team's isolated tool.
 Only that worker holds the runtime private key; relay, clients and supervising
 agents never receive it. Explicitly approved recovery custody, rotation, old-key
 availability and revocation follow the custody document, not a sender-generated
-key or staging fallback. Missing/unverified production key custody keeps sending
-unavailable; encryption to an unverified recipient is not privacy clearance.
+key or staging fallback. Missing production key custody keeps sending unavailable. For the beta,
+the owner's Dec 14 ruling (feedback-custody.md) lets sending use the compiled production key before
+its custody evidence is recorded; encryption to that recipient is not privacy clearance. The custody
+document records what that ruling changes and what it does not.
 
 The relay sees an authenticated upload request, padded size and opaque envelope,
 not report plaintext. Encryption does not make transport metadata anonymous.

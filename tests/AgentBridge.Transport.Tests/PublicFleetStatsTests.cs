@@ -77,7 +77,7 @@ public sealed class PublicFleetStatsTests
     [InlineData(3, null)]
     [InlineData(0, "lead")]
     [InlineData(3, "one-shot")]
-    public void A_working_session_without_a_display_role_makes_counts_unavailable(int known, string? sessionRole)
+    public void A_working_session_without_a_display_role_is_unattributed_and_never_blanks_the_counts(int known, string? sessionRole)
     {
         var rec = Record(known);
         var missing = Session(known + 1);
@@ -88,8 +88,9 @@ public sealed class PublicFleetStatsTests
 
         var result = Reduce(rec);
 
-        Assert.Equal(PublicFleetStats.Missing(), result);
-        Assert.Equal(PublicFleetStats.Serialize(PublicFleetStats.Missing()), PublicFleetStats.Serialize(result));
+        // Counted in no role: neither its name nor its sessionRole is a fallback.
+        Assert.Equal("available", result.State);
+        Assert.Equal(new PublicRoleCounts(known, 0, 0), result.ByRole);
     }
 
     [Theory]

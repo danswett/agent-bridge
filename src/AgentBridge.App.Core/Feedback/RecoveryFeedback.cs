@@ -26,6 +26,8 @@ static class RecoveryFeedback
             w.WriteString("ExceptionType", ExceptionType(run.Crash));
             if (run.CrashHResult is { } hresult) { w.WriteNumber("HResult", hresult); }
             else { w.WriteNull("HResult"); }
+            if (run.UncleanExits is >= 1 and <= UncleanExitCount.Max) { w.WriteNumber("UncleanExits", run.UncleanExits.Value); }
+            else { w.WriteNull("UncleanExits"); }
             w.WriteEndObject();
             w.WriteEndObject();
         }
@@ -43,7 +45,11 @@ static class RecoveryFeedback
             || root.GetProperty("schema").GetString() != FeedbackLimits.Schema
             || !Date(root.GetProperty("createdAt"), false)) { return false; }
         var r = root.GetProperty("recovery");
-        if (!Fields(r, "Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult")) { return false; }
+        // UncleanExits (#6741) is optional, so a report stored before it existed stays valid.
+        var exits = r.TryGetProperty("UncleanExits", out var count);
+        if (!Fields(r, ["Version", "Stage", "StartedAt", "HangAt", "SecondsStalled", "ExceptionType", "HResult", .. exits ? ["UncleanExits"] : Array.Empty<string>()])
+            || exits && count.ValueKind != JsonValueKind.Null
+                && !(count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var n) && n is >= 1 and <= UncleanExitCount.Max)) { return false; }
         var duration = r.GetProperty("SecondsStalled");
         var hresult = r.GetProperty("HResult");
         return Text(r.GetProperty("Version"), VersionOf) && Text(r.GetProperty("ExceptionType"), ExceptionType)
@@ -64,7 +70,7 @@ static class RecoveryFeedback
         || e.ValueKind == JsonValueKind.String && e.TryGetDateTimeOffset(out _);
     static bool Text(JsonElement e, Func<string?, string?> normalize) => e.ValueKind == JsonValueKind.Null
         || e.ValueKind == JsonValueKind.String && normalize(e.GetString()) is { } known && known == e.GetString();
-    static string? VersionOf(string? value)
+    internal static string? VersionOf(string? value)
     {
         if (value is null || value.Length > 256) { return null; }
         var end = value.IndexOfAny(['-', '+']);

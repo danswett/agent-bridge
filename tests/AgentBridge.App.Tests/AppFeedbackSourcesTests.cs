@@ -271,16 +271,14 @@ public sealed class FeedbackSenderFactoryTests
 
     static FeedbackSenderFactory Factory(AppPreferences prefs, RelayClient? relay) => new(() => prefs, () => relay, new HttpClient());
 
+    // The owner's ruling of Dec 14 (docs/feedback-custody.md): a default install sends with the compiled production key, so only the
+    // relay decides now (none here).
     [Fact]
-    public void Until_production_custody_is_verified_the_compiled_key_opens_nothing()
+    public void A_default_install_sends_with_the_compiled_production_key()
     {
-        // The custody and privacy gates (docs/feedback-custody.md): the issued key is compiled in, but sending stays unavailable until
-        // Quality's matching-key proof, the worker binding and the reviewed sender head are complete.
-        Assert.False(FeedbackSenderFactory.ProductionCustodyVerified);
         var f = Factory(new AppPreferences(), null);
 
-        Assert.Equal(FeedbackAvailability.NoRecipientKey, f.Availability);
-        Assert.Null(f.TryCreate());
+        Assert.Equal(FeedbackAvailability.NoRelay, f.Availability);
         Assert.NotNull(FeedbackRecipient.TryParse(FeedbackSenderFactory.ProductionKeyId, FeedbackSenderFactory.ProductionPublicKey));
     }
 
@@ -299,8 +297,9 @@ public sealed class FeedbackSenderFactoryTests
     [Fact]
     public void The_staging_override_needs_both_the_id_and_the_key()
     {
-        // Half an override is no override, and the compiled production key opens nothing until its custody is verified.
-        Assert.Equal(FeedbackAvailability.NoRecipientKey, Factory(Ready() with { FeedbackKeyId = null }, null).Availability);
+        // Half an override is no override: the compiled production key is used, so only the relay decides (none here).
+        Assert.Equal(FeedbackAvailability.NoRelay, Factory(Ready() with { FeedbackKeyId = null }, null).Availability);
+        Assert.Equal(FeedbackAvailability.NoRelay, Factory(Ready() with { FeedbackPublicKey = null }, null).Availability);
     }
 
     [Fact]
@@ -322,5 +321,26 @@ public sealed class FeedbackSenderFactoryTests
         var f = Factory(Ready(), onClient.Relay);
         Assert.Equal(FeedbackAvailability.Available, f.Availability);
         Assert.NotNull(f.TryCreate());
+    }
+
+    // What a default install actually uploads (owner ruling, Dec 14): an envelope sealed to the compiled production key id; a whole
+    // staging override still wins and seals to its own.
+    [Theory]
+    [InlineData(false, FeedbackSenderFactory.ProductionKeyId)]
+    [InlineData(true, "beta-v1")]
+    [Trait("Category", "Network")]
+    public async Task A_send_seals_to_the_production_key_unless_a_whole_staging_override_is_set(bool staging, string keyId)
+    {
+        await using var relay = await TestRelay.StartAsync(o => o.Feedback.Backend = "local");
+        var phone = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "phone", "pwa");
+        using var http = BlobHttp.CreateClient();
+        var sender = new FeedbackSenderFactory(() => staging ? Ready() : new AppPreferences(), () => phone.Relay, http).TryCreate()!;
+
+        var sent = await sender.SendAsync(new FeedbackBundle("{}"u8.ToArray(), RandomNumberGenerator.GetBytes(16), DateTimeOffset.UnixEpoch, []), default);
+
+        Assert.IsType<FeedbackSendResult.Sent>(sent);
+        var stored = Assert.Single(((AgentBridge.Relay.LocalFeedbackSink)Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions
+            .GetRequiredService<AgentBridge.Relay.FeedbackService>(relay.App.Services).Sink!).Stored);
+        Assert.Equal(keyId, AgentBridge.FeedbackEnvelope.FeedbackEnvelopeV1.Parse(stored.Value).KeyId);
     }
 }

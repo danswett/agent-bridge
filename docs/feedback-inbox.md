@@ -62,7 +62,17 @@ only, and bounds downloads to the relay's 8 MiB limit. `FeedbackBlobSource` filt
 completed blob names through `IFeedbackProcessedReceipts` instead of deleting blobs.
 Receipts must be durable and idempotent, private, and scoped to the container; write one
 only after private and public work succeeds. Replays before the receipt must remain safe
-through the private and public stores' idempotent upserts. No receipt store is wired yet.
+through the private and public stores' idempotent upserts.
+
+`FileFeedbackProcessedReceipts` (#6309) is that store: one file per bundle, named by a hash of the
+bundle name (it holds no name or content), flushed to disk and renamed into place, under a folder
+of the worker's own scoped to the container URI. Recording one that exists is success, and any I/O
+failure is `FeedbackInboxTransientException`, so the bundle stays pending for the next poll. The
+same folder holds the single-writer lock (`IFeedbackInboxWriterLock`): `FeedbackInboxWorker`, given
+it, sweeps only while it alone holds the lock, and a sweep that finds another worker writing is
+skipped and retried on the next poll; a disabled worker touches neither. The container's folder is created private to the
+worker's identity (owner-only on Unix; a protected, owner-only ACL on Windows), and one that already
+exists is checked to be just as private before any receipt in it is trusted: otherwise the sweep stops, transiently.
 
 This slice is tested with fakes only. It does not configure a real private repository,
 key provider, storage identity or schedule deployment. Those adapters must be wired with
@@ -97,7 +107,21 @@ group issue, with a completion marker written last. Retries reuse completed chun
 private first-seen timestamp marker keeps chunk content stable across retries, even when
 the processor observes a different time. A completed bundle is not written twice even
 when its receipt has not yet been saved.
-Unclassified bundles use a separate issue keyed by a hash of the bundle name. This design
+Unclassified bundles use a separate issue keyed by a hash of the bundle name. Each issue's title and header say what the report is (`FeedbackIssueSummary`): its kind (`crash`, `hang`, `unclean-exit`, `clean-exit` or `feedback`), app version, report time, and for a previous-run report its start, exception type and HResult (with a name for common ones). The person's note follows in a fenced block. Every value is checked against a strict shape, so a value that fails it shows as `unknown` and no other sender text reaches the title. An issue filed before this, titled only with its group, is retitled once. The record stays in the comments. This design
 requires exactly one writer at a time; the deployment must enforce that invariant. Duplicate
 group issues stop processing for manual reconciliation. The adapter does not implement a
-receipt store, credential provider or scheduled worker and is tested only against fakes.
+credential provider and is tested only against fakes; the receipt store and the scheduled worker's
+writer lock are `FileFeedbackProcessedReceipts` and `FeedbackInboxWorker` above.
+
+## Run once
+
+`feedback-inbox-run` (`tools/AgentBridge.FeedbackInboxRun`, logic in `FeedbackInboxRunOnce`) is one sweep for the beta
+worker: a scheduled workflow in `danswett/slipgates-feedback` signs in to Azure through GitHub OIDC (`azure/login`, read
+by `DefaultAzureCredential`) and runs it with that repository's `GITHUB_TOKEN`. It takes `--container` and `--vault`
+(https only), `--key` (the recipient key ID), `--secret` and an optional `--secret-version`, and `--public-key`, the
+recorded public key. The secret must carry content type `x25519-raw-base64url` and derive that public key; any other key
+stops the run before anything is filed. Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
+there is no public issue store and no receipt store, so each run reads every stored bundle again and the private store
+files each one once. The workflow's concurrency group keeps one writer. It prints one fixed line and exits 0 (done),
+1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public) or 4 (unavailable for now:
+pending bundles retry at the next run). It never prints decrypted content, a key or an exception message.

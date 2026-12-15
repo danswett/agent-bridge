@@ -1,9 +1,10 @@
 # CI runner reservation and Linux overflow
 
 Windows main product pushes require `[self-hosted, windows, x64, ab-ci, ab-ci-main]`;
-same-repository PR Windows shards 8-9 (of nine) require the disjoint `ab-ci-pr` label only while
-`AB_CI_PR_SHARDS` is `true`; Windows PR shards 1-7, forks, manual runs, Arm64 and app jobs stay
-hosted; `AB_CI_SELF_HOSTED` not `true` sends everything hosted.
+same-repository PR Windows shards require the disjoint `ab-ci-pr` label only while
+`AB_CI_PR_SHARDS` is `true`: with `AB_CI_RUNNER_POOLS` on, whichever shards the PR pool's idle runners
+admit, lightest first like a push; with it off, shards 8-9 (of nine). Other PR shards, forks, manual runs,
+Arm64 and app jobs stay hosted; `AB_CI_SELF_HOSTED` not `true` sends everything hosted.
 
 Main push planning and Merge rule's main-sourced backstop also use `ab-ci-main`
 ([control-plane priority](https://github.com/danswett/agent-bridge/issues/6146)), independently of
@@ -33,7 +34,8 @@ must grant administration read). This change does not alter runners, secrets or 
 
 The `runner-pool` job mints a repository-scoped, administration-read installation token from that
 secret and reads the runner inventory. It is its own hosted job with no checkout, no repository code
-and no `GITHUB_TOKEN` permissions: the token action keeps the token in its job until the post-job
+and no `GITHUB_TOKEN` permission but `actions: read`, used only on a push to read which runner this run's
+own `plan` job holds (run data the public repository already shows): the token action keeps the token in its job until the post-job
 revoke, so it must never share a job with PR code. Only shard lists leave the job.
 Only with repository variable `AB_CI_LINUX_PRODUCT=true` does the same isolated inventory admit Ubuntu product shards to idle
 `[self-hosted, linux, x64, ab-ci-linux]` runners (#6147), independently of the Windows
@@ -67,6 +69,30 @@ Only online, idle runners with every required label count. Product takes no more
 than that snapshot permits; the rest keep their hosted OS. A missing secret (Dependabot runs too),
 token/API errors, timed-out checks, overlapping pools and zero eligible runners all select hosted,
 with warnings for unavailable inventory.
+
+Each VM takes at most `AB_CI_PER_VM_CAP` (default 3, 1-16) Windows CI jobs at once. The check admits, per VM named in a
+Windows runner's name (`ab-ci-vmN-*`), at most the cap minus that VM's busy Windows runners of any pool. Linux runners
+(`ab-ci-linux-vmN-*`) are not counted against it: their idle count bounds Linux shards, so a pull request's Linux shards
+cannot shut a push out of a VM. Above about 3 jobs on
+one VM, a shard took about twice as long as hosted (Dec 14, 683 shards: `Chief\builder-status\CI-SPEED-20261213.txt`).
+GitHub picks which idle runner takes a job, so the cap per VM is approximate; the total admitted is exact. The
+summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no VM is not capped. On a push, this
+run's own `plan` runner is not counted busy: plan runs beside the check and frees its runner before any shard starts
+(Dec 14: a main plan on a VM cut that VM's admission by one). If that read fails, the runner counts as before.
+
+**Static main-push admission (`AB_CI_MAIN_PUSH_SHARDS`, Eng ruling Dec 14).** The check above runs hosted, because it
+holds the App key, so a main push's product waited for a hosted runner before any shard could start (Dec 14 burst: 17
+minutes queued for a 20-second job). With the repository variable `AB_CI_MAIN_PUSH_SHARDS` set to a comma-separated
+Windows shard list without spaces (for example `7,5,6,8`), a push to main skips `runner-pool` and sends exactly those
+shards to `ab-ci-main`; the rest run hosted. `AB_CI_MAIN_PUSH_LINUX_SHARDS` (for example `2,3`) does the same for
+Ubuntu shards 2-4 on `ab-ci-linux` (shard 1 stays hosted); unset, a static main push runs every Ubuntu shard hosted.
+There is no idle snapshot and no per-VM cap: a listed shard queues for its pool rather than going hosted, so size the
+Windows list to fewer than the `ab-ci-main` runners online (leave one for the next push's `plan`) and lead with shard 7,
+the self-hosted NuGet cache writer. The list bounds Windows admission only while `AB_CI_RUNNER_POOLS` is `true`;
+without it every main-push Windows shard goes to `ab-ci-main` as before, and the variable only drops the hosted check.
+Pull requests and other events are unchanged. `AB_CI_MAIN_PUSH_SHARDS` unset or empty is the one kill switch: `runner-pool`
+runs and admits from inventory as above, and the Linux list is ignored. A value that names no shard admits no Windows
+shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, whole ring or not.
 
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only
@@ -126,13 +152,13 @@ claimed here.
    to the exact value `true`. Self-hosted admission also requires
    `AB_CI_SELF_HOSTED=true`; do not silently enable it. Preserve the approved
    `AB_CI_PR_SHARDS` value: only `true` admits same-repository, non-draft PR
-   Windows shards 8-9 to the PR pool. Forks, draft PRs and the other hosted jobs stay
+   Windows shards to the PR pool (the admitted ones, or 8-9 with this switch off). Forks, draft PRs and the other hosted jobs stay
    hosted. A missing prerequisite stops activation pending owner/SRE action.
 
 5. **Verify routing on ordinary qualifying runs.** The CI owner checks a new
    main product push and, if PR shards are enabled, a same-repository,
    non-draft PR product run. Inspect the `Runner pool:` summary, selected
-   shards and actual job labels: main uses `ab-ci-main`, PR shards 8-9 use
+   shards and actual job labels: main uses `ab-ci-main`, admitted PR shards use
    `ab-ci-pr`, and excess or unavailable capacity selects hosted Windows.
    `unknown` inventory is not zero or passing capacity evidence. Record any
    fallback reason; do not force a push or rerun merely to manufacture proof.
@@ -160,7 +186,7 @@ claimed here.
 8. **Roll back through the owner, then verify new routing.** The owner sets
    `AB_CI_RUNNER_POOLS` to `false`, or removes it if the baseline was unset.
    This disables product's idle-capacity snapshot, not the pool reservation:
-   main still requires `ab-ci-main`, and opted-in PR shards 8-9 require `ab-ci-pr`.
+   main still requires `ab-ci-main`, and opted-in PR shards 8-9 require `ab-ci-pr` (no other PR shard).
    Main planning and Merge rule's backstop keep their reserved control route; the evaluator stays hosted. If all-hosted
    operation is needed, the owner separately authorizes setting
    `AB_CI_SELF_HOSTED` to a value other than `true`. Leave other variables,

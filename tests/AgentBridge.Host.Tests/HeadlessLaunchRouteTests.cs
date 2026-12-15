@@ -1,0 +1,293 @@
+using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Protocol;
+using Xunit;
+
+// L3 of headless launch (inbox-contract §6): a headless request never reaches the console launcher. It is settled as a console launch is
+// (workspace, model, permissions, the launch's Copilot account) and the host's headless path takes the result, or it is refused.
+public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
+{
+    private protected override bool UsesRelay => false;
+
+    static LaunchRequest Request() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "go" };
+
+    sealed class Taken : IHeadlessLauncher
+    {
+        public readonly List<HeadlessStart> Seen = [];
+        public bool Composed { get; init; } = true;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
+        {
+            Seen.Add(start);
+            return Task.FromResult(new LaunchResult(LaunchOutcome.Unconfirmed, "keeper starting"));
+        }
+    }
+
+    sealed class Account(LaunchAccount answer) : ILaunchAccount
+    {
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken) => Task.FromResult(answer);
+    }
+
+    [Fact]
+    public async Task A_headless_request_is_settled_with_its_account_then_goes_to_the_headless_path_and_never_starts_a_console()
+    {
+        var taken = new Taken();
+        var request = Request() with { Model = "auto", Permissions = LaunchProtocol.AllowAll };
+        var result = await Launcher(Config(), headless: taken, account: new Account(LaunchAccount.Allowed("fake-pat-headless")))
+            .LaunchAsync(request, "phone");
+
+        Assert.Equal((LaunchOutcome.Unconfirmed, "keeper starting"), (result.Outcome, result.Reason));
+        var start = Assert.Single(taken.Seen);
+        Assert.Equal(("phone", Guid.Parse(request.Request), Config().Workspaces[0].Path, @"C:\fake\copilot.exe", "auto", true),
+            (start.Peer, start.Key, start.Directory, start.Copilot, start.Model, start.AllowAll));
+        Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
+        Assert.Null(start.Environment[Launchers.TokenVariable]);
+        Assert.Empty(starter.Specs);
+    }
+
+    // The launch form offers its Headless tick only while the host has its headless path, composed, and the person's switch is on.
+    [Fact]
+    public async Task Launch_options_offer_headless_only_with_the_path_composed_and_the_switch_on()
+    {
+        Assert.True((await Launcher(Config(), headless: new Taken(), headlessOn: () => true).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => false).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headlessOn: () => true).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headless: new Taken { Composed = false }, headlessOn: () => true).OptionsAsync()).Headless);
+    }
+
+    [Fact]
+    public async Task A_headless_request_the_account_check_refuses_reaches_nothing()
+    {
+        var taken = new Taken();
+        var result = await Launcher(Config(), headless: taken, account: new Account(LaunchAccount.Refuse("no premium interactions left"))).LaunchAsync(Request(), "phone");
+        Assert.Equal((LaunchOutcome.Refused, "no premium interactions left"), (result.Outcome, result.Reason));
+        Assert.Empty(taken.Seen);
+        Assert.Empty(starter.Specs);
+    }
+
+    // The pilot runs a new Copilot session in a plain approved workspace; an isolated workspace, a resume or another agent is refused.
+    [Theory]
+    [InlineData("isolated")]
+    [InlineData("agency")]
+    public async Task The_pilot_takes_only_a_new_copilot_session_in_a_plain_workspace(string which)
+    {
+        var taken = new Taken();
+        var config = which == "isolated" ? Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }) : Config();
+        var result = await Launcher(config, headless: taken).LaunchAsync(Request() with { Agent = which == "agency" ? "agency" : "copilot" }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Empty(taken.Seen);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task Without_a_headless_path_it_is_refused_and_never_starts_a_console()
+    {
+        var result = await Launcher(Config()).LaunchAsync(Request(), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("headless", result.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
+    const string Session = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+
+    // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
+    sealed class Playing(Fixture f) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public readonly List<HeadlessStart> Seen = [];
+        public LaunchOutcome Answer = LaunchOutcome.Started;
+        public bool KeeperEnds;
+        public string? NamedBefore;
+        public bool OwnsIt = true;
+        // The keeper path answers Started with the session but never commits (it found the session already named).
+        public bool NoCommit;
+
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
+        {
+            Seen.Add(start);
+            if (KeeperEnds) { start.Ended?.Invoke(); }
+            if (Answer != LaunchOutcome.Started) { return Task.FromResult(new LaunchResult(Answer, "the headless launch was refused (test)")); }
+            f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+            if (!NoCommit) { start.Committed?.Invoke(Session); }
+            return Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session });
+        }
+
+        public string? Named(Guid key) => NamedBefore;
+
+        public bool Owns(Guid key, SessionProcess process) => OwnsIt && process.Id == 7100;
+    }
+
+    // A Started answer with no commit (the keeper path found the session named after this launch's own Named check) is followed all the same.
+    [Fact]
+    public async Task A_started_answer_without_a_commit_is_still_bound_and_registered()
+    {
+        var playing = new Playing(f) { NoCommit = true };
+        var launcher = Launcher(Config(), headless: playing);
+        var registered = new List<string>();
+        launcher.RequestRegistered += (_, s) => registered.Add(s);
+        var result = await launcher.LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+        Assert.Equal([Session], registered);
+        Assert.True(launcher.LaunchedSession(Session, source.ProcessOf(Session)));
+    }
+
+    // At host start a headless launch a restart left unfinished is finished: one its keeper named is bound once the session registers under
+    // that keeper; one never named is given up. A console launch's unfinished record is not this path's.
+    [Fact]
+    public void At_host_start_an_unfinished_headless_launch_is_bound_or_given_up()
+    {
+        var named = Guid.NewGuid();
+        var unnamed = Guid.NewGuid();
+        var console = Guid.NewGuid();
+        var file = new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
+        foreach (var key in new[] { named, unnamed }) { file.Preparing(key, "", "fleet", headless: true); }
+        file.Preparing(console, "", "fleet");
+        f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+        var launcher = Launcher(Config(), headless: new Recovering(new Playing(f) { NamedBefore = Session }, named));
+
+        launcher.RecoverHeadless();
+
+        // Read once, after the recovery logged (a reader holding the file while the launcher saves would fault the launcher's record).
+        Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("recovered after a restart")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+        var reread = new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
+        Assert.Empty(reread.UnfinishedHeadless());
+        Assert.True(reread.Unfinished(console));
+    }
+
+    sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => inner.LaunchAsync(start, ct);
+        public string? Named(Guid key) => key == named ? inner.NamedBefore : null;
+        public bool Owns(Guid key, SessionProcess process) => key == named && inner.Owns(key, process);
+    }
+
+    // A process the keeper does not run, registered under the session the keeper named, is never taken for it: the launch's record is
+    // given up once FollowFor runs out, nothing is registered and no terminal row is written.
+    [Fact]
+    public async Task A_session_registered_by_a_process_the_keeper_does_not_run_is_never_bound()
+    {
+        var playing = new Playing(f) { OwnsIt = false };
+        var launcher = Launcher(Config(), headless: playing, follow: TimeSpan.FromMilliseconds(300));
+        var steps = new List<string>();
+        launcher.RequestRegistered += (_, s) => steps.Add($"registered {s}");
+
+        var result = await launcher.LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => s => steps.Add($"terminal {s}"), () => null);
+
+        Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
+        Assert.Empty(steps);
+        Assert.False(launcher.LaunchedSession(Session, source.ProcessOf(Session)));
+    }
+
+    // A worker role's MCP narrowing (launch.workerMcp) rides Copilot's command line, which the keeper's ACP runtime does not take yet.
+    [Fact]
+    public async Task A_headless_launch_with_a_worker_role_is_refused_before_anything_is_prepared()
+    {
+        var playing = new Playing(f);
+        var prepared = 0;
+        var result = await Launcher(Config(), headless: playing)
+            .LaunchWorkerAuditedAsync(Request() with { Role = "builder" }, "agent:worker", _ => { prepared++; return _ => { }; }, () => null);
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("worker role", result.Reason);
+        Assert.Equal(0, prepared);
+        Assert.Empty(playing.Seen);
+    }
+
+    // MESSAGING's m144: an audited headless launch, an ungranted fleet worker's or a person's, is held to what a console launch is: the audit's
+    // intent before anything starts, then, once its session registers, the launch's record bound to the session's process, the audit's
+    // terminal row and RequestRegistered (the fleet name, the role seat), in that order.
+    [Theory]
+    [InlineData("worker")]
+    [InlineData("person")]
+    public async Task An_audited_headless_launch_is_prepared_bound_and_registered_as_a_console_launch_is(string who)
+    {
+        var playing = new Playing(f);
+        var launcher = Launcher(Config(), headless: playing);
+        var steps = new List<string>();
+        launcher.RequestRegistered += (_, s) => steps.Add($"registered {s}");
+        Action<string>? Prepare(Guid _) { steps.Add($"intent {playing.Seen.Count}"); return s => steps.Add($"terminal {s}"); }
+        var request = Request();
+
+        var result = who == "worker" ? await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", Prepare, () => null)
+            : await launcher.LaunchAuditedAsync(request, "phone", Prepare);
+
+        Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+        Assert.Equal(["intent 0", $"terminal {Session}", $"registered {Session}"], steps);
+        var process = source.ProcessOf(Session);
+        Assert.True(launcher.LaunchedSession(Session, process));
+        Assert.Equal(who == "worker", launcher.LaunchedBy(Guid.Parse(request.Request), Session, process));
+        Assert.Empty(starter.Specs);
+    }
+
+    // The pilot's agent launch is the plain ungranted worker's (the owner's Dec 13 16:24 rule); a grant's or a script's fleet launch needs an
+    // isolated worktree, which a headless session does not take yet. Refused before anything is prepared.
+    [Fact]
+    public async Task An_agents_granted_or_a_scripts_fleet_headless_launch_is_refused_before_anything_is_prepared()
+    {
+        var playing = new Playing(f);
+        var launcher = Launcher(Config(), headless: playing);
+        var prepared = 0;
+        Action<string>? Prepare(Guid _) { prepared++; return _ => { }; }
+
+        var granted = await launcher.LaunchAuditedAsync(Request(), "agent:worker", Prepare, () => null);
+        var fleet = await launcher.LaunchFleetAsync(Request(), "agent:script", Prepare);
+
+        Assert.Equal((LaunchOutcome.Refused, LaunchOutcome.Refused), (granted.Outcome, fleet.Outcome));
+        Assert.Equal(0, prepared);
+        Assert.Empty(playing.Seen);
+    }
+
+    // A refusal from the keeper path, or the keeper gone before it named a session, leaves no unfinished launch record behind (one would
+    // refuse every by-record check: "an unfinished launch has no durable process binding"), and nothing is registered.
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("keeper-ended")]
+    public async Task A_headless_launch_that_starts_nothing_gives_up_what_it_prepared(string how)
+    {
+        var playing = how == "refused" ? new Playing(f) { Answer = LaunchOutcome.Refused } : new Playing(f) { Answer = LaunchOutcome.Unconfirmed, KeeperEnds = true };
+        var launcher = Launcher(Config(), headless: playing);
+        var gone = new List<string>();
+        launcher.RequestNotStarted += _ => gone.Add("not-started");
+        launcher.RequestFailed += _ => gone.Add("failed");
+        var terminal = 0;
+
+        var result = await launcher.LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => terminal++, () => null);
+
+        Assert.NotEqual(LaunchOutcome.Started, result.Outcome);
+        Assert.Equal([how == "refused" ? "not-started" : "failed"], gone);
+        Assert.Equal(0, terminal);
+        Assert.False(launcher.LaunchedSession(Session, null));
+    }
+
+    // A replay of a launch whose keeper already named its session (after a host restart) answers with it; nothing is prepared again. Its
+    // record left unfinished by the restart is bound once the session registers under the keeper.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_replayed_headless_launch_answers_with_its_named_session_and_prepares_nothing(bool unfinished)
+    {
+        var playing = new Playing(f) { NamedBefore = Session };
+        var key = Guid.NewGuid();
+        if (unfinished)
+        {
+            new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Preparing(key, "", "fleet", headless: true);
+            f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+        }
+        var launcher = Launcher(Config(), headless: playing);
+        var registered = new List<string>();
+        launcher.RequestRegistered += (_, s) => registered.Add(s);
+        var prepared = 0;
+        var result = await launcher.LaunchWorkerAuditedAsync(Request() with { Request = key.ToString("D") }, "agent:worker", _ => { prepared++; return _ => { }; }, () => null);
+
+        Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+        Assert.Equal(0, prepared);
+        Assert.Empty(playing.Seen);
+        Assert.Equal(unfinished ? [Session] : [], registered);
+        if (unfinished) { Assert.True(launcher.LaunchedSession(Session, source.ProcessOf(Session))); }
+    }
+}

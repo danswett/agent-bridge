@@ -2285,11 +2285,12 @@ machine, online ones first, then the account's offline machines (#213):
 - **When an update is ready** (owner decision on #689, 6674007815; Product, 6674016765; Creative,
   6674096426): a per-machine setting, a two-choice picker, never a toggle. Each choice carries its
   note.
-  - **Restart to update**, *For a machine you use*: the default, for a new install and any machine
-    not set. A release downloads in the background and waits for the person's Restart to update
-    (#516); after six hours it says "Needs you", at most daily.
-  - **Install between turns**, *For a machine agents use*: the owner sets it on dev boxes and VMs
-    until #384's machine role exists. Running turns and pending questions never hold automatic
+  - **Restart to update**, *For a machine you use*: only when a person chooses it. A release
+    downloads in the background and waits for the person's Restart to update (#516); after six
+    hours it says "Needs you", at most daily.
+  - **Install between turns**, *For a machine agents use*: the default, for a new install and any
+    machine not set (owner, Dec 14 15:09: machines take updates as often as they are offered); a
+    person's explicit Restart to update is kept. Running turns and pending questions never hold automatic
     installation (#6500, #6530); with a complete readable snapshot, it installs promptly, not at a
     six-hour backstop. Idle snapshots still settle for five seconds, with no two-minute wait.
     Unread snapshots retain their separate hold. The six-hour threshold governs reminders only:

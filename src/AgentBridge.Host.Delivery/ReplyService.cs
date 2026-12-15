@@ -32,6 +32,10 @@ public sealed class ReplyOptions
     // does not name is legacy and unchanged; an inbox-owned session is refused before any console work.
     public IInputOwnership? InputOwnership { get; init; }
 
+    // r-c staging: where an inbox-owned session's replies go instead (the host binds HostInboxDelivery.ReplyAsync, over InboxReplies). Null keeps the r-0
+    // console-retired refusal; either way nothing is read or typed for such a session.
+    public Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? InboxReply { get; init; }
+
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
 
     // How long the transcript is watched for the reply once its keys have gone. Generous,
@@ -248,7 +252,8 @@ public sealed partial class ReplyService : ISessionReplier
         if (request.ClaimGeneration == Guid.Empty) { return Refused("claim generation must be a nonempty UUID"); }
         if (string.IsNullOrWhiteSpace(request.Id) || request.Id.Length > 1024) { return Refused("a canonical session id is required"); }
         // r-0: a session whose input the inbox owns never takes console input (§6 exclusive inputOwner); nothing is read or typed.
-        if (options.InputOwnership?.InboxOwns(request.Id) == true) { return Refused(IInputOwnership.ConsoleRetired); }
+        if (options.InputOwnership?.InboxOwns(request.Id) == true)
+        { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
         const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
         var authority = request.ClearAuthorization;
         if (authority is not null && !authority.Current()) return Refused(Revoked);
@@ -278,11 +283,16 @@ public sealed partial class ReplyService : ISessionReplier
                 return (new(AnswerOutcome.Unconfirmed, $"{store} history could not be checked ({e.GetType().Name}); retry the same UUID to recheck history, not a new reply") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }, false);
             }
         }
-        var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log),
+        DeliveryTimeline? timeline = null;
+        var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => timeline = new DeliveryTimeline(options.Time, "reply", key, log),
             t => options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
                 ? history.DeliverAsync(request, peer ?? "", () => DeliverAsync(request, key, peer ?? "", t, person))
                 : DeliverAsync(request, key, peer ?? "", t, person), settled =>
-            log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}"),
+            {
+                var streak = StaleStreak(request.Id, key, settled.Outcome == AnswerOutcome.Stale);
+                if (streak.Quiet) { if (timeline is not null) { timeline.Quiet = true; } return; }
+                log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}{streak.Note}");
+            },
             recheck: prior => Task.FromResult(prior is { Outcome: AnswerOutcome.Unconfirmed, KeyDisposition: ReplyKeyDisposition.NoKeysSent } &&
                 Mailbox?.Find(request, person, peer ?? "") is { Outcome: AnswerOutcome.Delivered } delivered ? delivered : null),
             owner: (key, owner), foreign: () => Task.FromResult(
@@ -294,6 +304,28 @@ public sealed partial class ReplyService : ISessionReplier
                 && (request.Intent != ReplyIntent.Steer || confirmation(EscapedApproval.Shown(cleared.Text)) is not null);
         return revoked
             ? Refused(Revoked) with { KeyDisposition = result.KeyDisposition } : result;
+    }
+
+    // A lane retries a stale handoff about every 2 s with a new attempt UUID. Per target: the first StaleLogged in a row
+    // are logged, the last of them naming the quiet; then one line per StaleEvery, each naming the first and latest attempt;
+    // the run's end says how long it was. A stale run is a symptom to see once, not a log flood (tester log 2026-12-14).
+    internal const int StaleLogged = 3, StaleEvery = 30;
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int Count, Guid First)> staleRuns = new(StringComparer.Ordinal);
+
+    (bool Quiet, string Note) StaleStreak(string target, Guid attempt, bool stale)
+    {
+        if (!stale)
+        {
+            return staleRuns.TryRemove(target, out var ended) && ended.Count > StaleLogged
+                ? (false, FormattableString.Invariant($"; after {ended.Count} stale attempts in a row from {ended.First.ToString()[..8]}")) : (false, "");
+        }
+        // Ended sessions never end their run here; a bounded map loses only some log marks.
+        if (staleRuns.Count >= 256 && !staleRuns.ContainsKey(target)) { staleRuns.Clear(); }
+        var run = staleRuns.AddOrUpdate(target, _ => (1, attempt), (_, r) => (r.Count + 1, r.First));
+        return run.Count < StaleLogged ? (false, "")
+            : run.Count == StaleLogged ? (false, FormattableString.Invariant($"; {StaleLogged} in a row, later ones logged every {StaleEvery}th until one is not stale"))
+            : run.Count % StaleEvery == 0 ? (false, FormattableString.Invariant($"; {run.Count} stale attempts in a row from {run.First.ToString()[..8]}"))
+            : (true, "");
     }
 
     // Whether any key could have reached the session while a reply is delivered (docs/design/reply-deduplication.md "Preserve delivery outcomes").
@@ -666,7 +698,9 @@ public sealed partial class ReplyService : ISessionReplier
                         || !processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == pid && p.StartedAt == process.StartedAt))
                         return Changed();
                     var latest = input.Read();
-                    if (!latest.Readable || latest.Asking || latest.Resumed) return Changed();
+                    // A session launched with no prompt has no transcript until its first one: the same not-yet-written proof the
+                    // first-reply hold above accepted, not a changed target (a lane retry to it was stale until a person typed there).
+                    if (latest.Readable ? latest.Asking || latest.Resumed : !(noTranscriptYet && from == 0 && NotYetWritten(transcript, live))) return Changed();
                     return Freshness();
                     string Changed() { retryChanged = true; return retryChangedReason; }
                 }

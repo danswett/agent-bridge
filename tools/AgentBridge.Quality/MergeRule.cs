@@ -187,7 +187,7 @@ sealed record MainFact(string State, string Reason)
 }
 
 /// <summary>A commit status on the head: GitHub keeps every one posted, newest last by time.</summary>
-sealed record StatusFact(string Context, string State, string? Description, string? Creator, DateTimeOffset CreatedAt);
+sealed record StatusFact(string Context, string State, string? Description, string? Creator, DateTimeOffset CreatedAt, string? TargetUrl = null);
 
 /// <summary>
 /// A submitted review. <c>IsBot</c> is GraphQL's typename, which no user account can claim.
