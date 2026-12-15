@@ -374,7 +374,9 @@ status. Agent mail and queued owner replies require no pending question; a filed
 retained authority does not, but every doorbell key still requires a transcript with nothing asking.
 For mail with retained live authority, remote messaging off holds agent and system mail, not owner
 words or filed person replies; a ring for those words never makes held mail readable. After a
-restart, recovered mail of every class uses the remote-gated recovery authority. A revoked message
+restart, recovered mail of every class uses the remote-gated recovery authority, except owner mail
+filed from a queued owner reply (#6215), which recovers on the owner queue's fence behind the lane's
+switch and is held while no owner queue is wired. A revoked message
 a page still holds keeps the whole ring until dropped.
 
 **Output.** Plain text in three fixed sections, each with a host
