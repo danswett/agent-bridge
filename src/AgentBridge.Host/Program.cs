@@ -755,6 +755,8 @@ async Task<int> ServeAsync(HostHandover handover)
         renewalDays: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: var policy } ? policy.CredentialDays : null) : null;
     // Made here, not beside RemoteDiagnostics, because launches record into it too (#737).
     var diagnosticsJournal = new DiagnosticsJournal(TimeProvider.System, Path.Combine(identity.Folder, "diagnostics-journal.jsonl"));
+    // #742: an exception nothing caught is kept as its type and frames only, for the app to offer on its next launch.
+    AppDomain.CurrentDomain.UnhandledException += (_, e) => HostCrashes.RecordFatal(diagnosticsJournal, e.ExceptionObject, HostVersion());
     // Bound to the readiness scan once that exists: a launch asks the cached scan and never reads an agent's files.
     Func<string, bool> hooksNotSetUp = static _ => false;
     var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id), Fenced, inputOwnership, headless);
@@ -1121,6 +1123,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var senderOutbox = OperatingSystem.IsWindows() ? new AgentBridge.Host.Lite.LiteSenderOutbox(identity.Folder) : null;
     var control = new HostControl(new HostControlOptions
     {
+        Crashes = () => HostCrashes.From(diagnosticsJournal.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries, DateTimeOffset.UtcNow),
         Profile = profile,
         Folder = identity.Folder,
         Version = HostVersion(),
