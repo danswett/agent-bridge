@@ -151,11 +151,12 @@ export function currentReply(snapshot, session) {
   return live < 0 ? voice.response : turn.parts.slice(0, live + 1).filter((p) => p.kind === 'response' && p.text).map((p) => p.text).join('\n\n');
 }
 
-export function turnView(t, inline = null) {
+// machineName(id) -> a known machine's name, or null: an agent's prompt names the machine it came from.
+export function turnView(t, inline = null, machineName = null) {
   if (t.unreadable) { return h('section', { class: 'history-turn', dataset: { turn: t.id } }, h('p', { class: 'history-meta' }, WORDS.unreadable)); }
   const from = t.kind === 'notification' ? 'notification' : t.kind === 'scheduled' ? 'schedule' : t.prompt?.from ?? 'person';
   // A relay message is stored as the person's, so the origin is read before the layout is chosen.
-  const origin = t.prompt ? historyPromptOrigin(t.prompt, t.kind) : null;
+  const origin = t.prompt ? historyPromptOrigin(t.prompt, t.kind, machineName) : null;
   const prompt = !t.prompt ? null
     : origin ? originView(origin, t.at)
       : from === 'person'
@@ -209,6 +210,9 @@ export class HistoryView {
   #ticker;
   #inline = null;
   #records = new Map();
+
+  // machineName(id) -> a known machine's name, or null (turnView).
+  machineName = null;
 
   // onLoadEarlier(): the person asked for the page before the oldest turn (the button, or Try again).
   onLoadEarlier = null;
@@ -308,7 +312,7 @@ export class HistoryView {
       if (old?.turn !== t || old.keptQuestions !== keptQuestions || old.placements?.length !== placements.length || placements.some((p, i) => old.placements[i] !== p || !old.node.contains(p))) {
         // Build around placeholders so a live question is never detached while its turn updates.
         const holders = new Map(placements.map((p) => [p, h('span')]));
-        const fresh = turnView(t, { ...inline, slot: holders.get(inline.slot) ?? inline.slot, records: new Map([...inline.records ?? []].map(([id, p]) => [id, holders.get(p) ?? p])) });
+        const fresh = turnView(t, { ...inline, slot: holders.get(inline.slot) ?? inline.slot, records: new Map([...inline.records ?? []].map(([id, p]) => [id, holders.get(p) ?? p])) }, this.machineName);
         const originals = new Map([...holders].map(([p, placeholder]) => [placeholder, p]));
         const previousPrompt = node?.querySelector(':scope > .prompt-origin');
         const nextPrompt = fresh.querySelector(':scope > .prompt-origin');
@@ -359,7 +363,7 @@ export class HistoryView {
       batch.unshift(t);
       const places = questionPlaces(t, this.#inline);
       this.hosted ||= places.placements.includes(this.#inline.slot);
-      this.#drawn.set(t.id, { turn: t, node: turnView(t, this.#inline), ...places });
+      this.#drawn.set(t.id, { turn: t, node: turnView(t, this.#inline, this.machineName), ...places });
     }
     if (batch.length) {
       const nodes = batch.map((t) => this.#drawn.get(t.id).node);
