@@ -59,15 +59,89 @@ public sealed partial class AgentCredentialsTests
     [Fact]
     public void A_launched_session_keeps_its_own_credential_and_a_resume_replaces_the_binding()
     {
-        var store = Store();
-        var token = store.Mint(Sess, "launch-1", 100, Started, AgentProtocol.ScopeRead);
-        var own = store.Attribute(Under(100, Started), Live((Sess, 100, Started)), true);
+        var token = Store().Mint(Sess, "launch-1", 100, Started, AgentProtocol.ScopeRead);
+        var own = Store().Attribute(Under(100, Started), Live((Sess, 100, Started)), true);
         Assert.False(own.Issued);
         Assert.Equal(("launch-1", AgentProtocol.ScopeRead), (own.Accepted!.LaunchId, own.Accepted.Scope));
+        // The old process has ended.
+        var store = new AgentCredentials(root, "machine1", rootAlive: (pid, _) => pid != 100);
         var resumed = store.Attribute(Under(500, Started.AddHours(1)), Live((Sess, 500, Started.AddHours(1))), true);
         Assert.True(resumed.Issued);
         Assert.Equal(1, store.Count);
         Assert.Null(store.Check(token, Under(100, Started)).Accepted);
+    }
+
+    [Fact]
+    public void A_launched_credential_bound_to_its_launcher_or_keeper_is_kept_and_never_replaced_or_widened()
+    {
+        var store = Store();
+        var token = store.Mint(Sess, "launch-1", 50, Started, AgentProtocol.ScopeRead);
+        var wrapped = new ProcessAncestry([new PeerProcess(300, Started.AddMinutes(5), "agent-bridge-host.exe"),
+            new PeerProcess(100, Started.AddSeconds(2), "copilot.exe"), new PeerProcess(50, Started, "launcher.exe")], true);
+        var held = store.Attribute(wrapped, Live((Sess, 100, Started.AddSeconds(2))), true);
+        Assert.False(held.Issued);
+        Assert.Equal(("launch-1", AgentProtocol.ScopeRead, 1), (held.Accepted!.LaunchId, held.Accepted.Scope, held.Accepted.Depth));
+        // A keeper the caller does not run under, still alive: refused, the launch's credential untouched.
+        Assert.Equal("outside-session", store.Attribute(Under(100, Started.AddSeconds(2)), Live((Sess, 100, Started.AddSeconds(2))), true).Refusal);
+        Assert.Equal(1, store.Count);
+        Assert.Equal("launch-1", store.Check(token, wrapped).Accepted?.LaunchId);
+    }
+
+    [Fact]
+    public void A_launched_credential_that_expires_while_its_process_runs_blocks_attribution_of_that_process()
+    {
+        var clock = new Clock(Started);
+        var store = Store(clock);
+        store.Mint(Sess, "launch-1", 100, Started, AgentProtocol.ScopeRead, lifetime: TimeSpan.FromHours(1));
+        clock.Now = Started.AddHours(2);
+        var live = Live((Sess, 100, Started));
+        Assert.Equal("revoked", store.Attribute(Under(100, Started), live, true).Refusal);
+        Assert.Equal("revoked", Store(clock).Attribute(Under(100, Started), live, true).Refusal);
+        Assert.Equal(0, store.Count);
+        // Bound to a keeper outside the chain: another incarnation is refused too while the keeper runs.
+        Assert.Equal("revoked", store.Attribute(Under(500, Started.AddHours(1)), Live((Sess, 500, Started.AddHours(1))), true).Refusal);
+    }
+
+    [Fact]
+    public void An_expired_launched_credential_whose_block_cannot_be_saved_stays_until_it_is()
+    {
+        Directory.CreateDirectory(Path.Combine(root, AgentCredentials.RevokedFileName));
+        var clock = new Clock(Started);
+        var store = Store(clock);
+        store.Mint(Sess, "launch-1", 100, Started, AgentProtocol.ScopeRead, lifetime: TimeSpan.FromHours(1));
+        clock.Now = Started.AddHours(2);
+        var live = Live((Sess, 100, Started));
+        Assert.Equal("revoked", store.Attribute(Under(100, Started), live, true).Refusal);
+        Assert.Equal(1, Store(clock).Count);
+        Directory.Delete(Path.Combine(root, AgentCredentials.RevokedFileName));
+        var restarted = Store(clock);
+        Assert.Equal("revoked", restarted.Attribute(Under(100, Started), live, true).Refusal);
+        Assert.Equal(0, restarted.Count);
+        Assert.Equal("revoked", Store(clock).Attribute(Under(100, Started), live, true).Refusal);
+    }
+
+    [Fact]
+    public void A_waiting_adoption_sets_the_scope_for_its_own_process_only()
+    {
+        var store = Store();
+        store.Adopt(Sess, 100, Started, AgentProtocol.ScopeRead);
+        Assert.Equal("outside-session", store.Attribute(Under(500, Started.AddHours(1)), Live((Sess, 500, Started.AddHours(1))), true).Refusal);
+        var adopted = store.Attribute(Under(100, Started), Live((Sess, 100, Started)), true);
+        Assert.True(adopted.Issued);
+        Assert.Equal((AgentCredentials.AdoptedLaunch, AgentProtocol.ScopeRead, 0), (adopted.Accepted!.LaunchId, adopted.Accepted.Scope, adopted.Accepted.Depth));
+    }
+
+    [Fact]
+    public void An_attribution_is_audited_before_it_is_saved_and_an_audit_failure_saves_nothing()
+    {
+        var store = Store();
+        var live = Live((Sess, 100, Started));
+        var countAtAudit = -1;
+        Assert.Equal("audit-unavailable", store.Attribute(Under(100, Started), live, true, _ => throw new IOException("disk")).Refusal);
+        Assert.Equal("audit-unavailable", store.Attribute(Under(100, Started), live, true, _ => false).Refusal);
+        Assert.Equal(0, Store().Count);
+        Assert.True(store.Attribute(Under(100, Started), live, true, _ => { countAtAudit = Store().Count; return true; }).Issued);
+        Assert.Equal((0, 1), (countAtAudit, Store().Count));
     }
 
     [Fact]

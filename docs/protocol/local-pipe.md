@@ -431,9 +431,13 @@ by that session's own process id and start time (within 1 s, as the mailbox bind
 `{ "principal", "scope", "expiresAt" }`: Phase 1 is grantless, so `read+reply+launch` at depth 0. The host records an
 ordinary session credential bound to that process, with a random hash no token matches (`launchId` `ancestry`). It
 expires, ends with its process, is replaced when the session resumes under a new process, and is revoked by
-`agent.revoke` like any other. A session launched with its own credential gets that credential back, with its own scope
-and expiry. A new record writes one audit row (`agent.hello`, `accepted`, `attributed by process ancestry`); if it cannot
-be written the record is removed and the hello refused `audit-unavailable`.
+`agent.revoke` like any other. A credential already bound to a process in the chain (the session's own, or the launcher or
+keeper it runs under) is the one the caller gets, with its own scope, depth and expiry, never a wider one. A launched or
+adopted credential bound to a process outside the chain is never replaced: the hello is refused `outside-session`. One
+that expires while its process runs blocks attribution of the session until that process ends or a person adopts it. An adoption waiting to be claimed sets the
+terms: its scope, `launchId` `adopted`, for its process only. A new record writes one audit row (`agent.hello`,
+`accepted`, `attributed by process ancestry`) before it is saved or used; if the row cannot be written nothing is saved
+and the hello is refused `audit-unavailable`.
 
 Refusals: `ancestry-unreadable` (the walk stopped early, or a session's pid in it has no readable start),
 `ancestry-ambiguous` (two sessions' processes in the chain), `outside-session` (not an agent caller, no discovered Copilot
