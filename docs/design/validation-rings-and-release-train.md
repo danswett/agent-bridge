@@ -363,7 +363,9 @@ timing for now, not its design. With the variable unset, nothing changes.
   same publish-gate, sign and publish jobs. It publishes only the commit it validated, re-reads main's head at publish
   and publishes nothing if main moved to an unvalidated tip, refuses a commit already released, and refuses one whose
   x64 R0 or R1 (`full.yml`) isn't green or after a red daily whole ring. `dev` and `critical` count against 4 a day;
-  `train`, dispatched by `publish-pending` once the newest release is 4 hours old, doesn't.
+  `train`, dispatched by `publish-pending` once the newest release is 4 hours old, doesn't. `publish-pending
+  --release-train true` (the variable's value) dispatches it at main's head only when that head would pass the guard,
+  no release run is going and no train ran for that head yet; it wakes on its schedule and when CI or Full finishes on main.
 - **Flip order.** The variable stays unset until the release dispatch has shipped and Quality or the Chief has read
   one dispatched release end to end, and until ACP #7218's dev pre-release has shipped through today's per-push path.
 
