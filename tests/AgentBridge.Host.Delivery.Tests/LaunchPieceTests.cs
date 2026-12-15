@@ -1519,6 +1519,17 @@ public sealed class LaunchPieceTests : IDisposable
     {
         Assert.True(StartupQuestions.CopilotReady(["  Current   Sessions", "╻▄▄▄▄▄▄", "┃", "╹▀▀▀▀▀▀"]));
         Assert.True(StartupQuestions.CopilotReady([" ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab"]));
+        // 1.0.125's plain box, as the fleet's sessions draw it (composer samples): a '❯' row
+        // between '─' rules, its footer with no "/ commands" under it, then blank rows.
+        string[] plain = ["  Current   Sessions", "", " ~\\repos  main", "────────", "❯", "────────", " ● Claude Opus · 1x", "", ""];
+        Assert.True(StartupQuestions.CopilotReady(plain));
+        Assert.True(StartupQuestions.CopilotReady(plain[..6]));
+        Assert.True(StartupQuestions.CopilotInputBoxSeen(plain));
+        Assert.True(StartupQuestions.CopilotReady([.. plain[..4], "! ls", .. plain[5..]]));
+        // The same rows in output, with more drawn below them, are not its box; nor is a ruled
+        // row with no prompt glyph.
+        Assert.False(StartupQuestions.CopilotReady([.. plain[..7], " more output", " and more"]));
+        Assert.False(StartupQuestions.CopilotReady([.. plain[..4], " text", .. plain[5..]]));
         // Before its window is drawn, and while it asks about the folder (1.0.105, seen live).
         Assert.False(StartupQuestions.CopilotReady(["  Current   Sessions   Issues   Pull requests   Gists"]));
         Assert.False(StartupQuestions.CopilotReady(["╭─────╮", "│ Confirm folder trust", "│ Do you trust the files in this folder?", "│ ❯ 1. Yes", "│ ↑/↓ to navigate · enter to select · esc to cancel", "╰─────╯"]));

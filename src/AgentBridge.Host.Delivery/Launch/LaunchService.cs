@@ -1850,14 +1850,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (screen.Rows is not { } rows) { p.UnreadableReads++; return screen; }
         p.LastReadAt = now;
         p.EverReady |= StartupQuestions.CopilotReady(rows);
-        p.FooterSeen = false;
-        p.InputBoxSeen = false;
-        for (var i = 0; i < rows.Count; i++)
-        {
-            var row = rows[i].TrimStart();
-            p.FooterSeen |= row.Contains(" / commands ", StringComparison.Ordinal);
-            p.InputBoxSeen |= row.StartsWith('\u257B') && i + 1 < rows.Count && rows[i + 1].TrimStart().StartsWith('\u2503');
-        }
+        p.FooterSeen = rows.Any(r => r.TrimStart().Contains(" / commands ", StringComparison.Ordinal));
+        p.InputBoxSeen = StartupQuestions.CopilotInputBoxSeen(rows);
         return screen;
     }
 
