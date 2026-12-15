@@ -154,8 +154,9 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
-    // mcp.shim (#7455): false registers every agent's MCP server as the host itself, not the shim (McpShimStage). On unless exactly false.
-    public bool McpShim { get; init; } = true;
+    // mcp.shim (#7455): true registers every agent's MCP server as the shim (McpShimStage); otherwise the host itself. Off unless exactly
+    // true: the shim ships off until it is proven on a fleet machine (Eng's release gate for #7559), and pre-releases reach outside testers.
+    public bool McpShim { get; init; }
     // relayMessages.enabled (#5671, X2): composes the relay message sender route, lane and socket. Off unless exactly true.
     public bool RelayMessages { get; init; }
     public string LoadStatus => $"relay load sharing is {(LoadEnabled ? "on" : "off")} (load.enabled); machine totals and per-session numbers only";

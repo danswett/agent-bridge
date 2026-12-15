@@ -321,12 +321,15 @@ public sealed class HostSettingsTests : IDisposable
     }
 
     [Fact]
-    public void The_mcp_shim_kill_switch_is_set_by_config_and_refuses_anything_but_a_boolean()
+    // Off unless exactly true (Eng's release gate for #7559: the shim ships off until it is proven on a fleet machine).
+    public void The_mcp_shim_is_off_by_default_set_by_config_and_refuses_anything_but_a_boolean()
     {
-        Assert.True(With("{}").Settings.McpShim);
+        Assert.False(With("{}").Settings.McpShim);
         Assert.Contains("mcp.shim is not true or false", With("""{"mcp":{"shim":"off"}}""").Problem);
         With("{}");
-        Assert.Equal(1, Run("config", "set", "mcp.shim", "no"));
+        Assert.Equal(1, Run("config", "set", "mcp.shim", "yes"));
+        Assert.False(HostSettings.Load(folder).Settings.McpShim);
+        Assert.Equal(0, Run("config", "set", "mcp.shim", "true"));
         Assert.True(HostSettings.Load(folder).Settings.McpShim);
         Assert.Equal(0, Run("config", "set", "mcp.shim", "false"));
         Assert.False(HostSettings.Load(folder).Settings.McpShim);
