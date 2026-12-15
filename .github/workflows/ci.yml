@@ -1889,7 +1889,7 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File quality/lab/test-scripts.ps1
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes') || contains(fromJSON(env.SUITES), 'post-receipt')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes') || contains(fromJSON(env.SUITES), 'post-receipt') || contains(fromJSON(env.SUITES), 'merge-rule-sweep')) }}
         with:
           dotnet-version: '10.0.404'
       - name: The native receipts publisher refuses bad input and preserves exact status bodies
@@ -1905,9 +1905,9 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'red-minutes')) }}
         run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~RedMinutesCommandTests
       - name: The Merge rule sweep cancels only stuck Merge rule runs, offline
+        # A stand-in for gh: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'merge-rule-sweep')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-merge-rule-sweep.ps1
+        run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~MergeRuleSweepTests
       - name: .NET for the native Quality command callers
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test') || contains(fromJSON(env.SUITES), 'pwa-site-csp')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0

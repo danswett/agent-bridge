@@ -148,6 +148,15 @@ public sealed class MergeRuleSweepTests
             MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, false, Gh, holderFile: holders, holderMax: 10);
             Assert.Equal(("", 0), (Writes(), File.ReadAllLines(holders).Length));
 
+            // A young holder starts its clock at once, not after the waiting limit; a run GitHub lists pending (waiting in the
+            // lock queue, whatever its judge says) is never a holder.
+            Reset(); File.WriteAllText(holders, "");
+            Set("queued", Run(72, 2, judgeQueued: true));
+            Set("pending", Run(73, 2, pr: 2, judgeQueued: true));
+            MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, false, Gh, holderFile: holders, holderMax: 10);
+            Assert.Equal(("", 0), (Writes(), Calls("/runs/73/")));
+            Assert.Equal($"721 {Now.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'}", Assert.Single(File.ReadAllLines(holders)));
+
             // A waiting run past its limit: forced with the holder file, plainly cancelled without it.
             Reset(); Set("pending", Run(71, 45), Keeper());
             MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, false, Gh, holderFile: holders, holderMax: 10);
@@ -157,6 +166,27 @@ public sealed class MergeRuleSweepTests
             Assert.Equal("c:71", Writes());
         }
         finally { File.Delete(holders); }
+    }
+
+    // The workflow runs this command, with the holder rule, and not only on its cron (GitHub drops it under load): also when
+    // CI's push run on main finishes, and only that run of CI.
+    [Fact]
+    public void The_sweep_workflow_runs_the_native_sweep_with_holders_on_its_cron_and_after_mains_ci()
+    {
+        var yaml = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "merge-rule-sweep.yml"));
+        var doc = new YamlDotNet.RepresentationModel.YamlStream();
+        doc.Load(new StringReader(yaml));
+        var root = (YamlDotNet.RepresentationModel.YamlMappingNode)doc.Documents[0].RootNode;
+        var on = (YamlDotNet.RepresentationModel.YamlMappingNode)root["on"];
+        var run = (YamlDotNet.RepresentationModel.YamlMappingNode)on["workflow_run"];
+        Assert.Equal(("[CI]", "[completed]", "[main]"), (Flow(run["workflows"]), Flow(run["types"]), Flow(run["branches"])));
+        var job = (YamlDotNet.RepresentationModel.YamlMappingNode)((YamlDotNet.RepresentationModel.YamlMappingNode)root["jobs"])["sweep"];
+        var condition = Regex.Replace(job["if"].ToString(), @"\s+", " ");
+        Assert.Contains("github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository", condition, StringComparison.Ordinal);
+        Assert.Contains("agent-bridge-quality.dll merge-rule-sweep", yaml, StringComparison.Ordinal);
+        Assert.Contains("--holder-file .sweep/holders.txt --holder-max-minutes 10", yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain(".ps1", yaml, StringComparison.Ordinal);
+        static string Flow(YamlDotNet.RepresentationModel.YamlNode n) => "[" + string.Join(",", ((YamlDotNet.RepresentationModel.YamlSequenceNode)n).Children) + "]";
     }
 
     [Fact]

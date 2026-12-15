@@ -251,7 +251,8 @@ static class MergeRuleSweepCommand
         // first of all: that is how GitHub lists the one whose judge holds the lock waiting for a runner, holding every other up.
         foreach (var entry in all.OrderBy(e => locks && e.Status == "queued" ? 0 : 1).ThenBy(e => e.Since).ThenBy(e => e.Id))
         {
-            if (!dead.Contains(entry.Id) && (now - entry.Since).TotalMinutes <= Math.Min(waitingMax, runningMax)) continue;
+            // A queued run is read at any age with the holder rule on, so its clock starts at its first sighting.
+            if (!dead.Contains(entry.Id) && !(locks && entry.Status == "queued") && (now - entry.Since).TotalMinutes <= Math.Min(waitingMax, runningMax)) continue;
             // Verify before writing: 2 reads a run, at most MaxReads a sweep; past that it waits for the next sweep.
             if (reads + 2 > MaxReads) { deferred++; continue; }
             reads += 2;
