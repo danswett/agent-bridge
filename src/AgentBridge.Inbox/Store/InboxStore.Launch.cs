@@ -4,7 +4,8 @@ namespace AgentBridge.Inbox.Store;
 // session that keeper named (keeper.session, L3), once named. Both live in the keeper column as "<identity> <session>", inside its
 // MaxNameBytes bound, so no schema change and no new rows (BootstrapDb unchanged); an identity never holds a space. Given up: an empty
 // keeper column, which no identity can be (Register refuses an empty one): a row still starting when a host restarted and its keeper never
-// registered within the grace. The row stays, so the request never starts again; the person relaunches under a new request.
+// registered within the grace. The row stays, so the request never starts again (until a full store prunes it, below); the person
+// relaunches under a new request.
 // Suspended ("* <session>"): an app update stopped the keeper between turns, and the session is kept for a new keeper to load (Resume, then
 // Register at the new nonce). Resume failed ("! <session>"): that load failed; the session stays the launch's and is not loaded again.
 public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset StartedAt, string? Session = null)
@@ -20,8 +21,10 @@ public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset Starte
         ? new(nonce, keeper, started, session) : new(nonce, column, started);
 }
 
-// f2 launch-once rows (§7.6, `launches`): one per request ID, never a second start. Rows are kept (no GC yet); MaxLaunches bounds them and
-// BootstrapDb charges them.
+// f2 launch-once rows (§7.6, `launches`): one per request ID, never a second start. MaxLaunches bounds them and BootstrapDb charges them.
+// A launch is never refused for this bookkeeping (owner, Dec 15): at the cap the oldest finished row (given up, or its named session no
+// longer inbox-owned: ended, or moved back to the console) is pruned to make room. Only a store whose every row is live (starting,
+// registered, suspended, or its session still inbox-owned) refuses.
 public sealed partial class InboxStore
 {
     internal const int MaxLaunches = 128;
@@ -33,7 +36,7 @@ public sealed partial class InboxStore
         using (new HostGate(host))
         lock (gate)
         {
-            return Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches ? "backpressure: launches"
+            return Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches && Finished() is null ? "backpressure: launches"
                 : Measure().Wal + LaunchWal > limits.WalBackpressure ? "backpressure: wal" : null;
         }
     }
@@ -74,6 +77,12 @@ public sealed partial class InboxStore
         });
     }
 
+    // The oldest finished row, if any (by start, then request id). Read under the store's lock; at most MaxLaunches rows.
+    Guid? Finished() => Rows("SELECT request, nonce, keeper, started FROM launches WHERE keeper IS NOT NULL ORDER BY started, request",
+            r => (Request: r.GetGuid(0), Row: LaunchRow.Read(r.GetGuid(1), r.GetString(2), new DateTimeOffset(r.GetInt64(3), TimeSpan.Zero))))
+        .Where(x => x.Row.GivenUp || x.Row is { Suspended: false, Session: { } session } && OwnerOf(session) != InputOwner.Inbox)
+        .Select(x => (Guid?)x.Request).FirstOrDefault();
+
     public IReadOnlyList<(Guid Request, LaunchRow Row)> StartingLaunches() => Rows("SELECT request, nonce, started FROM launches WHERE keeper IS NULL",
         r => (r.GetGuid(0), new LaunchRow(r.GetGuid(1), null, new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero))));
 
@@ -82,7 +91,11 @@ public sealed partial class InboxStore
     {
         using var t = Begin();
         if (Scalar<long>("SELECT count(*) FROM launches WHERE request = $0", requestId) > 0) { return "known-request"; }
-        if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches) { return "backpressure: launches"; }
+        if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches)
+        {
+            if (Finished() is not { } old) { return "backpressure: launches"; }
+            Exec("DELETE FROM launches WHERE request = $0", old);
+        }
         // New custody, like an admission: it leaves the completion headroom above the admission threshold to accepted work (§4).
         if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
         Exec("INSERT INTO launches VALUES($0, $1, NULL, $2)", requestId, nonce, clock().UtcTicks);
