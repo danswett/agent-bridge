@@ -1639,7 +1639,10 @@ start within about a minute; a queue that grows is the signal to add runners or 
   Offline checks still accept `--runners FILE --jobs DIR` and optional `--now ISO-8601`.
 
   **The one alternative to the guard: a run by hand on main.** `(<guard>) || github.event_name == 'workflow_dispatch' &&
-  github.ref == 'refs/heads/main' && inputs.use_ab_ci` may also reach the pool, to try it before `AB_CI_SELF_HOSTED` flips.
+  github.ref == 'refs/heads/main' && inputs.use_ab_ci` may also reach the pool, to try it before `AB_CI_SELF_HOSTED` flips,
+  and in `ci.yml` `product`, so a release dispatch (`critical-release`, `release=dev|train`) with `use_ab_ci` ticked runs
+  the Windows shards runner pool admits to idle `ab-ci-pr` runners instead of queueing for hosted ones (Dec 15: a critical
+  release's plan and shards waited over 20 minutes for hosted runners); signing, packing and publishing stay hosted.
   `use_ab_ci` must be declared as a **boolean** `workflow_dispatch` input (`type: boolean, default: false`); the lint
   fails a workflow that reads it otherwise, since a string `'false'` is non-empty and so true. Only people with write
   access can dispatch, and only main's workflow file runs.

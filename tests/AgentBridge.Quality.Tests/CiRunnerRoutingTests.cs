@@ -165,6 +165,40 @@ public sealed class CiRunnerRoutingTests
         }));
     }
 
+    // Dec 15: a release dispatched on main with use_ab_ci (the guard's one alternative) routes as a same-repo pull request:
+    // admitted idle ab-ci-pr, the rest hosted. Unticked, another ref, or a shard not admitted stays hosted.
+    [Theory]
+    [InlineData("refs/heads/main", "true", "true", 7, "windows-latest", true, "ab-ci-pr")]
+    [InlineData("refs/heads/main", "true", "true", 7, "windows-latest", false, "windows-latest")]
+    [InlineData("refs/heads/main", null, "true", 7, "windows-latest", true, "windows-latest")]
+    [InlineData("refs/heads/other", "true", "true", 7, "windows-latest", true, "windows-latest")]
+    [InlineData("refs/heads/main", "true", "false", 7, "windows-latest", true, "ab-ci-pr")]
+    [InlineData("refs/heads/main", "true", "true", 1, "windows-11-arm", true, "windows-11-arm")]
+    [InlineData("refs/heads/main", "true", "true", 2, "ubuntu-latest", true, "ubuntu-latest")]
+    public void A_release_dispatch_with_use_ab_ci_takes_admitted_idle_pr_runners(
+        string gitRef, string? useAbCi, string enabled, int shard, string os, bool admitted, string expected)
+        => Assert.Equal(expected, ProductRoute("workflow_dispatch", shard, enabled, "true", false, os, "true", admitted, "[]",
+            extra: new() { ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi }));
+
+    // ... and only that dispatch reads the runner inventory for its admission, as a pull request does; unticked or another ref reads none.
+    [Theory]
+    [InlineData("refs/heads/main", "true", true)]
+    [InlineData("refs/heads/main", null, false)]
+    [InlineData("refs/heads/other", "true", false)]
+    public void A_release_dispatch_with_use_ab_ci_reads_the_runner_inventory(string gitRef, string? useAbCi, bool expected)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        var step = ((YamlSequenceNode)((YamlMappingNode)jobs["runner-pool"])["steps"]).Children.OfType<YamlMappingNode>()
+            .Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "pool-credentials");
+        Assert.Equal(expected, MergeRuleTests.IfExpression.Evaluate(step["if"].ToString(), new Dictionary<string, string?>
+        {
+            ["github.event_name"] = "workflow_dispatch", ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi,
+            ["vars.AB_CI_SELF_HOSTED"] = "true", ["github.repository"] = "owner/repo", ["github.event.pull_request.draft"] = null,
+        }));
+    }
+
     static object? ProductRoute(string eventName, int shard, string enabled, string prShards, bool fork,
         string os, string reserved, bool idle, string linux, string linuxEnabled = "true", Dictionary<string, string?>? extra = null)
     {

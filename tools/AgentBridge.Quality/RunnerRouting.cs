@@ -32,13 +32,14 @@ static partial class RunnerRouting
     internal const string MainPushShards = "contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard))";
     internal const string MainPushLinuxShards = "contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard))";
     internal const string ProductHybrid = "${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || " + MainPushLinuxShards + ")) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && "
-        + ProductCapacity + ")) && " + Guard + " && fromJSON(" + ProductPools + ") || matrix.os }}";
+        + ProductCapacity + ")) && ((" + Guard + ") || " + Dispatch + ") && fromJSON(" + ProductPools + ") || matrix.os }}";
     static readonly string[] Privileged = ["pull_request_target", "workflow_run"];
     // What the native plan producer may put in ci.yml product's matrix; the source pin holds the ordered map.
     internal static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
     static readonly HashSet<string> Needed = [.. Conjuncts(Expr.Parse(Guard)).Select(c => c.ToString())];
-    // The one alternative (R8b): a run by hand on main with use_ab_ci, to try the pool before the variable flips. Only
+    // The one alternative (R8b): a run by hand on main with use_ab_ci, to try the pool before the variable flips, or (ci.yml
+    // product) to run a release dispatch's admitted Windows shards on idle ab-ci-pr runners. Only
     // people with write access can dispatch, and only main's workflow runs. Exactly "(guard) || <this>", as one conjunct.
     internal const string Dispatch = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci";
     static readonly string GuardOrDispatch = Expr.Parse($"({Guard}) || {Dispatch}").ToString();
