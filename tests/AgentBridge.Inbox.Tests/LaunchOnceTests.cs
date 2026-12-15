@@ -60,6 +60,45 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Single(spawner.Spawned);
     }
 
+    // An app update suspends a named keeper's row: its session stays the launch's and inbox-owned, the stopping keeper can never register
+    // again, and only the keeper spawned at the resume's nonce takes the row back, re-acked for the same session. A failed load marks it.
+    [Fact]
+    public async Task A_suspended_launch_is_taken_back_only_by_the_resumed_keeper_and_a_failed_load_marks_it()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = Assert.Single(spawner.Spawned).Nonce;
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(await Keeper(nonce).RegisterAsync());
+        Assert.False(store!.Suspend(request, "keeper-1")); // not named yet
+        Assert.Null(store.NameSession(request, "keeper-1", session));
+        Assert.False(store.Suspend(request, "keeper-2"));
+        Assert.True(store.Suspend(request, "keeper-1"));
+        Assert.Equal((true, false, session), (store.Launch(request)!.Suspended, store.Launch(request)!.Registered, store.Launch(request)!.Session));
+        Assert.Equal((request, session), Assert.Single(store.SuspendedLaunches()));
+        Assert.Equal(request, store.LaunchOf(session));
+        Assert.Equal("stale-nonce", store.Register(request, nonce, "keeper-1"));
+        Assert.Equal(LaunchRow.SuspendedCode, store.NameSession(request, "keeper-1", session));
+        Assert.Equal("invalid-keeper", store.Register(request, store.Launch(request)!.Nonce, "*"));
+        var resumed = Guid.NewGuid();
+        Assert.True(store.Resume(request, resumed));
+        Assert.Null(store.Register(request, resumed, "keeper-3"));
+        Assert.Null(store.Register(request, resumed, "keeper-3"));
+        Assert.Equal("wrong-keeper", store.Register(request, resumed, "keeper-4"));
+        Assert.Null(store.NameSession(request, "keeper-3", session));
+        Assert.Equal("session-named", store.NameSession(request, "keeper-3", Guid.NewGuid().ToString("D")));
+        Assert.False(store.Resume(request, Guid.NewGuid())); // registered again: not suspended
+        Assert.True(store.Suspend(request, "keeper-3"));
+        var again = Guid.NewGuid();
+        Assert.True(store.Resume(request, again));
+        Assert.False(store.FailResume(request, resumed));
+        Assert.True(store.FailResume(request, again));
+        Assert.Equal((true, session), (store.Launch(request)!.ResumeFailed, store.Launch(request)!.Session));
+        Assert.Equal(LaunchRow.ResumeFailedCode, store.Register(request, again, "keeper-5"));
+        Assert.Empty(store.SuspendedLaunches());
+        Assert.False(store.Resume(request, Guid.NewGuid()));
+    }
+
     // The keeper reconnect (Dec 14): a row a host restart left starting is given up after the grace, never replaced (its spawn parameters are
     // not persisted). Its late original is refused, its request answers host-restarted, and this incarnation's own launch is untouched.
     [Fact]
