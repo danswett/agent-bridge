@@ -50,6 +50,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public TimeSpan CommitWait { get; init; } = TimeSpan.FromSeconds(90);
     // Past CommitWait, how often the keeper is looked at until it names a session or is gone (HeadlessStart.Ended).
     public TimeSpan KeeperCheck { get; init; } = TimeSpan.FromSeconds(2);
+    public TimeSpan EndSend { get; init; } = TimeSpan.FromSeconds(5);
     // After a composition over a store, when the rows a host restart left starting are given up (HeadlessLaunch's registration grace).
     public TimeSpan SweepAfter { get; init; } = HeadlessLaunch.RegistrationGrace;
     // What the sweep waits on before it runs (tests release it); by default SweepAfter.
@@ -169,7 +170,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     KeeperProcess? Stored(Guid key)
     {
-        if (Existing()?.Launch(key)?.Keeper is not { } identity) { return null; }
+        return Existing()?.Launch(key)?.Keeper is { } identity ? Process(identity) : null;
+    }
+
+    static KeeperProcess? Process(string identity)
+    {
         var parts = identity.Split(' ')[0].Split(':');
         return parts.Length == 2 && int.TryParse(parts[0], out var pid) && long.TryParse(parts[1], out var ticks) && ticks is >= 0 and <= 3155378975999999999
             ? new(pid, new DateTimeOffset(ticks, TimeSpan.Zero)) : null;
@@ -330,6 +335,51 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public void GiveUpResume(Guid key, string session, string reason) => GiveUpResume(key, session, reason, null);
 
+    // An app update's stop, deliveries already held: the keepers connected now are suspended, all or none (InboxStore.SuspendAll), and asked to
+    // end, so the update can replace the files they run from; the new host resumes their sessions. False while a session is in a turn: the
+    // update waits for it (Chief, Dec 15: no turn is interrupted). A keeper not connected now is not suspended, and the update waits for it.
+    // The end is sent before the stop is accepted (the host's stop closes the pipes). A keeper it does not reach stays suspended (its link
+    // broken, it reconnects, is refused stale-nonce and exits) and the stop is refused (Complete false): all of them are then resumed as after
+    // an abandoned stop. Null if busy.
+    public async Task<KeeperSuspension?> SuspendForUpdateAsync()
+    {
+        try
+        {
+            if (Existing() is not { } current) { return new([], true); }
+            var keepers = Channels.Connected().Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
+                .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
+            if (keepers.Count == 0) { return new([], true); }
+            var (busy, suspended) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
+            if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
+            using var bound = new CancellationTokenSource(EndSend);
+            var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
+                .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
+            var missed = sent.Count(s => !s);
+            var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
+            log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
+                : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
+            return new(ended, missed == 0);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
+            return null;
+        }
+    }
+
+    // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's
+    // drain until it exits, and one the end did not reach exits only once its link breaks), however long that takes.
+    public async Task KeepersEndedAsync(IReadOnlyList<KeeperProcess> ended, CancellationToken ct)
+    {
+        if (alive is null) { return; }
+        var told = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(30);
+        while (ended.Any(alive))
+        {
+            if (DateTimeOffset.UtcNow > told) { log("headless keepers suspended for an abandoned update have not exited yet; their sessions resume once they do"); told = DateTimeOffset.MaxValue; }
+            await Task.Delay(KeeperCheck, ct);
+        }
+    }
+
     // From the resume's nonce, or a still-suspended row's (taken now): marked resume-failed, so it is never loaded again. A keeper that
     // registered meanwhile is ended. Another state having won (resumed, given up) changes nothing.
     void GiveUpResume(Guid key, string session, string reason, Guid? nonce)
@@ -371,3 +421,6 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 }
+
+// HeadlessLauncher.SuspendForUpdateAsync: the suspended keepers' processes, and whether every one of them was asked to end.
+public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool Complete);

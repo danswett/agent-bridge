@@ -52,6 +52,39 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(InboxHost.Dispatching, host.Outcome(claimed)!.Value.Receipt.Reason);
     }
 
+    // An app update suspends the connected keepers all or none: not while any of their sessions is in a turn (a live claim), and once
+    // suspended no claim is made for the session, so its queued operation waits for the resumed keeper.
+    [Fact]
+    public void An_update_suspends_keepers_only_between_turns_all_or_none_and_holds_their_claims()
+    {
+        using var store = Store();
+        (Guid Request, string Keeper, string Session) Named(string keeper)
+        {
+            var (request, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+            Assert.Null(store.BeginLaunch(request, nonce));
+            Assert.Null(store.Register(request, nonce, keeper));
+            Assert.Null(store.NameSession(request, keeper, session));
+            return (request, keeper, session);
+        }
+        var (a, b) = (Named("keeper-a"), Named("keeper-b"));
+        var waiting = Admit(store, E(a.Session));
+        var turn = Admit(store, E(b.Session));
+        Assert.Null(store.Transition(turn, store.Outcome(turn)!.Value.Revision, store.Outcome(turn)!.Value.Receipt.Uncertain(InboxHost.Dispatching)));
+
+        var (busy, none) = store.SuspendAll([(a.Request, a.Keeper), (b.Request, b.Keeper)]);
+        Assert.Equal(b.Session, busy);
+        Assert.Empty(none);
+        Assert.True(store.Launch(a.Request)!.Registered);
+
+        var (idle, suspended) = store.SuspendAll([(a.Request, a.Keeper), (b.Request, "keeper-x")]); // b: not that keeper's row
+        Assert.Null(idle);
+        Assert.Equal(a.Request, Assert.Single(suspended));
+        Assert.Equal((true, true), (store.Launch(a.Request)!.Suspended, store.Launch(b.Request)!.Registered));
+        var o = store.Outcome(waiting)!.Value;
+        Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+        Assert.Equal((S.Queued, false), (store.Outcome(waiting)!.Value.Receipt.State, store.Outcome(waiting)!.Value.Receipt.Reconciling));
+    }
+
     [Fact]
     public async Task One_drainer_per_session_until_it_ends()
     {
