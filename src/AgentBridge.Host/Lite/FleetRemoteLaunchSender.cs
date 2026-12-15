@@ -137,7 +137,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
                     or InvalidOperationException or TimeoutException or OperationCanceledException)
                 {
-                    if (read == 2 || deadline.IsCancellationRequested) { cause.Value = "roster-" + e.GetType().Name; return Refuse("roster-unavailable"); }
+                    if (read == 2 || deadline.IsCancellationRequested) { cause.Value = RosterCause(e); return Refuse("roster-unavailable"); }
                 }
             }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
@@ -240,4 +240,20 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var matches = hosts.Where(id => id.StartsWith(target[13..], StringComparison.Ordinal)).Distinct().ToList();
         return matches.Count == 1 ? matches[0] : null;
     }
+
+    // Which roster refusal stopped a launch, as a fixed word for the sending host's log line (HOME, Dec 15: the type alone,
+    // roster-InvalidOperationException, could not say which of eight refusals it was). Never the message, which can name accounts.
+    internal static string RosterCause(Exception e) => "roster-" + (e.Message switch
+    {
+        var m when m.StartsWith("refused: off:", StringComparison.Ordinal) => "off",
+        var m when m.StartsWith("refused: notConnected:", StringComparison.Ordinal) => "notConnected",
+        var m when m.StartsWith("refused: notSameAccount:", StringComparison.Ordinal) => "notSameAccount",
+        var m when m.Contains("isn't connected to the relay", StringComparison.Ordinal) => "disconnected",
+        var m when m.Contains("connection changed", StringComparison.Ordinal) => "connectionChanged",
+        var m when m.Contains("account changed", StringComparison.Ordinal) || m.Contains("no authenticated account scope", StringComparison.Ordinal) => "accountChanged",
+        var m when m.Contains("still being published", StringComparison.Ordinal) => "publicationPending",
+        var m when m.Contains("membership changed", StringComparison.Ordinal) => "membershipChanged",
+        var m when m.Contains("retained fleet", StringComparison.Ordinal) => "retainedChanged",
+        _ => e.GetType().Name,
+    });
 }

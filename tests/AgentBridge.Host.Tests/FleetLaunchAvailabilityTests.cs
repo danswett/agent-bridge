@@ -67,6 +67,22 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
         Assert.Equal(0, link.Launches);
     }
 
+    // HOME (Dec 15): a refused roster read says which refusal it was, in a fixed word, never the message.
+    [Theory]
+    [InlineData("refused: off: own-account messaging is off or killed", "roster-off")]
+    [InlineData("refused: notConnected: this host has no relay connection right now (signed in as account ...1234)", "roster-notConnected")]
+    [InlineData("refused: notSameAccount: this host is signed in as account ...1234 but its relay connection is for account ...5678", "roster-notSameAccount")]
+    [InlineData("refused: this host isn't connected to the relay", "roster-disconnected")]
+    [InlineData("refused: the fleet connection changed during lookup", "roster-connectionChanged")]
+    [InlineData("refused: the fleet connection has no authenticated account scope", "roster-accountChanged")]
+    [InlineData("refused: the host account changed during lookup", "roster-accountChanged")]
+    [InlineData("refused: local fleet registry update is still being published", "roster-publicationPending")]
+    [InlineData("refused: fleet membership changed during lookup", "roster-membershipChanged")]
+    [InlineData("refused: retained fleet history expired", "roster-retainedChanged")]
+    [InlineData("something else", "roster-InvalidOperationException")]
+    public void A_refused_roster_read_names_its_refusal(string message, string cause) =>
+        Assert.Equal(cause, FleetRemoteLaunchSender.RosterCause(new InvalidOperationException(message)));
+
     // Eng (#7524 follow-up): one failed roster read is read again, and a second read that succeeds sends the launch.
     [Fact]
     public async Task A_roster_read_that_fails_once_is_read_again_before_sending()
