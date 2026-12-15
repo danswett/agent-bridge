@@ -42,7 +42,8 @@ public sealed class KeeperDrain : IDisposable
     // Test-only: runs at the start of each pass; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action? Fault { get; set; }
 
-    // §7.5 reattach for this session only, then a first drain. The scoped host only reconciles at start; its first dispatch is this ordered pass.
+    // §7.5 reattach for this session only, then a first drain. The scoped host reconciles at start, and each pass retries that until it completes;
+    // its first dispatch is this ordered pass.
     public async Task StartAsync(CancellationToken ct = default)
     {
         await host.StartAsync(ct);
@@ -60,6 +61,9 @@ public sealed class KeeperDrain : IDisposable
             {
                 Volatile.Write(ref again, 0);
                 Fault?.Invoke();
+                // Retained claims the start could not reconcile (its negotiation or a query failed) are retried first; an unreachable runtime
+                // hands nothing off this pass, so a later pass retries both.
+                if (!await host.ReconcileAsync(ct)) { continue; }
                 foreach (var id in Queued())
                 {
                     ct.ThrowIfCancellationRequested();

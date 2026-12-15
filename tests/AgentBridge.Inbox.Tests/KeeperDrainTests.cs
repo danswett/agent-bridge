@@ -168,6 +168,55 @@ public sealed class KeeperDrainTests : IDisposable
         _ = start.ContinueWith(_ => { }, TaskScheduler.Default);
     }
 
+    // A keeper whose start could not negotiate reconciles its retained claims on a later pass, without being recreated and without a resend:
+    // the journal-admitted claim settles forward, and the claim the journal proves was never sent is delivered once.
+    [Fact]
+    public async Task Retained_claims_are_reconciled_once_a_failed_startup_negotiation_recovers()
+    {
+        using var host = Store();
+        var (admitted, absent) = (Admit(host, E()), Admit(host, E()));
+        foreach (var id in new[] { admitted, absent })
+        {
+            var o = host.Outcome(id)!.Value;
+            Assert.Null(host.Transition(id, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+        }
+        Assert.Null(host.BeginSubmit(admitted, 1, InboxHost.Dispatching));
+        Assert.Null(host.EndSubmit(admitted, 1, new(Outcome.Admitted, "native-1"))); // the previous keeper's call was admitted; its receipt never settled
+
+        runtime.FailNegotiations = 2; // the host's start and the keeper's first pass
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        Assert.All(new[] { admitted, absent }, id => Assert.True(host.Outcome(id)!.Value.Receipt.Reconciling));
+        Assert.Empty(runtime.Order);
+
+        await drain.DrainAsync();
+        Assert.Equal((S.ProviderAdmitted, false), (host.Outcome(admitted)!.Value.Receipt.State, host.Outcome(admitted)!.Value.Receipt.Reconciling));
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(absent)!.Value.Receipt.State);
+        await drain.DrainAsync();
+        Assert.Equal([absent], runtime.Order);
+    }
+
+    // A runtime query that fails during reconciliation is asked again on a later pass: the never-arrived attempt is then proven and sent once.
+    [Fact]
+    public async Task A_retained_claim_whose_runtime_query_failed_is_reconciled_on_a_later_pass()
+    {
+        using var host = Store();
+        var id = Admit(host, E());
+        var o = host.Outcome(id)!.Value;
+        Assert.Null(host.Transition(id, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+        Assert.Null(host.BeginSubmit(id, 1, InboxHost.Dispatching)); // the previous keeper died mid-call: only the runtime can say it never arrived
+
+        (runtime.Query, runtime.FailQueries) = (true, 2); // the host's start and the keeper's first pass
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        Assert.True(host.Outcome(id)!.Value.Receipt.Reconciling);
+        Assert.Empty(runtime.Order);
+
+        await drain.DrainAsync();
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State);
+        Assert.Equal([id], runtime.Order);
+    }
+
     sealed class Runtime : IInboxAdapter
     {
         readonly Dictionary<Guid, int> sends = [];
@@ -176,11 +225,13 @@ public sealed class KeeperDrainTests : IDisposable
         public readonly HashSet<Guid> RefuseOnce = [];
         public TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int FailNegotiations;
+        public bool Query;
+        public int FailQueries;
         public int Sends(Guid id) { lock (sends) { return sends.GetValueOrDefault(id); } }
         public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Interlocked.Decrement(ref FailNegotiations) >= 0
             ? Task.FromException<Negotiation>(new IOException("runtime not ready"))
             : Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
-            .Where(c => c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
+            .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
             lock (sends) { sends[e.Fields.OperationId] = sends.GetValueOrDefault(e.Fields.OperationId) + 1; Order.Add(e.Fields.OperationId); }
@@ -190,7 +241,10 @@ public sealed class KeeperDrainTests : IDisposable
             if (held is not null) { Hold = null; return held.Task; }
             return Task.FromResult(new AdapterResult(Outcome.Admitted, "native"));
         }
-        public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => Task.FromResult(new AdapterResult(Outcome.Unknown));
+        // With Query on, the runtime proves an operation it never took (after FailQueries failures), and nothing it took is in this fake.
+        public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => !Query ? Task.FromResult(new AdapterResult(Outcome.Unknown))
+            : Interlocked.Decrement(ref FailQueries) >= 0 ? Task.FromException<AdapterResult>(new IOException("runtime query failed"))
+            : Task.FromResult(Sends(id) == 0 ? new AdapterResult(Outcome.Evidence, ProvenNoEffect: true) : new AdapterResult(Outcome.Unknown));
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();

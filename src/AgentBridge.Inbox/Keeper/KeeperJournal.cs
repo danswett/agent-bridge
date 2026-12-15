@@ -74,33 +74,37 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
     {
         var none = new AdapterResult(Outcome.Evidence, Reason: NotSubmitted, ProvenNoEffect: true);
         if (store.Submission(operationId) is not { State: not KeeperState.NotSubmitted } row) { return none; }
-        if (declared?.Allows(Cap.DurableIngestionQuery) == true && await RuntimeQuery(operationId, ct) is { Outcome: Outcome.Evidence } q)
+        Exception? failed = null;
+        if (declared?.Allows(Cap.DurableIngestionQuery) == true && await RuntimeQuery(operationId, ct, e => failed = e) is { Outcome: Outcome.Evidence } q)
         {
             if (q.State is not null) { return q; }
-            if (q.ProvenNoEffect && row.State == KeeperState.Submitting && await Absent(operationId, row.Attempt, ct)) { return none; }
+            if (q.ProvenNoEffect && row.State == KeeperState.Submitting && await Absent(operationId, row.Attempt, ct, e => failed = e)) { return none; }
         }
-        return row is { State: KeeperState.Admitted, Result: var r } ? new(Outcome.Evidence, r!.NativeId, State: ReceiptState.ProviderAdmitted) : new(Outcome.Unknown, Reason: Submitting);
+        if (row is { State: KeeperState.Admitted, Result: var r }) { return new(Outcome.Evidence, r!.NativeId, State: ReceiptState.ProviderAdmitted); }
+        // A runtime that could not be asked has not answered: the failure goes to the caller, which asks again, rather than a lasting unknown.
+        if (failed is not null) { throw new IOException("keeper: the runtime's outcome query failed", failed); }
+        return new(Outcome.Unknown, Reason: Submitting);
     }
 
     // The runtime's proof that an uncertain attempt never arrived clears it for a same-row retry. It is asked again holding the operation, so
     // no call of this keeper for it is in flight; if one is, there is no proof yet.
-    async Task<bool> Absent(Guid operationId, long attempt, CancellationToken ct)
+    async Task<bool> Absent(Guid operationId, long attempt, CancellationToken ct, Action<Exception> failed)
     {
         if (!Enter(operationId)) { return false; }
         try
         {
             return store.Submission(operationId) is { State: KeeperState.Submitting } row && row.Attempt == attempt
-                && await RuntimeQuery(operationId, ct) is { Outcome: Outcome.Evidence, State: null, ProvenNoEffect: true }
+                && await RuntimeQuery(operationId, ct, failed) is { Outcome: Outcome.Evidence, State: null, ProvenNoEffect: true }
                 && store.EndSubmit(operationId, attempt, new(Outcome.Refused, Reason: "runtime:no-effect", ProvenNoEffect: true)) is null;
         }
         finally { Leave(operationId); }
     }
 
     // A failed runtime query is no answer; the committed journal still is.
-    async Task<AdapterResult?> RuntimeQuery(Guid operationId, CancellationToken ct)
+    async Task<AdapterResult?> RuntimeQuery(Guid operationId, CancellationToken ct, Action<Exception> failed)
     {
         try { return await runtime.QueryOutcomeAsync(operationId, ct); }
-        catch (Exception error) when (error is not OutOfMemoryException) { return null; }
+        catch (Exception error) when (error is not OutOfMemoryException) { failed(error); return null; }
     }
 
     public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => runtime.SubscribeAsync(afterCursor, ct);
