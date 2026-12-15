@@ -17,6 +17,10 @@ namespace AgentBridge.Host;
 // ReviewerGrace instead, so one-off readers stop piling up without --end-when-idle and a reader paired with another keeps its pause.
 // The --end-when-idle end is off unless the person sets agents.endWhenIdle.enabled; the reviewer end (reviewersOn) is on unless the person
 // sets it false, so no owner press is needed for it (Chief S53 ruling, Dec 13).
+// #6783 (Chief S54 ruling, Dec 15): a reviewer whose last turn ended on an agent error (Error attention: a provider decline, a model
+// failure) never finishes alone and nobody answers it, so idle with that error it counts as quiet on the reviewer path only, held
+// ReviewerGrace whatever else it was launched with. A sign-in wait, a session not responding, and any session that is not a reviewer stay
+// unended. StopService's fleet end takes such a row by its recovery end.
 internal sealed class EndWhenIdleService(ISessionSource source, Func<string, bool> eligible, Func<Session, string?> veto, Func<bool> enabled,
     Func<StopRequest, Func<int, DateTimeOffset, bool>, Task<StopResult>> stop, AgentAuditLog? audit, TimeProvider time, Action<string> log,
     Func<string, bool>? idleReviewer = null, Func<bool>? reviewersOn = null)
@@ -67,10 +71,10 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
             if (moved || !Quiet(session)) { watch.QuietFrom = null; watch.Asked = false; }
             if (!Quiet(session) || !watch.Worked || watch.Asked) { continue; }
             watch.QuietFrom ??= now;
-            if (time.GetElapsedTime(watch.QuietFrom.Value, now) < grace) { continue; }
+            if (time.GetElapsedTime(watch.QuietFrom.Value, now) < HeldFor(session, grace)) { continue; }
             watch.Asked = true;
             if (veto(session) is { } kept) { log($"end when idle: {Short(session.Id)} kept ({kept})"); continue; }
-            await EndAsync(session.Id, watch);
+            await EndAsync(session.Id, watch, Errored(session));
         }
         foreach (var gone in watched.Keys.Where(id => !seen.Contains(id)).ToList()) { watched.Remove(gone); }
     }
@@ -78,10 +82,17 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
     TimeSpan? GraceOf(string session) => enabled() && eligible(session) ? Grace
         : (reviewersOn ?? enabled)() && idleReviewer?.Invoke(session) == true ? ReviewerGrace : null;
 
-    static bool Quiet(Session s) => s.Status == SessionStatus.Idle && s.Question is null && s.Attention is null
+    bool Quiet(Session s) => s.Status == SessionStatus.Idle && s.Question is null && (s.Attention is null || Errored(s) && Reviewer(s.Id))
         && s.Activity.Background is null && s.QueueDeferral is null;
 
-    async Task EndAsync(string session, Watch watch)
+    static bool Errored(Session s) => s.Attention?.Kind == AttentionKind.Error;
+
+    bool Reviewer(string session) => (reviewersOn ?? enabled)() && idleReviewer?.Invoke(session) == true;
+
+    // An errored reviewer is held the reviewer's grace even when it was also launched --end-when-idle.
+    static TimeSpan HeldFor(Session s, TimeSpan grace) => Errored(s) ? ReviewerGrace : grace;
+
+    async Task EndAsync(string session, Watch watch, bool errored)
     {
         var request = Guid.NewGuid().ToString("D");
         AgentAuditEntry Entry(string outcome, string reason) => new("local", request, Principal, [], Ops.SessionStop, session, outcome, reason);
@@ -95,7 +106,7 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
             if (source.GetForStop(session) is not { } current || !Quiet(current)
                 || (current.Activity.TurnCount, current.StatusSince) != watch.Seen || GraceOf(session) is not { } grace || veto(current) is not null) { return false; }
             // Which grace applies can change while StopService waits (a launch record ages out): the one it has now must have passed.
-            if (watch.QuietFrom is not { } from || time.GetElapsedTime(from) < grace) { early = true; return false; }
+            if (watch.QuietFrom is not { } from || time.GetElapsedTime(from) < HeldFor(current, grace)) { early = true; return false; }
             return attempted || (attempted = audit?.Append(Entry("attempted", "")) != false);
         }
         StopResult result;
@@ -110,7 +121,7 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
         // Busy (another end or typing under way) is tried again at the next quiet spell; any other refusal waits for new work.
         if (result.Outcome == StopOutcome.Busy) { watch.Asked = false; watch.QuietFrom = null; }
         else if (early) { watch.Asked = false; }
-        log($"end when idle: {Short(session)} {outcome}{(result.Reason is { } why ? $" ({why})" : "")}");
+        log($"end when idle: {Short(session)} {outcome}{(errored ? " (agent error)" : "")}{(result.Reason is { } why ? $" ({why})" : "")}");
     }
 
     static string Short(string id) => id.Length > 8 ? id[..8] : id;
