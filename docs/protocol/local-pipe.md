@@ -605,7 +605,7 @@ retried automatically. This adds no person-CLI authority and does not lift the H
 
 ### `fleet.list` and `fleet.find`
 
-Agent-only reads of the account's cross-machine session list, on a connection that has passed `agent.hello` with at least the `read` scope. Described in [agent-operations.md](agent-operations.md).
+Reads of the account's cross-machine session list, on a connection that has passed `agent.hello` with at least the `read` scope, or by the person in the local app (a local connection the host classifies as the app, carrying no agent or script credential; Chief ruling, Dec 15) for the Fleet page. The person's read is read-only, with the same projection, `include`, paging and audit (principal `person:local`), and brings no other agent op, write or launch right. Described in [agent-operations.md](agent-operations.md).
 
 ### `agent.send` (AP5-lite)
 
