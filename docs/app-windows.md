@@ -139,7 +139,9 @@ if the dialog cannot open, the offer stays pending for the next ready foreground
 The recovery review starts expanded and shows the exact structured report; optional
 notes, screenshots and session turns are hidden. With an available sender the report is
 sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
-that upload finish. Proven-unsent failures wait for a later foreground launch; uncertain
+that upload finish. Settings > This app > **Send crash reports automatically** (on by default,
+#742) turns this off: the dialog then shows the report and a Send button, nothing goes until
+Send is pressed, and closing it unsent discards that report so it is not offered again. Proven-unsent failures wait for a later foreground launch; uncertain
 uploads are retained without automatic replay. A clean run can offer retained pending
 custody, except on the start after an update ended the app (a newer version, the app's own update
 hand-over, a run marked by the update hook or closing for another profile's update, whether the
@@ -235,8 +237,9 @@ there is no terminal step, relay approval or config writer in the app. A disconn
 read-only or older host cannot offer approval. Refusals are shown without claiming success.
 If the host rejects the folder details, replace the optional label with a simple name.
 Replies from an earlier host run cannot restore restart guidance after a restart.
-After a saved approval, use **Restart** under **Host on this machine** when safe, then
-reload launch choices; approval does not restart the host or existing sessions for you.
+After a saved approval, reload launch choices: the host applies the approval to the next
+launch without a restart (an older host that answers `restartRequired` still asks for
+**Restart** under **Host on this machine**). Approval does not restart existing sessions.
 CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
 person-owned decisions. Listing/removing folders and subfolder scope are not added here.
 
@@ -1495,7 +1498,12 @@ connector's Install button on a machine the dashboard drives.
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle:
   `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO` when each push run of CI on main finishes
   (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
-  can delay that schedule by hours on a busy repository). It takes main's newest finished CI run whose
+  can delay that schedule by hours on a busy repository). On the release train (`AB_CI_RELEASE_TRAIN`, with
+  `--release-train true`; Full finishing on main wakes it too) a push publishes nothing, so it instead dispatches `ci.yml`
+  with `release=train` at main's head once the newest release is 4 hours old, that head's R0 and R1 passed, the daily
+  ring isn't red, the head isn't the latest release, no release run is going and no train for that head got past
+  the plan guard (one the guard refused may go again after an hour). Otherwise
+  it takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,
   its commit follows the latest release's and the window is open, re-runs its `publish` job, at most 4 times. So a release
@@ -1507,7 +1515,10 @@ connector's Install button on a machine the dashboard drives.
   naming the override, who ran it and why; no reason, no publish. CI passes them from a `workflow_dispatch` on `main`, its
   `critical-release` box and `critical-reason` text, which only someone with write access can run (never a label or
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
-  Only Quality runs it, on an owner or Chief call. (The workflow parts are Quality's to apply; until then there is no
+  Only Quality runs it, on an owner or Chief call; `use_ab_ci` (on by default) runs its idle-admitted Windows product shards
+  and product-complete on `ab-ci-main`, as a main push does, instead of waiting for hosted runners (quality/README.md,
+  routing guard). A `release=dev` or `release=train` dispatch on `main` also releases
+  (only once main's R0 and R1 passed that commit, quality/README.md), but keeps the spacing. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)
 * **What:** `build/publish-prerelease.ps1` uploads `app-pack (win-x64)`'s folder with `vpk upload github
   --pre` as a draft, then the Arm64 producer's into the same draft (`--merge`, its own channel), adds

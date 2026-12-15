@@ -6,8 +6,20 @@ using Xunit;
 
 // Keeper reconnect (DARK): when the host's connection closes (a host restart), the keeper connects again with backoff, registers with the
 // same request and nonce, names its session again once it was named, and its host events flow from the new connection. A refusal is final.
-public sealed class KeeperLinkTests
+// Time is a FakeTimeProvider stepped a second at a time (#7424, #7572 P3): the link's own 1 s to 30 s backoff runs as it does in production,
+// in logical time, with no wall-clock delay to race.
+public sealed class KeeperLinkTests : IDisposable
 {
+    readonly Microsoft.Extensions.Time.Testing.FakeTimeProvider clock = new();
+    readonly CancellationTokenSource stepping = new();
+
+    public KeeperLinkTests() => _ = Task.Run(async () =>
+    {
+        while (!stepping.IsCancellationRequested) { clock.Advance(TimeSpan.FromSeconds(1)); await Task.Yield(); await Task.Delay(1); }
+    });
+
+    public void Dispose() { stepping.Cancel(); stepping.Dispose(); }
+
     sealed class Conn : IClientChannel
     {
         public readonly Channel<ChannelEvent> Sent = Channel.CreateUnbounded<ChannelEvent>();
@@ -43,15 +55,14 @@ public sealed class KeeperLinkTests
             return connections.TryDequeue(out var next) ? Task.FromResult<IClientChannel>(next()) : throw new IOException("no host yet");
         },
         async (channel, c) => { lock (steps) { steps.Add("register"); } if (registering is { } wait) { await wait(c); } return registerRefuses; },
-        line => { lock (log) { log.Add(line); } })
-    { FirstRetry = TimeSpan.FromMilliseconds(5), LongestRetry = TimeSpan.FromMilliseconds(20) };
+        line => { lock (log) { log.Add(line); } }, clock);
 
     static async Task<string> Next(KeeperLink link) => await link.Events.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
 
     static async Task WaitFor(Func<bool> done)
     {
         var until = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-        while (!done()) { if (DateTime.UtcNow > until) { throw new TimeoutException(); } await Task.Delay(10); }
+        while (!done()) { if (DateTime.UtcNow > until) { throw new TimeoutException(); } await Task.Delay(1); }
     }
 
     [Fact]
@@ -114,6 +125,61 @@ public sealed class KeeperLinkTests
         Assert.Contains(log, l => l.Contains(which == "register" ? "version" : "session-released"));
         Assert.Equal(AgentBridge.Inbox.Keeper.KeeperServe.End, await Next(link));
         Assert.False(await link.Events.WaitToReadAsync());
+    }
+
+    // #7424 (#7353 P2): right after a host restart its headless composition may not be up yet, and it answers "unavailable". That is not the
+    // host refusing this keeper: the keeper retries with backoff, and ends only on a real refusal.
+    [Theory]
+    [InlineData("register")]
+    [InlineData("rename")]
+    public async Task An_unavailable_host_on_reconnecting_is_retried_not_final(string which)
+    {
+        var first = new Conn();
+        var busy = new Conn();
+        var second = new Conn();
+        connections.Enqueue(() => first);
+        connections.Enqueue(() => busy);
+        connections.Enqueue(() => second);
+        var link = Link();
+        await link.ConnectAsync(default);
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+        var renames = 0;
+        Assert.Null(await link.NameAsync((channel, _) =>
+        {
+            if (ReferenceEquals(channel, first)) { return Task.FromResult<string?>(null); }
+            return Task.FromResult<string?>(which == "rename" && Interlocked.Increment(ref renames) == 1 ? "unavailable" : null);
+        }, default));
+        var registers = 0;
+        registering = _ => { if (which == "register" && Interlocked.Increment(ref registers) == 1) { registerRefuses = "unavailable"; } else { registerRefuses = null; } return Task.CompletedTask; };
+
+        first.Drop();
+        await WaitFor(() => ReferenceEquals(link.Current, second));
+        Assert.True(busy.Disposed);
+        Assert.False(running.IsCompleted);
+        second.Send("keeper.wake");
+        Assert.Equal("keeper.wake", await Next(link));
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // #7424 (#7353 P3): the host refusing the naming call itself (LocalRefusedException, an IOException) is a refusal, not a lost connection:
+    // waiting for the next connection would wait forever on one that is still there.
+    [Fact]
+    public async Task A_naming_the_host_refuses_at_the_pipe_is_a_refusal_not_a_lost_connection()
+    {
+        var first = new Conn();
+        connections.Enqueue(() => first);
+        var link = Link();
+        await link.ConnectAsync(default);
+        using var stop = new CancellationTokenSource();
+        var running = link.RunAsync(stop.Token);
+
+        var refused = await link.NameAsync((_, _) => throw new AgentBridge.Local.LocalRefusedException("not-allowed"), default).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("not-allowed", refused);
+        stop.Cancel();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     // The host restarting while ACP negotiates: the first naming meets a connection that is gone, waits for the next one and names there.

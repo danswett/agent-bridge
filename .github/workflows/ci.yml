@@ -1,4 +1,7 @@
 name: CI
+# A release by hand is named for its mode, so the plan guard can count today's dev and critical releases; any other run keeps
+# GitHub's own name (a whitespace-only run-name).
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Release {0} {1}', inputs.critical-release && 'critical' || inputs.release, github.sha) || ' ' }}
 
 on:
   push:
@@ -8,12 +11,16 @@ on:
     # ready_for_review on top of the defaults: a draft runs only the fast ring (the plan job), so
     # marking it ready must run the PR gate on the same head without waiting for another push.
     types: [opened, synchronize, reopened, ready_for_review]
-  # By hand, only as Quality's critical-fix release of main's head (critical-release with a reason, on
-  # main; docs/app-windows.md, "Spacing"); the plan job refuses anything else. The apt fallback proof
-  # is full.yml's. Only the critical release is a release (APP_RELEASE); a run by hand writes no
-  # cache and runs every job (the whole ring).
+  # By hand, only as a release of main's head: Quality's critical fix (critical-release with a reason; docs/app-windows.md,
+  # "Spacing"), or the release dispatch (release: dev or train; docs/design/validation-rings-and-release-train.md §3.10). The plan
+  # job refuses anything else. The apt fallback proof is full.yml's. A run by hand writes no cache and runs every job (the whole ring).
   workflow_dispatch:
     inputs:
+      release:
+        description: "The release dispatch of main's head: dev (by hand; with critical, at most 4 a day) or train (publish-pending's 4-hour train). Needs main's R0 and R1 green, the daily ring not red, and the commit not released yet"
+        type: choice
+        options: [none, dev, train]
+        default: none
       critical-release:
         description: Publish main's head as a critical fix inside the 15-minute release spacing (publish-prerelease.ps1 -SkipSpacing). Quality only, on an owner or Chief call; main only, with critical-reason
         type: boolean
@@ -22,6 +29,10 @@ on:
         description: Why this critical fix may not wait; required with critical-release, checked before the build and logged in the run and the release notes
         type: string
         default: ''
+      use_ab_ci:
+        description: Run this release's admitted Windows product shards and product-complete on idle ab-ci-main runners, as a main push does (Chief ruling Dec 15; the rest stay hosted, and AB_CI_SELF_HOSTED still turns it off). Untick to run it all hosted. Plan, signing, packing and publishing stay hosted
+        type: boolean
+        default: true
   # Daily, off peak (04:17 PST / 05:17 PDT), on main only: the whole ring with both Arm64 legs, to catch runner image and
   # SDK drift a main push that touches no app path would miss (#2567). Never a release, never a cache write, never main_green
   # (which reads push runs); a red run is one comment on the standing ring-drift issue (ring-drift job, #6020).
@@ -55,12 +66,12 @@ env:
   # which also needs the app built here): only then is the host a release build, whose Home
   # Assistant connector may write to a real Home Assistant (design G6). Every pull request and
   # fork builds a dev host.
-  APP_RELEASE: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
+  APP_RELEASE: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
   # 'true' when this run's package is to be signed with Azure Artifact Signing (#734): the publish
   # path, once the owner has set the repository variable APP_SIGNING to 'true' (docs/app-windows.md,
   # Signing). Then a package that is not signed by the pinned publisher fails the run rather than
   # going out unsigned. Until then, and on every pull request and fork, packages are unsigned.
-  APP_SIGNING: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
+  APP_SIGNING: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
 
 jobs:
   plan:
@@ -106,22 +117,67 @@ jobs:
       product-ref: ${{ steps.reuse-head.outputs.ref }}
       # Main's trusted open flaky issues, compacted (KnownFlakes); empty elsewhere or when the read failed.
       known-flakes: ${{ steps.known-flakes.outputs.known-flakes }}
+      # 'true' when ab-ci-main is backed up and this main push's product shards and product-complete run hosted (main-spill step).
+      main-spill: ${{ steps.main-spill.outputs.main-spill }}
     steps:
-      # A run by hand is Quality's critical release of main's head and nothing else (the apt fallback
-      # proof is full.yml's): a reason is required and is checked here, before checkout, so a run that
-      # asks for anything else, or for another branch, fails and every job after the plan is skipped.
-      # Push and pull request runs skip this step.
-      - name: A run by hand is a critical release of main
+      # A run by hand is a release of main's head and nothing else (the apt fallback proof is full.yml's), checked here, before
+      # checkout, so a run that asks for anything else, or for another branch, fails and every job after the plan is skipped.
+      # Quality's critical fix needs a reason and reads nothing. The release dispatch (dev or train, §3.10) publishes only a
+      # commit main's R0 and R1 passed, after a daily ring that wasn't red, that isn't the latest release already; dev is
+      # refused once 4 dev or critical releases ran in 24 hours (train, publish-pending's 4-hour train, isn't counted; critical,
+      # the fix lane, counts but is never refused). Push and pull request runs skip this step.
+      - name: A run by hand is a release of main
         if: github.event_name == 'workflow_dispatch'
         env:
           CRITICAL: ${{ inputs.critical-release }}
           REASON: ${{ inputs.critical-reason }}
+          RELEASE: ${{ inputs.release }}
           REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           fail() { echo "::error title=run by hand::$1"; exit 1; }
-          [ "$CRITICAL" = true ] || fail "a run by hand is only for critical-release=true (the apt fallback proof is full.yml's)"
-          [ "$REF" = refs/heads/main ] || fail "critical-release only on main, not $REF"
-          [ -n "$(printf '%s' "$REASON" | tr -d '[:space:][:cntrl:]')" ] || fail "critical-release needs critical-reason: why this fix may not wait"
+          case "$RELEASE" in none|'') mode='' ;; dev|train) mode=$RELEASE ;; *) fail "release is none, dev or train, not $RELEASE" ;; esac
+          if [ "$CRITICAL" = true ]; then
+            [ -z "$mode" ] || fail "critical-release and release=$mode are two releases; ask for one"
+            [ "$REF" = refs/heads/main ] || fail "critical-release only on main, not $REF"
+            [ -n "$(printf '%s' "$REASON" | tr -d '[:space:][:cntrl:]')" ] || fail "critical-release needs critical-reason: why this fix may not wait"
+            exit 0
+          fi
+          [ -n "$mode" ] || fail "a run by hand is only for critical-release=true or release=dev|train (the apt fallback proof is full.yml's)"
+          [ "$REF" = refs/heads/main ] || fail "release=$mode only on main, not $REF"
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail "unexpected commit '$SHA'"
+          unread() { fail "couldn't read $1, so release=$mode can't be checked; nothing publishes"; }
+          r0=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].conclusion // "none"') || unread R0
+          [ "$r0" = success ] || fail "R0 (ci.yml's push run) for $SHA is $r0, not green; release=$mode publishes only a validated commit"
+          # R1 coalesces, so its run is found by the commit its title names (release-full-run's rule), past skipped and cancelled runs.
+          r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=main&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
+          [ "$r1" = success ] || fail "R1 (full.yml, Full $SHA) is $r1, not green; release=$mode publishes only a validated commit"
+          daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0].conclusion // "none"') || unread "the daily ring"
+          [ "$daily" != failure ] && [ "$daily" != timed_out ] || fail "the latest daily whole ring is $daily; release=$mode waits for it to pass (critical-release is the fix lane)"
+          latest=$(gh api "repos/$REPO/releases?per_page=100" --jq '[.[] | select(.draft == false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | sort_by(ltrimstr("v") | split(".") | map(tonumber)) | last // ""') || unread "the releases"
+          if [ -n "$latest" ]; then
+            released=$(gh api "repos/$REPO/commits/$latest" --jq '.sha') || unread "$latest's commit"
+            [[ "$released" =~ ^[0-9a-f]{40}$ ]] || fail "$latest's commit is '$released', not a commit"
+            [ "$released" != "$SHA" ] || fail "$SHA is already released as $latest"
+          fi
+          if [ "$mode" = dev ]; then
+            since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            # Every page: failed and train dispatches could push a counted one past the first 100. A release counts, not a green
+            # run: one still running or green, or red after its publish job succeeded (attest failed, or a waived Arm64 leg).
+            runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&created=%3E%3D$since&per_page=100" --paginate --jq ".workflow_runs[] | select(.id != $RUN_ID and (.display_title | test(\"^Release (dev|critical) \"))) | \"\(.id) \(.status) \(.conclusion)\"") || unread "today's release dispatches"
+            used=0
+            while read -r id status conclusion; do
+              [[ "$id" =~ ^[0-9]+$ ]] || continue
+              if [ "$status" != completed ] || [ "$conclusion" = success ]; then used=$((used + 1)); continue; fi
+              published=$(gh api "repos/$REPO/actions/runs/$id/jobs?filter=all&per_page=100" --paginate --jq '.jobs[] | select(.name == "publish" and .conclusion == "success") | .id') || unread "run $id's publish job"
+              [ -z "$published" ] || used=$((used + 1))
+            done <<< "$runs"
+            [ "$used" -lt 4 ] || fail "$used dev or critical releases in the last 24 hours, at most 4; the train publishes next"
+          fi
+          echo "::notice title=run by hand::release=$mode of $SHA: R0 and R1 green, daily ring $daily, latest release ${latest:-none}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -316,6 +372,8 @@ jobs:
             $recorded = git rev-parse $base
             if ($LASTEXITCODE -ne 0) { throw "git rev-parse $base failed ($LASTEXITCODE)" }
             "::notice title=plan-base::base=$recorded relied-parent=$reliedOn"
+            # Whether this push ran the whole ring, so the release dispatch of this commit can leave the x64 jobs it ran to it (release-evidence).
+            "::notice title=plan-ring::whole-ring=$($whole.ToString().ToLowerInvariant())"
           }
           if ($known -and $touched.Count -gt 0) {
             $shown = ($touched | Select-Object -First 10 | ForEach-Object { '`' + ($_ -replace '[\x00-\x1f\x7f`]', '?') + '`' }) -join ', '
@@ -337,6 +395,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll known-flakes
+      # The burst valve for ab-ci-main (docs/design/ci-runners.md, "Burst spill"): with AB_CI_MAIN_SPILL_AHEAD set, a main push
+      # that finds that many earlier main-push runs unfinished sends its product shards and product-complete hosted, so a merge
+      # burst doesn't interleave every run's jobs on the pool. Unset skips it; a failed read keeps this run on the pool. A release
+      # dispatch of main with use_ab_ci, which takes the pool as a push does, spills the same way.
+      - name: Spill to hosted when main's pool is backed up
+        id: main-spill
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AB_CI_MAIN_SPILL_AHEAD: ${{ vars.AB_CI_MAIN_SPILL_AHEAD }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll main-spill
+      # Records the decision where a later run's main-spill reads it (the jobs API lists steps): a run that didn't spill
+      # holds the pool until product-complete, which runs there, even while its shards run hosted.
+      - name: Main spilled this run hosted
+        if: steps.main-spill.outputs.main-spill == 'true'
+        timeout-minutes: 1
+        run: echo "main-spill=true"
       - name: Shadow PR-result reuse (never skips tests)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
@@ -360,6 +437,19 @@ jobs:
           # 60 s is skipped, and the tool then says what it could not check; the tool has its own caps (--max-seconds is checked only between git calls, --max-lines bounds the blame), so this step's 5-minute timeout is the only hard bound and a killed step prints no note.
           timeout 60 git fetch --no-tags --depth=1000 origin "$(git rev-parse HEAD^1)" || echo "::notice title=silent-revert::history fetch skipped: older lines are not checked"
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --base HEAD^1 --head HEAD --pr "$PR" --summary "$GITHUB_STEP_SUMMARY" --max-seconds 90 --max-lines 20000
+      # The release ring's x64 evidence (validation-rings design §3.10 E, Quality's strict rule): which x64 job families this
+      # commit's R0 ran whole and green. For now the summary only lists them; nothing is skipped until a later slice reads
+      # release-skip. Never for a critical release, which keeps the whole ring. A failure here gives no evidence, never a red plan.
+      - name: Release evidence from R0
+        id: release-evidence
+        if: github.event_name == 'workflow_dispatch' && !inputs.critical-release && (inputs.release == 'dev' || inputs.release == 'train')
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-evidence --sha $env:SHA
       - name: What runs and why
         id: select
         shell: pwsh
@@ -417,7 +507,7 @@ jobs:
     steps:
       - name: Runner pool credentials available
         id: pool-credentials
-        if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
+        if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) || vars.AB_CI_SELF_HOSTED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci
         shell: pwsh
         env:
           HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
@@ -484,16 +574,18 @@ jobs:
                 @('self-hosted', 'linux', 'x64', 'ab-ci-linux').Where({ $_ -notin $labels }).Count -eq 0
             }).Count
             $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
-            $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
+            # A release dispatch of main (use_ab_ci) is main's own code: main's pool, leaving the next main push's runner as a push does.
+            $pool = if ($env:EVENT -in 'push', 'workflow_dispatch') { 'ab-ci-main' } else { 'ab-ci-pr' }
             # Lightest Windows shards first, push and pull request alike: a self-hosted runner runs a shard slower than a hosted one, so
             # shards 1-2 stay hosted longest. A pull request takes idle ab-ci-pr runners too (Dec 14: its hosted shards 4-9 waited 4-15 min).
             $eligible = @(7, 5, 6, 8, 9, 3, 4, 1, 2)
-            $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
+            $kept = if ($env:EVENT -in 'push', 'workflow_dispatch') { 1 } else { 0 }
             # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
-            # most the cap minus the VM's busy Windows runners (any pool) of its idle ones (ab-ci-vmN-*), and route the rest hosted.
-            # Linux runners (ab-ci-linux-vmN-*) are bounded by their own idle count, so a PR's Linux shards cannot shut a push out
-            # of a VM. A runner whose name names no VM is not capped. GitHub picks which idle runner takes a job, so the cap per VM
-            # is approximate; the total admitted is exact.
+            # most the cap minus the VM's busy runners, Windows (any pool) and Linux (ab-ci-linux-vmN-*) alike, of its idle Windows
+            # ones (ab-ci-vmN-*), and route the rest hosted. Linux shards then take only what the VM has left (#7594: one VM's Linux
+            # runners timed out Host.Tests while its Windows runners ran beside them). A main push with static shard lists skips
+            # this check (#7498), so a pull request's Linux shards cannot shut a push out. A runner whose name names no VM is not
+            # capped. GitHub picks which idle runner takes a job, so the cap per VM is approximate; the total admitted is exact.
             $cap = if ($env:PER_VM_CAP -match '^\d{1,2}$' -and [int]$env:PER_VM_CAP -ge 1 -and [int]$env:PER_VM_CAP -le 16) { [int]$env:PER_VM_CAP } else { 3 }
             $idle = @($pages.runners | Where-Object {
               $labels = @($_.labels.name)
@@ -501,11 +593,26 @@ jobs:
                 @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0
             })
             $admitted = @($idle | Where-Object { "$($_.name)" -notmatch '^ab-ci-vm\d+-' }).Count
+            $used = @{}
+            function Busy($vm) { @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-(?:linux-)?$vm-" -and "$($_.name)" -ne $ownPlan }).Count }
             foreach ($vm in @($idle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
-              $busy = @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-$vm-" -and "$($_.name)" -ne $ownPlan }).Count
+              $busy = Busy $vm
               $free = @($idle | Where-Object { "$($_.name)" -match "^ab-ci-$vm-" }).Count
-              $admitted += [Math]::Min($free, [Math]::Max(0, $cap - $busy))
+              $take = [Math]::Min($free, [Math]::Max(0, $cap - $busy))
+              $admitted += $take
+              $used[$vm] = $busy + $take
             }
+            $linuxIdle = @($pages.runners | Where-Object {
+              $labels = @($_.labels.name)
+              $_.status -eq 'online' -and $_.busy -eq $false -and
+                @('self-hosted', 'linux', 'x64', 'ab-ci-linux').Where({ $_ -notin $labels }).Count -eq 0
+            })
+            $linux = @($linuxIdle | Where-Object { "$($_.name)" -notmatch '^ab-ci-linux-vm\d+-' }).Count
+            foreach ($vm in @($linuxIdle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-linux-(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
+              $base = if ($used.ContainsKey($vm)) { $used[$vm] } else { Busy $vm }
+              $linux += [Math]::Min(@($linuxIdle | Where-Object { "$($_.name)" -match "^ab-ci-linux-$vm-" }).Count, [Math]::Max(0, $cap - $base))
+            }
+            $ubuntu = @(2..4 | Select-Object -First $linux)
             $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
             $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
           } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
@@ -587,8 +694,10 @@ jobs:
     # Main and PR pool labels stay disjoint even without inventory admission, so PR work cannot take main's control runners.
     # Same-repo PR Windows shards need AB_CI_PR_SHARDS: with AB_CI_RUNNER_POOLS, the shards admitted to idle ab-ci-pr runners; without, 8-9.
     # Linux stays hosted until its independently gated pool has been qualified.
-    # A main push also takes the shards listed in AB_CI_MAIN_PUSH_SHARDS (Windows) and AB_CI_MAIN_PUSH_LINUX_SHARDS (Linux).
-    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard))))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(matrix.os == 'ubuntu-latest' && '["self-hosted","linux","x64","ab-ci-linux"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
+    # A release dispatch on main with use_ab_ci (the routing guard's one alternative) takes admitted idle ab-ci-main for Windows only, as a
+    # push does and only while AB_CI_SELF_HOSTED is on (a re-run reuses runner-pool's admission); its Linux stays hosted.
+    # A main push also takes the shards listed in AB_CI_MAIN_PUSH_SHARDS (Windows) and AB_CI_MAIN_PUSH_LINUX_SHARDS (Linux); a spilled one (plan's main-spill) takes no self-hosted Windows slot at all.
+    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.plan.outputs.main-spill != 'true' && ((vars.AB_CI_RUNNER_POOLS != 'true' && github.event_name != 'workflow_dispatch') || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard)))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && '["self-hosted","linux","x64","ab-ci-linux"]' || (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
@@ -901,8 +1010,9 @@ jobs:
     needs: [plan, product]
     if: always()
     # main_green waits on this job, a minute of work that queued 8-14 min for a hosted runner behind the shards and app jobs
-    # (Dec 14). A push to main runs it on main's own pool, as plan does; everything else stays hosted.
-    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    # (Dec 14). A push to main runs it on main's own pool, as plan does, unless plan spilled the run (main-spill), and so does a
+    # release dispatch of main with use_ab_ci while AB_CI_SELF_HOSTED is on; everything else stays hosted.
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.plan.outputs.main-spill != 'true' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
@@ -1509,14 +1619,15 @@ jobs:
     # publishes while main's head follows its commit, and main's later run publishes its own higher
     # version over it (#4104). Releases are 15 minutes apart: a run inside that is deferred, and
     # publish-pending.yml re-runs its publish (docs/app-windows.md, "Spacing"). A critical-release
-    # dispatch on main, with a reason, is a publish path too. On the release train (vars.AB_CI_RELEASE_TRAIN) a push publishes
-    # nothing: it has no Arm64 packages, and the release dispatch publishes (docs/design/validation-rings-and-release-train.md §3.10).
+    # dispatch on main, with a reason, is a publish path too, and so is the release dispatch (release: dev or train, §3.10),
+    # which keeps the spacing: a deferred one publishes nothing, since publish-pending re-runs push runs only. On the release
+    # train (vars.AB_CI_RELEASE_TRAIN) a push publishes nothing: it has no Arm64 packages, and the release dispatch publishes.
     # Both gates must pass: the shorter product/HA/light path and the app/installer path.
     # CodeQL, perf and the relay workflow run apart and don't hold a release.
     # The catalog check pins both links; !cancelled() replaces the implicit success().
     needs: [quality-gate, app-gate]
     if: >-
-      !cancelled() && github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
+      !cancelled() && github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
       && needs.quality-gate.result == 'success' && needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -1554,8 +1665,8 @@ jobs:
     # Only a signing run enters the `signing` environment, the one subject the signing identity's
     # federated credential trusts (repo:danswett/agent-bridge:environment:signing), deployable from
     # main only. Without it this job's OIDC token signs in nowhere.
-    environment: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'signing' || '' }}
-    runs-on: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'windows-latest' || 'ubuntu-latest' }}
+    environment: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'signing' || '' }}
+    runs-on: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'windows-latest' || 'ubuntu-latest' }}
     permissions:
       contents: read
       id-token: write # azure/login's OIDC sign-in, used only when APP_SIGNING is 'true'
@@ -1710,6 +1821,35 @@ jobs:
           fetch-depth: 0
           path: main-head
           persist-credentials: false
+      # The release dispatch's plan guard (§3.10) ran before the build; main and the releases may have moved since. Here, under
+      # the publish lock, main's head must be this commit or one whose R0 and R1 passed, and this commit must not have become
+      # the latest release. Anything unread or unvalidated publishes nothing.
+      - name: A release dispatch publishes only while main's head is validated
+        if: github.event_name == 'workflow_dispatch' && (inputs.release == 'dev' || inputs.release == 'train')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          MODE: ${{ inputs.release }}
+        run: |
+          fail() { echo "::error title=release dispatch::$1; nothing publishes"; exit 1; }
+          unread() { fail "couldn't read $1 under the publish lock"; }
+          head=$(git -C main-head rev-parse HEAD) || unread "main's head"
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || fail "main's head is '$head', not a commit"
+          if [ "$head" != "$SHA" ]; then
+            r0=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].conclusion // "none"') || unread "R0 for main's head $head"
+            [ "$r0" = success ] || fail "main moved to $head, whose R0 is $r0, not green"
+            r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=main&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $head\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread "R1 for main's head $head"
+            [ "$r1" = success ] || fail "main moved to $head, whose R1 (Full $head) is $r1, not green"
+          fi
+          latest=$(gh api "repos/$REPO/releases?per_page=100" --jq '[.[] | select(.draft == false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | sort_by(ltrimstr("v") | split(".") | map(tonumber)) | last // ""') || unread "the releases"
+          if [ -n "$latest" ]; then
+            released=$(gh api "repos/$REPO/commits/$latest" --jq '.sha') || unread "$latest's commit"
+            [[ "$released" =~ ^[0-9a-f]{40}$ ]] || fail "$latest's commit is '$released', not a commit"
+            [ "$released" != "$SHA" ] || fail "$SHA was released as $latest after this dispatch's plan"
+          fi
+          echo "::notice title=release dispatch::release=$MODE of $SHA: main's head $head is validated, latest release ${latest:-none}"
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.404'

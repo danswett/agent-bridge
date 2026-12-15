@@ -32,7 +32,7 @@ goes to stderr. `launches status|list` are unchanged and keep their own output
 | `fleet end [--grant <id>] --session <session-id> [--target <node id>] --request <uuid> [--chief-override]` | Agent subject | Stop by the host's launch record (no `--grant`), or under a grant |
 | `launches status --request <uuid> --json` | Same user | Existing read of an outcome ([host-launch.md](../host-launch.md), #3533); wrappers always pass `--json` |
 
-**Phase 1 (owner Dec 8, [#6381](https://github.com/danswett/agent-bridge/issues/6381); [#6384](https://github.com/danswett/agent-bridge/issues/6384)):** `fleet launch --grant 00000000-0000-0000-0000-000000000000` (the all-zero id) needs no issued grant, and is what `fleet launch` sends when `--grant` is left out. `--request`, `--name`, `--workspace` and `--agent` are required; a missing one is refused `bad-argument` with `fleet launch: missing --<flag>` on stderr, before anything is sent. It runs the ordinary agent launch pipeline under the launching agent's own principal, local or remote (the remote receiver checks the signed own-account subject). It needs no grant store, counters or caps. It is refused with `kill-switch` when `launch.enabled`, `agents.enabled` or `agents.launch.enabled` is off or the host is read-only. It is refused with `scope` for an excluded session or workspace, or for `allowAll` without `agents.inbound.local.launch.allowAllLaunch`. The `policy` and `diskLow` refusals also apply. These are rechecked at dispatch. A launch that started always says started ([#7524](https://github.com/danswett/agent-bridge/issues/7524)): if the target cannot read the launch's audit proof after its session started (the terminal `session.launch` row, its process, or the audit itself), the receipt is still `started` and registered, exits 0, and carries `"audit": "pending"` (MCP: `audit: "pending"`); the target logs which check failed, and does not end or relaunch the session. A launch whose audit intent cannot be written before anything starts is still refused `audit-unavailable` (exit 6), and a grant-backed launch keeps needing its proof. `fleet end --grant 00000000-0000-0000-0000-000000000000` ([#6409](https://github.com/danswett/agent-bridge/issues/6409)) ends by the host's own launch record ([host-launch.md](../host-launch.md), Stopping), single or batch, and is what `fleet end` sends when `--grant` is left out (owner, Dec 13: Phase 1 is grantless); it needs canonical session ids, and a 16-hex id exits 2 `bad-argument` before anything is sent. A worker is standing by default ([#6860](https://github.com/danswett/agent-bridge/issues/6860)): unless its launch request record, while retained (24 hours), says `--end-when-idle`, this end refuses it `standing` (in its own batch row; the other rows proceed) for any agent but two. The agent whose launch started that very process (its terminal `session.launch` audit row names the caller, the session and the process) and the Chief end it with no flag; `--chief-override` (all-zero grant only; sent as `chiefOverride`) is still accepted from the Chief. A person ends any session from the app. The Chief is a caller whose own session a person launched with the coordinator role `agents.chiefRole` names ([host-config.md](../host-config.md)) and whose live process is a lead, rechecked at dispatch; any other caller sending the override is refused `person-required`. Each use or refusal writes a `fleet.end.chief-override` audit row naming the caller, its chain and the target; a use's row is written before anything is sent, or the end is refused `audit-unavailable`. A grant-backed end and a person's end are unchanged.
+**Phase 1 (owner Dec 8, [#6381](https://github.com/danswett/agent-bridge/issues/6381); [#6384](https://github.com/danswett/agent-bridge/issues/6384)):** `fleet launch --grant 00000000-0000-0000-0000-000000000000` (the all-zero id) needs no issued grant, and is what `fleet launch` sends when `--grant` is left out. `--request`, `--name`, `--workspace` and `--agent` are required; a missing one is refused `bad-argument` with `fleet launch: missing --<flag>` on stderr, before anything is sent. It runs the ordinary agent launch pipeline under the launching agent's own principal, local or remote (the remote receiver checks the signed own-account subject). It needs no grant store, counters or caps. It is refused with `kill-switch` when `launch.enabled`, `agents.enabled` or `agents.launch.enabled` is off or the host is read-only. It is refused with `scope` for an excluded session or workspace, or for `allowAll` without `agents.inbound.local.launch.allowAllLaunch`. The `policy` and `diskLow` refusals also apply. These are rechecked at dispatch. A launch that started always says started ([#7524](https://github.com/danswett/agent-bridge/issues/7524)): if the target cannot read the launch's audit proof after its session started (the terminal `session.launch` row, its process, or the audit itself), the receipt is still `started` and registered, exits 0, and carries `"audit": "pending"` (MCP: `audit: "pending"`); the target logs which check failed, and does not end or relaunch the session. A launch whose audit intent cannot be written before anything starts is still refused `audit-unavailable` (exit 6), and a grant-backed launch keeps needing its proof. `fleet end --grant 00000000-0000-0000-0000-000000000000` ([#6409](https://github.com/danswett/agent-bridge/issues/6409)) ends by the host's own launch record ([host-launch.md](../host-launch.md), Stopping), single or batch, and is what `fleet end` sends when `--grant` is left out (owner, Dec 13: Phase 1 is grantless); it needs canonical session ids, and a 16-hex id exits 2 `bad-argument` before anything is sent. It is local only: `--target` may name this host (its device id or node id), and one naming another host is refused `scope`, since no grantless remote end exists yet ([#7512](https://github.com/danswett/agent-bridge/issues/7512)). A worker is standing by default ([#6860](https://github.com/danswett/agent-bridge/issues/6860)): unless its launch request record, while retained (24 hours), says `--end-when-idle`, this end refuses it `standing` (in its own batch row; the other rows proceed) for any agent but two. The agent whose launch started that very process (its terminal `session.launch` audit row names the caller, the session and the process) and the Chief end it with no flag; `--chief-override` (all-zero grant only; sent as `chiefOverride`) is still accepted from the Chief. A person ends any session from the app. The Chief is a caller whose own session a person launched with the coordinator role `agents.chiefRole` names ([host-config.md](../host-config.md)) and whose live process is a lead, rechecked at dispatch; any other caller sending the override is refused `person-required`. Each use or refusal writes a `fleet.end.chief-override` audit row naming the caller, its chain and the target; a use's row is written before anything is sent, or the end is refused `audit-unavailable`. A grant-backed end and a person's end are unchanged.
 With `agents.restrictions` off, live session credentials, including fleet-issued `read+reply` depth-1 credentials, can launch and watch without grant scope/depth gates; real-grant validation is unchanged. The workspace must still be an isolated `launch.workspaces` entry, but need not appear in the grant's inbound allowlist. The remote account and any explicit Agency profile's machine allowlist are rechecked at dispatch too. Hourly, attempt and live-session limits do not meter all-zero-grant launches; durable request-id deduplication still applies. An all-zero-grant launch is registered once its session starts, including a late start a `--wait` confirms: the process-bound terminal audit row is checked and its failure logged, and without it the receipt says `"audit": "pending"` ([#7524](https://github.com/danswett/agent-bridge/issues/7524)). A real grant's registration still requires that evidence.
 The grantless follow-up watch reads the launching principal's existing request, never a new launch admission, and cancels when its requesting channel closes. Remote watches travel to the selected host as a signed `watchUntil` read; they use the CLI deadline rather than the ordinary 30-second relay request timeout.
 `grants issue` and `grants revoke` keep guard 67 and the person confirmation path:
@@ -43,7 +43,10 @@ or mutation. A grant cannot call either. Phone issuance is a later slice.
 exact node (device) id, never a machine name; the local node id counts as local.
 They do not replace the person `stop <session> [--confirm <token>]` verb, which is
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
-fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
+fleet-grants.md for agent use. `--target` is never ignored: a `fleet launch`, with
+or without `--target` (the local node id or `auto` included), whose caller the host
+does not see as an agent with a live session credential is refused `scope`, and
+nothing starts locally. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
 Explicit remote launches refresh the same account-scoped native roster used by
 `fleet list` before sending. An offline or missing machine refuses `target-offline`;
@@ -107,8 +110,14 @@ error too, so an ordinary end never terminates a parked lane.
   (see [Uncertain outcomes](#uncertain-outcomes-never-auto-retry)). The same id with
   the same binding returns the recorded outcome and acts at most once.
 - Dedupe memory is bounded per owner: **30 days and 4096 ids** (owner decision,
-  Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full store
-  refuses new admissions `duplicate-store-full`; it never evicts an unexpired binding.
+  Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full grant counter store
+  refuses new admissions `duplicate-store-full`; it never evicts an unexpired binding. The host's
+  launch request store (`launch-requests.json`, ungranted and auto-placed launches) never refuses for
+  being full (owner, Dec 14, 2026: a launch is never refused for the host's own bookkeeping). At its
+  caps (1024 requests, 4096 ids) it keeps the newest: the oldest finished outcome becomes a used id early,
+  then the oldest finished id is forgotten, each with a host log line, and the launch goes ahead. A
+  forgotten id sent again would launch again. Queued or launching requests, and ids holding a kept
+  intent, are never dropped.
 - Remote envelopes differ: each carries a fresh nonce and short expiry, and a replay
   is refused even if the request id is remembered. A retry uses a new envelope with
   the same request id. Stop bindings last through grant expiry plus the envelope window.
@@ -127,9 +136,13 @@ Invalid UTF-8 or more than 16 KiB of prompt text refuses `bad-argument` (exit 2)
 contacting the host or staging a request. The existing request-size and host
 safety gates still apply; see [native-launcher.md section 4.2](native-launcher.md#42-native-verbs-callable-from-any-agent-session).
 
-`--end-when-idle` (`"endWhenIdle": true` in `--json`) takes no value and is only
-stored on the host's request record; nothing ends a session yet (S13 in
-[native-launcher.md section 7](native-launcher.md#7-slice-plan)). With display role
+`--end-when-idle` (`"endWhenIdle": true` in `--json`) takes no value and is
+stored on the host's request record. The target host ends the session at its first
+quiet idle after work, plus 30 s, only while its `agents.endWhenIdle.enabled` is
+`true` ([host-config.md](../host-config.md); off by default), while its launch
+record is kept (24 hours), and only within the `fleet end` gates: an approved launch
+workspace and no unpushed or uncommitted work; otherwise its log says
+`end when idle: <id> kept (<reason>)`. With display role
 `lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
 also exits 2.
 
@@ -358,7 +371,11 @@ itself asks once by request id, reconnecting if the pipe closed: the grantless `
 `launch.watch`, which never launch. It reports the recorded outcome (`started`, a recorded refusal or failure); a
 request the host does not keep, or a read that fails too, stays exit 7 with reason `unconfirmed` or `unavailable`.
 A lost `--target auto` answer is not resolved this way (the chosen machine came only in that answer) and stays
-exit 7 `unavailable`.
+exit 7 `unavailable`. An ungranted launch without `--wait` that the host answers `unconfirmed`, or whose answer is lost, is
+followed the same way for up to 90 seconds (Chief, Dec 15): a late registration, such as a host that has just restarted or a
+headless keeper warming up, reports `started` (exit 0), and one still unknown stays exit 7 `unconfirmed`. MCP
+`launch_agent_session` does the same, local or pinned to a machine: it holds for the host's answer as long as the CLI does,
+then follows an `unconfirmed` result by its request id.
 The reservation stays held and consumes hour and
 day capacity. Rules:
 

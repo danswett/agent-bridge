@@ -86,6 +86,51 @@ public class DiscoveryTests
         Assert.Equal(A, Assert.Single(source.Snapshot()).Id);
     }
 
+    // #7432: the CLI relaunches itself (a /yolo toggle): the wrapper copilot.exe waits on a child copilot.exe given the same --session-id. One
+    // session, its process the child; the wrapper is the session's too, so discovery holds nothing for it, whichever is listed first.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_CLI_self_relaunch_under_one_session_id_is_one_session_and_holds_nothing(bool wrapperFirst)
+    {
+        using var f = new Fixture();
+        f.CopilotSession(A, lockPid: 42120);
+        var born = Fixture.T0.AddHours(-2);
+        void Wrapper() => f.Processes.Run(AgentKind.Copilot, 7100, $"copilot --session-id {A} --banner -i go", born);
+        void Child() => f.Processes.Run(AgentKind.Copilot, 42120, $"copilot --banner --yolo --session-id {A}", born.AddMinutes(30));
+        if (wrapperFirst) { Wrapper(); Child(); } else { Child(); Wrapper(); }
+        f.Processes.Relaunches[42120] = 7100;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Equal(A, Assert.Single(source.Snapshot()).Id);
+        Assert.Equal(42120, source.ProcessOf(A)?.Id);
+        Assert.Null(source.Held);
+    }
+
+    // #7432, failing closed: a wrapper that /resumed into another session (its lock there, its transcript newer) is that session's process,
+    // never hidden as the child's.
+    [Fact]
+    public async Task A_relaunch_wrapper_that_resumed_another_session_keeps_it()
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        f.CopilotSession(A, lockPid: 42120);
+        var b = f.CopilotSession(B, lockPid: 7100, lockWrite: born.AddMinutes(1));
+        Fixture.Append(b, Copilot.User("resumed", 1));
+        File.SetLastWriteTimeUtc(b, Fixture.T0.UtcDateTime);
+        f.Processes.Run(AgentKind.Copilot, 7100, $"copilot --session-id {A} --banner", born);
+        f.Processes.Run(AgentKind.Copilot, 42120, $"copilot --banner --yolo --session-id {A}", born.AddMinutes(30));
+        f.Processes.Relaunches[42120] = 7100;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Equal(7100, source.ProcessOf(B)?.Id);
+        Assert.Equal(42120, source.ProcessOf(A)?.Id);
+    }
+
     [Fact]
     public async Task A_Copilot_named_on_a_command_line_has_no_claimable_startedAt()
     {
@@ -1018,6 +1063,35 @@ public class DiscoveryTests
         Assert.Equal([2076, 25204, 57740, 30240], observation.Processes.Select(p => p.Id));
         Assert.True(observation.Known);
         Assert.Equal(listing.Select(p => p.Id), kept.Select(p => p.Id));
+    }
+
+    // #7432: a Copilot whose one Copilot child names the same --session-id, and started no earlier, relaunched itself into that child; both
+    // stay listed. Another id, a child older than it, two such children, or a start time unknown is no relaunch.
+    [Fact]
+    public void A_copilot_relaunched_into_a_child_with_its_session_id_is_read_as_one()
+    {
+        var t = DateTimeOffset.Parse("2026-12-14T15:42:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        const string Cli = @"C:\Users\u\AppData\Local\GitHubCopilotCLI\copilot.exe";
+        const string X = "fda163a6-d439-416d-b081-2789c3aba15b", Y = "9838438a-039c-46c8-8fbf-98da076e4d51";
+        var listing = new SystemProcessInspector.ListedProcess[]
+        {
+            new("copilot", 7100, t, $"{Cli} --session-id {X} --banner -i go", Parent: 29692),
+            new("copilot", 42120, t.AddMinutes(30), $"{Cli} --banner --yolo --session-id {X}", Parent: 7100),
+            new("copilot", 200, t, $"{Cli} --session-id {X}", Parent: 1), // another id below it
+            new("copilot", 201, t.AddMinutes(1), $"{Cli} --session-id {Y}", Parent: 200),
+            new("copilot", 300, t.AddMinutes(5), $"{Cli} --session-id {Y}", Parent: 1), // a child older than it
+            new("copilot", 301, t, $"{Cli} --yolo --session-id {Y}", Parent: 300),
+            new("copilot", 400, t, $"{Cli} --session-id {Y}", Parent: 1), // two such children
+            new("copilot", 401, t.AddMinutes(1), $"{Cli} --yolo --session-id {Y}", Parent: 400),
+            new("copilot", 402, t.AddMinutes(1), $"{Cli} --yolo --session-id {Y}", Parent: 400),
+            new("copilot", 500, null, $"{Cli} --session-id {Y}", Parent: 1), // no start time to tell
+            new("copilot", 501, t, $"{Cli} --yolo --session-id {Y}", Parent: 500),
+        };
+
+        var (observation, _) = SystemProcessInspector.Classify(AgentKind.Copilot, "copilot", listing, listed: true, windows: true, _ => false);
+
+        Assert.Equal(listing.Select(p => p.Id), observation.Processes.Select(p => p.Id));
+        Assert.Equal(new Dictionary<int, int> { [42120] = 7100 }, observation.CopilotRelaunchOf);
     }
 
     [Fact]

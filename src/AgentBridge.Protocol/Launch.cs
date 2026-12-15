@@ -186,7 +186,7 @@ public sealed record LaunchRequest
     public string? Permissions { get; init; }
     // The job a coordinator starts this worker for (letters, digits and hyphens). Only a launch
     // with a role has its MCP servers narrowed, to those launch.workerMcp lists for that role
-    // (none when it lists none); a launch without one is a person's and keeps their own.
+    // (none when it lists none, except the slipgates messaging server, always kept); a launch without one is a person's and keeps their own.
     public string? Role { get; init; }
     // The role a PERSON gives a coordinator session they launch (the app's Role box; leads, Quality, SRE, the Chief). Not the worker role above:
     // it narrows no MCP servers. The host records it in the launch record, and only a person's launch can (an agent's or a script's is refused);

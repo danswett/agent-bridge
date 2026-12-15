@@ -72,6 +72,7 @@ public sealed partial class LaunchViewModel : Observable
     sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Profile, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope);
     string prompt = "";
     string coordinatorRole = "";
+    string fleetName = "";
     bool mayStartAgents = true;
     bool mayStartAgentsEdited;
     bool headless;
@@ -227,7 +228,7 @@ public sealed partial class LaunchViewModel : Observable
     public Choice? Permissions { get => permissions; set => Pick(ref permissions, value); }
 
     // Whether a quit would lose a launch being written (#7004), on this page or left for another.
-    public bool HasDraft => prompt.Length > 0 || coordinatorRole.Length > 0;
+    public bool HasDraft => prompt.Length > 0 || coordinatorRole.Length > 0 || fleetName.Length > 0;
 
     public string Prompt
     {
@@ -243,6 +244,10 @@ public sealed partial class LaunchViewModel : Observable
     // The host records it so a coordinator can later resume a stuck worker. Blank sends nothing.
     public string CoordinatorRole { get => coordinatorRole; set => Set(ref coordinatorRole, value ?? ""); }
     public bool ShowCoordinatorRole => Resumed is null && Brought is null;
+    // The Fleet name box: the name agents find the new session by (fleet tools, messaging). A headless session gets no other: its title is
+    // its first prompt until it has one. A new session only; blank sends nothing. The host checks the rule and duplicates again.
+    public string FleetName { get => fleetName; set => Set(ref fleetName, value ?? ""); }
+    public bool ShowFleetName => Resumed is null && Brought is null;
     // The "May start agents" tick (#2777): the launched session gets the agent launch scope. Shown only while the host says its agent launch switch is
     // on, for a new session. Ticked by default on every new launch (owner ruling, Dec 14: a coordinator launched without it had only read tools); the
     // person may untick it, and it is ticked again after a launch starts or is unconfirmed unless the person changed it since that launch went (the
@@ -630,7 +635,7 @@ public sealed partial class LaunchViewModel : Observable
         finally { filling = false; }
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
@@ -667,6 +672,7 @@ public sealed partial class LaunchViewModel : Observable
             Context = ShowContext ? context?.Value : null,
             Prompt = string.IsNullOrWhiteSpace(prompt) ? null : prompt,
             CoordinatorRole = ShowCoordinatorRole && !string.IsNullOrWhiteSpace(coordinatorRole) ? coordinatorRole.Trim() : null,
+            FleetName = ShowFleetName && !string.IsNullOrWhiteSpace(fleetName) ? fleetName.Trim() : null,
             AgentScope = ShowMayStartAgents && mayStartAgents ? AgentProtocol.ScopeReadReplyLaunch : null,
             Headless = ShowHeadless && headless ? true : null,
         };
@@ -686,7 +692,9 @@ public sealed partial class LaunchViewModel : Observable
                 : null)
             ?? (launch.Transfer is not null && !TakesTransfers(m) ? "this machine does not take sessions from other machines now" : null)
             ?? (launch.Headless == true && o.Workspaces.FirstOrDefault(w => w.Label == launch.Workspace)?.Isolate == true
-                ? "a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless" : null);
+                ? "a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless" : null)
+            ?? (launch.FleetName is { } named && !ValidFleetName(named)
+                ? "a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters" : null);
         if (problem is not null)
         {
             SetProblem($"Not launched: {Sentence(problem)}");
@@ -727,6 +735,18 @@ public sealed partial class LaunchViewModel : Observable
         // memory only, so a second copy could start a second session.
         Submit(via, launch);
     }
+
+    // A launch that started took what it was sent with, so the next does not send it again: its prompt and role while the prompt is
+    // unchanged (one typed since stays), and its fleet name, held by that session now, so a second launch under it would be refused.
+    void WentWith(string? sentPrompt, string? sentFleetName)
+    {
+        if ((string.IsNullOrWhiteSpace(prompt) ? null : prompt) == sentPrompt) { Prompt = ""; CoordinatorRole = ""; }
+        if (sentFleetName is { } held && fleetName.Trim() == held) { FleetName = ""; }
+    }
+
+    // The host's rule (FleetNames.IsValidName).
+    static bool ValidFleetName(string name) => name.Length is > 0 and <= 64
+        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is ' ' or '_' or '.' or '+' or '(' or ')' or '-');
 
     // Signed once per press, for five minutes: a resend of that launch carries the same command,
     // which the machine the session is on acts on once.
@@ -789,14 +809,14 @@ public sealed partial class LaunchViewModel : Observable
         var outcome = OutcomeOf(d);
         // A launch that started an agent now asking about its folder: the question, and the prompt
         // that went with it. A later busy launch naming it does not replace it.
-        if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, d.Request); }
+        if (outcome == "unconfirmed" && Result(d)?.Trust is { } asking && d.Payload is LaunchRequest went) { askedBy[m.Key] = (asking, went.Prompt, went.FleetName, d.Request); }
         FollowLate(m, d);
         if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
         if (outcome is "started" or "unconfirmed") { Headless = false; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
-            if (d.Payload is LaunchRequest sent && (string.IsNullOrWhiteSpace(prompt) ? null : prompt) == sent.Prompt) { Prompt = ""; CoordinatorRole = ""; }
+            if (d.Payload is LaunchRequest sent) { WentWith(sent.Prompt, sent.FleetName); }
             Open(m, d);
         }
         // What it offers has changed: a resumed session is no longer resumable, a worktree counts.

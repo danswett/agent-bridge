@@ -46,6 +46,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public TimeSpan CommitWait { get; init; } = TimeSpan.FromSeconds(90);
     // Past CommitWait, how often the keeper is looked at until it names a session or is gone (HeadlessStart.Ended).
     public TimeSpan KeeperCheck { get; init; } = TimeSpan.FromSeconds(2);
+    // After a composition over a store, when the rows a host restart left starting are given up (HeadlessLaunch's registration grace).
+    public TimeSpan SweepAfter { get; init; } = HeadlessLaunch.RegistrationGrace;
+    // What the sweep waits on before it runs (tests release it); by default SweepAfter.
+    internal Func<Task>? SweepDelay { get; init; }
 
     // A session's keeper channel (L4): StopOptions.InboxEnd and the inbox's wake reach the keeper through it.
     public KeeperChannels Channels { get; }
@@ -86,7 +90,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             {
                 var spawner = new KeeperSpawner((request, nonce, _) => Task.FromResult(Spawn(request, nonce)));
                 var launch = new HeadlessLaunch(current, spawner, clock);
+                // Before this composition launches anything: the rows still starting (a keeper of the last incarnation that never registered) are
+                // snapshotted and given up after the grace (option (a), Dec 14). Such a keeper is refused here (it was not spawned by this
+                // incarnation) and exits; a keeper that had registered replays its registration and reconnects (KeeperLink), never a candidate.
+                launch.Reattach();
                 composed = held = (current, launch, new KeeperRegistration(launch, spawner, current));
+                _ = SweepAsync(launch);
             }
             return (held.Launch, held.Registration);
         }
@@ -95,6 +104,38 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Made on demand only while the switch is on; off, only a store a launch already made is read. A host that never ran the pilot gets none.
     InboxStore? Existing() =>
         enabled() || account() is { Length: > 0 } signedIn && File.Exists(InboxStore.FileOf(root, signedIn)) ? store() : null;
+
+    // At host start: composes over a store a launch already made (never making one, whatever the switch: an empty store of an account later
+    // signed out would make HostInbox.Owns fail closed), so a restart's starting rows are swept even if nothing launches or registers afterwards.
+    // A store that cannot be opened (corrupt, locked, a newer schema) never stops the host starting: only this pass is lost, and the launch
+    // and keeper ops that need the store refuse as before.
+    public void Recover()
+    {
+        if (account() is not { Length: > 0 } signedIn || !File.Exists(InboxStore.FileOf(root, signedIn))) { return; }
+        try { Compose(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: the inbox store could not be opened at host start ({e.GetType().Name}); restart recovery waits for the next composition"); }
+    }
+
+    async Task SweepAsync(HeadlessLaunch launch)
+    {
+        // A failed pass resumes where it stopped (HeadlessLaunch keeps its candidates): tried three times, a grace apart. A pass that ran
+        // before the grace (the wall clock set back meanwhile) handles none and leaves them waiting: it is waited out again, not counted.
+        for (var failures = 0; failures < 3;)
+        {
+            try
+            {
+                await (SweepDelay?.Invoke() ?? Task.Delay(SweepAfter));
+                if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
+                if (!launch.Waiting) { return; }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                failures++;
+                log(failures < 3 ? $"headless: the restart sweep failed ({e.GetType().Name}); retrying"
+                    : $"headless: the restart sweep failed ({e.GetType().Name}); it runs again at the next host start or sign-in");
+            }
+        }
+    }
 
     public HeadlessLaunch? Launch() => Compose()?.Launch;
     public KeeperRegistration? Registration() => Compose()?.Registration;
@@ -115,6 +156,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         return chain is [var self, ..] && self.Id == process.Id && self.StartedAt is { } own && Near(own, at)
             && chain.Skip(1).Any(p => p.Id == keeper.Pid && p.StartedAt is { } started && Near(started, keeper.StartedAt));
     }
+
+    public bool KeeperAlive(Guid key) => alive is not null && Stored(key) is { } keeper && alive(keeper);
 
     KeeperProcess? Stored(Guid key)
     {

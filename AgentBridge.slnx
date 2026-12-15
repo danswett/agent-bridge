@@ -8,6 +8,7 @@
     <Project Path="src/AgentBridge.HomeAssistant/AgentBridge.HomeAssistant.csproj" />
     <Project Path="src/AgentBridge.Hook/AgentBridge.Hook.csproj" />
     <Project Path="src/AgentBridge.Hooks/AgentBridge.Hooks.csproj" />
+    <Project Path="src/AgentBridge.McpShim/AgentBridge.McpShim.csproj" />
     <Project Path="src/AgentBridge.Host.Core/AgentBridge.Host.Core.csproj" />
     <Project Path="src/AgentBridge.Host.Delivery/AgentBridge.Host.Delivery.csproj" />
     <Project Path="src/AgentBridge.Host/AgentBridge.Host.csproj" />

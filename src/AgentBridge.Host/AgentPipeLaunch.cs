@@ -28,6 +28,8 @@ public sealed class AgentPipeLaunch
     readonly LocalApi.RefusalAudits refusals;
     readonly TimeProvider clock;
     readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet)> unconfirmed = [];
+    // The host log: a fleet launch refused 'policy' says which check it was here, as the reply carries only the fixed code.
+    public Action<string>? Log { get; set; }
 
     public AgentPipeLaunch(string folder, AgentCredentials credentials, SessionService sessions,
         AgentAuditLog audit, LaunchRequestStore? store, string? storeProblem, TimeProvider? time = null, FleetGrantLaunch? fleetGrants = null)
@@ -121,6 +123,7 @@ public sealed class AgentPipeLaunch
         {
             if (context?.Starting == true) { return fleetGrants!.Finish(context, new(LaunchOutcome.Unconfirmed)); }
             var reason = e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "policy";
+            if (e is not FleetLaunchDenied && reason == "policy") { Log?.Invoke($"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused policy ({e.Message})"); }
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
             catch (InvalidOperationException) { reason = "audit-unavailable"; }
             return context?.Admitted == true ? fleetGrants!.Finish(context, new(LaunchOutcome.Refused, reason))
@@ -177,10 +180,12 @@ public sealed class AgentPipeLaunch
         // Ungranted (restrictions off): FleetGrantLaunch.Subject already checked the credential and dispatch checks the workspace.
         if (!ungranted && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
-        if (ungranted ? request.Agent is null || !approved.Contains(request.Workspace, StringComparer.Ordinal)
+        if (ungranted && request.Agent is not null && !approved.Contains(request.Workspace, StringComparer.Ordinal))
+        { throw new FleetLaunchDenied("workspace"); }
+        if (ungranted ? request.Agent is null
             : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
         {
-            throw Refusal(ungranted ? "the launch must name an agent and an approved launch workspace (launch.workspaces)"
+            throw Refusal(ungranted ? "the launch must name an agent"
                 : "the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)");
         }
 
@@ -199,7 +204,7 @@ public sealed class AgentPipeLaunch
             {
                 EnqueueStatus.Conflict => "requestReused: this request id was used already for a different launch; nothing was launched",
                 EnqueueStatus.Used => "requestUsed: this request id was used already and its outcome is no longer kept; it is not launched again",
-                _ => "busy: too many launch requests are kept on this machine; try again in a moment",
+                _ => "the launch request id is not valid; nothing was launched",
             });
         }
         var verdict = ungranted ? gate.CheckPolicy() : gate.CheckLaunch(principal, request.Request, binding);
