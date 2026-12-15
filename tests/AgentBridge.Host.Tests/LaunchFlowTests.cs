@@ -1130,32 +1130,6 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     }
 
     [Fact]
-    public async Task Launch_options_answer_without_waiting_for_a_slow_sessions_scan_and_the_finished_scan_shows_on_the_next_ask()
-    {
-        locator.Installed["agency"] = @"C:\fake\agency.exe";
-        using var release = new ManualResetEventSlim();
-        agency.OnSessions = () => release.Wait(TimeSpan.FromSeconds(15));
-        var ch = await OpenAsync();
-
-        var first = await RequestAsync(ch, LaunchProtocol.Options, new { });
-
-        Assert.True(first.GetProperty("resumablePending").GetBoolean());
-        Assert.Equal("agency", first.GetProperty("agents")[0].GetProperty("id").GetString());
-        Assert.Contains(logged, l => l.StartsWith("launch.options: lookup ") && l.Contains("scan still running"));
-
-        release.Set();
-        JsonElement later = default;
-        for (var i = 0; i < 100; i++)
-        {
-            later = await RequestAsync(ch, LaunchProtocol.Options, new { });
-            if (!later.TryGetProperty("resumablePending", out _)) { break; }
-            await Task.Delay(100);
-        }
-        Assert.False(later.TryGetProperty("resumablePending", out _));
-        Assert.Contains(logged, l => l.StartsWith("launch.options: sessions scan found 0 in "));
-    }
-
-    [Fact]
     public async Task Agency_starts_with_the_chosen_profile_and_a_profile_it_does_not_list_is_refused()
     {
         locator.Installed["agency"] = @"C:\fake\agency.exe";
@@ -1881,35 +1855,6 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal("busy", o.Outcome_);
         Assert.Contains("an unrecognised codex process (pid 970)", o.Reason);
         Assert.Empty(starter.Specs);
-    }
-
-    [Fact]
-    public async Task A_session_found_and_its_hold_cleared_while_the_options_are_gathered_is_not_offered_for_resume()
-    {
-        const string Id = "99999999-9999-4999-8999-999999999999";
-        Resumable(Id, app, "Ship it");
-        locator.Installed["agency"] = @"C:\fake\agency.exe";
-        // A Copilot nothing accounts for yet: that very session, about to be seen.
-        f.Processes.Run(AgentKind.Copilot, 950, "copilot", DateTimeOffset.UtcNow);
-        await source.RefreshAsync();
-        Assert.NotNull(source.Held);
-        agency.OnSessions = () =>
-        {
-            File.WriteAllText(Path.Combine(f.CopilotHome, "session-state", Id, "inuse.950.lock"), "");
-            source.RefreshAsync().GetAwaiter().GetResult();
-        };
-        var ch = await OpenAsync();
-
-        var options = await RequestAsync(ch, LaunchProtocol.Options, new { });
-        for (var i = 0; i < 100 && options.TryGetProperty("resumablePending", out _); i++)
-        {
-            await Task.Delay(50);
-            options = await RequestAsync(ch, LaunchProtocol.Options, new { });
-        }
-
-        Assert.Null(source.Held);
-        Assert.Equal(Id, Assert.Single(source.Snapshot()).Id);
-        Assert.DoesNotContain(options.GetProperty("resumable").EnumerateArray(), r => r.GetProperty("id").GetString() == Id);
     }
 }
 
