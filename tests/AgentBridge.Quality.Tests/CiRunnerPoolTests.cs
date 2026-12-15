@@ -222,9 +222,12 @@ public class CiRunnerPoolTests
     [InlineData("pull_request", 0, "[]")]
     [InlineData("pull_request", 1, "[7]")]
     [InlineData("pull_request", 3, "[7,5,6]")]
+    // A release dispatch of main (use_ab_ci) takes main's pool as a push does, keeping one runner back too.
+    [InlineData("workflow_dispatch", 1, "[]")]
+    [InlineData("workflow_dispatch", 4, "[7,5,6]")]
     public void Only_idle_capacity_in_the_correct_pool_is_assigned_and_the_rest_overflows(string eventName, int count, string expected)
     {
-        var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
+        var pool = eventName is "push" or "workflow_dispatch" ? "ab-ci-main" : "ab-ci-pr";
         var pages = new[] {
             new { total_count = 4 + count, runners = new[] { Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true), Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main") } },
             new { total_count = 4 + count, runners = Enumerable.Range(0, count).Select(_ => Runner(pool)).ToArray() },
