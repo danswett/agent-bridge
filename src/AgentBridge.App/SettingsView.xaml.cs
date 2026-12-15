@@ -104,9 +104,15 @@ public sealed partial class SettingsView : UserControl
         var tries = 0;
         void Once(object? sender, object e)
         {
-            if (!ready() && ++tries < 3) { return; }
-            list.LayoutUpdated -= Once;
-            UiCallbacks.Guard.Run(run);
+            // All of it guarded (ready reads the drawn tree too); unhooked once it runs, on the last try, or if anything throws.
+            var done = true;
+            UiCallbacks.Guard.Run(() =>
+            {
+                if (!ready() && ++tries < 3) { done = false; return; }
+                list.LayoutUpdated -= Once;
+                run();
+            });
+            if (done) { list.LayoutUpdated -= Once; }
         }
         list.LayoutUpdated += Once;
     }
