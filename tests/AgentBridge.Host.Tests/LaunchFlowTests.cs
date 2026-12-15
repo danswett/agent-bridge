@@ -119,7 +119,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
-        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency, log: logged.Enqueue), new LaunchServiceOptions
+        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency), new LaunchServiceOptions
         {
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
