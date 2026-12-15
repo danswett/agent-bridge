@@ -433,7 +433,8 @@ ordinary session credential bound to that process, with a random hash no token m
 expires, ends with its process, is replaced when the session resumes under a new process, and is revoked by
 `agent.revoke` like any other. A credential already bound to a process in the chain (the session's own, or the launcher or
 keeper it runs under) is the one the caller gets, with its own scope, depth and expiry, never a wider one. A launched or
-adopted credential bound to a process outside the chain is never replaced: the hello is refused `outside-session`. An adoption waiting to be claimed sets the
+adopted credential bound to a process outside the chain is never replaced: the hello is refused `outside-session`. One
+that expires while its process runs blocks attribution of the session until that process ends or a person adopts it. An adoption waiting to be claimed sets the
 terms: its scope, `launchId` `adopted`, for its process only. A new record writes one audit row (`agent.hello`,
 `accepted`, `attributed by process ancestry`) before it is saved or used; if the row cannot be written nothing is saved
 and the hello is refused `audit-unavailable`.
