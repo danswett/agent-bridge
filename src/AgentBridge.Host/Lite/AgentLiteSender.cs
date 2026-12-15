@@ -75,6 +75,20 @@ public sealed class AgentLiteSender(
     // How often a send asks the target host how far its files have got, and for how long (a whole 100 MiB fetch is seconds on a desktop's link).
     internal TimeSpan StagePoll { get; init; } = TimeSpan.FromSeconds(1);
     internal TimeSpan StageFor { get; init; } = TimeSpan.FromMinutes(20);
+    // Each file's blob by target host and file id, so a retry of a request re-offers the blobs its first attempt sealed rather than seal
+    // them again: the target holds a file by the blob it was offered, and refuses another for that file. One sealing per file: overlapping
+    // attempts share it. Under sealGate.
+    readonly Dictionary<string, Sealing> sealedBlobs = new(StringComparer.Ordinal);
+    readonly Lock sealGate = new();
+    // Uses: attempts holding it now. Offers: attempts that have asked the target to fetch it and have not had that ask refused. A sealing
+    // is forgotten when an attempt stops only if that attempt sealed it, holds it alone and no attempt has offered it.
+    sealed class Sealing(Lazy<Task<BlobRef>> blob, DateTimeOffset at)
+    {
+        public Lazy<Task<BlobRef>> Blob => blob;
+        public DateTimeOffset At => at;
+        public int Uses, Offers;
+    }
+    internal int SealCap { get; init; } = 256;
     // e-s: the target supervisor's availability answer (inbox-contract §7.2); null (production today) asks nothing.
     public ILiteAvailability? Availability { get; init; }
     // The contract's code for a send held while its target host updates; not acceptance (InboxHost.Updating).
@@ -188,27 +202,69 @@ public sealed class AgentLiteSender(
         LiteOutcome Refuse(LiteKind kind, string code) => new(kind, code, request) { NothingSent = true };
         var blobs = Blobs!;
         var sealedNow = new List<(LiteFile File, BlobRef Blob)>();
+        var sealings = new List<Sealing>();
+        var held = new List<Sealing>();
+        var fresh = new HashSet<Sealing>();
+        try { return await StageHeldAsync().ConfigureAwait(false); }
+        finally { lock (sealGate) { foreach (var s in held) { s.Uses--; } } }
+
+        async Task<(IReadOnlyList<LiteFile>? Files, LiteOutcome? Refused)> StageHeldAsync()
+        {
         try
         {
             var hashed = await LiteAttachments.HashAsync(LiteAttachments.Peer(link.Self, caller.Session), input.Files, blobs.MaxBytes, ct, request, fileKey).ConfigureAwait(false);
-            foreach (var (file, path) in hashed) { sealedNow.Add((file, await blobs.PutAsync(peerId, path, file.Sha256, ct).ConfigureAwait(false))); }
+            var now = time.GetUtcNow();
+            foreach (var (file, path) in hashed)
+            {
+                var key = SealKey(peerId, file.Id);
+                Sealing? sealing;
+                lock (sealGate)
+                {
+                    foreach (var (k, v) in sealedBlobs.ToList()) { if (now - v.At > TimeSpan.FromHours(1) && v.Uses == 0) { sealedBlobs.Remove(k); } }
+                    if (!sealedBlobs.TryGetValue(key, out sealing))
+                    {
+                        // Bounded: the oldest sealing no attempt holds goes, one never offered first. With none free nothing is sealed: one
+                        // not cached would be a blob no retry could offer again.
+                        if (sealedBlobs.Count >= SealCap && sealedBlobs.Where(x => x.Value.Uses == 0).OrderBy(x => x.Value.Offers > 0).ThenBy(x => x.Value.At).FirstOrDefault() is { Key: not null } oldest) { sealedBlobs.Remove(oldest.Key); }
+                        if (sealedBlobs.Count < SealCap)
+                        {
+                            sealing = new(new(() => blobs.PutAsync(peerId, path, file.Sha256, ct)), now);
+                            sealedBlobs[key] = sealing;
+                            fresh.Add(sealing);
+                        }
+                    }
+                    if (sealing is not null)
+                    {
+                        sealing.Uses++;
+                        held.Add(sealing);
+                    }
+                }
+                if (sealing is null)
+                {
+                    await ForgetFresh().ConfigureAwait(false);
+                    return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Failed}: this host is sending {SealCap} attachments already; try again shortly; nothing was sent"));
+                }
+                try { sealedNow.Add((file, await sealing.Blob.Value.ConfigureAwait(false))); sealings.Add(sealing); }
+                catch { lock (sealGate) { Uncache(key, sealing); } throw; }
+            }
         }
-        catch (ArgumentException e) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: {e.Message}")); }
+        catch (ArgumentException e) { await ForgetFresh().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: {e.Message}")); }
         catch (Exception e) when (e is IOException or HttpRequestException or BlobRefusedException or InvalidOperationException
             || e is OperationCanceledException && !ct.IsCancellationRequested)
         {
-            await ForgetAll().ConfigureAwait(false);
+            await ForgetFresh().ConfigureAwait(false);
             return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Failed}: the relay's blob store did not take the files ({e.GetType().Name}); nothing was sent"));
         }
-        catch (OperationCanceledException) { await ForgetAll().ConfigureAwait(false); throw; }
+        catch (OperationCanceledException) { await ForgetFresh().ConfigureAwait(false); throw; }
         // Sealing up to ten large files takes a while: messaging turned off or a credential revoked meanwhile asks the target for nothing.
-        if (!open()) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Off, "off")); }
-        if (!credentialLive(caller)) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, NoCredential)); }
+        if (!open()) { await ForgetFresh().ConfigureAwait(false); return (null, Refuse(LiteKind.Off, "off")); }
+        if (!credentialLive(caller)) { await ForgetFresh().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, NoCredential)); }
 
         var body = JsonSerializer.SerializeToElement(LiteAttachments.Stage(caller.Session, sealedNow));
         var deadline = time.GetUtcNow() + StageFor;
         // Once the target has taken the files it holds them by these blobs: a later refusal (its mode turned off) forgets none of them.
         var taken = false;
+        lock (sealGate) { foreach (var s in sealings) { s.Offers++; } }
         try
         {
             while (true)
@@ -217,7 +273,7 @@ public sealed class AgentLiteSender(
                 if (answer.ValueKind != JsonValueKind.Object) { throw new IOException("the target host's answer was not an object"); }
                 if (answer.TryGetProperty("refused", out var refused) && refused.ValueKind == JsonValueKind.String)
                 {
-                    if (!taken) { await ForgetAll().ConfigureAwait(false); }
+                    if (!taken) { await Withdraw().ConfigureAwait(false); }
                     return (null, Refuse(LiteKind.Refused, refused.GetString() == LiteAttachments.Unsupported
                         ? $"{LiteAttachments.Unsupported}: that host cannot fetch attachments from the relay's blob store now; nothing was sent" : refused.GetString()!));
                 }
@@ -235,8 +291,18 @@ public sealed class AgentLiteSender(
                 }
                 if (dropped.Count > 0)
                 {
-                    // The files the target dropped: their blobs are no use to it now. Those it holds or is fetching keep theirs.
-                    await ForgetAsync([.. dropped.Select(d => sealedNow[d.Index].Blob)]).ConfigureAwait(false);
+                    // Only the files the target dropped are sealed afresh by a retry; those it holds or is fetching keep their blobs, so
+                    // a retry of the request offers them the same and the target finds them as they are.
+                    // One another attempt holds may be what the target fetches afresh for it: that attempt retires it if the target drops it there.
+                    var gone = new List<int>();
+                    lock (sealGate)
+                    {
+                        foreach (var i in dropped.Select(d => d.Index).Distinct())
+                        {
+                            if (sealings[i].Uses == 1) { Uncache(SealKey(peerId, sealedNow[i].File.Id), sealings[i]); gone.Add(i); }
+                        }
+                    }
+                    await ForgetAsync([.. gone.Select(i => sealedNow[i].Blob)]).ConfigureAwait(false);
                     return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Failed}: {sealedNow[dropped[0].Index].File.Name}: {Flat(dropped[0].Error)}; nothing was sent"));
                 }
                 if (complete == sealedNow.Count) { break; }
@@ -247,18 +313,46 @@ public sealed class AgentLiteSender(
             }
         }
         // Neither sends anything: before the target took the files, no blob is any use to it.
-        catch (LitePeerOfflineException) { if (!taken) { await ForgetAll().ConfigureAwait(false); } return (null, Refuse(LiteKind.Undeliverable, OfflineText)); }
-        catch (LitePeerNotTrustedException e) { if (!taken) { await ForgetAll().ConfigureAwait(false); } return (null, Refuse(LiteKind.Refused, e.Code)); }
+        catch (LitePeerOfflineException) { if (!taken) { await Withdraw().ConfigureAwait(false); } return (null, Refuse(LiteKind.Undeliverable, OfflineText)); }
+        catch (LitePeerNotTrustedException e) { if (!taken) { await Withdraw().ConfigureAwait(false); } return (null, Refuse(LiteKind.Refused, e.Code)); }
         catch (Exception e) when (e is IOException or JsonException or InvalidOperationException or TimeoutException)
         { return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: that host did not take the files (an older version?); nothing was sent")); }
         // The fetch took a while too: the message is signed only for a caller still live, with messaging still on.
         if (!open()) { return (null, Refuse(LiteKind.Off, "off")); }
         if (!credentialLive(caller)) { return (null, Refuse(LiteKind.Refused, NoCredential)); }
         return ([.. sealedNow.Select(f => f.File)], null);
+        }
 
-        Task ForgetAll() => ForgetAsync([.. sealedNow.Select(f => f.Blob)]);
+        // Only a sealing this attempt made, holds alone and no attempt has offered: any other may be what the target holds a file by.
+        Task ForgetFresh()
+        {
+            var gone = new List<BlobRef>();
+            lock (sealGate)
+            {
+                for (var i = 0; i < sealings.Count; i++)
+                {
+                    if (fresh.Contains(sealings[i]) && sealings[i].Uses == 1 && sealings[i].Offers == 0) { Uncache(SealKey(peerId, sealedNow[i].File.Id), sealings[i]); gone.Add(sealedNow[i].Blob); }
+                }
+            }
+            return ForgetAsync(gone);
+        }
+
+        // Not offered after all: the target took none of them.
+        Task Withdraw()
+        {
+            lock (sealGate) { foreach (var s in sealings) { s.Offers--; } }
+            return ForgetFresh();
+        }
 
         static string Flat(string text) => new([.. text.Take(200).Select(c => char.IsControl(c) ? ' ' : c)]);
+    }
+
+    static string SealKey(string peerId, string file) => $"{peerId}/{file}";
+
+    // Under sealGate: that sealing only, never a newer one a retry made since.
+    void Uncache(string key, Sealing sealing)
+    {
+        if (sealedBlobs.TryGetValue(key, out var cached) && ReferenceEquals(cached, sealing)) { sealedBlobs.Remove(key); }
     }
 
     // Best effort: a blob nobody fetches is deleted by the store within two days anyway.
