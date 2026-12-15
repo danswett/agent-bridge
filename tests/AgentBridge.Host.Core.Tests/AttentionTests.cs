@@ -259,6 +259,21 @@ public class AttentionTests
         Assert.Equal(Fixture.T0.AddSeconds(9), after.LastActivityAt);
     }
 
+    // #5728: a record that moves only the host-only LastActivityAt (a tool result for a call the tracker does not hold, a delegate's)
+    // changes nothing a client sees, and still reaches the snapshot the publisher reads.
+    [Fact]
+    public async Task An_activity_only_record_still_reaches_the_snapshot()
+    {
+        await using var s = new Session_();
+        await s.After(Copilot.User("Carry on", 1), Copilot.TurnStart(2), Copilot.Assistant("Working.", 3));
+        var revision = s.Source.Revision;
+        await s.After(Copilot.Event("tool.execution_complete", new { toolCallId = "call-unknown", success = true, result = new { content = "ok" } }, 9));
+        var after = Assert.Single(s.Source.Snapshot());
+        Assert.Equal(Fixture.T0.AddSeconds(9), after.LastActivityAt);
+        Assert.Equal(Fixture.T0.AddSeconds(3), after.AnsweredAt);
+        Assert.Equal(revision, s.Source.Revision);
+    }
+
     // The later of node-a's two failures, as the fixture's times are taken from it.
     static readonly DateTimeOffset Failed = Fixture.T0.AddSeconds(400);
 

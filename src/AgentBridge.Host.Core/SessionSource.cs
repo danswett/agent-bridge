@@ -1531,9 +1531,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // A host-only member (never sent) can change with nothing a client sees: the model answering in a tool-only
                 // message moves AnsweredAt, the durable-error recovery observation (#6398). Kept current, with no revision.
                 // So can the title a person gave it (NamedTitle, which the fleet roster publishes) when the shown title does not move,
-                // and the roster's activity times (#5728): a tool result moves LastActivityAt alone.
+                // and the roster's lastActivityAt (#5728): a tool result whose call the tracker does not hold moves it alone.
+                // TurnStartedAt needs no check: it moves only with activity.turn, which clients see.
                 if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle
-                    || entry.ListForm?.LastActivityAt != shown.LastActivityAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt)
+                    || entry.ListForm?.LastActivityAt != shown.LastActivityAt)
                 {
                     entry.GetForm = getForm;
                     entry.ListForm = listForm;
