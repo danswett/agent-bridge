@@ -109,6 +109,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Seen.Add(start);
             if (KeeperEnds) { start.Ended?.Invoke(); }
             if (Answer != LaunchOutcome.Started) { return Task.FromResult(new LaunchResult(Answer, "the headless launch was refused (test)")); }
+            start.Spawned?.Invoke(7000, DateTimeOffset.UtcNow);
             f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
             f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
             if (!NoCommit) { start.Committed?.Invoke(Session); }
@@ -156,6 +157,77 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var reread = new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
         Assert.Empty(reread.UnfinishedHeadless());
         Assert.True(reread.Unfinished(console));
+    }
+
+    // H2 (Eng ruling, Dec 14): the session's agent credential is issued before the keeper starts (one per launch under the launch's
+    // provisional session), bound to the keeper at spawn, named on the keeper's commit, or given up with the launch. Activation (owner,
+    // pilot Dec 14): it reaches the keeper by its environment, which Copilot and its agent-bridge MCP server inherit, so the session can send.
+    sealed class Issued : ILaunchCredentials
+    {
+        public readonly List<string> Calls = [];
+        // Naming saves that fail (the credential store cannot be written for a moment) before one succeeds.
+        public int FailNames;
+        public string? Prepare(string session, string launchId, int depth = 1) { Calls.Add("prepare (console)"); return "console-token"; }
+        public string? PrepareHeadless(string provisional, string launchId, int depth) { Calls.Add($"prepare {provisional} {launchId} {depth}"); return "issued-token"; }
+        public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {launchId} {processId}");
+        public void Abandon(string launchId) => Calls.Add("abandon");
+        public bool NameLaunched(string provisional, string session)
+        {
+            lock (Calls) { Calls.Add($"name {provisional} {session}"); }
+            if (Interlocked.Decrement(ref FailNames) >= 0) { throw new IOException("credential store busy"); }
+            return true;
+        }
+        public void AbandonUnnamed(string provisional) => Calls.Add($"unnamed {provisional}");
+    }
+
+    [Theory]
+    [InlineData("started")]
+    [InlineData("refused")]
+    public async Task A_headless_launchs_credential_is_issued_bound_to_the_keeper_then_named_or_given_up(string how)
+    {
+        var playing = how == "started" ? new Playing(f) : new Playing(f) { Answer = LaunchOutcome.Refused };
+        var issued = new Issued();
+        var request = Request();
+        var key = LaunchService.Provisional(Guid.Parse(request.Request));
+        var result = await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+        var start = Assert.Single(playing.Seen);
+        Assert.Equal("issued-token", start.Environment[Launchers.TokenVariable]);
+        Assert.Equal(how == "started" ? [$"prepare {key} {key} 1", $"bind {key} 7000", $"name {key} {Session}"] : [$"prepare {key} {key} 1", $"unnamed {key}"], issued.Calls);
+        // Eng's #7509 (1): the token never reaches the request, its prompt (the ACP prompt, so the transcript), the launch's answer (its
+        // receipt) or the host's log.
+        Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(start.Request));
+        Assert.DoesNotContain("issued-token", start.Request.Prompt ?? "");
+        Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(result));
+        Assert.DoesNotContain(logged, l => l.Contains("issued-token"));
+    }
+
+    // #7509 gpt P2: a naming whose save fails (NameLaunched throws, leaving the token unnamed and nameable) is retried, bounded by the token's
+    // commit window, rather than left unusable after the launch's one-shot commit.
+    [Fact]
+    public async Task A_naming_whose_save_fails_is_retried_until_it_names_the_credential()
+    {
+        var playing = new Playing(f);
+        var issued = new Issued { FailNames = 1 }; // the fixture's frozen clock fires only the first (100 ms) back-off
+        var result = await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(Request(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        for (var i = 0; i < 200 && Names() < 2; i++) { await Task.Delay(25); }
+        Assert.Equal(2, Names());
+        await Task.Delay(300);
+        Assert.Equal(2, Names()); // named: no further attempt
+        int Names() { lock (issued.Calls) { return issued.Calls.Count(c => c.StartsWith("name ", StringComparison.Ordinal)); } }
+    }
+
+    // Eng's #7509 (4): with agents.enabled off on this host, a headless launch mints no agent credential (the session still starts, as a
+    // console launch's session would, with no token).
+    [Fact]
+    public async Task With_agents_off_a_headless_launch_mints_no_credential()
+    {
+        var playing = new Playing(f);
+        var issued = new Issued();
+        var result = await Launcher(Config(), headless: playing, credentials: issued, agentsOn: () => false).LaunchAsync(Request(), "phone");
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.DoesNotContain(issued.Calls, c => c.StartsWith("prepare", StringComparison.Ordinal));
+        Assert.Null(Assert.Single(playing.Seen).Environment.GetValueOrDefault(Launchers.TokenVariable));
     }
 
     sealed class Recovering(Playing inner, Guid named) : IHeadlessLauncher
@@ -223,35 +295,62 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    // #7338 P1: a remote caller's launch (its source's slot proof required) is refused on the headless path, which cannot run the proof yet:
-    // nothing is prepared or started and the proof is not left registered. A local headless launch (no proof) still starts.
+    // #7338 follow-up (Chief S54, Dec 14): a remote caller's headless launch runs its source's slot proof once, before anything is prepared or
+    // started, as a console launch does; its freshness is checked again at the keeper's spawn. A refused proof starts nothing; a proof gone
+    // stale by the spawn starts no keeper. A local headless launch (no proof) starts as before.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_headless_launch_with_a_required_slot_proof_is_refused_and_starts_nothing(bool remote)
+    [InlineData("none")]
+    [InlineData("proved")]
+    [InlineData("refused")]
+    [InlineData("throws")]
+    [InlineData("stale")]
+    public async Task A_remote_headless_launch_runs_its_sources_slot_proof_before_anything_starts(string proof)
     {
         var playing = new Playing(f);
         var launcher = Launcher(Config(), headless: playing);
         var request = Request();
         var key = Guid.Parse(request.Request!);
-        if (remote) { Assert.True(launcher.RequireSlotProof(key, _ => Task.FromResult(new SlotProof(null)))); }
+        var asked = 0;
+        if (proof != "none")
+        {
+            Assert.True(launcher.RequireSlotProof(key, _ =>
+            {
+                asked++;
+                return proof switch
+                {
+                    "refused" => Task.FromResult(new SlotProof("refused: the source's slot is gone")),
+                    "throws" => Task.FromException<SlotProof>(new IOException("source unreachable")),
+                    "stale" => Task.FromResult(new SlotProof(null, () => "refused: the source's slot went stale")),
+                    _ => Task.FromResult(new SlotProof(null, () => null)),
+                };
+            }));
+        }
         var prepared = 0;
 
         var result = await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", _ => { prepared++; return _ => { }; }, () => null);
 
-        if (remote)
+        Assert.Equal(proof == "none" ? 0 : 1, asked);
+        Assert.Empty(starter.Specs);
+        Assert.True(launcher.RequireSlotProof(key, _ => Task.FromResult(new SlotProof(null)))); // the proof was taken: none is left registered
+        switch (proof)
         {
-            Assert.Equal(LaunchOutcome.Refused, result.Outcome);
-            Assert.Contains("slot proof", result.Reason);
-            Assert.Equal(0, prepared);
-            Assert.Empty(playing.Seen);
-            Assert.Empty(starter.Specs);
-            Assert.True(launcher.RequireSlotProof(key, _ => Task.FromResult(new SlotProof(null))));
-        }
-        else
-        {
-            Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
-            Assert.Single(playing.Seen);
+            case "none" or "proved":
+                Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
+                var start = Assert.Single(playing.Seen);
+                Assert.Equal(proof == "proved", start.StillFresh is not null);
+                if (proof == "proved") { Assert.Null(start.StillFresh!()); }
+                break;
+            case "refused" or "throws":
+                Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+                Assert.Contains(proof == "refused" ? "slot is gone" : "unavailable", result.Reason);
+                Assert.Equal(0, prepared);
+                Assert.Empty(playing.Seen);
+                break;
+            case "stale":
+                // The launch got as far as the keeper's spawn, which checks the proof again and starts nothing.
+                var stale = Assert.Single(playing.Seen);
+                Assert.Equal("refused: the source's slot went stale", stale.StillFresh!());
+                break;
         }
     }
 

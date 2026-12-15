@@ -774,13 +774,16 @@ async Task<int> ServeAsync(HostHandover handover)
     var launchOwners = new LaunchOwnerLog(identity.Folder, identity.Key, Log);
     launchOwners.Prune(id => source.Get(id) is not null, DateTimeOffset.UtcNow);
     launcher.SessionOwned += (session, principal) => launchOwners.Record(session, principal, DateTimeOffset.UtcNow);
-    launcher.StartScanning();
     // One kill switch feeds receiving, sending and the final typing fences.
     var liteKill = new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);
     // Every messaging gate reads the kill and the fleet flags together (#6873); only the kill's own push and handler take liteKill.
     var fleetFlags = new AgentBridge.Host.Lite.FleetFlags(identity.Folder, machine.Id) { Log = Log };
     var liteMode = new AgentBridge.Host.Lite.FleetMode(liteKill, fleetFlags);
-    using var replyMarkers = new AgentBridge.Host.Lite.ReplyMarkers(identity.Folder, () => identity.Account?.AccountId);
+    using var replyMarkers = new AgentBridge.Host.Lite.ReplyMarkers(identity.Folder, () => identity.Account?.AccountId)
+    {
+        // #7509 gpt P1: a headless session's credential is rooted at its keeper; its replies are claimed against its discovered Copilot runtime.
+        Incarnation = caller => AgentBridge.Host.Lite.ReplyMarkers.ProvenIncarnation(caller, source.ProcessOf, ProcessChain.Read),
+    };
     var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, Fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens()), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteMode.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
         options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes, inputOwnership, inboxDelivery.ReplyAsync);
     // S6: the lane pump stops draining once a stop holds the delivery fence (or a restart commits), never before: a refused stop
@@ -1239,7 +1242,7 @@ async Task<int> ServeAsync(HostHandover handover)
             : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, TimeProvider.System);
         grantPipe = new AgentPipeLaunch(identity.Folder, grantCredentials, service, agentAudit, grantRequests, grantRequestsProblem,
             fleetGrants: new FleetGrantLaunch(identity.Folder, identity.Key, () => identity.Account?.AccountId,
-                Wire.DeviceId(identity.Key.Public), grantCredentials, launcher));
+                Wire.DeviceId(identity.Key.Public), grantCredentials, launcher) { Log = Log });
         // #5551 S3 row 3 (owner, Dec 12): a remote launch starts only after its source host signs, at the start slot, that the
         // original caller is still live and permitted (fleet.launch.revalidate); otherwise it is refused and nothing starts.
         grantPipe.RemoteSlotProof = new AgentBridge.Host.Lite.LaunchSlotChallenger(liteLink, liteMode, hostSigner).ProveAsync;
@@ -1274,10 +1277,10 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper,
-                oneShot: session => FleetStopCommands.EndsWhenIdle(grantRequests, session));
+                oneShot: session => FleetStopCommands.EndsWhenIdle(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)));
             var endWhenIdle = new EndWhenIdleService(source, session =>
                 {
-                    try { return source.Held is null && FleetStopCommands.EndWhenIdleRequest(grantRequests, session) is { } record && AgentPipeLaunch.LaunchIdOfRecord(record) is { } request && service.LaunchedBy(request, session); }
+                    try { return source.Held is null && FleetStopCommands.EndWhenIdleRequest(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)) is { } record && AgentPipeLaunch.LaunchIdOfRecord(record) is { } request && service.LaunchedBy(request, session); }
                     catch (InvalidOperationException) { return false; }
                 },
                 observed => FleetStopCommands.IdleEndVeto(identity.Folder, observed),
@@ -1289,7 +1292,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 {
                     try
                     {
-                        return source.Held is null && FleetStopCommands.ReviewerRequest(grantRequests, session) is { } record && AgentPipeLaunch.LaunchIdOfRecord(record) is { } request
+                        return source.Held is null && FleetStopCommands.ReviewerRequest(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)) is { } record && AgentPipeLaunch.LaunchIdOfRecord(record) is { } request
                             && service.LaunchedBy(request, session) && launcher.LaunchRole(session) is null && launcher.DisplayRoleOf(session, source.ProcessOf(session)) == "reviewer";
                     }
                     catch (InvalidOperationException) { return false; }
@@ -1318,7 +1321,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed)), Log); }
+                committed: headless.Committed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request)))), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
@@ -1465,6 +1468,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsExecutionIdentity: false,
                 // Host readers outside the dark shard reader ignore a member they lack; the shard flip's reader floor must take this one.
                 relaySupportsLaneHold: relay.Capabilities.Contains(RosterLaneHold.RelayCapability),
+                // Cut 14 (#5728): same reader floor as laneHold.
+                relaySupportsLastTool: relay.Capabilities.Contains(RosterLastTool.RelayCapability),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
@@ -1582,6 +1587,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         MachineName = machineName,
         CoordinatorRoles = () => HostSettings.CurrentAgents(serveFolder!).Policy.ResumeRoles,
         AgentLaunchOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy: { Enabled: true, LaunchEnabled: true } },
+        AgentsOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy.Enabled: true },
         InputOwnership = owners,
         CopilotHome = options.CopilotHome,
         ClaudeHome = options.ClaudeHome,
@@ -1748,6 +1754,7 @@ static string OsName() =>
     if (settingsProblem is not null) { Log(settingsProblem); }
     Log($"approving Copilot permission prompts from other devices is {(settings.RemoteApproval ? "on" : "off")} (permissions.remoteApproval)");
     var attachments = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, Log, blobs: blobs);
+    inbox.Attachments = attachments;
     return (
         new AnswerService(gate, source, processes, probe, guard, injector, new AnswerOptions { CopilotHome = options.CopilotHome, AttemptLedger = attempts, CopilotRemoteApproval = settings.RemoteApproval, CodexApprovalsUnsettled = codexUnsettled, Writes = writes, HostVersion = HostVersion() }, Log),
         new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5), History = new PersonReplyHistory(replyClaims), InputOwnership = owners, InboxReply = inbox.ReplyAsync }, Log, attachments),

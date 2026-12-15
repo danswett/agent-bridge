@@ -1020,6 +1020,8 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     // Owner (A), Dec 12: the host took its own never-submitted text back out of the box and nothing was recorded since, so the
     // parked sends may be offered again under fresh request ids; the originals stay unconfirmed.
     public const string ResumeCleared = "cleared";
+    // The reason prefix of a queued reply appended to an inbox-owned (headless) session's inbox: never typed, read on its next turn.
+    public const string InboxQueued = "inbox:";
     // The mode actually used; absent from an older host means Steer.
     public ReplyMode? Mode { get; init; }
     public ReplyStage? Stage { get; init; }

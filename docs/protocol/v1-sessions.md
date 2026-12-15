@@ -1160,9 +1160,20 @@ in the existing typed lane for a verified-empty safe point and survives a host r
 the same UUID returns its current queue outcome without a second send.
 This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
 The app and PWA show `queued, will type when the session is ready`, without a
-delivered check or an error. They remove only the accepted draft, preserving later
+delivered check or an error. A reply to an inbox-owned (headless) session is never
+typed: the host appends it to the session's inbox and answers `queued` with a
+`reason` starting `inbox:` (`inbox:queued`, `inbox:provider-admitted`), and the app
+and PWA show `queued, delivered to its inbox` instead. They remove only the accepted draft, preserving later
 edits; queued acceptance is not permission to resend it. Older clients read this
 outcome as `unconfirmed`. Attachments and signed clears keep their existing direct path.
+A headless session's reply takes the same attachments, under the same limits and checks (uploaded with
+`attachment.start`, from the same device): the host stages private copies and names them in the inbox
+append, and the session's keeper hands them to the agent with the words (over ACP, an image inline when the
+agent declares `promptCapabilities.image`, any other file as a `resource_link` to its staged copy). They go
+with the reply once it is queued or delivered; a busy, refused or stale reply leaves them for another try.
+A retry of the same request within an hour reuses the same staged copies, so it reports the first outcome.
+The staged copies are deleted 24 hours after staging, so a reply still waiting then reaches the agent with links
+to files that are gone. A signed clear is still refused there (`unsupported:clear`).
 Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `asking`,
 `composerUnverified`, or `busy`. Absent or unknown means `other`; older clients ignore
 the field and still show `reason`. It never authorizes retrying the same request.

@@ -169,9 +169,10 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         lock (store.SessionLock(target.Session))
         {
             var now = time.GetUtcNow();
-            var ring = journal.Rings(target.Session).FirstOrDefault(r =>
+            var ring = journal.Rings(target.Session).Where(r =>
                 (r.Pending || r.State == "ring-retired" && r.Reason != "not-typed" && now - r.Closed!.Value < LateSighting) && r.Pid == target.Pid &&
-                r.StartedAt == target.StartedAt && position > r.Position && (Text(target.Session, r) == consumed || Text(target.Session, r, full: true) == consumed));
+                r.StartedAt == target.StartedAt && position > r.Position && (Text(target.Session, r) == consumed || Text(target.Session, r, full: true) == consumed))
+                .OrderByDescending(r => r.Pending).FirstOrDefault(); // a reused tag (NextTag) settles the live ring, not a stale retired one
             if (ring is null) { return false; }
             journal.CloseRing(target.Session, ring, "ring-settled");
             return true;
@@ -193,21 +194,22 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             var since = new[] { lane.Since, ring.At, lastKey.GetValueOrDefault(ring.Id) }.Max();
             if (lane is { Ended: false, Idle: true, ComposerEmpty: true, Unconsumed: true } && time.GetUtcNow() - since >= ClearWindow)
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "lane-clear"; }
-            // Owner P0 (Dec 12): a ring parked at a typable prompt is bounded, so the mailbox wakes its session again. Past 3, 10, then
-            // 30 minutes from its record or last key (backing off since the last read) it retires, recorded as lane-clear so an
-            // older host still replays it; the doorbell then rings afresh. A repeated pointer is harmless; a stranded mailbox is not.
-            // Positive unconsumed evidence gets one clear window past the bound, so a window restarted just before it may finish, but
-            // repeated restarts never hold the ring past bound + 120 s.
-            if (lane is { Ended: false, Idle: true, ComposerEmpty: true } && lastKey.GetValueOrDefault(ring.Id) is var last && last != DateTimeOffset.MaxValue &&
-                time.GetUtcNow() - (last > ring.At ? last : ring.At) >= ParkLimit(target.Session) + (lane.Unconsumed == true ? ClearWindow : TimeSpan.Zero))
+            // Owner P0 (Dec 12, Dec 14): a ring parked at an idle prompt is bounded, so the mailbox wakes its session again. Past
+            // ParkBound from its record or last key it retires, recorded as lane-clear so an older host still replays it; the doorbell
+            // then rings afresh. A repeated pointer is harmless; a stranded mailbox is not. A box that cannot be read (composer-unknown)
+            // retires too: retiring presses no key, and the next ring still needs a positively empty box. Positive unconsumed evidence
+            // in an empty box gets one clear window past the bound, so a window restarted just before it may finish, but repeated restarts never hold
+            // the ring past bound + 120 s.
+            if (lane is { Ended: false, Idle: true } && lane.ComposerEmpty != false && Spent(ring) is { } from &&
+                time.GetUtcNow() - from >= ParkBound + (lane is { ComposerEmpty: true, Unconsumed: true } ? ClearWindow : TimeSpan.Zero))
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "park-timeout"; }
             // Owner P0 (Dec 14, CI idle 44 min behind "doorbell parked"): a ring whose Enter went (typed, or a recovery Enter) but whose
-            // words still sit in the box of an idle session never settles, and the park bound needs an empty box. Past that bound from
+            // words still sit in the box of an idle session never settles, and the park bound skips a box holding words. Past that bound from
             // its last key the composer is asked to enter its own words again (ReenterOwn: they went whole with an Enter and a fresh exact
             // read still shows them), at most MaxReenter attempts per ring, so a person's words, a recall or a partial line get no key.
             // A repeated pointer is harmless.
             var reenter = lane is { Ended: false, Idle: true, ComposerEmpty: false } && !unsure.ContainsKey(ring.Id) && !unowned.ContainsKey(ring.Id)
-                && lastKey.TryGetValue(ring.Id, out var spent) && spent != DateTimeOffset.MaxValue && time.GetUtcNow() - spent >= ParkLimit(target.Session)
+                && lastKey.TryGetValue(ring.Id, out var spent) && spent != DateTimeOffset.MaxValue && time.GetUtcNow() - spent >= ParkBound
                 && reentered.GetValueOrDefault(ring.Id) < MaxReenter;
             // Spent and fenced before the call: a landed Enter is not pressed again except as above; only a refusal (no key) returns it.
             // #5968: under the same session claim and typing slot as any typed reply; busy keeps it parked for a later check.
@@ -237,15 +239,28 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
 
     static string? Text(string session, DoorbellRing r, bool full = false) => Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session), full);
 
-    // The bound on a parked ring: 3, 10, then 30 minutes (Chief S52, Dec 12), by the unanswered rings retired since the last committed read.
-    // Longer than lane-clear's 120 s window, so unknown evidence never retires a ring inside it (#5968, #6191); a ring still being worked keeps the session busy.
+    // The bound on a parked ring (Chief S54, Dec 14: it was 3, 10, then 30 minutes, and an idle lead sat 38 minutes behind it). Flat,
+    // and longer than lane-clear's 120 s window, so unknown evidence never retires a ring inside it (#5968, #6191); a ring still being
+    // worked keeps the session busy.
     internal const int MaxReenter = 2;
-    static readonly TimeSpan[] ParkBackoff = [TimeSpan.FromMinutes(3), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30)];
-    TimeSpan ParkLimit(string session)
+    internal static readonly TimeSpan ParkBound = TimeSpan.FromSeconds(150);
+
+    // When a ring's park began: its record or last key, whichever is later; null while its keys are in flight.
+    DateTimeOffset? Spent(DoorbellRing ring) =>
+        lastKey.GetValueOrDefault(ring.Id) is var last && last == DateTimeOffset.MaxValue ? null : last > ring.At ? last : ring.At;
+
+    // Chief S54: a pending ring whose session has no known binding (binding-unknown) is not held past ParkBound. It retires with no
+    // key, as lane-clear, so the mailbox rings the session's next binding afresh.
+    internal string Unbound(DoorbellTarget rung)
     {
-        var read = journal.Mailbox(session).Where(e => e.State == "read").Select(e => e.Closed!.Value).DefaultIfEmpty().Max();
-        var retired = journal.Rings(session).Count(r => r.State == "ring-retired" && r.Reason == "lane-clear" && r.Closed > read);
-        return ParkBackoff[Math.Min(retired, ParkBackoff.Length - 1)];
+        lock (store.SessionLock(rung.Session))
+        {
+            if (journal.RingsDamaged || journal.Uncertain) { return "doorbell-parked"; }
+            if (journal.Rings(rung.Session).FirstOrDefault(r => r.Pending) is not { } ring) { return "clear"; }
+            if (ring.Pid != rung.Pid || ring.StartedAt != rung.StartedAt || Spent(ring) is not { } from || time.GetUtcNow() - from < ParkBound) { return "doorbell-parked"; }
+            journal.CloseRing(rung.Session, ring, "ring-retired", "lane-clear");
+            return "park-timeout";
+        }
     }
 
     static MailboxEntry[] Readable(MailboxEntry[] unread, Func<MailboxEntry, bool>? readable) =>
@@ -262,7 +277,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     }
 
     // #5979 F4: when the pump must look again though no event will say so: a Submitted ring's proof window closing (it parks
-    // unless sighted), or unread mail's re-ring falling due. Null when no such time is owed.
+    // unless sighted), a parked ring's bound closing, or unread mail's re-ring falling due. Null when no such time is owed.
     internal DateTimeOffset? WakeAt(string session, bool reconcile = false, Func<MailboxEntry, bool>? readable = null)
     {
         lock (store.SessionLock(session))
@@ -270,8 +285,12 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             var rings = journal.Rings(session);
             if (rings.FirstOrDefault(r => r.Pending) is { } ring)
             {
-                return submitted.ContainsKey(ring.Id) && lastKey.GetValueOrDefault(ring.Id) is var key && key != DateTimeOffset.MaxValue &&
-                    key + SubmitProof > time.GetUtcNow() ? key + SubmitProof : null;
+                var now = time.GetUtcNow();
+                DateTimeOffset? proof = submitted.ContainsKey(ring.Id) && lastKey.GetValueOrDefault(ring.Id) is var key && key != DateTimeOffset.MaxValue &&
+                    key + SubmitProof > now ? key + SubmitProof : null;
+                // Chief S54: and the park bound's close (then its one clear window past it), so a quiet idle session is looked at in time.
+                DateTimeOffset? bound = Spent(ring) is { } from ? new[] { from + ParkBound, from + ParkBound + ClearWindow }.Where(t => t > now).Cast<DateTimeOffset?>().FirstOrDefault() : null;
+                return new[] { proof, bound }.Min();
             }
             return !reconcile && Waiting(session, rings, out var due, readable) ? due : null;
         }
@@ -297,12 +316,16 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         return (last.At > read ? last.Closed!.Value : read) + Backoff[Math.Clamp(index, 0, Backoff.Length - 1)];
     }
 
-    // Next value mod 100 not held by a ring retired unsighted in the last 24 hours, so a late sighting stays unambiguous.
+    // Next value mod 100 not held by a ring retired unsighted in the last 24 hours, so a late sighting stays unambiguous. Chief S54: at
+    // the flat park bound an unsighted ring may retire every 150 s, so with all 100 held the tag whose latest such retirement is oldest
+    // (hours stale) is reused rather than leaving the mailbox unrung; a sighting then settles the pending ring first.
     int? NextTag(DoorbellRing[] rings)
     {
         var now = time.GetUtcNow();
         var held = rings.Where(r => r.State == "ring-retired" && r.Reason != "not-typed" && now - r.Closed!.Value < LateSighting).Select(r => r.Tag).ToHashSet();
         var start = rings.Length == 0 ? 0 : rings[^1].Tag + 1;
-        return Enumerable.Range(start, 100).Select(t => t % 100).Cast<int?>().FirstOrDefault(t => !held.Contains(t!.Value));
+        return Enumerable.Range(start, 100).Select(t => t % 100).Cast<int?>().FirstOrDefault(t => !held.Contains(t!.Value)) ??
+            rings.Where(r => r.State == "ring-retired" && r.Reason != "not-typed" && now - r.Closed!.Value < LateSighting)
+                .GroupBy(r => r.Tag).OrderBy(g => g.Max(r => r.Closed!.Value)).Select(g => (int?)g.Key).FirstOrDefault();
     }
 }

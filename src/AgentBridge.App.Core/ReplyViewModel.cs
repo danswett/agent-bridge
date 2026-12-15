@@ -47,6 +47,8 @@ public sealed class ReplyViewModel : Observable
         ["busy"] = "Not sent: an answer or another reply to this session is being delivered. Try again in a moment.",
         ["refused"] = "The machine refused this reply.",
     };
+    // A headless session's reply is never typed: it waits in its inbox for the session's next turn.
+    const string InboxQueuedText = "queued, delivered to its inbox";
     static readonly Dictionary<string, string> ImageExtensions = new()
     {
         ["image/png"] = "png", ["image/jpeg"] = "jpg", ["image/gif"] = "gif", ["image/webp"] = "webp", ["image/heic"] = "heic", ["image/heif"] = "heif",
@@ -597,6 +599,7 @@ public sealed class ReplyViewModel : Observable
         var t = OutcomeText[outcome];
         if (outcome == "refused" && e.Reason is { } r) { t = $"The machine refused this reply: {r}."; }
         if (outcome == "unconfirmed" && e.Reason is { } u) { t += $" ({u})"; }
+        if (outcome == "queued" && e.Reason?.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) == true) { t = InboxQueuedText; }
         return Said(outcome, t, outcome == "queued" ? Tone.Progress : outcome == "refused" ? Tone.Bad : Tone.Warn);
     }
 }
