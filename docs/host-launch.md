@@ -253,8 +253,10 @@ whole catalog on every list, which with thousands of old session folders ran pas
 (#7471), so a scan asks only for the newest 200 (`--limit 200`, as many as Copilot's own store keeps;
 an Agency that refuses `--limit` as a usage error is listed in full from then on), and a background
 scan starts no sooner than 30 s after the previous one ended: a burst of sessions registering and
-ending waits for that gap instead of keeping Agency rebuilding back to back. A session older than
-the newest 200 is still found by its id. A scan that times
+ending waits for that gap instead of keeping Agency rebuilding back to back. Agency ranks by its own
+`updated_at`, which can stay at a session's start, so a cut list (Agency printed a next cursor) is
+topped up with Copilot's own store's newest 200 by transcript activity, offered under Agency after
+Agency's own entries; a session older than both is still found by its id. A scan that times
 out or fails keeps the last good list. A resume, a restore and handing a session to another machine
 wait for a scan (its cap is 20 s), unless one was waited for within the last minute, and are
 validated against the list held then, the one `launch.options` answers with (#4104).

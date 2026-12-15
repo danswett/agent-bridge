@@ -738,17 +738,21 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (executables.ContainsKey("codex")) { kinds.Add("codex"); }
         IReadOnlyList<ResumeEntry> fromAgency = [];
         var pending = false;
+        var cut = false;
         if (executables.TryGetValue("agency", out var a))
         {
             if (cached) { var last = agency.CachedSessions(a); fromAgency = last.Entries; pending = !last.Ready; }
             else { fromAgency = await agency.SessionsAsync(a, ct); }
+            cut = fromAgency.Count > 0 && agency.Cut(a);
         }
         var copilotLauncher = executables.ContainsKey("copilot") ? "copilot" : executables.ContainsKey("agency") ? "agency" : null;
-        if (fromAgency.Count == 0 && copilotLauncher is not null) { kinds.Add("copilot"); }
+        if ((fromAgency.Count == 0 || cut) && copilotLauncher is not null) { kinds.Add("copilot"); }
         var stored = await Task.Run(() => resumable.Read(kinds), ct);
 
+        // Agency's list cut at its newest (#7471) is topped up with Copilot's store, newest by transcript activity, as
+        // the sessions Agency would have listed past the cut: under Agency, and after its own, which win a repeat.
         var candidates = stored.Where(e => e.Agent != AgentKind.Copilot).Concat(fromAgency.Select(WithCopilotActivity))
-            .Concat(stored.Where(e => e.Agent == AgentKind.Copilot).Select(e => e with { Launcher = copilotLauncher! }));
+            .Concat(stored.Where(e => e.Agent == AgentKind.Copilot).Select(e => e with { Launcher = cut ? "agency" : copilotLauncher! }));
         // An agent whose discovery is held may have a live session discovery could not see, and
         // offering it would put two CLIs on one transcript; none of its sessions is offered
         // until a complete pass (§6.3 invariants 6 and 10).

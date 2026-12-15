@@ -25,7 +25,8 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     readonly Action<string> log = log ?? (_ => { });
     // The newest-started scan that worked, and whether a background scan must run again.
     readonly object scanLock = new();
-    (string Exe, IReadOnlyList<ResumeEntry> Entries)? scanned;
+    // Cut: Agency had more than the limit (it printed a next cursor).
+    (string Exe, IReadOnlyList<ResumeEntry> Entries, bool Cut)? scanned;
     long nextScan, publishedScan;
     bool scanning, again;
     long? backgroundEnded;
@@ -76,6 +77,13 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             return entries;
         }
         finally { sessionsGate.Release(); }
+    }
+
+    // Whether the held list is only Agency's newest SessionLimit. Agency ranks by its own updated_at, which can
+    // stay at a session's start, so the caller tops it up from Copilot's store, ranked by transcript activity.
+    public bool Cut(string agency)
+    {
+        lock (scanLock) { return scanned is { } s && s.Exe == agency && s.Cut; }
     }
 
     IReadOnlyList<ResumeEntry>? Held(string agency)
@@ -147,10 +155,11 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         }
         var ms = (long)time.GetElapsedTime(started).TotalMilliseconds;
         IReadOnlyList<ResumeEntry>? entries = null;
+        var cut = false;
         var failure = r.TimedOut ? "timed out" : "failed";
         if (r.Ran && !r.TimedOut && r.ExitCode == 0)
         {
-            try { entries = ParseSessions(r.Output); }
+            try { entries = ParseSessions(r.Output, out cut); }
             catch (JsonException) { failure = "returned invalid data"; }
         }
         var cached = r.TimedOut ? $"cached {Held(agency)?.Count.ToString(CultureInfo.InvariantCulture) ?? "unknown"} sessions, " : "";
@@ -161,7 +170,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             {
                 if (scan > publishedScan)
                 {
-                    scanned = (agency, entries);
+                    scanned = (agency, entries, cut);
                     publishedScan = scan;
                 }
             }
@@ -189,7 +198,9 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         return names;
     }
 
-    internal static IReadOnlyList<ResumeEntry> ParseSessions(string output)
+    internal static IReadOnlyList<ResumeEntry> ParseSessions(string output) => ParseSessions(output, out _);
+
+    internal static IReadOnlyList<ResumeEntry> ParseSessions(string output, out bool cut)
     {
         // Agency prints a banner and a log path before the payload.
         var start = output.IndexOf('{');
@@ -200,6 +211,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
         {
             throw new JsonException("Agency session list is missing or invalid.");
         }
+        cut = doc.RootElement.TryGetProperty("next_cursor", out var next) && next.ValueKind == JsonValueKind.String && next.GetString() is { Length: > 0 };
         foreach (var item in items.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) { continue; }

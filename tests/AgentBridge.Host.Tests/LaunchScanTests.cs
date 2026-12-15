@@ -174,6 +174,30 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         Assert.Equal(3, agency.Count);
     }
 
+    // #7471: Agency is asked only for its newest, by its own updated_at, which can stay at a long session's start.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_cut_Agency_list_is_topped_up_from_Copilots_store_under_Agency(bool cut)
+    {
+        Resumable(First, app, "Long running");
+        var output = JsonSerializer.Serialize(new
+        {
+            sessions = new[] { new { session_id = Second, can_resume = true, summary = "Listed", folder = app } },
+            next_cursor = cut ? "more" : null,
+        });
+        var agency = new Scans { Answer = () => Task.FromResult(new CommandResult(true, false, 0, output)) };
+        var catalog = new AgencyCatalog(agency);
+        var service = Service(catalog);
+        await catalog.SessionsAsync(AgencyExe);
+
+        var offered = (await service.OptionsAsync()).Resumable;
+
+        Assert.Contains(offered, r => r.Id == Second && r.Launcher == "agency");
+        Assert.Equal(cut, offered.Any(r => r.Id == First && r.Launcher == "agency"));
+        Assert.Equal(cut ? 2 : 1, offered.Count);
+    }
+
     [Fact]
     public async Task A_restore_with_no_scan_that_ever_worked_waits_for_one_scan_not_two()
     {
