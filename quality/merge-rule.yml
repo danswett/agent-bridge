@@ -18,6 +18,7 @@ size_cap:
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
     - { pr: 7547, head: dd929ea347b060b000da1d56c21fd72a12ed1dbb, reason: "Chief S54 02:59 PT Dec 15 size grant for the final head (sensitive; both families clean in full; P0 #7455, no split): 934 WHOLE, exact head only, void on growth" }
+    - { pr: 7587, head: 4f7435d33df4539f6b76c1d7a7c131f378c8ff8f, reason: "Chief S54 06:17 PT Dec 15 size grant for the exact head (sensitive; both families clean; #7427 part 1: attribute unlaunched Copilot sessions by process ancestry): 476 WHOLE, exact head only, void on growth" }
     - { pr: 7527, head: 0bc7b73aedc8e52dfba0c8938ac2e183cddb081a, reason: "Chief S54 01:38 PT Dec 15 size grant: the overage is deleting the retired merge-rule-sweep.ps1 and its test (719 of 1021 WHOLE); 1021 WHOLE, exact head only, void on growth" }
     - { pr: 7218, head: 801b145e30e55cdd9877c7373fd4dcdc7a206021, reason: "Owner 16:12 PT Dec 14 ruling (card): ACP pilot lands as one combined PR of ten reviewed heads plus main, Chief size grant; re-pointed after the Eng m141 F1/F2 fix round (429 lines, cap 600); 3707 WHOLE, exact head only, void on growth" }
     - { pr: 7154, head: 929d61bac8ebe2e36c75613a178c3dd0abfb406e, reason: "Owner 09:14 PT Dec 13 size ceiling <=657 WHOLE (ruling A: R1 full.yml runs beside R0 on every main push; retires the workflow_run trigger), 657 WHOLE, exact head only, void on growth" }
