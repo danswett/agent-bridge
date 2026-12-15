@@ -472,6 +472,7 @@ internal sealed class SessionTracker
         {
             BackgroundUnaged = rawShells != shells ? Protocol.Background.Of(agents, rawShells) : null,
             TurnStartedAt = _state.TurnId is null ? null : _state.TurnStartedAt,
+            LastActivityAt = _state.LastActivityAt,
             Id = d.Id,
             Machine = _hostId,
             Owner = _hostId is null ? null : new(),

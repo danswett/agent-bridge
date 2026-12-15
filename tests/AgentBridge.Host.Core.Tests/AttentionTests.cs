@@ -242,6 +242,23 @@ public class AttentionTests
         Assert.Equal(Fixture.T0.AddSeconds(4), s.Source.Get(Id)!.AnsweredAt);
     }
 
+    // #5728: the roster's activity times (host-only LastActivityAt, AnsweredAt, TurnStartedAt) are the transcript's own event times.
+    [Fact]
+    public async Task The_activity_times_reach_the_snapshot_as_the_transcript_gives_them()
+    {
+        await using var s = new Session_();
+        await s.After(Copilot.User("Carry on", 1), Copilot.TurnStart(2), Copilot.Assistant("Working.", 3));
+        var before = Assert.Single(s.Source.Snapshot());
+        Assert.Equal((Fixture.T0.AddSeconds(3), Fixture.T0.AddSeconds(3)), (before.LastActivityAt, before.AnsweredAt));
+        Assert.Equal(Fixture.T0.AddSeconds(1), before.TurnStartedAt);
+        await s.After(Copilot.Event("assistant.message", new { messageId = "m4", content = "", toolRequests = new[] { new { toolCallId = "call-4", name = "powershell" } } }, 4),
+            Copilot.Event("tool.execution_start", new { toolCallId = "call-4", toolName = "powershell", arguments = new { command = "x" } }, 5),
+            Copilot.Event("tool.execution_complete", new { toolCallId = "call-4", success = true, result = new { content = "ok" } }, 9));
+        var after = Assert.Single(s.Source.Snapshot());
+        Assert.Equal(Fixture.T0.AddSeconds(4), after.AnsweredAt);
+        Assert.Equal(Fixture.T0.AddSeconds(9), after.LastActivityAt);
+    }
+
     // The later of node-a's two failures, as the fixture's times are taken from it.
     static readonly DateTimeOffset Failed = Fixture.T0.AddSeconds(400);
 
