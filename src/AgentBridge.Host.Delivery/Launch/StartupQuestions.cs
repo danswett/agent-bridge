@@ -44,31 +44,18 @@ public static class StartupQuestions
         return CopilotInputBoxSeen(rows) || rows.Any(r => r.TrimStart().Contains(" / commands ", StringComparison.Ordinal));
     }
 
-    // Copilot's input box: a row opened by '╻' over one of '┃' (the prompt frame, 1.0.105), or a
-    // row led by '❯' ('!' in shell mode) between two '─' rules, as 1.0.125 draws it on the
-    // fleet's machines (seen in composer samples), its footer (" ● …", no "/ commands") the one
-    // row below. The plain box counts only at the bottom of the screen, so a rule and '❯' in
-    // output above it do not.
+    // Copilot's input box: a row opened by '╻' over one of '┃' (the prompt frame, 1.0.105), or the
+    // reader's plain box (a '❯' or '!' row between '─' rules) at the bottom of the screen, as
+    // 1.0.125 draws it on the fleet's machines (seen in composer samples) with a footer that has
+    // no "/ commands".
     public static bool CopilotInputBoxSeen(IReadOnlyList<string> rows)
     {
         for (var i = 0; i < rows.Count; i++)
         {
             if (rows[i].TrimStart().StartsWith('\u257B') && i + 1 < rows.Count && rows[i + 1].TrimStart().StartsWith('\u2503')) { return true; }
         }
-        var last = rows.Count - 1;
-        while (last >= 0 && rows[last].Trim(' ').Length == 0) { last--; }
-        for (var close = last; close >= Math.Max(2, last - 1); close--)
-        {
-            if (!PlainRule(rows[close])) { continue; }
-            for (var open = close - 2; open >= 0; open--)
-            {
-                if (PlainRule(rows[open])) { return rows[open + 1].TrimStart(' ') is var first && (first.StartsWith('\u276F') || first.StartsWith('!')); }
-            }
-        }
-        return false;
+        return Copilot.CopilotInputBoxReader.PlainAtBottom(rows);
     }
-
-    static bool PlainRule(string row) => row.Trim(' ') is { Length: > 2 } r && r.All(c => c == '\u2500');
 
     // A folder-trust question read in full, to show a person and to answer: the agent's own
     // words, its options as they are drawn (rows of the window), which is highlighted, and which

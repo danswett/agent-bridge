@@ -314,6 +314,12 @@ public static partial class CopilotInputBoxReader
 
     static bool IsRule(string row) => row.Trim(' ') is { Length: > 2 } r && r.All(c => c == Rule);
 
+    // Whether the screen ends in a plain box (Plain): nothing under it but one row, its footer,
+    // and blank rows. For launch's ready check, which cannot ask for a known footer: 1.0.125's
+    // footer (" ● …") carries none of FooterParts.
+    public static bool PlainAtBottom(IReadOnlyList<string> rows) =>
+        Plain(rows).Any(b => !rows.Skip(b.Below + 1).Any(r => r.Trim(' ').Length > 0));
+
     // The box's lines, without the blank ones the box pads itself with at either end.
     static string Text(List<string> lines)
     {
