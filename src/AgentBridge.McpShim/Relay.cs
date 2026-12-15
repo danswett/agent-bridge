@@ -64,7 +64,8 @@ internal sealed class Relay(Func<CancellationToken, Task<IMcpChild>> start, Text
         }
     }
 
-    // True once the line is with a server, or (a request) already answered.
+    // True once the line is with a server, or (a request) already answered. Only a line no server was given is tried on another: a failed
+    // write proves nothing about what the server read, so its request is answered as interrupted, never sent again (a notification is let go).
     async Task<bool> DeliverAsync(string line, string? key, string? raw, CancellationToken ct)
     {
         for (var attempt = 0; attempt < 2; attempt++)
@@ -78,7 +79,6 @@ internal sealed class Relay(Func<CancellationToken, Task<IMcpChild>> start, Text
             try
             {
                 await generation.Child.WriteLineAsync(line, ct);
-                return true;
             }
             catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException)
             {
@@ -87,10 +87,11 @@ internal sealed class Relay(Func<CancellationToken, Task<IMcpChild>> start, Text
                 {
                     generation.Dead = true;
                     // The pump may already have answered it as interrupted; then that answer stands.
-                    unanswered = key is null || generation.InFlight.Remove(key);
+                    unanswered = key is not null && generation.InFlight.Remove(key);
                 }
-                if (!unanswered) { return true; }
+                if (unanswered) { await SendAsync(Error(raw!, Interrupted)); }
             }
+            return true;
         }
         return false;
     }
@@ -164,7 +165,10 @@ internal sealed class Relay(Func<CancellationToken, Task<IMcpChild>> start, Text
                         generation.Replayed.TrySetResult(true);
                         continue;
                     }
-                    lock (gate) { generation.InFlight.Remove(key); }
+                    // Only a request still in flight is answered: one already answered as interrupted stays answered once.
+                    bool held;
+                    lock (gate) { held = generation.InFlight.Remove(key); }
+                    if (!held) { continue; }
                 }
                 await SendAsync(line);
             }

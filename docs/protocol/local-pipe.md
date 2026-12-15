@@ -1133,8 +1133,8 @@ moves an owned Copilot entry to the shim; Claude and Codex entries move at their
 unowned entry that runs the host directly, as before. The shim relays
 stdio to `agent-bridge-host mcp`, started only from the host its pointer names inside `--install`, with every
 recorded SHA-256 matching and the files held open until the start. When an update ends that server, its
-unanswered calls get an error saying they may have taken effect; the next call starts it again, replaying the
-client's `initialize` first. The token reaches the server only through inherited environment. A host whose
+unanswered calls get an error saying they may have taken effect, as does a call whose write to it failed, which is
+never sent again; the next call starts it again, replaying the client's `initialize` first. The token reaches the server only through inherited environment. A host whose
 parent is the shim and that has no agent above it is classed Other, never the host's command line.
 
 ## The host without the relay

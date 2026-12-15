@@ -35,6 +35,7 @@ internal sealed class ProcessChild : IMcpChild
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
+            CreateNoWindow = true,
             StandardInputEncoding = Utf8,
             StandardOutputEncoding = Utf8,
         };
