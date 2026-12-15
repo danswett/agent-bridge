@@ -78,7 +78,9 @@ public static class LiteComposition
             var process = source.ProcessOf(chief) ?? throw new InvalidOperationException("the Chief is not live here");
             var request = Guid.NewGuid();
             var item = new DeliveryQueueItem(request, chief, chief, new DeliverySender("agent-bridge-host"), text, account() ?? "", process, DateTimeOffset.UtcNow);
-            lane!.Offer(request, chief, item.Sender, text, () => true, durable: item);
+            var status = lane!.Offer(request, chief, item.Sender, text, () => true, durable: item);
+            // A lane that refuses or drops it has not offered it: the receiver answers unavailable and the sender logs a failure.
+            if (status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped) { throw new InvalidOperationException(status.Reason ?? "the lane did not take the flag"); }
         }
         if (gate is not null)
         {
