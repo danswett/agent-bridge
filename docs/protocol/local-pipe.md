@@ -792,10 +792,11 @@ from the process the launch row already holds. `version` is the keeper protocol 
 `{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
 secret, the launch's account is put in the keeper's environment at spawn) or `{ "result": "refused", "reason", "message" }`.
 The switch `agents.headless.copilot` admits new launches only: an admitted keeper registers, and replays its ack, while it is off.
-Reasons: `version`, `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message
+Reasons: `version` (also for a keeper that sends no `version`), `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message
 names it), `unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each
-a UUID, and a numeric `version`), `keeper-not-spawned`, and the
-launch row's own `unknown-request`, `stale-nonce` or `wrong-keeper`. Windows only.
+a UUID, and a numeric `version`), `keeper-not-spawned` (not the process this host spawned, or the client process could not be read; checked
+before `unavailable` from a composed path), and the launch row's own `unknown-request`, `stale-nonce`, `wrong-keeper` or `invalid-keeper` (an
+identity the row cannot hold). Windows only.
 
 The keeper keeps that connection open. The host's events to it there are `keeper.wake` (its session has new work; a hint, since the keeper also
 drains on a timer and on reconnect) and `keeper.end` (end the runtime). A closed connection does not end the keeper.
