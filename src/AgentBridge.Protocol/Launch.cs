@@ -285,6 +285,9 @@ public sealed record LaunchOptions
     public ResumableIncomplete? ResumableIncomplete { get; init; }
     // Set when the host's agent launch switch is on (agents.enabled and agents.launch.enabled): a client may then offer the "May start agents" tick.
     public bool? AgentLaunch { get; init; }
+    // Set when the host admits a headless Copilot launch now (its headless path is composed and agents.headless.copilot is on): a client may
+    // then offer the Headless tick (headless on the launch).
+    public bool? Headless { get; init; }
 }
 
 // Resumable sessions the host did not check in time. Reason is "deadline", the only value v1

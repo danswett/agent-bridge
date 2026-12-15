@@ -15,7 +15,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     sealed class Taken : IHeadlessLauncher
     {
         public readonly List<HeadlessStart> Seen = [];
-        public bool Composed => true;
+        public bool Composed { get; init; } = true;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
             Seen.Add(start);
@@ -43,6 +43,16 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
         Assert.Null(start.Environment[Launchers.TokenVariable]);
         Assert.Empty(starter.Specs);
+    }
+
+    // The launch form offers its Headless tick only while the host has its headless path, composed, and the person's switch is on.
+    [Fact]
+    public async Task Launch_options_offer_headless_only_with_the_path_composed_and_the_switch_on()
+    {
+        Assert.True((await Launcher(Config(), headless: new Taken(), headlessOn: () => true).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => false).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headlessOn: () => true).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headless: new Taken { Composed = false }, headlessOn: () => true).OptionsAsync()).Headless);
     }
 
     [Fact]
