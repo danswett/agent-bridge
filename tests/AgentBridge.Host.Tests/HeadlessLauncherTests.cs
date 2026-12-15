@@ -261,6 +261,64 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(file.Unfinished(console));
     }
 
+    // Keeper reconnect (Dec 14): at host start a launch the restart left starting (its keeper never registered) is given up once the grace
+    // passes, never replaced: its request answers host-restarted and a late original is refused. Recover composes without a new launch.
+    [Fact]
+    public async Task After_a_restart_a_launch_left_starting_is_given_up_once_the_grace_passes()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var key = Guid.NewGuid();
+        _ = Open().LaunchAsync(Start(key), CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => spawned.Count == 1, TimeSpan.FromSeconds(5)));
+        var nonce = Guid.Parse(Value(spawned[0].Arguments, "--nonce"));
+        store!.Dispose();
+        store = null;
+
+        var now = DateTimeOffset.UtcNow;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The first pass runs before the grace (as after a wall clock set back): it gives up nothing and the sweep waits again.
+        var passes = 0;
+        var restarted = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now)
+        { SweepDelay = () => Interlocked.Increment(ref passes) == 1 ? Task.CompletedTask : release.Task };
+        restarted.Recover();
+        // A survivor that never registered is refused during the grace too: it was not spawned by this incarnation.
+        Assert.Equal(KeeperRegistration.NotSpawned, await restarted.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref passes) == 2, TimeSpan.FromSeconds(5)));
+        Assert.False(Store()!.Launch(key)!.GivenUp);
+        now += AgentBridge.Inbox.Launch.HeadlessLaunch.RegistrationGrace;
+        release.SetResult();
+
+        Assert.True(SpinWait.SpinUntil(() => Store()!.Launch(key) is { GivenUp: true }, TimeSpan.FromSeconds(10)));
+        Assert.Equal((AgentBridge.Inbox.Launch.LaunchStatus.Refused, "host-restarted"), (restarted.Launch()!.Status(key).Status, restarted.Launch()!.Status(key).Refused));
+        Assert.Equal(AgentBridge.Inbox.Store.LaunchRow.GiveUpCode, await restarted.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Single(spawned);
+    }
+
+    // A store that cannot be opened at host start (here corrupt) never stops the host: Recover logs and returns.
+    [Fact]
+    public void A_store_that_cannot_be_opened_at_host_start_does_not_stop_the_host()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var file = AgentBridge.Inbox.Store.InboxStore.FileOf(root, "acct");
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, "not a database");
+        var lines = new List<string>();
+        var headless = new HeadlessLauncher(() => false, Store, () => account, root, () => @"C:\fake\copilot.exe", (_, _) => Keeper, log: lines.Add);
+        headless.Recover();
+        Assert.Contains(lines, l => l.Contains("could not be opened at host start"));
+    }
+
+    // With the switch on but no launch ever made, a host start makes no store (an account's empty store would outlive its sign-out).
+    [Fact]
+    public void A_host_start_with_no_store_makes_none_even_with_the_switch_on()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe", (_, _) => Keeper).Recover();
+        Assert.Null(store);
+        Assert.False(File.Exists(AgentBridge.Inbox.Store.InboxStore.FileOf(root, "acct")));
+    }
+
     // After a host restart no launch has run yet, but a keeper that outlived it is told the same details when it registers again.
     [Fact]
     public void A_keeper_after_a_host_restart_is_told_the_hosts_details_with_no_new_launch()

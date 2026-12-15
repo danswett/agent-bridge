@@ -1296,7 +1296,10 @@ public static class ProtocolVectors
     static void AgentPrincipals(VectorFileBuilder f)
     {
         f.Record<AgentHelloRequest>(Client)
-            .Valid("a-token", new AgentHelloRequest { Token = AgentProtocol.TokenPrefix + Repeat('A', 43) });
+            .Valid("a-token", new AgentHelloRequest { Token = AgentProtocol.TokenPrefix + Repeat('A', 43) })
+            .Valid("by-ancestry", new AgentHelloRequest());
+        f.Record<AgentHelloPending>(Host)
+            .Valid("not-discovered-yet", new AgentHelloPending(500));
         f.Record<AgentHelloResult>(Host)
             .Valid("a-reader", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead))
             .Valid("with-expiry", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead, T0));

@@ -195,7 +195,7 @@ public sealed class FleetProvenanceTests : IDisposable
         if (pendingSession.Length > 0) { Assert.Throws<InvalidOperationException>(() => Open().IsFleetWorker(Session, Process)); }
     }
 
-    // Chief S54, Dec 15: a launch an earlier host run prepared and never bound (VM4's from Nov 22) silenced every --end-when-idle end on its
+    // Chief S54, Dec 15: a launch an earlier host run prepared and never bound (one VM's, from Nov 22) silenced every --end-when-idle end on its
     // host. Nothing resumes it, so it can never bind: it no longer blocks a process another record holds, and still blocks every one none holds.
     [Fact]
     public void A_sessionless_launch_no_follow_can_bind_blocks_only_processes_no_record_holds()

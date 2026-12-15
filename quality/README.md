@@ -805,7 +805,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    job succeeded) in the last 24 hours (`critical` counts but is never refused; `train` doesn't count). Under the
    publish lock, `publish` checks again: main's head must be the commit or one whose R0 and R1 passed, and the commit
    must not have become the latest release; otherwise nothing publishes. It keeps the spacing, so a deferred one publishes nothing
-   (`publish-pending` re-runs push runs only). Its run is titled `Release <mode> <sha>`. One reaching
+   (`publish-pending` re-runs push runs only; on the release train it dispatches `release=train` instead, §3.10). Its run is titled `Release <mode> <sha>`. One reaching
    `publish` after a newer release publishes nothing. `publish` runs exactly when
    `publish-gate` succeeded (`!cancelled()`, pinned by the catalog check), since the implicit
    `success()` would carry a skipped check's skip down to it. `publish-prerelease` keeps every waiting

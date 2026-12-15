@@ -91,10 +91,11 @@ than that snapshot permits; the rest keep their hosted OS. A missing secret (Dep
 token/API errors, timed-out checks, overlapping pools and zero eligible runners all select hosted,
 with warnings for unavailable inventory.
 
-Each VM takes at most `AB_CI_PER_VM_CAP` (default 3, 1-16) Windows CI jobs at once. The check admits, per VM named in a
-Windows runner's name (`ab-ci-vmN-*`), at most the cap minus that VM's busy Windows runners of any pool. Linux runners
-(`ab-ci-linux-vmN-*`) are not counted against it: their idle count bounds Linux shards, so a pull request's Linux shards
-cannot shut a push out of a VM. Above about 3 jobs on
+Each VM takes at most `AB_CI_PER_VM_CAP` (default 3, 1-16) CI jobs at once, Windows and Linux together. The check admits,
+per VM named in a Windows runner's name (`ab-ci-vmN-*`), at most the cap minus that VM's busy runners of any pool, Linux
+(`ab-ci-linux-vmN-*`) included; Linux shards then take only what the VM has left after those busy runners and the Windows
+shards just admitted (#7594: one VM's Linux runners timed out Host.Tests beside its Windows runners). A main push with static
+shard lists skips this check (#7498), so a pull request's Linux shards cannot shut a push out. Above about 3 jobs on
 one VM, a shard took about twice as long as hosted (Dec 14, 683 shards: `Chief\builder-status\CI-SPEED-20261213.txt`).
 GitHub picks which idle runner takes a job, so the cap per VM is approximate; the total admitted is exact. The
 summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no VM is not capped. On a push, this
@@ -125,11 +126,20 @@ shard, so they run hosted; `quality-gate` accepts the skipped `runner-pool`, who
 interleave and none finishes: on Dec 15, 17 merges in two minutes put about 85 jobs on six runners, and the oldest
 run's `product-complete` queued 74 minutes while newer runs' shards ran. With the repository variable
 `AB_CI_MAIN_SPILL_AHEAD` set to a whole number (1-20), `plan` on a main push counts the earlier main-push `ci.yml`
-runs still unfinished (one page of 100, read with `github.token`); at that many or more it outputs `main-spill=true`,
+runs that still hold the pool (one page of 100 runs, read with `github.token`, then each unfinished run's latest jobs,
+newest first, stopping at the threshold). A run holds the pool until its `plan` finishes and while any job labelled
+`ab-ci-main` is unfinished. A run that didn't spill also holds it while any product shard is unfinished, since its
+`product-complete` runs there (`if: always()`, so a cancelled run's too) and isn't listed until the shards finish;
+plan's `Main spilled this run hosted` step, which runs only on a spill, is how a later run tells. A run whose plan
+ran hosted never counts. A run whose pool work is done doesn't count: a cancelled run draining its hosted
+`if: always()` jobs, or a run in its hosted tail. After one burst, 21 cancelled runs still read unfinished
+while their `quality-gate` jobs drained, and spilled the next run's shards to a 10-14 minute hosted queue while
+`ab-ci-main` sat idle. A jobs read that fails, and any candidate past the 40th (twice the largest threshold, inside the step's one-minute timeout), counts as holding. At the threshold or
+more it outputs `main-spill=true`,
 and this run's Windows shards and `product-complete` go hosted, whether the static list, `runner-pool`'s admission or an unset `AB_CI_RUNNER_POOLS` would have
 placed them (`plan` itself,
 already running, stays). Unset or empty is
-the kill switch. A failed or malformed read writes nothing, which keeps the run on the pool. The Linux list and pull
+the kill switch. A failed or malformed runs-page read writes nothing, which keeps the run on the pool. The Linux list and pull
 requests are unchanged.
 
 GitHub lists at most 100 runners per page, so the check reads every page
