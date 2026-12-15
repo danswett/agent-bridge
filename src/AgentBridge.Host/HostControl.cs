@@ -31,6 +31,8 @@ public sealed class HostControlOptions
     // for the app's Settings. Null where nothing says.
     public Func<string?, SignInDevices>? SignInDevices { get; init; }
     public Func<Uri?> Relay { get; init; } = () => null;
+    // The relay a sign-in naming this one goes to: a release host's is always the one relay.
+    public Func<Uri, Uri> RelayFor { get; init; } = relay => relay;
     public Func<string?> AgentHaBridge { get; init; } = () => null;
     // What Home Assistant's refusals of this machine say now (HaAuthGuard.Problem), or null.
     public Func<string?> HomeAssistant { get; init; } = () => null;
@@ -514,7 +516,7 @@ public sealed class HostControl
     async Task<SignInStatus> SignInAsync(SignInRequest request)
     {
         if (options.LocalOnly) { throw new InvalidOperationException("this host was started with --local-only and does not use the relay"); }
-        var relayUri = request.Relay is { Length: > 0 } r ? ParseRelay(r) : options.Relay() ?? throw new ArgumentException("which relay? give its URL");
+        var relayUri = options.RelayFor(request.Relay is { Length: > 0 } r ? ParseRelay(r) : options.Relay() ?? throw new ArgumentException("which relay? give its URL"));
         CancellationTokenSource stop;
         int attempt;
         lock (gate)

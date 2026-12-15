@@ -3,6 +3,14 @@ namespace AgentBridge.Host;
 // Which relay a serving host connects to, and how it treats a refused token (#7608; VM6's 4001 bad-token after the 14021 update).
 internal static class HostRelayChoice
 {
+    // There is one relay (owner, Dec 15). A release host uses it whatever a relay.txt, --relay or AGENT_BRIDGE_RELAY says; a token
+    // from anywhere else is then refused there and a person signs in again. Development and CI builds keep their override.
+    public static readonly Uri Production = new("https://relay.slipgates.com");
+
+    public static Uri? ForBuild(Uri? chosen, bool release) =>
+        !release || chosen is not null && chosen.Scheme == Uri.UriSchemeHttps && chosen.IsDefaultPort
+            && string.Equals(chosen.Host, Production.Host, StringComparison.OrdinalIgnoreCase) ? chosen : Production;
+
     // A token goes only to the relay that issued it. A sign-in during the run binds the two together; the account a host starts
     // with is bound here to the relay saved with it (relay.txt, written at sign-in), read once with it, so a later sign-in in
     // another process never pairs the old token with the new relay. Taken from --relay or AGENT_BRIDGE_RELAY first, as before, a

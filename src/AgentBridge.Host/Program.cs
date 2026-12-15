@@ -536,15 +536,19 @@ static bool Refused(string what, bool stateOnly = false)
     return true;
 }
 
-Uri? RelayUri(Identity identity)
+// The relay used: on a release host always the one relay (HostRelayChoice.ForBuild).
+Uri? RelayUri(Identity identity) => !IsDevBuild() ? HostRelayChoice.Production : ConfiguredRelayText(identity) is { Length: > 0 } url ? new Uri(url) : null;
+
+string? ConfiguredRelayText(Identity identity)
 {
     var saved = Path.Combine(identity.Folder, "relay.txt");
-    var url = Option("--relay") ?? Environment.GetEnvironmentVariable("AGENT_BRIDGE_RELAY") ?? (File.Exists(saved) ? File.ReadAllText(saved).Trim() : null);
-    return string.IsNullOrEmpty(url) ? null : new Uri(url);
+    return Option("--relay") ?? Environment.GetEnvironmentVariable("AGENT_BRIDGE_RELAY") ?? (File.Exists(saved) ? File.ReadAllText(saved).Trim() : null);
 }
 
-// The relay the profile last signed in to.
-static Uri? SavedRelay(Identity identity)
+// The relay the profile last signed in to, as a release host uses it.
+static Uri? SavedRelay(Identity identity) => SavedRelayAsWritten(identity) is { } u ? HostRelayChoice.ForBuild(u, !IsDevBuild()) : null;
+
+static Uri? SavedRelayAsWritten(Identity identity)
 {
     var saved = Path.Combine(identity.Folder, "relay.txt");
     return File.Exists(saved) && Uri.TryCreate(File.ReadAllText(saved).Trim(), UriKind.Absolute, out var u) ? u : null;
@@ -1049,7 +1053,10 @@ async Task<int> ServeAsync(HostHandover handover)
     // read together once, so --relay or AGENT_BRIDGE_RELAY never takes its token elsewhere (HostRelayChoice).
     Uri? signedInRelay = HostRelayChoice.AccountRelay(identity.Account is not null, () => SavedRelay(identity));
     Uri? ServeRelay() => signedInRelay ?? RelayUri(identity);
-    if (signedInRelay is { } issuedBy && (Option("--relay") ?? Environment.GetEnvironmentVariable("AGENT_BRIDGE_RELAY")) is { Length: > 0 } configured
+    if (!IsDevBuild() && ConfiguredRelayText(identity) is { Length: > 0 } other
+        && (!Uri.TryCreate(other, UriKind.Absolute, out var otherUri) || HostRelayChoice.ForBuild(otherUri, release: true) != otherUri))
+    { Log("relay: this release host uses relay.slipgates.com only; the relay set by relay.txt, --relay or AGENT_BRIDGE_RELAY is not used"); }
+    if (IsDevBuild() && signedInRelay is { } issuedBy && (Option("--relay") ?? Environment.GetEnvironmentVariable("AGENT_BRIDGE_RELAY")) is { Length: > 0 } configured
         && Uri.TryCreate(configured, UriKind.Absolute, out var configuredRelay) && configuredRelay != issuedBy)
     { Log($"this profile's account is from {issuedBy.Host}; {configuredRelay.Host} (--relay or AGENT_BRIDGE_RELAY) is not used with it"); }
     // The account with the relay that issued it, replaced whole after each sign-in, so the app
@@ -1162,6 +1169,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Account = () => identity.Account is { } a ? new HostAccount(a.Login, a.AccountId) : null,
         Credential = () => Volatile.Read(ref credential),
         Relay = ServeRelay,
+        RelayFor = named => HostRelayChoice.ForBuild(named, !IsDevBuild())!,
         AgentHaBridge = agentHaCached,
         HomeAssistant = () => haAuth.Problem,
         FleetPublication = () => fleetPublication.Status,

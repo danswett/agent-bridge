@@ -50,6 +50,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     string? haRefused;
     Func<Uri, Action<string, string>, CancellationToken, Task<SignInResult>> signIn = (_, _, _) => Task.FromException<SignInResult>(new InvalidOperationException("no relay in these tests"));
     (SignInResult Account, Uri Relay)? saved;
+    Func<Uri, Uri> relayFor = relay => relay;
     RelayAccount? credential;
     string? probesFinishing;
     IReadOnlyList<JsonElement> crashes = [];
@@ -108,6 +109,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             HomeAssistant = () => Volatile.Read(ref haRefused),
             Relay = () => new Uri("https://relay.example/"),
             Credential = () => credential,
+            RelayFor = relay => relayFor(relay),
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
             Stop = () => Interlocked.Increment(ref stops),
@@ -1082,6 +1084,25 @@ public sealed class LocalApiTests : IAsyncLifetime
         while (status.SignIn.State != SignInState.Idle);
         Assert.Equal(RelayState.Connecting, status.Relay.State);
         Assert.Equal(("octo", new Uri("https://relay.example")), (saved!.Value.Account.Login, saved.Value.Relay));
+    }
+
+    [Fact]
+    public async Task A_release_host_signs_in_to_the_one_relay_whatever_the_sign_in_names()
+    {
+        relayFor = relay => HostRelayChoice.ForBuild(relay, release: true)!;
+        Uri? asked = null;
+        signIn = (relay, show, _) => { asked = relay; show("ABCD-1234", "https://github.com/login/device"); return Task.FromResult(new SignInResult("token", "acct-1", "octo")); };
+        var ch = await ConnectAsync();
+        await ch.CallAsync<HostStatus>(HostOps.Subscribe);
+
+        await ch.CallAsync<SignInStatus>(HostOps.SignIn, new { relay = "https://staging.slipgates.example" });
+        HostStatus status;
+        do { status = (await NextAsync(ch)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!; }
+        while (status.SignIn.State != SignInState.Idle);
+        Assert.Equal(HostRelayChoice.Production, asked);
+        Assert.Equal(HostRelayChoice.Production, saved!.Value.Relay);
+        Assert.Equal(HostRelayChoice.Production.ToString(), status.Relay.Url);
+        lock (logged) { Assert.Contains("signed in as octo through relay.slipgates.com", logged); }
     }
 
     [Fact]

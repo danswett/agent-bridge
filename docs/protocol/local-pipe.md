@@ -1151,3 +1151,9 @@ apply to a profile with no account, or one signed in before its relay was saved,
 `agent-bridge-host sign-in`. A refused token or proof (4001,
 4002) leaves the host refused, waiting for a sign-in, and trying the relay again after 2, 4,
 8 and 16 minutes, then every 30. `serve --local-only` never uses the relay.
+
+There is one relay. A release host (built with `-p:AgentBridgeRelease=true`) signs in to and
+connects to `https://relay.slipgates.com` only: a different relay in relay.txt, `--relay`,
+`AGENT_BRIDGE_RELAY` or a pipe sign-in is not used, and `serve` logs one line saying so. A token
+issued elsewhere is then refused there, and the person signs in again. Development and CI builds
+keep the override.
