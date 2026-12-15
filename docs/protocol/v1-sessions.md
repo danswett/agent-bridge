@@ -1084,7 +1084,7 @@ the session is idle or still working. Request `data`:
 |---|---|
 | `id` | The session |
 | `request` | A fresh UUID per reply the person sends, with exactly `session.answer`'s semantics: every outcome is remembered for 15 minutes and returned for a repeat, which types nothing; a repeat of a reply still being delivered waits for it |
-| `text` | The prompt: at most 16 KiB of UTF-8. Not blank, unless the reply has attachments |
+| `text` | The prompt: at most 16 KiB of UTF-8. Not blank, unless the reply has attachments. The apps send no reply as too long: to a session that takes files, longer text goes whole as an attachment, `reply.md` (`text/markdown`), up to the attachment limit (256 KiB, or 100 MiB through the blob store), with a short note naming it as `text` |
 | `attachments` | Optional. Files and images for the agent, in order: `[{ "id": "<attachment>" }]`, at most 10, each sent whole by **this device** with `attachment.start` and `attachment.chunk` first ([Attachments](#attachments)). Absent, `null` and `[]` mean none. A host without `sessions.attach` refuses a reply that has any |
 | `mode` | Optional: `queue` (a new turn after the running one) or `steer` (join the running turn). Absent or `null` means `steer`, today's behaviour; an unknown value or wrong type is a request error (`ok: false`, nothing typed), never defaulted. Agent senders using the extension below explicitly send `queue` unless marked urgent, then `steer`. A person's app or PWA reply stays `steer` by leaving it absent |
 | `progress` | Optional, as for `session.answer` ([Progress](#progress)) |
