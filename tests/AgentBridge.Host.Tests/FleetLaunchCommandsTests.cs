@@ -106,6 +106,33 @@ public sealed class FleetLaunchCommandsTests
         if (auto) { Assert.Equal((target, "Recommendation only."), (result.Json.GetProperty("target").GetString(), result.Json.GetProperty("placementReason").GetString())); }
     }
 
+    // Chief (Dec 15): without --wait an ungranted launch the host answered unconfirmed is followed by its request id for FollowWait; a late
+    // registration reports started, and one still unknown stays unconfirmed (never pending, never launched again).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Without_wait_an_unconfirmed_ungranted_launch_is_followed_and_a_late_start_is_started(bool late)
+    {
+        string[] flags = [.. Flags, "--permissions", "ask"];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var operations = new List<string>();
+        DateTimeOffset? until = null;
+        var result = await Run(flags, (op, data) =>
+        {
+            operations.Add(op);
+            if (op == FleetLaunchCommands.WatchOp) { until = Assert.IsType<FleetLaunchInput>(data).WatchUntil; }
+            var started = op == FleetLaunchCommands.WatchOp && late;
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0,
+                new(started ? LaunchOutcome.Started : LaunchOutcome.Unconfirmed) { Session = started ? Session.ToString("D") : null },
+                started ? "ask" : null, started, null, null, null);
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch, FleetLaunchCommands.WatchOp }, operations);
+        Assert.InRange(until!.Value - DateTimeOffset.UtcNow, FleetLaunchCommands.FollowWait - TimeSpan.FromSeconds(30), FleetLaunchCommands.FollowWait);
+        Assert.Equal(late ? (0, "started", true) : (7, "unconfirmed", false),
+            (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("registered").GetBoolean()));
+    }
+
     [Theory]
     [InlineData(true, 7)]
     [InlineData(false, 7)]
