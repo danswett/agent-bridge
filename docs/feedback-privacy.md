@@ -224,8 +224,8 @@ suppression at diagnostics ingestion, per-table retention (including possible
 31-day provider behavior), exports/backups and deletion on the real pipeline.
 The upload protocol deploys the policy unlocked; the beta notice separately
 reports a reviewed locked production setting. Neither description substitutes
-for the admission evidence. The no-delete promise below applies only after the
-lock is proved. Compliance must resolve the handling of actionable erasure
+for the admission evidence: full lock and lifecycle evidence remains outstanding,
+and the configured hold is not proof of erasure from every copy. Compliance must resolve the handling of actionable erasure
 requests and unlawful content during an irreversible hold, still open while real reports send;
 do not promise that engineering can bypass a storage lock.
 Settings alone do not prove erasure. The factual notice must describe immutable

@@ -197,7 +197,8 @@ promise recovery of permanently unreadable reports.
 
 The current processor saves an invalid envelope privately and marks it processed;
 this is not the required unresolved-failure state. Fix it or approve an
-equivalent reviewed design before use. Upload success means upload only, not a
+equivalent reviewed design; this remains an open gap while real reports are
+processed for the beta. Upload success means upload only, not a
 filing or a reply.
 
 ## Monitoring and responder
