@@ -1,4 +1,7 @@
 name: CI
+# A release by hand is named for its mode, so the plan guard can count today's dev and critical releases; any other run keeps
+# GitHub's own name (a whitespace-only run-name).
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Release {0} {1}', inputs.critical-release && 'critical' || inputs.release, github.sha) || ' ' }}
 
 on:
   push:
@@ -8,12 +11,16 @@ on:
     # ready_for_review on top of the defaults: a draft runs only the fast ring (the plan job), so
     # marking it ready must run the PR gate on the same head without waiting for another push.
     types: [opened, synchronize, reopened, ready_for_review]
-  # By hand, only as Quality's critical-fix release of main's head (critical-release with a reason, on
-  # main; docs/app-windows.md, "Spacing"); the plan job refuses anything else. The apt fallback proof
-  # is full.yml's. Only the critical release is a release (APP_RELEASE); a run by hand writes no
-  # cache and runs every job (the whole ring).
+  # By hand, only as a release of main's head: Quality's critical fix (critical-release with a reason; docs/app-windows.md,
+  # "Spacing"), or the release dispatch (release: dev or train; docs/design/validation-rings-and-release-train.md §3.10). The plan
+  # job refuses anything else. The apt fallback proof is full.yml's. A run by hand writes no cache and runs every job (the whole ring).
   workflow_dispatch:
     inputs:
+      release:
+        description: "The release dispatch of main's head: dev (by hand; with critical, at most 4 a day) or train (publish-pending's 4-hour train). Needs main's R0 and R1 green, the daily ring not red, and the commit not released yet"
+        type: choice
+        options: [none, dev, train]
+        default: none
       critical-release:
         description: Publish main's head as a critical fix inside the 15-minute release spacing (publish-prerelease.ps1 -SkipSpacing). Quality only, on an owner or Chief call; main only, with critical-reason
         type: boolean
@@ -55,12 +62,12 @@ env:
   # which also needs the app built here): only then is the host a release build, whose Home
   # Assistant connector may write to a real Home Assistant (design G6). Every pull request and
   # fork builds a dev host.
-  APP_RELEASE: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
+  APP_RELEASE: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
   # 'true' when this run's package is to be signed with Azure Artifact Signing (#734): the publish
   # path, once the owner has set the repository variable APP_SIGNING to 'true' (docs/app-windows.md,
   # Signing). Then a package that is not signed by the pinned publisher fails the run rather than
   # going out unsigned. Until then, and on every pull request and fork, packages are unsigned.
-  APP_SIGNING: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
+  APP_SIGNING: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
 
 jobs:
   plan:
@@ -107,21 +114,56 @@ jobs:
       # Main's trusted open flaky issues, compacted (KnownFlakes); empty elsewhere or when the read failed.
       known-flakes: ${{ steps.known-flakes.outputs.known-flakes }}
     steps:
-      # A run by hand is Quality's critical release of main's head and nothing else (the apt fallback
-      # proof is full.yml's): a reason is required and is checked here, before checkout, so a run that
-      # asks for anything else, or for another branch, fails and every job after the plan is skipped.
-      # Push and pull request runs skip this step.
-      - name: A run by hand is a critical release of main
+      # A run by hand is a release of main's head and nothing else (the apt fallback proof is full.yml's), checked here, before
+      # checkout, so a run that asks for anything else, or for another branch, fails and every job after the plan is skipped.
+      # Quality's critical fix needs a reason and reads nothing. The release dispatch (dev or train, §3.10) publishes only a
+      # commit main's R0 and R1 passed, after a daily ring that wasn't red, that isn't the latest release already; dev is
+      # refused once 4 dev or critical releases ran in 24 hours (train, publish-pending's 4-hour train, isn't counted; critical,
+      # the fix lane, counts but is never refused). Push and pull request runs skip this step.
+      - name: A run by hand is a release of main
         if: github.event_name == 'workflow_dispatch'
         env:
           CRITICAL: ${{ inputs.critical-release }}
           REASON: ${{ inputs.critical-reason }}
+          RELEASE: ${{ inputs.release }}
           REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           fail() { echo "::error title=run by hand::$1"; exit 1; }
-          [ "$CRITICAL" = true ] || fail "a run by hand is only for critical-release=true (the apt fallback proof is full.yml's)"
-          [ "$REF" = refs/heads/main ] || fail "critical-release only on main, not $REF"
-          [ -n "$(printf '%s' "$REASON" | tr -d '[:space:][:cntrl:]')" ] || fail "critical-release needs critical-reason: why this fix may not wait"
+          case "$RELEASE" in none|'') mode='' ;; dev|train) mode=$RELEASE ;; *) fail "release is none, dev or train, not $RELEASE" ;; esac
+          if [ "$CRITICAL" = true ]; then
+            [ -z "$mode" ] || fail "critical-release and release=$mode are two releases; ask for one"
+            [ "$REF" = refs/heads/main ] || fail "critical-release only on main, not $REF"
+            [ -n "$(printf '%s' "$REASON" | tr -d '[:space:][:cntrl:]')" ] || fail "critical-release needs critical-reason: why this fix may not wait"
+            exit 0
+          fi
+          [ -n "$mode" ] || fail "a run by hand is only for critical-release=true or release=dev|train (the apt fallback proof is full.yml's)"
+          [ "$REF" = refs/heads/main ] || fail "release=$mode only on main, not $REF"
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail "unexpected commit '$SHA'"
+          unread() { fail "couldn't read $1, so release=$mode can't be checked; nothing publishes"; }
+          r0=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].conclusion // "none"') || unread R0
+          [ "$r0" = success ] || fail "R0 (ci.yml's push run) for $SHA is $r0, not green; release=$mode publishes only a validated commit"
+          # R1 coalesces, so its run is found by the commit its title names (release-full-run's rule), past skipped and cancelled runs.
+          r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=main&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
+          [ "$r1" = success ] || fail "R1 (full.yml, Full $SHA) is $r1, not green; release=$mode publishes only a validated commit"
+          daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0].conclusion // "none"') || unread "the daily ring"
+          [ "$daily" != failure ] && [ "$daily" != timed_out ] || fail "the latest daily whole ring is $daily; release=$mode waits for it to pass (critical-release is the fix lane)"
+          latest=$(gh api "repos/$REPO/releases?per_page=100" --jq '[.[] | select(.draft == false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | sort_by(ltrimstr("v") | split(".") | map(tonumber)) | last // ""') || unread "the releases"
+          if [ -n "$latest" ]; then
+            released=$(gh api "repos/$REPO/commits/$latest" --jq '.sha') || unread "$latest's commit"
+            [ "$released" != "$SHA" ] || fail "$SHA is already released as $latest"
+          fi
+          if [ "$mode" = dev ]; then
+            since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            # Every page: failed and train dispatches could push a counted one past the first 100.
+            ids=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&created=%3E%3D$since&per_page=100" --paginate --jq ".workflow_runs[] | select(.id != $RUN_ID and (.display_title | test(\"^Release (dev|critical) \")) and (.status != \"completed\" or .conclusion == \"success\")) | .id") || unread "today's release dispatches"
+            used=$(printf '%s\n' "$ids" | grep -c '[0-9]' || true)
+            [ "$used" -lt 4 ] || fail "$used dev or critical releases in the last 24 hours, at most 4; the train publishes next"
+          fi
+          echo "::notice title=run by hand::release=$mode of $SHA: R0 and R1 green, daily ring $daily, latest release ${latest:-none}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1496,13 +1538,14 @@ jobs:
     # publishes while main's head follows its commit, and main's later run publishes its own higher
     # version over it (#4104). Releases are 15 minutes apart: a run inside that is deferred, and
     # publish-pending.yml re-runs its publish (docs/app-windows.md, "Spacing"). A critical-release
-    # dispatch on main, with a reason, is a publish path too.
+    # dispatch on main, with a reason, is a publish path too, and so is the release dispatch (release: dev or train, §3.10),
+    # which keeps the spacing: a deferred one publishes nothing, since publish-pending re-runs push runs only.
     # Both gates must pass: the shorter product/HA/light path and the app/installer path.
     # CodeQL, perf and the relay workflow run apart and don't hold a release.
     # The catalog check pins both links; !cancelled() replaces the implicit success().
     needs: [quality-gate, app-gate]
     if: >-
-      !cancelled() && github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
+      !cancelled() && github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
       && needs.quality-gate.result == 'success' && needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -1540,8 +1583,8 @@ jobs:
     # Only a signing run enters the `signing` environment, the one subject the signing identity's
     # federated credential trusts (repo:danswett/agent-bridge:environment:signing), deployable from
     # main only. Without it this job's OIDC token signs in nowhere.
-    environment: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'signing' || '' }}
-    runs-on: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'windows-latest' || 'ubuntu-latest' }}
+    environment: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'signing' || '' }}
+    runs-on: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'windows-latest' || 'ubuntu-latest' }}
     permissions:
       contents: read
       id-token: write # azure/login's OIDC sign-in, used only when APP_SIGNING is 'true'

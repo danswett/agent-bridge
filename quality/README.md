@@ -723,8 +723,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      fetch and the Canonical count, belong to the forced proof alone: a fallback after a real
      timeout, on any run, is the one above (#817 first proposed failing
      that one on an Azure fetch too, and dropped it). A run by hand runs every
-     job (the whole ring), but is never a release (the one exception: `critical-release` on main, with a reason,
-     docs/app-windows.md "Spacing"); only the archives-only apt cache above may be saved. The daily `schedule`
+     job (the whole ring), but is never a release except on main as `critical-release` with a reason or as a
+     `release` dispatch (below; docs/app-windows.md "Spacing"); only the archives-only apt cache above may be saved. The daily `schedule`
      (12:17 UTC, #2567) is the same whole ring on main, both Arm64 legs included (the only run of `product (windows-11-arm)`, #6331 R2), to catch runner image and SDK
      drift; it never releases, signs or saves a cache, never counts toward `main_green` (push runs only), and a
      red one is a single comment on the standing ring-drift issue #6020 (`ring-drift` job, native `ring-drift`).
@@ -797,7 +797,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    spaced 15 minutes apart (owner decision; docs/app-windows.md, "Spacing"): a run inside that
    publishes nothing and says `deferred=true`; `publish-pending.yml` re-runs that publish job
    once the window opens (woken when each push run of CI on main finishes, and on a schedule), even with main idle, unless a later run publishes first. Quality, on
-   an owner or Chief call, may dispatch `critical-release` with a reason. One reaching
+   an owner or Chief call, may dispatch `critical-release` with a reason. A `release=dev` or `release=train` dispatch
+   of `ci.yml` on main is the release dispatch (validation-rings design §3.10): before any build, the plan job's
+   guard refuses it unless that commit's `ci.yml` push run and its `Full <sha>` run (not skipped or cancelled) are
+   green, the latest finished daily `schedule` run isn't red, and the commit isn't already the latest release; `dev`
+   is also refused once 4 `dev` or `critical` releases succeeded or are running in the last 24 hours (`critical`
+   counts but is never refused; `train` doesn't count). It keeps the spacing, so a deferred one publishes nothing
+   (`publish-pending` re-runs push runs only). Its run is titled `Release <mode> <sha>`. One reaching
    `publish` after a newer release publishes nothing. `publish` runs exactly when
    `publish-gate` succeeded (`!cancelled()`, pinned by the catalog check), since the implicit
    `success()` would carry a skipped check's skip down to it. `publish-prerelease` keeps every waiting
