@@ -43,7 +43,10 @@ or mutation. A grant cannot call either. Phone issuance is a later slice.
 exact node (device) id, never a machine name; the local node id counts as local.
 They do not replace the person `stop <session> [--confirm <token>]` verb, which is
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
-fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
+fleet-grants.md for agent use. `--target` is never ignored: a `fleet launch`, with
+or without `--target` (the local node id or `auto` included), whose caller the host
+does not see as an agent with a live session credential is refused `scope`, and
+nothing starts locally. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
 Explicit remote launches refresh the same account-scoped native roster used by
 `fleet list` before sending. An offline or missing machine refuses `target-offline`;

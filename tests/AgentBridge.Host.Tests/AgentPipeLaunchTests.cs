@@ -41,7 +41,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     Pipe Open(string session = "parent", string scope = AgentProtocol.ScopeReadReplyLaunch, int depth = 0,
         string launch = "person-launch", AgentCredentials? credentials = null, (LaunchRequestStore?, string?)? store = null,
         P256KeyPair? grantKey = null, bool legacy = false, bool grantOnly = false, ISessionSource? source = null, TimeProvider? auditTime = null,
-        FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null)
+        FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null, CallerKind caller = CallerKind.Agent)
     {
         credentials ??= new AgentCredentials(folder, "machine");
         launcher.FleetConfig ??= Running();
@@ -57,7 +57,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var agentLaunch = new AgentPipeLaunch(folder, credentials, service, audit, requests, problem, time: auditTime, fleetGrants: grantKey is null ? null
             : new FleetGrantLaunch(folder, grantKey, currentAccount ?? (() => account), new('a', 32), credentials, launcher, inspect: inspect)
             { Log = line => { lock (grantLog) { grantLog.Add(line); } } });
-        return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
+        return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(caller, "fixture")),
             credentials: credentials, audit: audit, auditTime: auditTime, agentLaunch: legacy || grantOnly ? null : agentLaunch,
             grantLaunch: grantOnly ? agentLaunch : null, remoteLaunch: remoteLaunch), channel, credentials, agentLaunch);
     }
@@ -2346,6 +2346,42 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(remote ? 1 : 0, link.Calls);
         Assert.Equal(0, launcher.Launches);
         if (remote) { Assert.Equal("scope", receipt.Reason); }
+    }
+
+    // Chief P0 (Dec 14): a fleet launch, targeted or local, from a caller the grant paths do not take (not seen as an agent with a live
+    // session credential) is refused with a receipt the CLI reads; it is never sent and never started here as a plain, unrecorded launch.
+    [Theory]
+    [InlineData(CallerKind.App, LaunchProtocol.Launch, "remote", false)]
+    [InlineData(CallerKind.HostCli, LaunchProtocol.Launch, "remote", false)]
+    [InlineData(CallerKind.HostCli, LaunchProtocol.Launch, "remote", true)]
+    [InlineData(CallerKind.HostCli, LaunchProtocol.Launch, "auto", true)]
+    [InlineData(CallerKind.HostCli, FleetLaunchCommands.WatchOp, "remote", true)]
+    [InlineData(CallerKind.App, LaunchProtocol.Launch, "auto", true)]
+    [InlineData(CallerKind.HostCli, LaunchProtocol.Launch, null, true)]
+    [InlineData(CallerKind.App, LaunchProtocol.Launch, null, false)]
+    public async Task A_fleet_launch_the_grant_paths_do_not_take_is_refused_and_starts_nothing_here(CallerKind kind, string op, string? target, bool grantless)
+    {
+        using var key = P256KeyPair.Generate();
+        var s = OpenSender(key);
+        var pipe = Open(grantKey: key, grantOnly: true, credentials: s.Pipe.Credentials, remoteLaunch: s.Sender, caller: kind);
+        var input = SenderInput(s.Grant)
+            with { Grant = grantless ? Guid.Empty : s.Grant.Id, Target = target is null ? null : target == "auto" ? "auto" : new string('b', 32), WatchUntil = op == FleetLaunchCommands.WatchOp ? DateTimeOffset.UtcNow.AddMinutes(1) : null };
+
+        var receipt = Assert.IsType<FleetLaunchReceipt>(await pipe.Handle(pipe.Channel, op, JsonSerializer.SerializeToElement(input, ProtocolJson.Options)));
+
+        Assert.Equal((LaunchOutcome.Refused, "scope", false), (receipt.Result.Outcome, receipt.Reason, receipt.Registered));
+        Assert.Equal((input.Request, input.Grant), (receipt.Request, receipt.Grant));
+        Assert.Equal(0, s.Link.Calls);
+        Assert.Equal(0, launcher.Launches);
+    }
+
+    [Fact]
+    public async Task A_fleet_launch_body_that_does_not_parse_is_still_refused_and_starts_nothing_here()
+    {
+        var pipe = Open(caller: CallerKind.HostCli);
+        var body = JsonSerializer.SerializeToElement(new { request, agent = "claude", workspace = "App", target = new string('b', 32) });
+        Assert.Contains("fleetUnrouted", await Refusal(pipe, LaunchProtocol.Launch, body));
+        Assert.Equal(0, launcher.Launches);
     }
 
     [Theory]
