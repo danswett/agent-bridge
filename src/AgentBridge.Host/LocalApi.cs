@@ -562,24 +562,14 @@ public static class LocalApi
     static object HelloByAncestry(AgentCredentials credentials, SessionService sessions, ICallerGuard callers, AgentAuditLog? audit, Action<string>? log,
         IProtocolChannel channel, ProcessAncestry ancestry)
     {
-        var decision = credentials.Attribute(ancestry, sessions.CopilotProcesses(), agentCaller: callers.Classify(channel, fresh: true).Kind == CallerKind.Agent);
+        var decision = credentials.Attribute(ancestry, sessions.CopilotProcesses(), agentCaller: callers.Classify(channel, fresh: true).Kind == CallerKind.Agent,
+            audit is null ? null : c => audit.Append(new AgentAuditEntry("local", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(c), [], AgentProtocol.Hello,
+                "credential", "accepted", "attributed by process ancestry")));
         if (decision.RetryAfterMs is { } retry) { return new AgentHelloPending(retry); }
         if (decision.Accepted is not { } credential)
         {
             log?.Invoke($"local pipe: refused tokenless agent.hello: {decision.Refusal}");
             throw new InvalidOperationException($"refused: {decision.Refusal}");
-        }
-        if (decision.Issued && audit is not null)
-        {
-            var entry = new AgentAuditEntry("local", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(credential), [], AgentProtocol.Hello,
-                "credential", "accepted", "attributed by process ancestry");
-            bool written;
-            try { written = audit.Append(entry); } catch (Exception) { written = false; }
-            if (!written)
-            {
-                credentials.RevokeSession(credential.Session, "its attribution could not be audited");
-                throw new InvalidOperationException("refused: audit-unavailable");
-            }
         }
         return credentials.Accept(channel, credential);
     }
