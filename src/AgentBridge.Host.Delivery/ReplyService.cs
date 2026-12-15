@@ -314,6 +314,8 @@ public sealed partial class ReplyService : ISessionReplier
             return staleRuns.TryRemove(target, out var ended) && ended.Count > StaleLogged
                 ? (false, FormattableString.Invariant($"; after {ended.Count} stale attempts in a row from {ended.First.ToString()[..8]}")) : (false, "");
         }
+        // Ended sessions never end their run here; a bounded map loses only some log marks.
+        if (staleRuns.Count >= 256 && !staleRuns.ContainsKey(target)) { staleRuns.Clear(); }
         var run = staleRuns.AddOrUpdate(target, _ => (1, attempt), (_, r) => (r.Count + 1, r.First));
         return run.Count < StaleLogged ? (false, "")
             : run.Count == StaleLogged ? (false, FormattableString.Invariant($"; {StaleLogged} in a row, later ones logged every {StaleEvery}th until one is not stale"))
