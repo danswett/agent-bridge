@@ -82,4 +82,8 @@ public sealed class HostCrashesTests
         Assert.Equal(2, answer()[0].GetInt32());
         Assert.Equal(2, reads);
     }
+
+    [Fact]
+    public void A_hook_failure_is_a_crash_record_too() =>
+        Assert.Equal("HookFailed", Assert.Single(HostCrashes.From([At(1, Now, JournalKind.HookFailed, JournalOutcome.Failed)], Now)).GetProperty("kind").GetString());
 }
