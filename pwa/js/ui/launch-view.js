@@ -982,9 +982,10 @@ export class LaunchPanel {
     this.#track(hostId, entry);
     this.#show(entry);
     this.#drawTrust();
+    // Off again after a launch or a send that failed, as on the desktop: the next press is a console
+    // session unless ticked again (Try again resends the launch as it was).
+    if (entry?.state === 'failed' || (entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome))) { this.els.headless.checked = false; }
     if (entry?.state !== 'done') { return; }
-    // Off again after a launch, as on the desktop: the next one is a console session unless ticked again.
-    if (['started', 'unconfirmed'].includes(entry.outcome)) { this.els.headless.checked = false; }
     if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the
