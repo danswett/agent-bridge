@@ -21,7 +21,8 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
     public const string Submitting = "keeper:submitting", NotSubmitted = "keeper:not-submitted";
     readonly Lock gate = new();
     readonly HashSet<Guid> inflight = [];
-    // Operations this runtime admitted, with the turn it named; dropped once it proves a terminal state or no longer knows the operation.
+    // Operations this runtime admitted, with the turn it named. Kept until the receipt is terminal (its evidence persisted: pruned at the next
+    // admission) or the runtime no longer knows the operation, so terminal evidence whose persist failed is found again on a later pass.
     readonly Dictionary<Guid, string?> admitted = [];
     volatile Capabilities? declared;
 
@@ -66,7 +67,7 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
             catch (Exception error) when (error is not OutOfMemoryException) { return new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
             Fault?.Invoke("after-call");
             // The runtime's answer is returned as is; if it cannot be recorded the row stays submitting, so a retry never resends.
-            if (store.EndSubmit(id, attempt, result) is null && result.Outcome == Outcome.Admitted) { lock (gate) { admitted[id] = result.NativeId; } }
+            if (store.EndSubmit(id, attempt, result) is null && result.Outcome == Outcome.Admitted) { Track(id, result.NativeId); }
             return result;
         }
         finally { Leave(id); }
@@ -119,8 +120,15 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
             if (q.Reason == "unknown-operation") { lock (gate) { admitted.Remove(operationId); } }
             return null;
         }
-        if (new Receipt(state).IsTerminal) { lock (gate) { admitted.Remove(operationId); } }
         return q;
+    }
+
+    void Track(Guid id, string? turn)
+    {
+        Guid[] known;
+        lock (gate) { known = [.. admitted.Keys]; }
+        var settled = known.Where(k => store.Outcome(k) is not { Receipt.IsTerminal: false }).ToArray();
+        lock (gate) { foreach (var k in settled) { admitted.Remove(k); } admitted[id] = turn; }
     }
 
     // A failed runtime query is no answer; the committed journal still is.

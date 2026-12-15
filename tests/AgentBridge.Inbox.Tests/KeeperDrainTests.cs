@@ -279,6 +279,23 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(S.ProviderAdmitted, host.Outcome(id)!.Value.Receipt.State);
     }
 
+    // Self-review: the runtime's terminal evidence is asked again until the receipt holds it; a pass whose persist failed (store backpressure)
+    // must find it once more, never fall back to admission for good.
+    [Fact]
+    public async Task Terminal_runtime_evidence_is_answered_again_until_the_receipt_holds_it()
+    {
+        var store = Store();
+        var id = Admit(store, E());
+        var keeper = new KeeperJournal(store, live);
+        using var host = new InboxHost(store, "acct", keeper, () => now, "ls");
+        await host.StartAsync();
+        Assert.Equal(S.ProviderAdmitted, (await host.DispatchAsync(id)).Receipt!.State);
+
+        live.Progress[id] = S.Processed;
+        Assert.Equal(S.Processed, (await keeper.QueryOutcomeAsync(id, default)).State); // as if persisting it then failed
+        Assert.Equal(S.Processed, (await keeper.QueryOutcomeAsync(id, default)).State);
+    }
+
     readonly LiveRuntime live = new();
 
     // Like Copilot over ACP: admission on the prompt write, then the adapter-lifetime, ID-correlated progress of that turn; no durable query.
