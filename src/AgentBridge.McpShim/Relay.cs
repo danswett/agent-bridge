@@ -165,7 +165,10 @@ internal sealed class Relay(Func<CancellationToken, Task<IMcpChild>> start, Text
                         generation.Replayed.TrySetResult(true);
                         continue;
                     }
-                    lock (gate) { generation.InFlight.Remove(key); }
+                    // Only a request still in flight is answered: one already answered as interrupted stays answered once.
+                    bool held;
+                    lock (gate) { held = generation.InFlight.Remove(key); }
+                    if (!held) { continue; }
                 }
                 await SendAsync(line);
             }

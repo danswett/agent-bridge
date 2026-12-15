@@ -129,6 +129,18 @@ public sealed class McpShimRelayTests
         Assert.Equal(1, run.Written);
     }
 
+    [Fact]
+    public async Task A_call_whose_write_failed_is_answered_once_even_when_the_server_answers_it_as_its_pipe_breaks()
+    {
+        var server = new FakeServer(1) { BreaksOn = "tools/call", AnswersAfterBreaking = true };
+        await using var run = new Run(_ => server);
+        run.Send("""{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"end_agent_session"}}""");
+
+        Assert.Equal("a", JsonDocument.Parse(await run.NextAsync()).RootElement.GetProperty("id").GetString());
+        await run.EndAsync();
+        Assert.Equal(1, run.Written);
+    }
+
     sealed class Run : IAsyncDisposable
     {
         readonly Channel<string?> input = Channel.CreateUnbounded<string?>();
@@ -190,6 +202,9 @@ public sealed class McpShimRelayTests
         // The server reads this method's line, then its pipe breaks before the write completes.
         public string? BreaksOn { get; init; }
 
+        // ...and its answer is already on the way out when it does.
+        public bool AnswersAfterBreaking { get; init; }
+
         public bool Disposed { get; private set; }
 
         public IReadOnlyList<string> Received { get { lock (received) { return [.. received]; } } }
@@ -213,6 +228,7 @@ public sealed class McpShimRelayTests
             var message = JsonDocument.Parse(line).RootElement;
             if (BreaksOn is not null && message.TryGetProperty("method", out var m) && m.GetString() == BreaksOn)
             {
+                if (AnswersAfterBreaking) { output.Writer.TryWrite($$$"""{"jsonrpc":"2.0","id":{{{message.GetProperty("id").GetRawText()}}},"result":{"late":true}}"""); }
                 End();
                 throw new IOException("The pipe is being closed.");
             }
