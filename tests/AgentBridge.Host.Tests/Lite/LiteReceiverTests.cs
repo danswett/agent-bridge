@@ -99,6 +99,39 @@ public class LiteReceiverTests
         return JsonSerializer.SerializeToElement(data);
     }
 
+    // #7509 gpt P1: a headless session's credential is rooted at its keeper (pid 42), but its replies are claimed against the discovered
+    // Copilot runtime under it (pid 77). The marker binds the proven runtime incarnation (a descendant of the credential's root, exact start),
+    // so a correlated reply is admitted; a restarted runtime (another incarnation) and a process outside the keeper's tree are still refused.
+    [Theory]
+    [InlineData("runtime", null)]
+    [InlineData("restarted", "replyMarkerBinding")]
+    [InlineData("stranger", "replyMarkerBinding")]
+    public async Task A_headless_askers_reply_is_bound_to_its_proven_runtime_not_its_keeper(string claimed, string? code)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-replyto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var runtime = new SessionProcess(77, Start.AddSeconds(3));
+            var tree = new Dictionary<int, AgentBridge.Local.ProcessAncestry>
+            {
+                [77] = new([new(77, Start.AddSeconds(3), "copilot.exe"), new(42, Start, "agent-bridge-host.exe")], true),
+                [88] = new([new(88, Start.AddSeconds(9), "copilot.exe"), new(55, Start, "other.exe")], true),
+            };
+            using var markers = new ReplyMarkers(root, () => Account)
+            {
+                Incarnation = caller => ReplyMarkers.ProvenIncarnation(caller, claimed == "stranger" ? _ => new SessionProcess(88, Start.AddSeconds(9)) : _ => runtime,
+                    pid => tree.TryGetValue(pid, out var chain) ? chain : new([], false)),
+            };
+            var marker = markers.Expect(AskerCredential, Peer, Answerer);
+            var now = claimed == "restarted" ? runtime with { Id = 79 } : claimed == "stranger" ? new SessionProcess(88, Start.AddSeconds(9)) : runtime;
+            using var r = new Rig(claimReply: (reply, correlation, replay) => markers.Claim(correlation, reply, _ => now, replay));
+            var ack = await r.Send(ReplyTo(r.Request(id: Id("2"), session: Answerer, targetSession: HaContract.NodeId(Asker)), marker));
+            Assert.Equal((code is null ? "delivered" : "refused", code), (ack.Status, ack.Code));
+            Assert.Equal(code is null ? 1 : 0, r.Deliver.Calls);
+        }
+        finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    }
+
     [Theory]
     [InlineData("first", null)]
     [InlineData("full", null)]           // #7151: the asker's full id, as a session-id send now targets, binds like its node

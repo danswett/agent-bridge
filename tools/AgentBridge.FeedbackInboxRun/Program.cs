@@ -19,7 +19,9 @@ if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GITHUB_TOKEN")
 
 var credential = new DefaultAzureCredential();
 var secrets = new SecretClient(settings.Vault, credential);
-using var store = new FeedbackGitHubPrivateStore(new EnvironmentToken());
+// The reporters' user and machine names to mask in issue notes (Eng ruling m242): comma lists from the workflow's secrets, when set.
+static string[] Names(string variable) => (Environment.GetEnvironmentVariable(variable) ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+using var store = new FeedbackGitHubPrivateStore(new EnvironmentToken(), Names("FEEDBACK_MASK_USERS"), Names("FEEDBACK_MASK_MACHINES"));
 return await FeedbackInboxRunOnce.RunAsync(settings, new AzureFeedbackBlobReader(new BlobContainerClient(settings.Container, credential)),
     async (name, version, ct) =>
     {

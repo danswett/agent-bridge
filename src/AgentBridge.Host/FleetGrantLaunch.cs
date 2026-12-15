@@ -17,7 +17,9 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? WatchUntil = null,
     // The catalog role whose seat the target opens for the session (RoleSeatLaunchHook); its kind travels as DisplayRole.
     // Omitted when null, so a launch without one binds and serializes exactly as before.
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SeatRole = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SeatRole = null,
+    // A headless Copilot worker (docs/design/session-adoption.md section 4): ungranted, plain workspace only. Omitted when null.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Headless = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -48,6 +50,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
 
     internal static bool Ungranted(FleetLaunchInput input) => input.Grant == Guid.Empty;
     internal string Device => device;
+    // Fixed-word lines only: request and session ids and the name of the audit check that failed.
+    public Action<string>? Log { get; init; }
     // The wire keeps times to the millisecond, but the subject digest signs ticks, so a stated subject carries its start as ticks.
     internal sealed record StatedSubject(string Account, string SourceHost, string Session, string Credential, int Pid, long StartedTicks)
     {
@@ -84,6 +88,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
             || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
             || input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)
+            || input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
+                || input.Effort is not null || input.Context is not null)
             || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
                 Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
         { throw new FleetLaunchDenied("bad-argument"); }
@@ -127,7 +133,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 Workspace = input.Workspace, FleetName = input.Name, Model = input.Model, Effort = input.Effort, Context = input.Context,
                 Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
                 DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
-                FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole } };
+                FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole,
+                Headless = input.Headless } };
         }
         var old = counters.Lookup(input.Grant, input.Request, subject, context.Binding);
         if (old.Problem == GrantCounterProblem.Duplicate) { return context with { Replay = Recorded(context, old) }; }
@@ -255,12 +262,26 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             // Registered only on the same process-bound terminal audit row the granted path requires; an unresolved process is not proven.
             var principal = Principal(context.Subject);
             var sourceRequest = AgentPipeLaunch.LaunchId(principal, context.Input.Request.ToString("D")).ToString("D");
-            var target = result is { Outcome: LaunchOutcome.Started, Session: { } id }
-                ? GateLaunchAudit.Started(folder, sourceRequest, principal, GateLaunchAudit.Ungranted, id) : null;
+            StopTarget? target = null;
+            string? failed = null;
+            if (result is { Outcome: LaunchOutcome.Started, Session: { } id })
+            {
+                try { target = GateLaunchAudit.Started(folder, sourceRequest, principal, GateLaunchAudit.Ungranted, id, out failed); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException or TimeoutException)
+                { failed = e.GetType().Name; }
+            }
             var started = target is not null;
             if (target is not null) { lock (workers) { workers[target.Session] = target.ProcessInstance; } }
+            var permissions = result.Launched?.Permissions ?? context.Request?.Permissions;
+            // #7524 (owner: a started launch always says started): with no grant, a proof that fails after the session started is
+            // a note on a started receipt, never a refusal or an unconfirmed answer. The session is not relaunched or ended.
+            if (!started && result is { Outcome: LaunchOutcome.Started, Session: { } pending } && permissions is not null)
+            {
+                Log?.Invoke($"fleet launch: started without its audit proof (check={failed ?? "none"}); request={sourceRequest} session={pending}; reported started, audit pending");
+                return new(context.Input.Request, Guid.Empty, 0, result, permissions, true, null, null, AuditPending);
+            }
             if (!started && result.Outcome == LaunchOutcome.Started) { return Receipt(context, new(LaunchOutcome.Unconfirmed), null, "audit-unavailable"); }
-            return new(context.Input.Request, Guid.Empty, 0, result, started ? result.Launched?.Permissions ?? context.Request?.Permissions : null,
+            return new(context.Input.Request, Guid.Empty, 0, result, started ? permissions : null,
                 started, null, null, started ? null : Reason(result));
         }
         if (context.Admitted)
@@ -292,17 +313,25 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         return new(context.Input.Request, row.Grant, row.Generation, new(outcome) { Session = row.Target?.Session },
             row.Permissions, row.Target is not null && row.Permissions is "ask" or "allowAll", record.Usage, row.Caps, row.Reason);
     }
+    // On a registered (started) receipt, this reason is a note: the start's audit proof could not be read; the launch is not refused.
+    internal const string AuditPending = "audit-unavailable";
     internal static FleetLaunchReceipt Receipt(FleetLaunchContext? context, LaunchResult result, FleetLaunchInput? input, string? reason) =>
         new((input ?? context?.Input)?.Request ?? Guid.Empty, (input ?? context?.Input)?.Grant ?? Guid.Empty, context?.Grant?.Generation ?? 0,
             result, null, false, null, context?.Caps, reason);
-    // "policy" is only a refusal's code: an unconfirmed result with no fixed code is "unconfirmed".
-    internal static string Reason(LaunchResult result) => result.Code is LaunchService.NotReadyCode or LaunchService.NotRegisteredCode ? result.Code
+    // "policy" is only a refusal's code: the launch service's own fixed code is carried as it is, a busy result with no code is
+    // "busy", a failed one (nothing is running) "start-failed", and an unconfirmed result with no fixed code is "unconfirmed".
+    internal static string Reason(LaunchResult result) => result.Code is { } code && ServiceCodes.Contains(code, StringComparer.Ordinal) ? code
         : result.Reason is "scope" or "policy" or "kill-switch" or "diskLow" or "queue-full" or "queue-timeout"
-        or "caller-ended" or "unavailable" or "workspace" ? result.Reason
+        or "caller-ended" or "unavailable" or "workspace" or "name-gate" ? result.Reason
         : result.Reason is { } reason && reason.StartsWith("grant-", StringComparison.Ordinal) ? reason
+        // A failure's or busy result's text can name a folder or label, so it is never searched for "audit" or "fleetName".
+        : result.Outcome == LaunchOutcome.Failed ? LaunchService.StartFailedCode
+        : result.Outcome == LaunchOutcome.Busy ? LaunchService.BusyCode
         : result.Reason?.Contains("audit", StringComparison.OrdinalIgnoreCase) == true ? "audit-unavailable"
         : result.Reason?.Contains("fleetName", StringComparison.Ordinal) == true ? "name-gate"
         : result.Outcome == LaunchOutcome.Unconfirmed ? "unconfirmed" : "policy";
+    static readonly string[] ServiceCodes = [LaunchService.NotReadyCode, LaunchService.NotRegisteredCode,
+        LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode, LaunchService.WorkspaceCode, LaunchService.BadArgumentCode];
     static string CounterReason(GrantCounterResult result) => result.Problem switch
     { GrantCounterProblem.Full => "duplicate-store-full", GrantCounterProblem.Binding => "duplicate-id",
         GrantCounterProblem.Hourly or GrantCounterProblem.Daily or GrantCounterProblem.Live => "grant-exhausted",

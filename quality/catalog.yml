@@ -774,8 +774,8 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/merge-rule-sweep.ps1, quality/test-merge-rule-sweep.ps1, .github/workflows/merge-rule-sweep.yml]
-    command: pwsh -NoProfile -File quality/test-merge-rule-sweep.ps1
+    triggers: [tools/AgentBridge.Quality/MergeRuleSweepCommand.cs, tests/AgentBridge.Quality.Tests/MergeRuleSweepTests.cs, .github/workflows/merge-rule-sweep.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~MergeRuleSweepTests"
     where: ci.yml light-dotnet; merge-rule-sweep.yml sweep
     status: exists
 
