@@ -560,21 +560,7 @@ public sealed partial class StandaloneHooks(
         }
     }
 
-    bool OwnedEntryRemovedByHand() =>
-        File.Exists(Path.Combine(homes.Copilot, "agent-bridge-mcp.json")) && !McpEntryPresent(Path.Combine(homes.Copilot, "mcp-config.json"));
-
-    static bool McpEntryPresent(string config)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(File.ReadAllBytes(config), new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
-            return document.RootElement.TryGetProperty("mcpServers", out var servers) && servers.ValueKind == JsonValueKind.Object
-                && (servers.TryGetProperty("slipgates", out _) || servers.TryGetProperty("agent-bridge", out _));
-        }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
-        // Unreadable is not "removed": leave it to the owned refresh, which reports it.
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return true; }
-    }
+    bool OwnedEntryRemovedByHand() => CopilotMcpRegistration.OwnedEntryRemoved(homes.Copilot, profile);
 
     public static void Refresh(string profile, string source)
     {

@@ -26,6 +26,26 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
     static byte[] Edit(byte[] bytes, int start, int end, byte[] replacement)
         => [.. bytes.AsSpan(0, start), .. replacement, .. bytes.AsSpan(end)];
 
+    // True only when this profile's own ownership record is there and the config, read as Plan reads it, has neither
+    // entry: the person took it out by hand. Anything unreadable, foreign or invalid is false; Plan reports those.
+    internal static bool OwnedEntryRemoved(string home, string profile)
+    {
+        try
+        {
+            var ownerBytes = Read(System.IO.Path.Combine(home, "agent-bridge-mcp.json"));
+            if (ownerBytes == null) return false;
+            var owner = JsonSerializer.Deserialize<Owner>(ownerBytes);
+            if (owner == null || string.IsNullOrWhiteSpace(owner.Profile) || !StandaloneHooks.Same(owner.Profile, profile)) return false;
+            var bytes = Read(System.IO.Path.Combine(home, "mcp-config.json"));
+            if (bytes == null) return true;
+            using var document = Parse(bytes);
+            return !(document.RootElement.TryGetProperty("mcpServers", out var servers) && servers.ValueKind == JsonValueKind.Object
+                && (servers.TryGetProperty(Name, out _) || servers.TryGetProperty(LegacyName, out _)));
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException or NotSupportedException
+            or IOException or UnauthorizedAccessException) { return false; }
+    }
+
     public static CopilotMcpRegistration Plan(string home, string profile, string executable, bool install, bool refreshOnly = false, string? configPath = null, string[]? args = null, string? direct = null)
     {
         var path = configPath ?? System.IO.Path.Combine(home, "mcp-config.json");

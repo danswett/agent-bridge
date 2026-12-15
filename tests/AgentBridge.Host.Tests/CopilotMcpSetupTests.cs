@@ -371,6 +371,34 @@ public sealed class CopilotMcpSetupTests : IDisposable
     }
 
     [Fact]
+    public async Task A_removal_from_a_config_with_a_byte_order_mark_is_still_the_persons_choice()
+    {
+        PersonalConfig();
+        Assert.True((await Install(false)).Completed);
+        Assert.NotNull(setup.AutoRegisterMcp());
+        PersonalConfig();
+        File.WriteAllBytes(Config, [0xef, 0xbb, 0xbf, .. File.ReadAllBytes(Config)]);
+
+        await Scope(Control(), "off");
+
+        Assert.True(File.Exists(Path.Combine(Profile, "mcp-optout.json")));
+    }
+
+    [Fact]
+    public async Task Another_profiles_ownership_record_never_writes_this_profiles_opt_out()
+    {
+        PersonalConfig();
+        Assert.True((await Install(false)).Completed);
+        File.WriteAllText(Ownership, JsonSerializer.Serialize(new { Profile = Path.Combine(root, "profiles", "other"), Entry = new { }, CreatedFile = false, CreatedMap = false }));
+
+        var line = setup.AutoRegisterMcp();
+
+        Assert.Null(line);
+        Assert.False(File.Exists(Path.Combine(Profile, "mcp-optout.json")));
+        Assert.Null(Slipgates());
+    }
+
+    [Fact]
     public async Task Removing_Copilots_setup_keeps_slipgates_out_of_a_later_setup_without_the_MCP_tick()
     {
         PersonalConfig();
