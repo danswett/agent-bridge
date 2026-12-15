@@ -672,6 +672,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 start.Environment, start.Directory);
             return keeper.Process;
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; });
+    // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
+    headless.Recover();
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
     var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log);
     headless.HoldFirstPrompt = inboxDelivery.Hold;
