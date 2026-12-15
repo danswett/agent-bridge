@@ -255,6 +255,17 @@ a stamp outside their catalog). `fleet list --json` carries it on the row, and t
 output adds a trailing `held: input box not empty` column. Host readers other than the dark shard reader ignore a member
 they lack, so it publishes live; the shard flip's reader floor must include this member.
 
+### Latest tool call
+
+Relays advertise `rosterLastToolV1`. Only on that connection does a host add optional session
+`lastTool: { kind, state, startedAt, endedAt? }` from the session's latest tool call (roster cut 14, #5728). `kind` is a
+closed category of the tool's name (`shell`, `read`, `edit`, `search`, `web`, `agent`, `other`), never its arguments or
+summary; `state` is `running`, `done` or `failed`; `endedAt` is present only on a finished call whose end the host saw, and
+never before `startedAt`. Anything else rejects the record. No tool seen is absent, which readers treat as unknown. It is
+evidence only and grants nothing, and like `laneHold` it is never stamped in `fieldObservedAt`. `fleet list --json` carries it
+on the row. Host readers other than the dark shard reader ignore a member they lack, so it publishes live; the shard flip's
+reader floor must include this member.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add

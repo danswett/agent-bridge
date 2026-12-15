@@ -1465,6 +1465,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsExecutionIdentity: false,
                 // Host readers outside the dark shard reader ignore a member they lack; the shard flip's reader floor must take this one.
                 relaySupportsLaneHold: relay.Capabilities.Contains(RosterLaneHold.RelayCapability),
+                // Cut 14 (#5728): same reader floor as laneHold.
+                relaySupportsLastTool: relay.Capabilities.Contains(RosterLastTool.RelayCapability),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
