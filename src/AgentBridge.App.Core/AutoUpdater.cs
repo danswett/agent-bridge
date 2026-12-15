@@ -124,7 +124,7 @@ public sealed class AutoUpdater
     // link to a live host and sat on an old release for ~20 h, logging nothing (#800).
     public const string SwitchedOff = "Download updates automatically is off";
     public const string DevelopmentCopy = "this is a development copy";
-    // The app's link to its host is not up: the host may not run, or the link may still be being made (DSWETT-HOME, Dec 14:
+    // The app's link to its host is not up: the host may not run, or the link may still be being made (a dev machine, Dec 14:
     // "not running" while its host served).
     public const string HostGone = "the app is not connected to its host, so whether its sessions are busy cannot be told";
     // How long a link still being made is left to finish before it is ended and made again (#800's stuck link still is).
@@ -1655,7 +1655,7 @@ public sealed class AutoUpdater
                 var after = time.GetUtcNow();
                 if (host.State == LinkState.Connecting && (connectingSeen is not { } asked || asked.Left != leftNow)) { connectingSeen = (leftNow, after); }
                 // A link still being made (the app's own start, or after a drop) is left its grace: ended at once, it cut
-                // the app's start short and every reply under way with it (DSWETT-HOME, Dec 14). Asked again at once.
+                // the app's start short and every reply under way with it (a dev machine, Dec 14). Asked again at once.
                 if (host.State == LinkState.Connecting && connectingSeen is { } seen && after - seen.At < ConnectingGrace)
                 {
                     (reattachAt, reattachWait) = (null, ReattachFirst);

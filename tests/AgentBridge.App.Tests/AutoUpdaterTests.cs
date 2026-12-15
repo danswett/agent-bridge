@@ -3626,7 +3626,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
-    // DSWETT-HOME, Dec 14: the app's own start found its link still being made and ended it at once, cutting the start
+    // A dev machine, Dec 14: the app's own start found its link still being made and ended it at once, cutting the start
     // short (its update report's reply with it). A link still being made is left its grace; past it, a stuck one is made again.
     [Fact]
     [Trait("Category", "Network")]
