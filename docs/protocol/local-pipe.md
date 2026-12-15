@@ -443,7 +443,9 @@ credential was bound to) is not attributed again until it ends or the session re
 adopts it. That list is kept in `agent-credentials-revoked.json`, and a file that exists but can't be read refuses every
 tokenless hello `revoked`. A revoke whose block can't be saved still ends the credential and blocks the process for this run,
 but is answered with an error saying it holds only until the host restarts. A Copilot CLI (`copilot` image) in the chain whose session the host has not discovered yet, or a
-launch whose process is not bound yet, gets `{ "retryAfterMs": 2000, "pending": true }` and nothing is granted.
+launch whose process is not bound yet, or a Copilot CLI nearer the caller than the one session that matched (a wrapper
+holding a lock in another session's folder must not lend the caller that session; once both are discovered it is
+`ancestry-ambiguous`), gets `{ "retryAfterMs": 2000, "pending": true }` and nothing is granted.
 
 ### Renewing: `agent.renew`
 
