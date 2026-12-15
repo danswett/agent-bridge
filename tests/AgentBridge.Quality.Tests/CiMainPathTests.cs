@@ -46,7 +46,7 @@ public sealed class CiMainPathTests
         var app = (YamlMappingNode)jobs["app"];
         var installer = (YamlMappingNode)jobs["app-installer"];
         Assert.Equal(["plan"], Needs(pack));
-        Assert.Equal(["app-pack", "plan"], Needs(app));
+        Assert.Equal(["app-pack", "app-shards", "plan"], Needs(app));
         Assert.Equal(["app-pack", "plan"], Needs(installer));
         Assert.Equal("!cancelled() && (needs.plan.outputs.app == 'true')", app["if"].ToString());
         var packSteps = ((YamlSequenceNode)pack["steps"]).Children.Cast<YamlMappingNode>().ToArray();
@@ -60,7 +60,8 @@ public sealed class CiMainPathTests
                 .Where(step => step.Children.TryGetValue("uses", out var uses) && uses.ToString().StartsWith("actions/upload-artifact@", StringComparison.Ordinal)),
                 step => Assert.Equal("true", step["with"]["overwrite"].ToString()));
         var download = Assert.Single(testSteps, step =>
-            step.Children.TryGetValue("uses", out var uses) && uses.ToString().StartsWith("actions/download-artifact@", StringComparison.Ordinal));
+            step.Children.TryGetValue("uses", out var uses) && uses.ToString().StartsWith("actions/download-artifact@", StringComparison.Ordinal)
+            && ((YamlMappingNode)step["with"]).Children.ContainsKey("name"));
         var input = (YamlMappingNode)download["with"];
         Assert.Equal("${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}", input["name"].ToString());
         Assert.Equal("${{ matrix.out }}/publish", input["path"].ToString());
@@ -75,8 +76,9 @@ public sealed class CiMainPathTests
         var jobs = Jobs(Workflow);
         var shards = (YamlMappingNode)jobs["app-shards"];
         Assert.Equal(["app-pack", "plan"], Needs(shards));
-        Assert.Equal("!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true'", shards["if"].ToString());
-        Assert.Equal("true", shards["continue-on-error"].ToString());
+        Assert.Equal("!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && (vars.AB_CI_APP_SHARDS_SHADOW == 'true' || vars.AB_CI_APP_X64_SHARDED == 'true')", shards["if"].ToString());
+        // Promoted (slice 6b) the shards decide app (win-x64); otherwise they stay a nonblocking shadow.
+        Assert.Equal("${{ vars.AB_CI_APP_X64_SHARDED != 'true' }}", shards["continue-on-error"].ToString());
         var matrix = (YamlMappingNode)shards["strategy"]["matrix"];
         Assert.Equal(["1", "2", "3"], ((YamlSequenceNode)matrix["shard"]).Children.Select(s => s.ToString()));
         Assert.Equal(["win-x64"], ((YamlSequenceNode)matrix["runtime"]).Children.Select(s => s.ToString()));
@@ -86,7 +88,8 @@ public sealed class CiMainPathTests
         Assert.DoesNotContain(shards.AllNodes.OfType<YamlScalarNode>(), n => n.Value!.Contains("arm64", StringComparison.OrdinalIgnoreCase));
         Assert.Equal("${{ matrix.runner }}", shards["runs-on"].ToString());
         var steps = ((YamlSequenceNode)shards["steps"]).Children.Cast<YamlMappingNode>().ToArray();
-        Assert.All(steps, s => Assert.Equal("true", s["continue-on-error"].ToString()));
+        Assert.All(steps, s => Assert.Contains(s["continue-on-error"].ToString(), new[] { "true", "${{ vars.AB_CI_APP_X64_SHARDED != 'true' }}" }));
+        Assert.Equal("${{ vars.AB_CI_APP_X64_SHARDED != 'true' }}", steps.Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "selftest")["continue-on-error"].ToString());
         Assert.All(steps.Take(4), s => Assert.True(s.Children.ContainsKey("id")));
         var source = Assert.Single(steps, s => s.Children.TryGetValue("uses", out var uses) &&
             uses.ToString().StartsWith("actions/download-artifact@", StringComparison.Ordinal));
@@ -105,14 +108,30 @@ public sealed class CiMainPathTests
         Assert.Equal("steps.stage-shard.outcome == 'success'", upload["if"].ToString());
         Assert.Equal("${{ runner.temp }}/shard-${{ matrix.shard }}.json", upload["with"]["path"].ToString());
         var app = (YamlMappingNode)jobs["app"];
-        Assert.Equal(["app-pack", "plan"], Needs(app));
+        Assert.Equal(["app-pack", "app-shards", "plan"], Needs(app));
+        // Promoted, app (win-x64) runs no self-test of its own: it joins this attempt's three shard results on Linux.
+        Assert.Equal("${{ matrix.runtime == 'win-x64' && vars.AB_CI_APP_X64_SHARDED == 'true' && 'ubuntu-latest' || matrix.runner }}", app["runs-on"].ToString());
+        Assert.Equal("${{ matrix.runtime == 'win-x64' && vars.AB_CI_APP_X64_SHARDED == 'true' }}", app["env"]["SHARDED"].ToString());
+        var appSteps = ((YamlSequenceNode)app["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        var shardResults = Assert.Single(appSteps, s => s.Children.TryGetValue("with", out var with) && ((YamlMappingNode)with).Children.ContainsKey("pattern"));
+        Assert.Equal("env.SHARDED == 'true'", shardResults["if"].ToString());
+        // Every attempt's results: a re-run of app alone still finds its succeeded shards'; the join takes each shard's latest.
+        Assert.Equal("app-shard-*-${{ matrix.runtime }}-*", shardResults["with"]["pattern"].ToString());
+        Assert.False(((YamlMappingNode)shardResults["with"]).Children.ContainsKey("merge-multiple"));
+        var joined = Assert.Single(appSteps, s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("app-self-test-join --count 3", StringComparison.Ordinal));
+        Assert.Equal("env.SHARDED == 'true'", joined["if"].ToString());
+        Assert.False(joined.Children.ContainsKey("continue-on-error"));
+        Assert.Equal("${{ needs.app-shards.result }}", joined["env"]["SHARDS"].ToString());
+        Assert.Contains("if ($env:SHARDS -ne 'success')", joined["run"].ToString(), StringComparison.Ordinal);
+        Assert.Equal("env.SHARDED != 'true'", appSteps.Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "selftest")["if"].ToString());
         Assert.Contains(((YamlSequenceNode)app["steps"]).Children.Cast<YamlMappingNode>(), s =>
             s.Children.TryGetValue("run", out var run) && run.ToString().StartsWith("./build/app-ci-self-test.ps1 ", StringComparison.Ordinal));
         var comparison = (YamlMappingNode)jobs["app-shards-join"];
         Assert.Equal(["app", "app-shards"], Needs(comparison));
         Assert.Equal("true", comparison["continue-on-error"].ToString());
         var joinSteps = ((YamlSequenceNode)comparison["steps"]).Children.Cast<YamlMappingNode>().ToArray();
-        Assert.All(joinSteps, s => Assert.Equal("true", s["continue-on-error"].ToString()));
+        Assert.All(joinSteps, s => Assert.Contains(s["continue-on-error"].ToString(), new[] { "true", "${{ vars.AB_CI_APP_X64_SHARDED != 'true' }}" }));
+        Assert.Contains("vars.AB_CI_APP_X64_SHARDED != 'true'", comparison["if"].ToString());
         Assert.All(joinSteps.Take(5), s => Assert.True(s.Children.ContainsKey("id")));
         var download = Assert.Single(joinSteps, s => s.Children.TryGetValue("uses", out var uses) &&
             uses.ToString().StartsWith("actions/download-artifact@", StringComparison.Ordinal) &&
@@ -150,15 +169,17 @@ public sealed class CiMainPathTests
         Assert.Contains("&& needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'", publish["if"].ToString());
     }
 
+    const string Gated = "${{ vars.AB_CI_APP_X64_SHARDED != 'true' }}";
+
     [Theory]
-    [InlineData("app-shards", "    ", "remain a nonblocking shadow")]
-    [InlineData("app-shards-join", "    ", "remain a nonblocking shadow")]
-    [InlineData("app-shards", "        ", "handle failures at step level")]
-    [InlineData("app-shards-join", "        ", "handle failures at step level")]
-    public void Shadow_jobs_cannot_be_promoted_without_updating_the_parity_contract(string id, string indent, string message)
+    [InlineData("app-shards", "    ", Gated, "stay nonblocking")]
+    [InlineData("app-shards-join", "    ", "true", "stay nonblocking")]
+    [InlineData("app-shards", "        ", Gated, "handle failures at step level")]
+    [InlineData("app-shards-join", "        ", "true", "handle failures at step level")]
+    public void Shadow_jobs_cannot_be_promoted_without_updating_the_parity_contract(string id, string indent, string value, string message)
     {
         var yaml = Workflow.ReplaceLineEndings("\n");
-        var declaration = indent + "continue-on-error: true";
+        var declaration = indent + "continue-on-error: " + value;
         var at = yaml.IndexOf(declaration, yaml.IndexOf($"\n  {id}:\n", StringComparison.Ordinal), StringComparison.Ordinal);
         Assert.True(at >= 0);
         yaml = yaml.Remove(at, declaration.Length).Insert(at, indent + "continue-on-error: false");

@@ -16,6 +16,8 @@ static partial class CiPlan
     const string Gate = "quality-gate";
     const string AppGate = "app-gate";
     static readonly string[] ShadowJobs = ["app-shards", "app-shards-join"];
+    // Promoted (slice 6b), the x64 shards block; otherwise they stay a shadow.
+    const string ShardsNonblocking = "${{ vars.AB_CI_APP_X64_SHARDED != 'true' }}";
     const string PublishGate = "publish-gate";
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
@@ -137,14 +139,17 @@ static partial class CiPlan
         // A split packaging gate keeps PR checks and releases intact without putting packaging
         // on main's required quality path. Consolidated workflows use the same checks below.
         var appGateId = jobs.ContainsKey(AppGate) ? AppGate : Gate;
+        // Slice 6b: app-shards is the x64 self-test only while AB_CI_APP_X64_SHARDED is 'true' (app (win-x64) then joins it);
+        // otherwise it, and always the comparison, is a nonblocking shadow, failures handled at step level.
         foreach (var id in ShadowJobs.Where(jobs.ContainsKey))
         {
             if (id == "app-shards" && (!Needs(jobs[id]).ToHashSet().SetEquals(["plan", "app-pack"]) ||
-                Expression(Scalar(jobs[id], "if") ?? "") != "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true'"))
+                Expression(Scalar(jobs[id], "if") ?? "") != "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && (vars.AB_CI_APP_SHARDS_SHADOW == 'true' || vars.AB_CI_APP_X64_SHARDED == 'true')"))
                 Add("ci.yml app-shards must follow app-pack and run only when the plan selects app");
-            if (Scalar(jobs[id], "continue-on-error") != "true")
-                Add($"ci.yml {id} must remain a nonblocking shadow until three main comparisons prove parity");
-            if (Steps(jobs[id]).Any(step => Scalar(step, "continue-on-error") != "true"))
+            var nonblocking = id == "app-shards" ? ShardsNonblocking : "true";
+            if (Scalar(jobs[id], "continue-on-error") != nonblocking)
+                Add($"ci.yml {id} must stay nonblocking ({nonblocking}) unless the x64 shards are promoted");
+            if (Steps(jobs[id]).Any(step => Scalar(step, "continue-on-error") is not ("true" or ShardsNonblocking)))
                 Add($"ci.yml {id} must handle failures at step level so its check run remains nonblocking");
             if (jobs.TryGetValue(appGateId, out var releaseGate) && Needs(releaseGate).Contains(id))
                 Add($"ci.yml {appGateId} must not wait on shadow job {id}");
