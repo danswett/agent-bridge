@@ -1418,6 +1418,8 @@ async Task<int> ServeAsync(HostHandover handover)
             hub.Log = Log;
             push?.Attach(new RelayPushSender(relay));
             relayBlobs.Attach(relay);
+            // u69 PR2b (#7568): long sends accepted before a restart or a lost connection fetch again now the relay is back.
+            if (service.LiteReceiver?.ResumeLongSends() is > 0 and var resumedLong) { Log($"lite: resumed {resumedLong} saved long send(s)"); }
             transfers.Attach(relay, hub);
             liteLink.Attach(relay, hub);
             if (relayMessages is not null) { _ = relayMessages.AttachAsync(relay, current.Token); }

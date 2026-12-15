@@ -1181,4 +1181,115 @@ public class LiteReceiverTests
             await r.Receiver.LastBlobWork;
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #7568: an accepted long send is saved before it is answered queued, so a host restarted mid-fetch resumes it, checked again.
+    static string[] Jobs(string folder) { var d = Path.Combine(folder, LiteReceiver.JobsFolderName); return Directory.Exists(d) ? Directory.GetFiles(d) : []; }
+
+    [Fact]
+    public async Task A_long_send_is_saved_before_it_is_queued_and_a_restarted_host_resumes_and_delivers_it_once()
+    {
+        var folder = LongFolder();
+        try
+        {
+            var text = new string('x', 5000);
+            var signed = Encoding.UTF8.GetBytes(text);
+            var held = new HeldBlobs(signed);
+            using var before = new Rig(blobs: held, longMessages: folder);
+            Assert.Equal("queued", (await before.Send(before.LongRequest(signed))).Status);
+            Assert.Single(Jobs(folder));
+            // The host stops mid-fetch; a new one, long after the envelope's own lifetime, resumes the saved send.
+            var blobs = new Blobs(signed);
+            using var after = new Rig(blobs: blobs, longMessages: folder);
+            after.Time.Advance(TimeSpan.FromHours(1));
+            Assert.Equal(1, after.Receiver.ResumeLongSends());
+            await after.Receiver.LastBlobWork;
+            Assert.Equal(1, after.Deliver.Calls);
+            Assert.Equal(LongMessages.Note(Assert.Single(Directory.GetFiles(folder, "*.md")), text.Length), after.Deliver.Text);
+            Assert.Equal(["ticket-1"], blobs.Forgotten);
+            Assert.Empty(Jobs(folder));
+            Assert.Equal(0, after.Receiver.ResumeLongSends());
+            held.Release.SetException(new IOException("the old host is gone"));
+            await before.Receiver.LastBlobWork;
+            Assert.Equal(0, before.Deliver.Calls);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    sealed class FlakyBlobs(byte[] bytes, int failures) : AgentBridge.Host.Delivery.Staging.IBlobSource
+    {
+        public long MaxBytes => LongMessages.MaxBytes;
+        public int Fetches, Forgotten;
+        public async Task FetchAsync(AgentBridge.Protocol.BlobRef blob, long size, Stream output, Action<long> progress, CancellationToken ct)
+        { if (++Fetches <= failures) { throw new IOException("the host is not connected to the relay"); } await output.WriteAsync(bytes, ct); }
+        public Task ForgetAsync(AgentBridge.Protocol.BlobRef blob) { Forgotten++; return Task.CompletedTask; }
+    }
+
+    [Fact]
+    public async Task A_long_send_whose_fetch_is_interrupted_keeps_its_blob_for_the_next_connection_and_gives_up_after_its_attempts()
+    {
+        var folder = LongFolder();
+        try
+        {
+            var signed = Encoding.UTF8.GetBytes(new string('x', 5000));
+            var flaky = new FlakyBlobs(signed, 1);
+            using (var r = new Rig(blobs: flaky, longMessages: folder))
+            {
+                Assert.Equal("queued", (await r.Send(r.LongRequest(signed))).Status);
+                await r.Receiver.LastBlobWork;
+                Assert.Equal((0, 0), (r.Deliver.Calls, flaky.Forgotten));
+                Assert.Single(Jobs(folder));
+                Assert.Equal(1, r.Receiver.ResumeLongSends());
+                await r.Receiver.LastBlobWork;
+                Assert.Equal((1, 1), (r.Deliver.Calls, flaky.Forgotten));
+                Assert.Empty(Jobs(folder));
+                Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+            }
+            var down = new FlakyBlobs(signed, int.MaxValue);
+            using (var r = new Rig(blobs: down, longMessages: folder))
+            {
+                Assert.Equal("queued", (await r.Send(r.LongRequest(signed, id: Id("2")))).Status);
+                for (var i = 1; i < LiteReceiver.MaxJobAttempts; i++) { await r.Receiver.LastBlobWork; Assert.Equal(1, r.Receiver.ResumeLongSends()); }
+                await r.Receiver.LastBlobWork;
+                Assert.Equal((LiteReceiver.MaxJobAttempts, 1, 0), (down.Fetches, down.Forgotten, r.Deliver.Calls));
+                Assert.Empty(Jobs(folder));
+                Receipt(await r.Send(r.Probe(id: Id("2"))), "refused:" + LiteReceiver.BlobFailed, Id("2"));
+            }
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    sealed class HeldDeliver : ILiteDeliver
+    {
+        public readonly TaskCompletionSource<LiteDelivery> Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) { Started.TrySetResult(); return Release.Task; }
+    }
+
+    [Fact]
+    public async Task A_long_send_saved_while_it_was_delivering_is_never_delivered_again_and_one_refused_its_reply_is_not_kept()
+    {
+        var folder = LongFolder();
+        try
+        {
+            var signed = Encoding.UTF8.GetBytes(new string('x', 5000));
+            var typing = new HeldDeliver();
+            using var before = new Rig(custom: typing, blobs: new Blobs(signed), longMessages: folder);
+            Assert.Equal("queued", (await before.Send(before.LongRequest(signed))).Status);
+            await typing.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var blobs = new Blobs(signed);
+            using var after = new Rig(blobs: blobs, longMessages: folder);
+            Assert.Equal(0, after.Receiver.ResumeLongSends());
+            Assert.Equal(0, after.Deliver.Calls);
+            Assert.Empty(blobs.Fetched);
+            Assert.Empty(Jobs(folder));
+            Assert.Contains(after.Log, l => l.Contains("may have typed", StringComparison.Ordinal));
+            typing.Release.SetResult(new LiteDelivery(true, null));
+            await before.Receiver.LastBlobWork;
+
+            using var refusing = new Rig(blobs: new Blobs(signed), longMessages: folder, claimReply: (_, _, _) => "notReplyTarget");
+            Refused(await refusing.Send(ReplyTo(refusing.LongRequest(signed, id: Id("3")), Guid.NewGuid())), "notReplyTarget");
+            Assert.Empty(Jobs(folder));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }}

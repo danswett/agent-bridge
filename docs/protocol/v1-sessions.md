@@ -1720,6 +1720,17 @@ or decode failed; nothing was delivered). A receiver never answers a long send p
 receiver refuses a request without `text` that way, before it reads a request id; the sender reports that as
 `refused: upgradeRequired` with `nothingSent: true`.
 
+Before it answers `queued`, the receiver saves the accepted request (envelope, signing key, blob reference with its key,
+the channel facts it was checked against and its unsigned fields) as a job in `<data root>\long-messages\receiving\`,
+private to the user; if it cannot, it refuses `blobUnavailable` instead, so custody never falls between the hosts. A
+fetch that fails for a passing reason (no relay connection, a dropped transfer) keeps the job and the blob; a host
+resumes its saved jobs each time it connects to the relay, checking each again (envelope signature against
+`blob.sha256` and its accept time, peer machine, channel key and target) and recording it `queued`/`blobFetching`
+for the receipt lookup. A job is dropped, and its blob deleted, after 3 fetch attempts, 24 hours (the relay ticket's
+lifetime), when messaging is off, or when it no longer verifies. Just before typing, the job is marked delivering;
+a job found so marked after a restart is dropped, never delivered again (at most once). A finished, failed or
+refused request leaves no job.
+
 ### `agent.fleet.flags` (fleet flags propagation, #6873)
 
 Host to host only, like `agent.lite.kill`: a present same-account host whose channel key hashes to its id, else `{ "applied": false }`.

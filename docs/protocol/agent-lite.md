@@ -92,11 +92,14 @@ only to a machine online now: no relay lane route and no custody, so an absent t
 the command waits up to 12 minutes for `agent.send`, so it always hears the outcome), signs an envelope over its SHA-256, and
 sends the blob's ticket, key, size and hash instead of text. The receiver answers `queued` with code `blobFetching`,
 fetches and checks the blob, saves it with the header above in its own `long-messages` folder and delivers a note naming
-that file ([v1-sessions](v1-sessions.md#agentlitesend-own-agents-messaging-1351)). The sender deletes the blob on
+that file ([v1-sessions](v1-sessions.md#agentlitesend-own-agents-messaging-1351)). The receiver saves the accepted
+request before it answers `queued` and resumes it after a restart or a lost relay connection (at most 3 fetch
+attempts within 24 hours; never typed twice). The sender deletes the blob on
 every outcome except the receiver's `queued`, `pending` or `delivered` for this request, after which the receiver
-deletes it once fetched; the relay's lifecycle removes any left within a day. An older receiver is reported as
-`upgradeRequired` (nothing typed), and an older host as `textTooLong` with "this host must be upgraded" (nothing
-sent). The MCP tool keeps the 4096 limit.
+deletes it once fetched or when it gives up; the relay's lifecycle removes any left within a day. An older receiver is
+reported as `upgradeRequired` (nothing typed), and an older host as `textTooLong` with "this host must be upgraded"
+(nothing sent). `upgradeRequired`, `blobUnavailable`, `blobMalformed` and `longTextChanged` carry `nothingSent: true`
+in the `agent.send` reply even without `expectsReply`. The MCP tool keeps the 4096 limit.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published
 canonical UUID. After authenticating, the command calls `fleet.find` once,
 validates its live own-account match (including an optional exact device pin),

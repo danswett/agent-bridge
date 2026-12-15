@@ -736,6 +736,24 @@ public sealed class LiteAgentSendTests : IDisposable
 
     }
 
+    // #7568: a long send's refusal before its blob could be fetched vouches nothingSent on an ordinary send too; other refusals still do not.
+    [Theory]
+    [InlineData(AgentLiteSender.BlobUnavailable, true)]
+    [InlineData(LiteReceiver.BlobMalformed, true)]
+    [InlineData(AgentLiteSender.UpgradeRequired, true)]
+    [InlineData(AgentLiteSender.LongTextChanged, true)]
+    [InlineData("credential", false)]
+    public async Task A_long_send_refused_before_its_blob_left_says_nothing_was_sent_without_expects_reply(string code, bool vouched)
+    {
+        var saved = LongMessages.StageRaw(LongFolder, Device + "/" + Sess, new string('x', 5000), DateTimeOffset.UtcNow);
+        sender.Next = new(LiteKind.Refused, code, "r") { NothingSent = true };
+        var json = JsonSerializer.SerializeToElement(await SendLong(LongBody(Path.GetFileNameWithoutExtension(saved))), ProtocolJson.Options);
+        Assert.Equal(("refused", code), (json.GetProperty("outcome").GetString(), json.GetProperty("code").GetString()));
+        Assert.Equal(vouched, json.TryGetProperty("nothingSent", out var n) && n.GetBoolean());
+        // The same code on a text send is not this host's to vouch for.
+        if (vouched) { Assert.False(JsonSerializer.SerializeToElement(await Send(hello, Body), ProtocolJson.Options).TryGetProperty("nothingSent", out _)); }
+    }
+
     [Theory]
     [InlineData("name")]
     [InlineData("chars")]
