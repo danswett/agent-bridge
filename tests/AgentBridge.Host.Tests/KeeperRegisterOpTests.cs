@@ -1,0 +1,118 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Inbox.Launch;
+using AgentBridge.Inbox.Store;
+using AgentBridge.Transport;
+using Xunit;
+
+// L1a-2b (inbox-contract §6, §7.6, r-t): the keeper.register pipe op. The keeper is the pipe client; its pid and start time, read by the host
+// from the pipe, are its identity, never anything it says. Dark while agents.headless.copilot is off, and the refusal names that setting.
+public sealed class KeeperRegisterOpTests : IDisposable
+{
+    readonly string root = Path.Combine(AppContext.BaseDirectory, "keeper-register-op-tests", Guid.NewGuid().ToString("N"));
+    readonly DateTimeOffset now = new(2026, 12, 13, 17, 0, 0, TimeSpan.Zero);
+    readonly Guid request = Guid.NewGuid();
+    static readonly KeeperProcess Keeper = new(4242, new DateTimeOffset(2026, 12, 13, 16, 59, 0, TimeSpan.Zero));
+    InboxStore? store;
+
+    public void Dispose()
+    {
+        store?.Dispose();
+        if (Directory.Exists(root)) { Directory.Delete(root, true); }
+    }
+
+    // A host that spawned Keeper for this request; the nonce is the one its launch row holds.
+    async Task<(KeeperRegistration Registration, Guid Nonce)> Spawned()
+    {
+        store = InboxStore.Open(root, "acct", () => now);
+        var spawner = new KeeperSpawner((_, _, _) => Task.FromResult(Keeper));
+        var launch = new HeadlessLaunch(store, spawner, () => now);
+        await launch.LaunchAsync(request);
+        return (new KeeperRegistration(launch, spawner, store), store.Launch(request)!.Nonce);
+    }
+
+    static JsonElement Body(Guid request, Guid nonce) => JsonSerializer.SerializeToElement(new { request = request.ToString("D"), nonce = nonce.ToString("D") });
+
+    static string Of(object reply, string name) => JsonSerializer.SerializeToElement(reply).GetProperty(name).GetString()!;
+
+    [Fact]
+    public async Task The_spawned_keeper_is_registered_by_the_identity_the_pipe_shows()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper);
+
+        Assert.Equal("registered", Of(await op.HandleAsync(new Chan(), Body(request, nonce)), "result"));
+        Assert.Equal(Keeper.Identity, store!.Launch(request)!.Keeper);
+    }
+
+    [Fact]
+    public async Task Another_process_or_an_unreadable_client_is_refused()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+
+        var other = await new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }).HandleAsync(new Chan(), Body(request, nonce));
+        var unread = await new KeeperRegisterOp(() => true, () => registration, _ => null).HandleAsync(new Chan(), Body(request, nonce));
+
+        Assert.Equal(("refused", KeeperRegistration.NotSpawned), (Of(other, "result"), Of(other, "reason")));
+        Assert.Equal(("refused", KeeperRegistration.NotSpawned), (Of(unread, "result"), Of(unread, "reason")));
+        Assert.Null(store!.Launch(request)!.Keeper);
+    }
+
+    [Fact]
+    public async Task While_headless_is_off_the_refusal_names_the_setting_and_nothing_registers()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var off = await new KeeperRegisterOp(() => false, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var uncomposed = await new KeeperRegisterOp(() => true, () => null, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+
+        Assert.Equal(("refused", KeeperRegisterOp.HeadlessOff), (Of(off, "result"), Of(off, "reason")));
+        Assert.Contains("agents.headless.copilot", Of(off, "message"));
+        Assert.Equal(("refused", "unavailable"), (Of(uncomposed, "result"), Of(uncomposed, "reason")));
+        Assert.Null(store!.Launch(request)!.Keeper);
+    }
+
+    public static TheoryData<string> NotARegistration => new()
+    {
+        "{}",
+        """{"request":"not-a-guid","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90"}""",
+        """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11"}""",
+        """{"request":"6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e11","nonce":"0f3c8a51-2e64-4a8f-a2f1-6b7e9c4d2a90","keeper":"4242:1"}""",
+        "[]",
+    };
+
+    [Theory, MemberData(nameof(NotARegistration))]
+    public async Task Anything_but_a_request_and_a_nonce_is_refused(string body)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, _) = await Spawned();
+        var reply = await new KeeperRegisterOp(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), JsonDocument.Parse(body).RootElement);
+
+        Assert.Equal(("refused", "bad-argument"), (Of(reply, "result"), Of(reply, "reason")));
+    }
+
+    [Theory]
+    [InlineData("""{"agents":{"headless":{"copilot":true}}}""", true)]
+    [InlineData("""{"agents":{"headless":{"copilot":false}}}""", false)]
+    [InlineData("""{"agents":{}}""", false)]
+    public void The_setting_is_off_unless_stated_true(string config, bool on)
+    {
+        Directory.CreateDirectory(root);
+        File.WriteAllText(Path.Combine(root, HostSettings.FileName), config);
+        var (policy, problem) = HostSettings.CurrentAgents(root);
+        Assert.Null(problem);
+        Assert.Equal(on, policy.HeadlessCopilot);
+    }
+
+    sealed class Chan : IProtocolChannel
+    {
+        public string PeerId => "fixture";
+        public string PeerName => "fixture";
+        public string PeerKind => "fixture";
+        public bool IsOpen => true;
+        public Task Closed => Task.Delay(Timeout.Infinite);
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
+    }
+}
