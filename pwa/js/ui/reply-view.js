@@ -106,6 +106,8 @@ export function describeReply(entry, { machineName, stalled = false } = {}) {
       let text = OUTCOME_TEXT[outcome]();
       if (outcome === 'refused' && entry.reason) { text = `The machine refused this reply: ${entry.reason}.`; }
       if (outcome === 'unconfirmed' && entry.reason) { text += ` (${entry.reason})`; }
+      // A headless session's reply is never typed: it waits in its inbox (reason "inbox:…", ReplyResult.InboxQueued).
+      if (outcome === 'queued' && entry.reason?.startsWith('inbox:')) { text = 'queued, delivered to its inbox'; }
       return said(outcome, text, outcome === 'queued' ? 'progress' : outcome === 'refused' ? 'bad' : 'warn');
     }
   }
