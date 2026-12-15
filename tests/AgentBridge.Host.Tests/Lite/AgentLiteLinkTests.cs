@@ -38,6 +38,34 @@ public partial class AgentLiteSenderTests
         finally { opening.TrySetResult(42); closing.TrySetResult(); }
     }
 
+    // A receipt lookup watches the mode like a send: switched off while a probe's channel is opening, the probe closes without sending.
+    [Fact]
+    public async Task A_lookup_switched_off_while_its_probe_opens_closes_without_sending()
+    {
+        using var r = new Rig();
+        var probeOpening = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0; var probesSent = 0;
+        r.Link.Reply = (_, ct) =>
+        {
+            if (Interlocked.Increment(ref calls) == 1) { throw new IOException("channel lost"); }
+            probeEntered.TrySetResult();
+            return RelayLiteLink.SendAfterOpenAsync(probeOpening.Task, _ => { probesSent++; return Task.FromResult(new LiteAck("receipt", "delivered", "", 0)); },
+                _ => { closed.TrySetResult(); return Task.CompletedTask; }, ct);
+        };
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1))
+        { LookupWait = TimeSpan.FromSeconds(30), LookupGap = TimeSpan.FromMilliseconds(10) };
+        var sending = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
+        await probeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        r.Mode.On = false;
+        var result = await sending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.ModeSwitchedOff), (result.Kind, result.Code));
+        probeOpening.TrySetResult(42);
+        await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, probesSent);
+    }
+
     [Theory]
     [InlineData("caller")]
     [InlineData("timeout")]

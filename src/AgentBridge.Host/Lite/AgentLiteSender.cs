@@ -237,7 +237,8 @@ public sealed class AgentLiteSender(
         {
             watching.Cancel();
             if (switchedOff || !Open()) { return Unconfirmed(code); }
-            return await LookupAsync(from, peerId, input.Session, request, account, key, Open, ct).ConfigureAwait(false) ?? Unconfirmed(code);
+            var found = await LookupAsync(from, peerId, input.Session, request, account, key, Open, ct).ConfigureAwait(false);
+            return !Open() ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : found ?? Unconfirmed(code);
         }
     }
 
@@ -250,16 +251,29 @@ public sealed class AgentLiteSender(
             if (attempt > 0) { await Task.Delay(LookupGap * attempt, time, ct).ConfigureAwait(false); }
             if (!Open()) { return null; }
             LiteAck ack;
+            // Each probe watches the mode as a send does: switched off or killed while it opens or waits, it is cancelled and sends nothing.
+            using var limit = new CancellationTokenSource(LookupWait, time);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
+            using var watching = new CancellationTokenSource();
+            async Task WatchAsync()
+            {
+                try
+                {
+                    using var tick = new PeriodicTimer(watchEvery, time);
+                    while (await tick.WaitForNextTickAsync(watching.Token).ConfigureAwait(false)) { if (!Open()) { linked.Cancel(); return; } }
+                }
+                catch (OperationCanceledException) { }
+            }
+            var watcher = WatchAsync();
             try
             {
                 var probe = LiteProfile.SealReceipt(from, new LiteTarget(peerId, session, Zero12), request, time.GetUtcNow().ToUnixTimeSeconds(), key.Sign);
-                using var limit = new CancellationTokenSource(LookupWait, time);
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
                 ack = await link.SendAsync(peerId, account, new Dictionary<string, object?>
                 { ["envelope"] = Codec.Base64Url(probe), ["text"] = "", ["killEpoch"] = mode.KillEpoch, ["signPoint"] = Codec.Base64Url(key.Point) }, linked.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { continue; }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { if (!Open()) { return null; } continue; }
             catch (Exception e) when (e is not OperationCanceledException) { continue; }
+            finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
             if (!Open()) { return null; }
             if (ack.Request != request) { continue; }
