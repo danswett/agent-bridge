@@ -196,6 +196,12 @@ the still-current late POST above is applied: a cancelled delayed POST on a
 still-current SHA is treated as unpublished, keeps the barrier closed, and owes
 exactly one fresh POST; duplicates are ambiguous, never double-publish, and a
 moved PR is never redirected to its new head. It does not fence in-flight writes.
+**Slice 1, plan (Dec 14, Engineering's three-slice plan):** `merge-rule --all --plan FILE` judges every open head
+against the main generation it read, writes each verdict with that generation, and the manifest above when this
+generation's authorized checkpoint carries a durable status ID, under this run's identity; otherwise it says why.
+It posts no status, checkpoint or marker, and nothing calls it yet. Slice 2 (publish with compare-and-set on the
+generation) and slice 3 (complete, and a merge only on the current generation) follow; until slice 3 every writer
+keeps the global lock (`MERGE_RULE_HEAD_LOCK=off`).
 Then wire the job boundaries and remove global head serialization only when every
 writer path uses the common SHA publisher. Each code PR stays within its own cap;
 an intermediate merge must retain the existing safe behavior, not activate half

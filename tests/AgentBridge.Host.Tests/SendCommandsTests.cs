@@ -92,6 +92,8 @@ public sealed class SendCommandsTests
             {
                 Assert.Equal("0123456789abcdef", json.GetProperty("sessionId").GetString());
                 Assert.Equal(++finds == 2, json.TryGetProperty("fresh", out var fresh) && fresh.GetBoolean());
+                // Only the first look waits out a target host's restart; the fresh re-check reads once.
+                Assert.Equal(finds == 1 ? (int?)FleetList.ClientFindWaitMs : null, json.TryGetProperty("waitMs", out var wait) ? wait.GetInt32() : null);
                 return Task.FromResult(Found());
             }
             if (op == LiteAgentSend.Op)
@@ -1104,6 +1106,17 @@ public sealed class SendCommandsTests
         using var error = new StringWriter();
         Assert.Equal(1, await SendCommands.RunAsync(Normal.Concat(tail).ToArray(), "unused", output, error,
             "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
+    }
+
+    [Fact]
+    public async Task Urgent_without_a_reason_names_the_missing_reason()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(Normal.Concat(["--urgent"]).ToArray(), "unused", output, error,
+            "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
+        Assert.Contains("send: refused: badPriority: urgent needs a nonblank reason", error.ToString());
+        Assert.Contains("--reason <text>", error.ToString());
     }
 
     [Theory]

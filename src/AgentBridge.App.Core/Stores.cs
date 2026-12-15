@@ -127,7 +127,8 @@ public sealed class FoldStore
 }
 
 // When an update is ready on this machine (owner decision on #689, 6674007815; Product's names,
-// 6674016765). Restart to update, for a machine a person uses: it waits for their press (#516).
+// 6674016765). Restart to update, for a machine a person uses: it waits for their press (#516). Install between turns, the
+// default since the owner's Dec 14 ruling (machines take updates as often as they are offered).
 // Install between turns, for a machine agents use: running turns never hold it, but a question
 // waiting or an unread session still does (AutoUpdater, #6500).
 [UnknownAs(RestartToUpdate)]
@@ -159,7 +160,7 @@ public sealed record AppPreferences
     // DefaultWhenReady, so a later default (Product's, for agent machines) reaches every machine
     // nobody set.
     public UpdateWhenReady? WhenUpdateReady { get; init; }
-    public static UpdateWhenReady DefaultWhenReady => UpdateWhenReady.RestartToUpdate;
+    public static UpdateWhenReady DefaultWhenReady => UpdateWhenReady.InstallBetweenTurns;
     [JsonIgnore]
     public UpdateWhenReady WhenReady => WhenUpdateReady ?? DefaultWhenReady;
     // When what installs unasked goes (#4468): Install between turns and the host's version heal. Unset (the default, owner

@@ -360,6 +360,128 @@ public sealed class FeedbackInboxProcessorTests
         Assert.Single(source.Pending);
     }
 
+    // #6309: while another worker holds the writer lock, a sweep reads nothing; once it is free, the next poll processes.
+    [Fact]
+    public async Task Worker_skips_its_sweep_while_another_worker_writes()
+    {
+        var source = new FakeSource(("bundle", [1, 2, 3]));
+        var decryptor = new FakeDecryptor(new DecryptedFeedback(Classified, PrivateMarker));
+        var privateStore = new FakePrivateStore { RepositoryPrivate = true };
+        var options = new FeedbackInboxOptions
+        {
+            Enabled = true,
+            PollInterval = TimeSpan.FromMilliseconds(20),
+            PublicErrorTypes = ["startup-failure"],
+            PublicStages = ["launch"]
+        };
+        var writer = new FakeWriterLock();
+        var worker = new FeedbackInboxWorker(options, Processor(source, decryptor, privateStore, new FakePublicStore(), options),
+            NullLogger<FeedbackInboxWorker>.Instance, writerLock: writer);
+
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            await writer.Refused.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal((0, 0), (source.ListCalls, decryptor.Calls));
+
+            writer.Free = true;
+            await source.DeletedBundle.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+        Assert.Single(privateStore.Classified);
+    }
+
+    // Disabled, the worker touches nothing: not even its writer lock.
+    [Fact]
+    public async Task A_disabled_worker_never_takes_its_writer_lock()
+    {
+        var options = new FeedbackInboxOptions { Enabled = false, PollInterval = TimeSpan.FromMilliseconds(10) };
+        var source = new FakeSource(("bundle", [1, 2, 3]));
+        var writer = new FakeWriterLock { Free = true };
+        var worker = new FeedbackInboxWorker(options, Processor(source, new FakeDecryptor(new DecryptedFeedback(Classified, PrivateMarker)),
+            new FakePrivateStore(), new FakePublicStore(), options), NullLogger<FeedbackInboxWorker>.Instance, writerLock: writer);
+
+        await worker.StartAsync(CancellationToken.None);
+        await Task.Delay(200);
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.Equal((0, 0), (writer.Taken, source.ListCalls));
+    }
+
+    // #6309 with the real receipt store: a bundle is decrypted and written once, even across a restart (new store and
+    // processor over the same folder); a receipt that failed after the private and public writes leaves the bundle for the
+    // next poll, whose replay writes nothing twice.
+    [Fact]
+    public async Task With_file_receipts_a_bundle_is_processed_once_across_a_restart_and_a_failed_receipt_replays_safely()
+    {
+        var root = Directory.CreateTempSubdirectory("feedback-receipts-").FullName;
+        try
+        {
+            var container = new Uri("https://account.blob.core.windows.net/feedback");
+            var decryptor = new FakeDecryptor(new DecryptedFeedback(Classified, PrivateMarker));
+            var (privateStore, publicStore) = (new FakePrivateStore(), new FakePublicStore());
+            var flaky = new FlakyReceipts(new FileFeedbackProcessedReceipts(root, container)) { FailNext = true };
+            FeedbackInboxProcessor Over(IFeedbackProcessedReceipts receipts) => new(new FeedbackInboxOptions
+            { Enabled = true, PublicErrorTypes = ["startup-failure"], PublicStages = ["launch"] },
+                new FeedbackBlobSource(new FakeBlobs("bundle"), receipts), new FakeKeys(), decryptor, privateStore, publicStore);
+
+            await Assert.ThrowsAsync<FeedbackInboxTransientException>(() => Over(flaky).ProcessAsync());
+            Assert.Equal((1, 1), (decryptor.Calls, privateStore.Classified.Count));
+
+            await Over(flaky).ProcessAsync();
+            Assert.Equal((2, 1, 1), (decryptor.Calls, privateStore.Classified.Count, publicStore.Issues.Count));
+
+            await Over(new FileFeedbackProcessedReceipts(root, container)).ProcessAsync();
+            Assert.Equal(2, decryptor.Calls);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    sealed class FakeBlobs(params string[] names) : IFeedbackBlobReader
+    {
+        public async IAsyncEnumerable<string> ListAsync([EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            foreach (var name in names) { await Task.Yield(); yield return name; }
+        }
+
+        public Task<long?> GetSizeAsync(string bundleName, CancellationToken cancellationToken) => Task.FromResult<long?>(3);
+        public Task<ReadOnlyMemory<byte>?> ReadAsync(string bundleName, long maximumBytes, CancellationToken cancellationToken) =>
+            Task.FromResult<ReadOnlyMemory<byte>?>(new byte[] { 1, 2, 3 });
+    }
+
+    sealed class FlakyReceipts(IFeedbackProcessedReceipts inner) : IFeedbackProcessedReceipts
+    {
+        public bool FailNext;
+        public Task<bool> ContainsAsync(string bundleName, CancellationToken cancellationToken) => inner.ContainsAsync(bundleName, cancellationToken);
+
+        public Task RecordAsync(string bundleName, CancellationToken cancellationToken)
+        {
+            if (FailNext) { FailNext = false; throw new FeedbackInboxTransientException("receipt write failed", new IOException("disk")); }
+            return inner.RecordAsync(bundleName, cancellationToken);
+        }
+    }
+
+    sealed class FakeWriterLock : IFeedbackInboxWriterLock
+    {
+        public volatile bool Free;
+        int refusals;
+        // Three sweeps refused: time enough for one that wrongly went ahead to have listed.
+        public readonly TaskCompletionSource Refused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int Taken;
+
+        public IDisposable? TryTakeWriter()
+        {
+            Interlocked.Increment(ref Taken);
+            if (Free) { return new MemoryStream(); }
+            if (Interlocked.Increment(ref refusals) >= 3) { Refused.TrySetResult(); }
+            return null;
+        }
+    }
+
     sealed class FakeSource(params (string Name, byte[] Bytes)[] bundles) : IEncryptedFeedbackBundleSource
     {
         public readonly Dictionary<string, byte[]> Pending = bundles.ToDictionary(x => x.Name, x => x.Bytes);

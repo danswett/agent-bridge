@@ -14,9 +14,11 @@ static class RunnerPoolPolicy
     // The App token survives until post-job revocation. Pin the entire job, not command-name fragments:
     // another action, script, environment or dependency could otherwise execute repository code beside it.
     const string Contract = """
+        if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '')"
         runs-on: ubuntu-latest
         timeout-minutes: 5
-        permissions: {}
+        permissions:
+          actions: read
         outputs:
           shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
           ubuntu-product: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}
@@ -47,6 +49,10 @@ static class RunnerPoolPolicy
               GH_TOKEN: ${{ steps.pool-token.outputs.token }}
               REPO: ${{ github.repository }}
               EVENT: ${{ github.event_name }}
+              PER_VM_CAP: ${{ vars.AB_CI_PER_VM_CAP }}
+              RUN_TOKEN: ${{ github.token }}
+              RUN_ID: ${{ github.run_id }}
+              RUN_ATTEMPT: ${{ github.run_attempt }}
             run: |
               $shards = @()
               $ubuntu = @()
@@ -55,6 +61,17 @@ static class RunnerPoolPolicy
               try {
                 $pages = @(gh api "repos/$env:REPO/actions/runners?per_page=100" --paginate --slurp | ConvertFrom-Json)
                 if ($LASTEXITCODE -ne 0 -or -not $pages.Count -or @($pages | Where-Object { $null -eq $_.runners -or $_.total_count -ne $pages[0].total_count }).Count -or @($pages | ForEach-Object { $_.runners }).Count -ne $pages[0].total_count) { throw 'unreadable runner inventory' }
+                # This run's plan holds an ab-ci-main runner beside this check and frees it before any shard starts. A plan still in
+                # progress after the inventory was read held that runner then too, so the cap does not count it busy. Run data is
+                # public (actions: read); any failure counts it as before.
+                $ownPlan = ''
+                if ($env:EVENT -eq 'push') {
+                  try {
+                    $env:GH_TOKEN = $env:RUN_TOKEN
+                    $names = @(gh api "repos/$env:REPO/actions/runs/$env:RUN_ID/attempts/$env:RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "plan" and .status == "in_progress") | .runner_name')
+                    if ($LASTEXITCODE -eq 0) { $ownPlan = "$(@($names | Where-Object { "$_" -cmatch '^ab-ci-vm\d+-[A-Za-z0-9-]+$' }) | Select-Object -First 1)" }
+                  } catch { $ownPlan = '' }
+                }
                 foreach ($pool in 'ab-ci-main', 'ab-ci-pr') {
                   $other = if ($pool -eq 'ab-ci-main') { 'ab-ci-pr' } else { 'ab-ci-main' }
                   $counts[$pool] = @($pages.runners | Where-Object {
@@ -71,10 +88,29 @@ static class RunnerPoolPolicy
                 }).Count
                 $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
                 $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
-                $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4, 5, 6, 7, 8, 9) } else { @(8, 9) }
+                # Lightest Windows shards first, push and pull request alike: a self-hosted runner runs a shard slower than a hosted one, so
+                # shards 1-2 stay hosted longest. A pull request takes idle ab-ci-pr runners too (Dec 14: its hosted shards 4-9 waited 4-15 min).
+                $eligible = @(7, 5, 6, 8, 9, 3, 4, 1, 2)
                 $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
-                $shards = @($eligible | Select-Object -First ([Math]::Max(0, $counts[$pool] - $kept)))
-                $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
+                # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
+                # most the cap minus the VM's busy Windows runners (any pool) of its idle ones (ab-ci-vmN-*), and route the rest hosted.
+                # Linux runners (ab-ci-linux-vmN-*) are bounded by their own idle count, so a PR's Linux shards cannot shut a push out
+                # of a VM. A runner whose name names no VM is not capped. GitHub picks which idle runner takes a job, so the cap per VM
+                # is approximate; the total admitted is exact.
+                $cap = if ($env:PER_VM_CAP -match '^\d{1,2}$' -and [int]$env:PER_VM_CAP -ge 1 -and [int]$env:PER_VM_CAP -le 16) { [int]$env:PER_VM_CAP } else { 3 }
+                $idle = @($pages.runners | Where-Object {
+                  $labels = @($_.labels.name)
+                  $_.status -eq 'online' -and $_.busy -eq $false -and
+                    @('self-hosted', 'windows', 'x64', 'ab-ci', $pool).Where({ $_ -notin $labels }).Count -eq 0
+                })
+                $admitted = @($idle | Where-Object { "$($_.name)" -notmatch '^ab-ci-vm\d+-' }).Count
+                foreach ($vm in @($idle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
+                  $busy = @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-$vm-" -and "$($_.name)" -ne $ownPlan }).Count
+                  $free = @($idle | Where-Object { "$($_.name)" -match "^ab-ci-$vm-" }).Count
+                  $admitted += [Math]::Min($free, [Math]::Max(0, $cap - $busy))
+                }
+                $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
+                $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
               } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
               "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
               "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT

@@ -831,6 +831,19 @@ public sealed class FleetLaunchCommandsTests
         Assert.False(result.Json.TryGetProperty("remaining", out _));
     }
 
+    [Theory]
+    [InlineData(null, "unconfirmed")]
+    [InlineData("target-not-ready", "target-not-ready")]
+    [InlineData("target-not-registered", "target-not-registered")]
+    public async Task An_unconfirmed_receipt_shows_its_own_code_never_policy(string? reason, string shown)
+    {
+        var receipt = new FleetLaunchReceipt(Request, Grant, 0, new(LaunchOutcome.Unconfirmed), null, false, null, null, reason);
+        var result = await Run(Flags, (op, _) => Task.FromResult(JsonSerializer.SerializeToElement(
+            op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(7, result.Exit);
+        Assert.Equal(("unconfirmed", shown), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+    }
+
     [Fact]
     public async Task Auto_target_returns_the_chosen_machine_and_placement_reason()
     {

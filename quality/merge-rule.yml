@@ -17,6 +17,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 7218, head: 801b145e30e55cdd9877c7373fd4dcdc7a206021, reason: "Owner 16:12 PT Dec 14 ruling (card): ACP pilot lands as one combined PR of ten reviewed heads plus main, Chief size grant; re-pointed after the Eng m141 F1/F2 fix round (429 lines, cap 600); 3707 WHOLE, exact head only, void on growth" }
     - { pr: 7154, head: 929d61bac8ebe2e36c75613a178c3dd0abfb406e, reason: "Owner 09:14 PT Dec 13 size ceiling <=657 WHOLE (ruling A: R1 full.yml runs beside R0 on every main push; retires the workflow_run trigger), 657 WHOLE, exact head only, void on growth" }
     - { pr: 7074, head: 31300b804cd8cd69ae4442228c7950edcc0573e7, reason: "Owner 13:06 PT Dec 12 size ceiling <=468 WHOLE (U2 coordinator adapter for the launcher image, not wired; C1), 468 WHOLE, exact head only, void on growth" }
     - { pr: 7029, head: ac6defa1039f0347a1e8ca5478ec6bb85cf5aea2, reason: "Owner 14:56 PT Dec 12 size ceiling <=658 WHOLE (#7004 slice 2 fix round: per-ask answer slots, recovery custody), 658 WHOLE, exact head only, void on growth" }

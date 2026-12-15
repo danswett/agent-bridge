@@ -288,6 +288,9 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    `config.json` on that machine; `config set` cannot change these keys. Agents must not
    make this opt-in themselves. `launch.enabled` defaults on but must stay enabled;
    read-only mode also refuses launches. Never widen policy or retry around a refusal.
+   Once both are on, the Windows **New session** form ticks **May start agents** by default
+   for a new Copilot or Claude session, so a coordinator you launch gets the launch tools;
+   untick it for a session that should only read and reply.
 
    Select `agent` and `workspace` from `get_launch_options`; both are required by the
    .NET tool. An optional `name` labels the new session. Legacy `role` and `resume`
