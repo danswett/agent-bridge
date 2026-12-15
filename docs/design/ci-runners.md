@@ -3,8 +3,10 @@
 Windows main product pushes require `[self-hosted, windows, x64, ab-ci, ab-ci-main]`;
 same-repository PR Windows shards require the disjoint `ab-ci-pr` label only while
 `AB_CI_PR_SHARDS` is `true`: with `AB_CI_RUNNER_POOLS` on, whichever shards the PR pool's idle runners
-admit, lightest first like a push; with it off, shards 8-9 (of nine). Other PR shards, forks, manual runs,
-Arm64 and app jobs stay hosted; `AB_CI_SELF_HOSTED` not `true` sends everything hosted.
+admit, lightest first like a push; with it off, shards 8-9 (of nine). A release dispatch of main with `use_ab_ci`
+(on by default) routes its admitted Windows shards and product-complete to `ab-ci-main` as a push does, until
+`ab-ci-release` takes releases. Other PR shards, forks, other manual runs, Arm64 and app jobs stay hosted;
+`AB_CI_SELF_HOSTED` not `true` sends everything hosted.
 
 Main push planning and Merge rule's main-sourced backstop also use `ab-ci-main`
 ([control-plane priority](https://github.com/danswett/agent-bridge/issues/6146)), independently of

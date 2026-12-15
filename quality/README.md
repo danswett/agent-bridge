@@ -1645,7 +1645,7 @@ start within about a minute; a queue that grows is the signal to add runners or 
   product-complete, instead of queueing for hosted ones (Dec 15: a critical release's plan and shards waited over 20 minutes
   for hosted runners); plan, Linux, signing, packing and publishing stay hosted. There `use_ab_ci` defaults to `true`, so
   the 4-hour train's dispatch takes it too; unticking it runs the release all hosted, and with `AB_CI_SELF_HOSTED` off
-  runner pool admits nothing, so the master switch still holds. Elsewhere it defaults to `false`.
+  runner pool admits nothing and `product` and `product-complete` check it directly, so the master switch still holds. Elsewhere it defaults to `false`.
   `use_ab_ci` must be declared as a **boolean** `workflow_dispatch` input; the lint
   fails a workflow that reads it otherwise, since a string `'false'` is non-empty and so true. Only people with write
   access can dispatch, and only main's workflow file runs.
