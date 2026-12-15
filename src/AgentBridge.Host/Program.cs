@@ -1509,7 +1509,7 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             diagnosticsJournal.Record(JournalEvents.RelayConnectFailed(e, e.Code, attempt.Elapsed, HostVersion()));
             // A sign-in lasts 30 days and is checked only as a connection opens, so a host connected past its end learns it at the
-            // next reconnect (an update's, VM6 at 14021): said so. Still tried again slowly: this machine's clock may be wrong, and
+            // next reconnect (an update's, one VM at 14021): said so. Still tried again slowly: this machine's clock may be wrong, and
             // the relay, not this reading, decides.
             var retry = HostRelayChoice.RefusedRetry(refusals++);
             var ended = e.Code == CloseCodes.AuthFailed && RelayToken.ExpiresAt(account.Token) is { } end && end <= DateTimeOffset.UtcNow ? end : (DateTimeOffset?)null;
