@@ -98,6 +98,27 @@ test.describe('on a phone', () => {
     await expect(field(page, 'prompt')).toHaveValue('');
   });
 
+  // The Fleet name box (#7614): a new session's name, trimmed; one the host would refuse is not sent; it clears once its session
+  // started, as that session holds it; resuming has none.
+  test('a fleet name goes with a new session, and a name the host would refuse or a resume sends none', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'fleetName').fill('SG (bad) name!');
+    await launchButton(page).tap();
+    await expect(status(page)).toContainText('a fleet name is 1 to 64');
+    expect(await log(page)).toEqual([]);
+
+    await field(page, 'fleetName').fill(' SG Headless 1 ');
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Session started in a new worktree.');
+    expect((await log(page))[0].fleetName).toBe('SG Headless 1');
+    await expect(field(page, 'fleetName')).toHaveValue('');
+
+    await go(page, 'launch');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await expect(field(page, 'fleetName')).toBeHidden();
+  });
+
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);
@@ -197,6 +218,70 @@ test.describe('on a phone', () => {
     expect(sent.length).toBeGreaterThan(1);
     expect(new Set(sent.map((s) => s.request)).size).toBe(1);
     expect(await page.evaluate(() => window.agentBridgeDemo.host.launches.size)).toBe(1);
+  });
+
+  test('a machine that does not admit a headless launch offers no Headless tick', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const tick = field(page, 'headless');
+    await expect(tick).toBeHidden();
+  });
+
+  test('Headless is offered only while the machine admits it, for a new Copilot session, and is sent ticked', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
+    await openPanel(page);
+    const tick = field(page, 'headless');
+    await expect(tick).toBeVisible();
+    await tick.check();
+    await field(page, 'agent').selectOption('codex');
+    await expect(tick).toBeHidden();
+    await field(page, 'agent').selectOption('copilot');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await expect(tick).toBeHidden();
+    // Ticked but not shown: a resume goes without it.
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[0].headless).toBeUndefined();
+    await openPanel(page);
+    await field(page, 'resume').selectOption('');
+    await tick.check();
+    // A headless session runs in the folder itself, so an isolating workspace is refused here, in the desktop's words.
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless.');
+    expect(await log(page)).toHaveLength(1);
+    await field(page, 'workspace').selectOption('notes');
+    await field(page, 'prompt').fill('Hello.');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [, sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'copilot', workspace: 'notes', headless: true, prompt: 'Hello.' });
+    await expect(tick).not.toBeChecked();
+  });
+
+  test('a ticked launch whose send fails leaves Headless unticked, and Try again resends it headless', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
+    await openPanel(page);
+    await field(page, 'workspace').selectOption('notes');
+    const tick = field(page, 'headless');
+    await tick.check();
+    // The machine answers the launch with an error, not an outcome: the send failed.
+    const caps = await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      const was = h.capabilities;
+      h.capabilities = was.filter((c) => c !== 'sessions.launch');
+      return was;
+    });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'failed');
+    await expect(tick).not.toBeChecked();
+    // Try again is the same launch, still headless: only a fresh press goes as a console session.
+    await page.evaluate((was) => { window.agentBridgeDemo.host.capabilities = was; }, caps);
+    await panel(page).getByRole('button', { name: 'Try again' }).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ workspace: 'notes', headless: true });
   });
 
   test('a machine with no approved folder says how to approve one at the machine', async ({ page }) => {
@@ -1020,6 +1105,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await script(page, unconfirmed);
     await field(page, 'agent').selectOption('codex');
     await field(page, 'prompt').fill('Add pagination.');
+    await field(page, 'fleetName').fill('SG Late');
     await launchButton(page).tap();
     await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
     await expect(field(page, 'prompt')).toHaveValue('Add pagination.');
@@ -1030,6 +1116,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await expect(status(page)).toHaveClass(/\bok\b/);
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     await expect(field(page, 'prompt')).toHaveValue('');
+    await expect(field(page, 'fleetName')).toHaveValue('');
     // Said once: the machine listed again redraws the status, but leaves its words alone.
     await page.evaluate(() => {
       window.__statusChanges = 0;

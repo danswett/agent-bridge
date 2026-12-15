@@ -13,7 +13,7 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [--priority normal|urgent | --urgent] [--reason <text>] [--topic <word>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [(--urgent | --priority urgent) --reason <text> | --priority normal] [--topic <word>] [--profile <name>]";
 
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
@@ -91,8 +91,13 @@ public static class SendCommands
                 root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay);
             return Finish(result.Reply);
         }
-        catch (ArgumentException)
-        { error.WriteLine("usage: " + Usage); return Finish(new("refused", "invalidArgument", "")); }
+        catch (ArgumentException e)
+        {
+            // Name a priority or topic rule the arguments broke (urgent with no --reason), not only the usage.
+            if (e.Message.StartsWith("refused: ", StringComparison.Ordinal)) { error.WriteLine("send: " + e.Message); }
+            error.WriteLine("usage: " + Usage);
+            return Finish(new("refused", "invalidArgument", ""));
+        }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException)
         {
             error.WriteLine($"send: not sent; {e.GetType().Name}");
@@ -154,7 +159,8 @@ public static class SendCommands
             {
                 await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
                 exchange ??= async (op, data) => op == Ops.Hello
-                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options) : await channel!.CallAsync(op, data);
+                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
+                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout : null);
                 if (token is not null)
                 {
                     await exchange(Ops.Hello, null);
@@ -296,11 +302,12 @@ public static class SendCommands
                     }
 
                     // By role, every look names the role, never the holder it last named, so each one asks the seat again.
+                    // The first look rides out a host restart or relay blip like `sessions find` (#6877); the fresh re-check reads once.
                     object Selector(bool fresh) => (role, fresh) switch
                     {
-                        (null, false) => new { sessionId, machine = pin },
+                        (null, false) => new { sessionId, machine = pin, waitMs = FleetList.ClientFindWaitMs },
                         (null, true) => new { sessionId, machine = pin, fresh = true },
-                        (_, false) => new { role, machine = pin },
+                        (_, false) => new { role, machine = pin, waitMs = FleetList.ClientFindWaitMs },
                         _ => new { role, machine = pin, fresh = true },
                     };
 

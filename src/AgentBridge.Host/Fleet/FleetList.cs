@@ -51,9 +51,21 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
     [JsonIgnore] public ContextWindowUse? ContextUse { get; init; }
     // What a waiting row waits on (Decision 4, #6397); a legacy awaitingAnswer row reads as waiting with a form wait.
     [JsonIgnore] public FleetWait? Wait { get; init; }
+    // Messages to it wait behind a draft in its input box (rosterLaneHoldV1).
+    [JsonIgnore] public FleetLaneHold? LaneHold { get; init; }
+    // Its latest tool call, by category (rosterLastToolV1, roster cut 14).
+    [JsonIgnore] public FleetLastTool? LastTool { get; init; }
+    // Its latest turn (rosterTurnV1, roster cut 14).
+    [JsonIgnore] public FleetTurn? Turn { get; init; }
 }
 
 public sealed record FleetWait(string Kind, DateTimeOffset Since);
+
+public sealed record FleetTurn(string Id, DateTimeOffset StartedAt, bool Running);
+
+public sealed record FleetLastTool(string Kind, string State, DateTimeOffset StartedAt, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? EndedAt);
+
+public sealed record FleetLaneHold(string Kind, DateTimeOffset Since);
 
 public interface IFleetRoster
 {
@@ -302,7 +314,10 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             s.TryGetProperty("sessionRole", out var role) && role.ValueKind == JsonValueKind.String ? SessionRoles.Known(role.GetString()) : null,
             s.TryGetProperty("displayRole", out var display) && display.ValueKind == JsonValueKind.String ? DisplayRoles.Known(display.GetString()) : null,
             s.TryGetProperty("metadata", out var metadata) ? RosterRoleMetadata.Read(metadata) : null, RosterFieldObservedAt.Read(s), StartedAt(s))
-        { Decisions = FleetDecisionFields.Read(s, seq), HealthData = RosterSessionHealth.Read(s), ContextUse = ReadContextUse(s), Wait = wait };
+        { Decisions = FleetDecisionFields.Read(s, seq), HealthData = RosterSessionHealth.Read(s), ContextUse = ReadContextUse(s), Wait = wait,
+            LaneHold = RosterLaneHold.Read(s) is { } hold ? new FleetLaneHold(hold.Kind, hold.Since) : null,
+            LastTool = RosterLastTool.Read(s) is { } tool ? new FleetLastTool(tool.Kind, tool.State, tool.StartedAt, tool.EndedAt) : null,
+            Turn = RosterTurn.Read(s) is { } turn ? new FleetTurn(turn.Id, turn.StartedAt, turn.Running) : null };
     }
 
     // Only the closed, valid measurement (roster.md "contextUse"); anything else is unknown.
@@ -389,6 +404,9 @@ public sealed record FleetListSession(string Machine, string Node, string State,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? SessionId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ContextWindowUse? ContextUse { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetWait? Wait { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetLaneHold? LaneHold { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetLastTool? LastTool { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetTurn? Turn { get; init; }
 
     // A row from an offline machine is only ever its cached last copy, so it is always stale.
     [JsonExtensionData] public Dictionary<string, JsonElement>? EvidenceFields
@@ -774,7 +792,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             Model = RosterModelContext.ValidModel(s.Model) ? s.Model : null, Compactions = s.HealthData?.Compactions,
             TranscriptBytes = s.HealthData?.TranscriptBytes, TranscriptBytesUnavailable = s.HealthData?.TranscriptBytesUnavailable,
             Effort = s.HealthData?.Effort, ContextTier = s.HealthData?.ContextTier,
-            SessionId = FleetSessionId.ForNode(s.SessionId, s.Node), ContextUse = s.ContextUse is { Valid: true } use ? use : null, Wait = s.Wait,
+            SessionId = FleetSessionId.ForNode(s.SessionId, s.Node), ContextUse = s.ContextUse is { Valid: true } use ? use : null, Wait = s.Wait, LaneHold = s.LaneHold, LastTool = s.LastTool, Turn = s.Turn,
         })).ToList(),
         ProjectMachines(machines, now));
 

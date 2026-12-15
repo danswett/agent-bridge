@@ -625,10 +625,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      it: the win-arm64 compare step passed on six consecutive main commits (8d0749f2f, a320792cc, 16337cb96, d6b4a5462,
      c8ff97b9b, c8227e7bc; read Dec 11, 2026), so its three shard legs and its comparison were removed to free Arm64
      runners for `app-installer (win-arm64)`, which they starved. The gating `app (win-arm64)` job still runs the whole Arm64
-     self-test whenever the plan selects the app (and in every whole-ring run); the x64 shadow and comparison continue unchanged.
+     self-test whenever the plan selects the app (and in every whole-ring run). The x64 shadow runs only while the repository
+     variable `AB_CI_APP_SHARDS_SHADOW` is `true`. It was paused on Dec 14, 2026, when shard 3 failed its high-contrast message
+     picture on every main run read (7 of 7: the launched session it pictures is made by the launch stage, in shard 1). #7405
+     has a shard that runs high contrast without the launch stage launch that session first, and the variable is on again.
      Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
-     Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
-     this first-stage join validates both complete stage sets independently, not check-count equality.
+     Each result records every stage's check count and time (`stageChecks`, `stageMs`), and the comparison
+     (`app-self-test-join --whole`) holds each stage's count in its shard to the whole run's, so a shard that misses state an
+     earlier stage leaves behind fails the comparison even when every check it made passed; it prints both stage times.
      No hosted parity, latency reduction, or under-15-minute publication is established by this wiring.
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that
@@ -719,8 +723,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      fetch and the Canonical count, belong to the forced proof alone: a fallback after a real
      timeout, on any run, is the one above (#817 first proposed failing
      that one on an Azure fetch too, and dropped it). A run by hand runs every
-     job (the whole ring), but is never a release (the one exception: `critical-release` on main, with a reason,
-     docs/app-windows.md "Spacing"); only the archives-only apt cache above may be saved. The daily `schedule`
+     job (the whole ring), but is never a release except on main as `critical-release` with a reason or as a
+     `release` dispatch (below; docs/app-windows.md "Spacing"); only the archives-only apt cache above may be saved. The daily `schedule`
      (12:17 UTC, #2567) is the same whole ring on main, both Arm64 legs included (the only run of `product (windows-11-arm)`, #6331 R2), to catch runner image and SDK
      drift; it never releases, signs or saves a cache, never counts toward `main_green` (push runs only), and a
      red one is a single comment on the standing ring-drift issue #6020 (`ring-drift` job, native `ring-drift`).
@@ -793,7 +797,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    spaced 15 minutes apart (owner decision; docs/app-windows.md, "Spacing"): a run inside that
    publishes nothing and says `deferred=true`; `publish-pending.yml` re-runs that publish job
    once the window opens (woken when each push run of CI on main finishes, and on a schedule), even with main idle, unless a later run publishes first. Quality, on
-   an owner or Chief call, may dispatch `critical-release` with a reason. One reaching
+   an owner or Chief call, may dispatch `critical-release` with a reason. A `release=dev` or `release=train` dispatch
+   of `ci.yml` on main is the release dispatch (validation-rings design §3.10): before any build, the plan job's
+   guard refuses it unless that commit's `ci.yml` push run and its `Full <sha>` run (not skipped or cancelled) are
+   green, the latest finished daily `schedule` run isn't red, and the commit isn't already the latest release; `dev`
+   is also refused once 4 `dev` or `critical` releases are running, succeeded or published (a red run whose `publish`
+   job succeeded) in the last 24 hours (`critical` counts but is never refused; `train` doesn't count). Under the
+   publish lock, `publish` checks again: main's head must be the commit or one whose R0 and R1 passed, and the commit
+   must not have become the latest release; otherwise nothing publishes. It keeps the spacing, so a deferred one publishes nothing
+   (`publish-pending` re-runs push runs only; on the release train it dispatches `release=train` instead, §3.10). Its run is titled `Release <mode> <sha>`. One reaching
    `publish` after a newer release publishes nothing. `publish` runs exactly when
    `publish-gate` succeeded (`!cancelled()`, pinned by the catalog check), since the implicit
    `success()` would carry a skipped check's skip down to it. `publish-prerelease` keeps every waiting
@@ -859,7 +871,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      code scanning's `CodeQL` check not failed; every other check run and status on the head
      passed (success, skipped or neutral), since `apple.yml`, `codeql.yml`, `relay.yml`,
      `dependencies.yml`, `workflow-lint.yml` and `perf.yml` sit outside `quality-gate`, each
-     workflow counting by its latest run on the head; and, when a changed path is in
+     workflow counting by its latest run on the head (a run that finished cancelled never hides an older run of it that
+     didn't, Dec 15; with every run cancelled, the newest counts); and, when a changed path is in
      `sensitive_paths` (or is one GitHub couldn't decode, or holds a control character), or the
      title starts with `Security` or the `security` label is on, an `independent-review` status
      on the head whose latest from a listed poster is success. The files are those of the exact
@@ -1076,13 +1089,29 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Copilot Code Review is not in this workflow list; optional reviews need no new workflow
      trigger. Removing any listed input would defer its failure/review update until another event.
      Main-only and operations-only exclusions retain their separately pinned event table.
-     The evaluate job keeps global `group: merge-rule`, `cancel-in-progress: false`, `queue: max`.
-     A PR/SHA-scoped invocation can promote itself into an all-head recovery drain and shares
-     main's generation checkpoints with sweeps. Per-PR/SHA job locks would therefore overlap
-     writers of the same head/checkpoint. Final re-reads/probes are not an atomic compare-and-post:
-     an older read could post success after another writer revoked it. Workflow-only partitioning
-     cannot prove ordering safety. No arming is added; exact-head publication, main-only evaluator,
-     existing admission slots, kill switch and serialized writer queue remain unchanged.
+     Sweeps (cron, dispatch, main's CI finishing, and every run with `FLEET_MERGERULE=off`) keep the global
+     `group: merge-rule`, `cancel-in-progress: false`, `queue: max`, and alone drain main's generations and
+     checkpoints; so do label events (holds) and every run while `MERGE_RULE_HEAD_LOCK` is `off`. Any other
+     PR/SHA-scoped run holds only `merge-rule-head-<head sha>` (same settings) and runs `--sha <that head>
+     --head-lock`: it judges exactly the head it locked (never a pull request's newer one), never promotes itself
+     into a drain or touches a checkpoint, and after posting a success reads main again, judging and posting again
+     if main changed; after 3 judgements with main still moving it posts `pending` and leaves the head to a sweep
+     (Engineering, Dec 14: never merge on a stale generation). Every coalesced writer, sweeps included, reads its pull
+     requests again after posting a success and posts the newer verdict if it no longer holds. One global writer
+     queued every head behind every other (35 to 75 minutes for about 30 seconds of work, Dec 14).
+     Accepted residual, against the publication-barrier bar below: a re-read is not an atomic compare-and-post, so a
+     success read just before main or a pull request changed can stand for one POST and one re-read (seconds) after
+     a newer verdict; a writer lost in that window leaves it until the next event or sweep. Under the global lock the
+     same success stood until the queued sweep ran.
+     Barrier slice 2 (Engineering ruling A, Dec 14): every head verdict a run posts with `--target-url` names the main
+     generation it was judged against, as `generation=<16 hex>` in the status's target_url. A success whose tag differs
+     from this run's generation is posted again, never skipped as unchanged. The 3-judgement hold covers every coalesced
+     scoped writer, head-locked or not; without the head lock, a moved main is usually not yet drained, so the next pass
+     is a sweep under the global lock. Residual (c) above is accepted only under the global lock: it is the pre-head-lock
+     baseline, bounded by the sweep main's CI finishing queues. The head lock stays off until the merge step of slice 4.
+     Reading the tag (a stale-generation success counts as stale, a sweep never overwrites a newer hold, arming only on a
+     current-generation success) is slice 3. No arming is added; exact-head publication, main-only
+     evaluator, admission slots and kill switch are unchanged.
      The first [publication-barrier](../docs/design/merge-rule-publication-barrier.md) code stage
      extracts final revalidation and immutable-SHA publication into `MergeRulePublication.cs`.
      A cancelled POST is unacknowledged, ends the drain with failure, and cannot complete its
@@ -1188,8 +1217,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Workflow cron/flag changes remain separate; the workflow already ignores this context.
    - Fast path (#1251): an event about one pull request or head judges only that head
      (`--pr N` for `pull_request_target`, `--sha` for `status`, `check_suite` and `workflow_run`),
-     with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
-     its source, and built (then saved) only when main changed it. With `FLEET_MERGERULE`
+     with no 45 second wait and no build: it checks out only main's `quality/`, and a self-contained evaluator
+     is restored from a cache keyed by main's exact commit and the rules' hash, built (then saved) once per
+     main commit, so no .NET install either (#7462). With `FLEET_MERGERULE`
      not `off`, `pull_request_target` admission in `.github/workflows/merge-rule.yml`
      is per pull request and other scoped events' per head. `cancel-in-progress` replaces superseded
      scoped runs even when their job is waiting for the writer lock. The running writer's `always()`
@@ -1508,14 +1538,16 @@ now. Release order no longer rests on `ci.yml`: the release train orders release
 the **`ab-ci` pool**, labels `[self-hosted, windows, x64, ab-ci]`, ephemeral repo-level runners that SRE R4 registers on
 SRE-owned machines (tools: git, GitHub CLI `gh`, pwsh 7, the .NET SDK from `global.json`, Node 20, Visual Studio Build Tools and the
 Windows SDK). **Main has a disjoint reservation:** with `AB_CI_SELF_HOSTED=true`, main push
-product legs require `ab-ci-main`, and same-repository PR Windows product shards run on hosted `windows-latest`. Shards 8-9 (3-4 before Windows went to six shards on Dec 12, 5-6 until nine) of a
-same-repository PR require `ab-ci-pr` only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
+product legs require `ab-ci-main`, and same-repository PR Windows product shards run on hosted `windows-latest`. With `AB_CI_RUNNER_POOLS`, the shards a
+same-repository PR's idle `ab-ci-pr` runners admit (lightest first, as on main; without it, shards 8-9) require `ab-ci-pr` only while the repository variable `AB_CI_PR_SHARDS` is `true` (default unset: off),
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
 shards queued behind them (#5034). Pool labels are now required even without inventory admission; no runner may have both.
 With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
-([ci-runners.md](../docs/design/ci-runners.md)). Fork PRs use hosted runners for all shards.
+([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
+set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. With `AB_CI_MAIN_SPILL_AHEAD`,
+a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. Fork PRs use hosted runners for all shards.
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
@@ -1967,7 +1999,16 @@ collection whose `totalCount` isn't what it returned, or a receipt context whose
 isn't an allowed poster's (it may hide a failed receipt) refuses (`incomplete`).
 It refuses unless the pull request is open, ready, same-repository and into main with every
 ruleset check green on the exact head from its integration (`merge-rule` as the `status_poster`'s
-status, any other as a check run of the `integration_id`'s suite); with a closing reference
+status, any other as a check run of the `integration_id`'s suite); unless that `merge-rule` success is current:
+its target_url's `generation=` tag must be main's current generation, the `merge-rule-generation` checkpoint on main's
+head (the snapshot's `repository.main`, so FILE is the whole `data.repository` response) from the `status_poster`,
+pending or success (publication barrier slice 3, Engineering ruling A, Dec 14). A missing, foreign, failed or malformed
+checkpoint refuses too, so nothing arms between a main push and the sweep that judges it, and an armed pull request is
+disarmed until a success tagged with the new generation lands. On a main commit whose checkpoint status budget is spent
+(merge-rule warns `status budget`), the retained checkpoint no longer names the current generation, so merge-rule posts
+its verdicts untagged and never as success, and nothing arms there until main moves. merge-rule posts success only on
+a generation the checkpoint on main's commit names (Chief ruling, Dec 14: an armer that reads only success must be safe
+too); otherwise pending, until a sweep records and judges it; with a closing reference
 but no `auto_arm.last_slice_label` (`last-slice`); when either receipt present (`independent-review`,
 `independent-review-2`) isn't clean, or an unresolved review thread's first comment
 contains `P1`; for a new, copied or renamed-in `.ps1`, or a `.ps1` edit that adds lines; over 460
@@ -2147,7 +2188,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   job, every failed job shows a failed test, and every failed test is named in an open `flaky`
   issue by `danswett` or the hunt's bot. It leaves the run red when any failed test has no issue,
   a job failed without a test failure in its log (a build error, a hang), a non-Windows job timed out, the run
-  is already a re-run (attempt 2 or later), or a newer push run exists on `main`. Each re-run is
+  is already a re-run (attempt 2 or later), or a newer push run exists on `main`. It reads up to 1,000 open
+  `flaky` issues; when as many are open, the list may be cut short, so a run with failed tests stays red
+  (a Windows-timeout-only run does not need the list). Each re-run is
   a comment on every flake issue it concerned, one line per test
   (`rerun-known-flakes: test=<name> run=<id> attempt=1 job=<job>`), so the flips of a test can be
   counted against the quarantine thresholds. The workflow builds and runs main's copy of the command with a
@@ -2161,9 +2204,34 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
   Command: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline
   `RerunKnownFlakesTests` (catalog suite `rerun-known-flakes`). The legacy `quality/rerun-known-flakes.ps1` and its test are retired.
-- **Native Merge rule sweep, not yet wired** (#4956, slices 1 to 3 of 3): `agent-bridge-quality merge-rule-sweep
-  [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--ghost-file FILE] [--dry-run]`
-  ports `quality/merge-rule-sweep.ps1` with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and
+- **Known flakes on `main`'s Linux product shards are retried in the job** (Engineering approval
+  2026-12-14), so a known flake costs one test's re-run, not a whole run's re-run after the run ends.
+  On a push to `main` only, the plan job reads the open `flaky` issues once (`agent-bridge-quality
+  known-flakes`, `issues: read`), keeps those by `danswett` or the hunt's bot, and passes them as its
+  `known-flakes` output: each issue cut down to the dotted words of its title and body, gzipped, so a
+  test name matches the list exactly where `rerun-known-flakes` would match the whole issue. The
+  `ubuntu-latest` shards get it as `AB_KNOWN_FLAKES` and no token. With it set, `product-test-shards`
+  runs each project through `product-test-retry`, which retries only the failed tests, once, and only
+  when no more than five failed and every one (its fully qualified name) is named in a listed issue.
+  The five are the shard's, shared across its projects: a project whose failures would take the
+  shard past five is not retried, so the shard stays red.
+  Everything `product-test-retry` already refuses stays red: a build error, a crash or abort, a hang
+  the watchdog killed, an exit other than 1, missing or ambiguous TRX, and the typed-delivery
+  contract tests. A retry that passes is named in the job summary, test by test with its issue
+  number, and counted in a `Known-flake retry` notice on the run; one that fails again keeps the
+  job red with both attempts' TRX. Pull requests, and a run whose plan could not read the issues,
+  run the Linux shards once as before; `rerun-known-flakes.yml` stays the fallback. Windows legs keep
+  their own retry, above. Command: `agent-bridge-quality known-flakes [--repository OWNER/REPO]`
+  (writes `known-flakes=` to `GITHUB_OUTPUT`), with `RerunKnownFlakesTests`, `ProductTestRetryTests` and `ProductTestShardsTests`.
+- **Native Merge rule sweep, wired Dec 15** (#4956, slices 1 to 3 of 3): `merge-rule-sweep.yml` runs it, not the script,
+  on its cron and on CI's push run on main finishing (GitHub drops the cron under load). With `--holder-file` (the
+  workflow passes one, cached like the ghost file), the Dec 15 rules apply: a judge seen queued for a runner, so holding
+  the global lock, on sweeps `--holder-max-minutes` (10) apart is force-cancelled, the newest too (one held the lock 2.7 h
+  waiting for a hosted runner); queued runs are read first; and a run that hasn't started is force-cancelled, since a
+  plain cancel leaves its always() judge in the lock queue. Without it the sweep is the script's. `agent-bridge-quality merge-rule-sweep
+  [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--ghost-file FILE]
+  [--holder-file FILE] [--holder-max-minutes 10] [--dry-run]`
+  ports the retired `quality/merge-rule-sweep.ps1` (deleted Dec 15 with its test) with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and
   force-cancel (force only past twice a run's limit, by age, never after a refused cancel), HTTP 409 logged and skipped,
   the ghost file (a run GitHub says was never queued is remembered, never called again, and forgotten once
   unlisted), dead weight (a waiting run whose head's pull request is merged, closed or moved to a newer head, resolved

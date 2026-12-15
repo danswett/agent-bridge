@@ -10,7 +10,10 @@ which answers `fleet.launch.revalidate`. Row 3a, the target's start-slot hook
 carried row 2): a remote launch from a source that cannot answer is refused `unavailable` (fail closed, section 5).
 Row 3b holds the admitted grant generation and exact subject in memory (`FleetLaunchContext`); protected intent (parent C1/S4)
 carries them across a restart in row 4. On `live` the target's own dispatch checks run inside the answer's window, and the
-launcher asks that window once more just before the process starts (`SlotProof.StillFresh`), and the starter asks again after its own pipe and creation waits, just before it creates the agent (`StartSpec.StillFresh`; a lapse terminates the bootstrap and settles as the first look would); the proof is bounded by the
+launcher asks that window once more just before the process starts (`SlotProof.StillFresh`), and the starter asks again after its own pipe and creation waits, just before it creates the agent (`StartSpec.StillFresh`; a lapse terminates the bootstrap and settles as the first look would). A window that passed only
+through the target's own start waits (`unavailable`, queue deadline still open) is proved again once, by a fresh challenge, at
+whichever of those looks first finds it so (`StartSpec.Reprove`, [#7492](https://github.com/danswett/agent-bridge/issues/7492));
+that answer decides, and a second lapse, kill switch or deadline refuses. Each proof is bounded by the
 remaining queue deadline, which wins (`failed queue-timeout`). Row 4 remains unimplemented.**
 Completes the design note in [issue 5669](https://github.com/danswett/agent-bridge/issues/5669),
 part of [native launcher 5292](https://github.com/danswett/agent-bridge/issues/5292).
@@ -122,6 +125,9 @@ The source's signed `checkedAt` must fall within that same window and not be in
 the target's future. Deadline or cancellation invalidates the pending attempt.
 Hold the exclusive start turn through this single bounded exchange (at most
 10 seconds); no polling or automatic challenge retry extends that FIFO hold.
+The one exception is section 4's fresh challenge after the target's own start
+waits: a new attempt with its own nonce and 10-second window, at most once per
+launch, never a resend of a lost or refused exchange.
 
 After authenticating the target, signature and exact request binding, the source:
 
@@ -172,6 +178,10 @@ grant/revocations, current policy, approved workspace, effective launch options,
 caps and kill switch immediately before the existing starter boundary. Recheck
 the proof deadline there too. No intervening wait may reuse a consumed proof:
 if another await/hold is needed, invalidate it and require a new slot challenge.
+The native target does this once (#7492): when the window passed only through its
+own start waits (console start, the agent created suspended), it issues one fresh
+challenge before the agent is resumed; any refusal, or a second lapse, ends the
+unresumed agent and starts nothing.
 Count the existing reservation once and never recharge the request.
 
 Never persist a successful answer as restored permission. After target restart,
@@ -219,7 +229,7 @@ S7's continuation scope; S3 does not depend on downstream S4/S7 recovery wiring.
 |---|---|---|
 | 1 | AgentEnvelope/Protocol codec and peer-operation contract | Shared signed byte vectors; tampering, wrong domain/key/account/audience/subject, bounds and noncanonical data refuse |
 | 2 | Source Host forwarding metadata retention, credential/process revalidator and signed responder | Retain the exact non-secret forwarding binding (in memory) before the original send; absent metadata, including after a source restart, refuses; ended/revoked/expired/successor/PID-reused/unknown caller; kill/revocation during signer wait; replay/cache-full refusal |
-| 3 | Target Host/Host.Delivery start-slot adapter, after parent S2, protected intent and row 2. Split: **3a** a generic slot-proof hook in `LaunchService`, awaited once after every awaited preparation (worktree, account) and immediately before the starter, so no later wait can outlive the proof; a launcher that cannot run one refuses. **3b** the remote route registers the signed challenge as that proof, after protected intent (parent C1) | Valid proof starts once; duplicate/late/wrong-attempt answers start zero; grant/policy/cap/kill change and deadline after answer start zero; no recharge |
+| 3 | Target Host/Host.Delivery start-slot adapter, after parent S2, protected intent and row 2. Split: **3a** a generic slot-proof hook in `LaunchService`, awaited once after every awaited preparation (worktree, account) and immediately before the starter, so no later wait can outlive the proof; a window that passes only through the start's own waits is proved again once by a fresh challenge (#7492); a launcher that cannot run one refuses. **3b** the remote route registers the signed challenge as that proof, after protected intent (parent C1) | Valid proof starts once; duplicate/late/wrong-attempt answers start zero; grant/policy/cap/kill change and deadline after answer start zero; no recharge |
 | 4 | Restart/transport composition, after parent S4 and S7 | Fresh challenge after restart; missing source metadata refuses; stale answer/reconnect/cancellation cannot relaunch; post-dispatch lost result stays uncertain |
 
 Use fake clocks, signing peers, credential/process readers, stores and starters.

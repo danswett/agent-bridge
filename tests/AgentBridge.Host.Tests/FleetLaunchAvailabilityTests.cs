@@ -62,8 +62,20 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
         roster.Invalidated = invalidated;
         var result = await sender.SendAsync(caller, Input(), CancellationToken.None);
 
-        Assert.Equal((LaunchOutcome.Refused, "unavailable"), (result.Result.Outcome, result.Reason));
+        Assert.Equal((LaunchOutcome.Refused, "roster-unavailable"), (result.Result.Outcome, result.Reason));
+        Assert.Equal(2, roster.Reads);
         Assert.Equal(0, link.Launches);
+    }
+
+    // Eng (#7524 follow-up): one failed roster read is read again, and a second read that succeeds sends the launch.
+    [Fact]
+    public async Task A_roster_read_that_fails_once_is_read_again_before_sending()
+    {
+        var (sender, caller, link, roster, _) = Open(true);
+        roster.FailReads = 1;
+        var result = await sender.SendAsync(caller, Input(), CancellationToken.None);
+
+        Assert.Equal((LaunchOutcome.Started, 2, 1), (result.Result.Outcome, roster.Reads, link.Launches));
     }
 
     [Fact]
@@ -102,6 +114,7 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
         public string Account = "123";
         public Action? DuringRead;
         public bool Unavailable, Invalidated;
+        public int FailReads;
         public AgentCredentials? Credentials;
         public async Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => (await ReadScopedAsync(ct)).Machines;
         public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
@@ -109,7 +122,7 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
             Reads++;
             Assert.True(RegistryReads.FreshRequested);
             DuringRead?.Invoke();
-            if (Unavailable) { throw new InvalidOperationException("fixture registry unavailable"); }
+            if (Unavailable || Reads <= FailReads) { throw new InvalidOperationException("fixture registry unavailable"); }
             return Task.FromResult(new FleetRosterSnapshot(Account,
                 [new(Target, online, [], LastSeen: DateTimeOffset.UtcNow)])
             {

@@ -311,6 +311,9 @@ After trimming, nonempty names must be 1 to 64 ASCII characters of `A-Za-z0-9 sp
 The host durably saves `fleet-names.json` in its profile, keyed by session id; unreadable state
 is an error, never an empty store. Titles, transcripts, `workspace.yaml` and folders are not sources.
 This is the same-user host-state safety rail, not tamper-proof identity.
+A headless (inbox-owned) session that its agent never named (an ACP Copilot takes no `--name`)
+is listed with its fleet name as its `title`, so it never reads as its first prompt; the title a
+person sets (`displayTitle`) still wins in clients, and other sessions keep their own `title`.
 
 After caller and input validation, the host privately checks live local host-owned names and
 its account-scoped registry before one durable save. Only its own machine/session pair is
@@ -420,6 +423,40 @@ session's Job object gets through (design/agent-principals.md §3.4). A new cred
 session replaces its old one, so a resumed session's old token is dead. This slice only proves who
 holds a credential; what each scope may do, and minting at launch, follow in later slices. Until
 then an agent connection is refused the acting ops exactly as before.
+
+### Without a token: attribution by ancestry (#7427)
+
+A host that does this advertises `agent.hello.ancestry` in plain `hello` to agent callers; an older host never gets a
+tokenless hello. `{ "op": "agent.hello", "data": {} }` (no `token`) is for a Copilot session the host did not launch: one
+started at a terminal, resumed, or running from before an update. Nothing the caller sends is read. The caller must class
+as an agent, and its ancestry, read in full by the host, must hold exactly one live Copilot session the host discovered,
+by that session's own process id and start time (within 1 s, as the mailbox binding). The reply is the same
+`{ "principal", "scope", "expiresAt" }`: Phase 1 is grantless, so `read+reply+launch` at depth 0. The host records an
+ordinary session credential bound to that process, with a random hash no token matches (`launchId` `ancestry`). It
+expires, ends with its process, is replaced when the session resumes under a new process, and is revoked by
+`agent.revoke` like any other. A credential already bound to a process in the chain (the session's own, or the launcher or
+keeper it runs under) is the one the caller gets, with its own scope, depth and expiry, never a wider one. A launched or
+adopted credential bound to a process outside the chain is never replaced: the hello is refused `outside-session`. One
+that expires while its process runs blocks attribution of the session until that process ends or a person adopts it. An adoption waiting to be claimed sets the
+terms: its scope, `launchId` `adopted`, for its process only. A new record writes one audit row (`agent.hello`,
+`accepted`, `attributed by process ancestry`) before it is saved or used; if the row cannot be written nothing is saved
+and the hello is refused `audit-unavailable`.
+
+Refusals: `ancestry-unreadable` (the walk stopped early, or a session's pid in it has no readable start),
+`ancestry-ambiguous` (two sessions' processes in the chain), `outside-session` (not an agent caller, no discovered Copilot
+session's process in the chain, a reused pid with another start, or a Claude or Codex session), `revoked`, and
+`store-unavailable`. `revoked`: after a person's `agent.revoke`, the session's process at that time (and any process its
+credential was bound to) is not attributed again until it ends or the session resumes under a new process, or the person
+adopts it. That list is kept in `agent-credentials-revoked.json`, and a file that exists but can't be read refuses every
+tokenless hello `revoked`. A revoke whose block can't be saved still ends the credential and blocks the process for this run,
+but is answered with an error saying it holds only until the host restarts. A Copilot CLI (`copilot` image) in the chain whose session the host has not discovered yet, or a
+launch whose process is not bound yet, or a Copilot CLI nearer the caller than the one session that matched (a wrapper
+holding a lock in another session's folder must not lend the caller that session; once both are discovered it is
+`ancestry-ambiguous`), gets `{ "retryAfterMs": 2000, "pending": true }` and nothing is granted.
+
+The MCP server (`agent-bridge-host mcp`) with no `AGENT_BRIDGE_TOKEN` sends this hello when the host advertises it. A
+refusal leaves it unattributed as before. On `pending` it serves the unattributed tools, asks again on the same connection
+as told (at most 60 times), and once attributed sends `notifications/tools/list_changed` (it declares `tools.listChanged`).
 
 ### Renewing: `agent.renew`
 
@@ -777,6 +814,51 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 30 | printed, but not confirmed: the commit was refused or its reply was lost, or the ingest log could not record the print so nothing was committed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
 
+### `keeper.register` (headless launch, L1a-2b)
+
+How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, launch once) registers for the launch the host spawned it for:
+
+```json
+{ "id": 1, "op": "keeper.register", "data": { "request": "<launch request id>", "nonce": "<one-shot nonce>", "version": 1 } }
+```
+
+No credential is asked for: the keeper's identity is the pipe client's process id and start time, read by the host from the pipe, never
+anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
+from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
+`version` (Engineering's L5 condition 3: refused, never half-served). The reply is
+`{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
+secret, the launch's account is put in the keeper's environment at spawn) or `{ "result": "refused", "reason", "message" }`.
+The switch `agents.headless.copilot` admits new launches only: an admitted keeper registers, and replays its ack, while it is off.
+Reasons: `version` (also for a keeper that sends no `version`), `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message
+names it), `unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each
+a UUID, and a numeric `version`), `keeper-not-spawned` (not the process this host spawned, or the client process could not be read; checked
+before `unavailable` from a composed path), and the launch row's own `unknown-request`, `given-up` (the row was still starting when the host
+restarted and was given up; see [inbox-contract.md](inbox-contract.md) §7.6), `stale-nonce`, `wrong-keeper` or `invalid-keeper` (an identity
+the row cannot hold). Windows only.
+
+The keeper keeps that connection open. The host's events to it there are `keeper.wake` (its session has new work; a hint, since the keeper also
+drains on a timer and on reconnect) and `keeper.end` (end the runtime). A closed connection does not end the keeper.
+
+### `keeper.session` (headless launch, L3)
+
+After ACP `session/new`, and before any prompt, the keeper names the session it started (agreed with MESSAGING, Dec 13):
+
+```json
+{ "id": 2, "op": "keeper.session", "data": { "request": "<launch request id>", "session": "<lowercase session UUID>" } }
+```
+
+The host takes it only from the keeper registered for that request, identified by the pipe exactly as for `keeper.register`, and persists the
+session's input as inbox-owned before it acks; the first prompt is then an ordinary inbox append, never typed. The reply is
+`{ "result": "committed" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `headless-off`, `unavailable`, `bad-argument`,
+`keeper-not-spawned` (the client process could not be read), `unknown-request`, `given-up`, `not-registered`, `wrong-keeper`, `bad-session`,
+`session-named` (this launch already named another session), `session-owned` (the session is already inbox-owned by something else),
+`session-released` (this launch's session is no longer inbox-owned: ended or moved back to the console; a late replay never re-owns it),
+`session-named-elsewhere` (another launch named this session, so a launch is found by its session unambiguously), and the sessions gate's
+`backpressure: sessions`. The launch row records the named session in the same transaction, so the same keeper naming the same session again,
+after a lost ack or a host restart (reattach), is acked again while the session is inbox-owned. `agents.headless.copilot` admits new launches
+only: an admitted keeper names its session while it is off; `headless-off` means the path is not composed and the switch is off. On a refusal
+the keeper ends its runtime. Windows only.
+
 ### `inbox.register` (#6156)
 
 How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).
@@ -873,6 +955,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `host.restart` | none | `{ "restarting": true }`, then the host stops, and once it has finished (every disposal done, the profile's lock let go, however long that takes) is replaced and exits. Started any earlier, the replacement could give up waiting for the lock and leave no host at all (#239). A host run by the logon task's launcher (`agent-bridge-hostw`) exits with code 75 and the launcher starts the replacement, which it keeps watching for crashes (#106); any other host starts its own replacement |
 | `host.stop` | `{ "abandonUsageProbes"?: bool, "plannedReplacement"?: bool }` (both default false) | `{ "stopping": true }`, then the host exits. Only an update sets `abandonUsageProbes`: after the delivery/typing stop lease is acquired, shutdown skips waiting for standalone usage probes. Ordinary Stop retains its drain. Older hosts ignore this field and can still exceed the app's 10 s exit timeout while a probe drains. `plannedReplacement` (an update whose host the app starts again) has the host hand its hook-intake cursor to the replacement ([v1-update.md](v1-update.md)); with a withdrawal pending, a handled event undeleted, an intake gap or a stale heartbeat no handover is written, so its Codex approvals stay fail-closed (answered at the machine); the stop itself goes ahead, and older hosts ignore the field |
 | `host.probes.hold` | none | `{ "busy": bool, "why"?: string }`. For the next 15 minutes, extended by each call, the host starts no usage probe whose process goes with it (Codex's standalone app-server), and `busy` says whether one is still answering or within its grace after the last answer. Ordinary Stop, Restart and unverified-owner installs wait until it is not; a failed or refused call, or a host still busy after 11 minutes, is not stopped at all. Only `unknown op` (an older host, which runs no such probe) lets that stop go on. Installs, including local Restart to update, skip this call and other profiles' probe holds only with verified installation ownership (#6482); missing, stale or mixed ownership retains the live hold. Older hosts' shutdown drain can still make an install fail and retry ([app-windows.md](../app-windows.md)). Refused to anything but the app |
+| `host.crashes` | none | `{ "records": [...] }`: the host's newest crash records (#742), at most 3 and none older than 7 days, newest first, each exactly as `JournalCodec` writes it ([v1-diagnostics.md](v1-diagnostics.md)): an `UnhandledException` the host's handler kept, or a `HostStopped` that failed. Closed fields only: no message, path or argument. The app offers the newest one it has not offered before on its next launch ([crash-reports.md](../design/crash-reports.md)). The host reads its journal for this at most once per 30 s; a call inside that answers what the last read found. An older host answers `unknown op`, and nothing is offered. Refused to anything but the app |
 | `host.relay.account` | `{ "device"?: device id }`: the app's own relay device id, so the host never accepts a management command from the app beside it (#801); an older app sends nothing | `{ "relay", "token", "accountId", "login" }`: the account this host signed in to, and the relay that issued it, so the app can reach the account's other machines through the relay as a device of its own (kind `app`, with its own key) without a second sign-in. `token` is a bearer credential for that relay only. Fails with `this host is not signed in to the relay` before a sign-in, and on a `--local-only` host |
 | `manage.*` | any | Refused to every caller, the app included: `managing a machine from another device goes through the relay; on this machine, use the app's Settings`. Managing a machine from another device ([v1-sessions.md](v1-sessions.md#managing-a-machine)) is through the relay only, so the #67 guard on `host.restart` and `host.stop` gains no way around it |
 | `host.update.report` | `{ "state": UpdateState, "taken"?: [request], "carriesUpdateNow"?: bool }`: what the app's updater is doing, the presses in `updateAsks` it has taken on, and whether it can carry out an Update now (#1159; absent from an older app, whose machine then offers none, `updateNowWhy` `old-app`) ([v1-update.md](v1-update.md)) | `{ "ok": true }`. The host serves the state to the account's other devices (`update.*`) until the app's connection closes, then says the app is not running, and drops the presses taken from `updateAsks`. `canUpdateNow`, `updateNowWhy`, `updateNowAt` and `busy` are the host's own, and dropped from what the app reports. Refused to anything but the app: `only the Slipgates app beside this host reports its updates, and takes other devices' presses of Install` |
@@ -1069,10 +1152,44 @@ and older apps never implicitly opt in. `host.settings` accepts the same explici
 when messaging is on. Messaging off removes only this profile's owned Copilot MCP entry.
 Setup/settings results and `host.status.mcpRegistration` expose `{configPath, backupPath?,
 migrated}` only after a changed registration; repeated/no-op operations clear the notice.
-Registration uses the packaged `agent-bridge-host.exe mcp`, never a repository or Node script.
-On startup/update only a previously owned registration is refreshed, subject to read-only
-and messaging/kill guards; a deleted entry requires fresh setup consent, not automatic recreation.
-Existing stdio MCP children are not serving-host update blockers.
+Registration uses the packaged host, never a repository or Node script: an installed host (one running from
+`<root>\current` or `<root>\slots\<name>`, with `<root>\Update.exe`) registers the MCP shim below; anything else
+registers `agent-bridge-host.exe mcp` as before, as does an installed host whose shim cannot be staged (the
+host's log says why).
+On startup/update an owned registration is refreshed, subject to read-only and messaging/kill guards. Before
+that, the host registers one itself (Chief, Dec 15): with messaging on (not killed or `off`) and
+Copilot set up for this profile (its ownership record names the profile, `setupCompleted` true), a profile with no
+owned registration gets the same entry as consented setup writes (the shim, or the host itself while the shim is
+off), and the host logs one line starting `[mcp-auto-register]`. It never writes over a foreign or edited
+`slipgates`/`agent-bridge` entry (it logs why and leaves the file alone) and never re-adds one the person removed:
+an owned entry gone from the file (found at start, whatever messaging and setup say, or when messaging is turned
+off) drops the host's ownership record and writes `<profile>\mcp-optout.json`, as
+does removing Copilot's setup. While that marker exists startup registers nothing; only a person's own
+registration (Settings messaging on with its confirm, or Copilot setup with the MCP tick) removes it. Turning
+messaging off while the entry is still there writes no marker.
+Existing stdio MCP children, and readable `agent-bridge-host` runs of `send`, `inbox read`, `fleet list` and `fleet end`,
+are clients, not serving-host update blockers; the app waits up to 10 s for non-MCP ones to end.
+
+The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
+is what Copilot, Claude and Codex run, from a copy outside the installation, since Update.exe ends every
+process inside it: `<profile>\runtime\mcp`, private to the user (a protected DACL granting only them), holds
+`<sha256>\agent-bridge-mcp.exe`, replaced only when it no longer matches its name or is not private to the user
+(a copy that cannot be replaced is never registered; the host then registers itself), and `host.json`, the pointer: the serving host's path and
+the SHA-256 of `agent-bridge-host.exe` and `agent-bridge-host.dll`. Each host start rewrites the pointer when the
+folder exists, and deletes older copies no ownership record names and no CLI still runs; it deletes none when a
+record cannot be read. The startup refresh
+moves an owned Copilot entry to the shim; Claude and Codex entries move at their next setup, which also adopts an
+unowned entry that runs the host directly, as before. The shim relays
+stdio to `agent-bridge-host mcp`, started only from the host its pointer names inside `--install`, with every
+recorded SHA-256 matching and the files held open until the start. When an update ends that server, its
+unanswered calls get an error saying they may have taken effect, as does a call whose write to it failed, which is
+never sent again; the next call starts it again, replaying the client's `initialize` first. The token reaches the server only through inherited environment. A host whose
+parent is the shim and that has no agent above it is classed Other, never the host's command line.
+The shim is off by default: `config set mcp.shim true` ([host-config.md](../host-config.md)) turns it on, and while it is off (unset or `false`) every registration goes back to
+the host itself (Copilot's at the next host start, Claude's and Codex's at their next setup), while the pointer is
+still kept. That, and every fallback above, is logged with the fixed code `mcp-shim-direct`. The limit: a session
+whose registration runs the host directly, as one made before the shim or by a fallback does, loses its MCP server at
+the first update, as before the shim.
 
 ## The host without the relay
 

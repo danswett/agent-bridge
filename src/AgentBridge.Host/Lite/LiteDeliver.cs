@@ -56,7 +56,7 @@ public sealed class LiteDeliver(
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
     // r-l staging (console-input-retirement.md): the shared sessions.inputOwner gate and where an inbox-owned session's mail goes
-    // (InboxReplies.ReplyAsync once r-t wires it). Such mail never enters the typed lane, its doorbell or a screen read. Unset changes nothing.
+    // (the host binds HostInboxDelivery.ReplyAsync, over InboxReplies). Such mail never enters the typed lane, its doorbell or a screen read. Unset changes nothing.
     internal IInputOwnership? InputOwnership { get; init; }
     internal Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? InboxReply { get; init; }
 
@@ -198,7 +198,9 @@ public sealed class LiteDeliver(
                 body.Account, incarnation, time.GetUtcNow());
             // #5876: the first answer is all this sender hears, so every new offer reads the composer now; a cached size missed cold targets
             // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer; an unreadable one (null) never does. Offer rechecks every fence after this await.
-            var fit = await ComposerFitAsync(pid, ct);
+            // Owner P0, messages never time out: mail the mailbox files skips the read (Offer never sizes filed mail). It waited on the
+            // injector's One behind typing and screen reads, gate allowed to queued up to 21 s (Dec 14), past the sender's ack timeout.
+            var fit = lane.Files(durable, sender, priority) ? null : await ComposerFitAsync(pid, ct);
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
@@ -395,7 +397,17 @@ public sealed class LiteDeliver(
         if (targetFence is not null && stillAllowed?.Invoke() != true || !owners.InboxOwns(id) || !Addressed())
         { return Refused(LiteCodes.NotReplyTarget); }
         var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender };
-        return FromInbox(await inbox(mail, Principal(body.Principal), ct));
+        // When the keeper delivers it, the prompt is this agent's (no keys go, so no arm can watch for it). Expected before custody: the inbox
+        // wakes the keeper before it answers, so the prompt can show before the inbox call returns. Withdrawn if the inbox takes no custody
+        // (unconfirmed is the keeper already taking it), and only by the call that added it: a retry's refusal leaves the first's custody.
+        var driver = Drivers?.For(id);
+        var added = driver?.ExpectAgentPrompt(time.GetUtcNow(), mail.Request, mail.Text, Limits.KeepStart(Principal(body.Principal), Limits.DriverPrincipal), SenderLabel(body.Principal));
+        ReplyResult result;
+        try { result = await inbox(mail, Principal(body.Principal), ct); }
+        catch { if (added == true) { driver!.WithdrawAgentPrompt(mail.Request); } throw; }
+        if (added == true && result.Outcome is not (AnswerOutcome.Queued or AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed))
+        { driver!.WithdrawAgentPrompt(mail.Request); }
+        return FromInbox(result);
     }
 
     // An inbox outcome as the sender hears it: custody is queued (durable), no custody yet is pending, and only the runtime taking it is delivered.

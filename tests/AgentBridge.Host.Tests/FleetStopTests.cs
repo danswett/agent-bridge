@@ -70,9 +70,9 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.True(counters.Reserve(grant.Id, 1, launch, grant.Subjects[0], new('b', 64)).Accepted);
         Assert.True(counters.Commit(launch, Target, "ask").Accepted);
     }
-    Task<FleetStopReceipt> End(FleetStopCommands? handler = null, Guid? request = null, string? session = null) =>
+    Task<FleetStopReceipt> End(FleetStopCommands? handler = null, Guid? request = null, string? session = null, string? target = null) =>
         (handler ?? Open()).HandleAsync(caller, JsonSerializer.SerializeToElement(
-            new FleetStopInput(1, request ?? Guid.NewGuid(), grant.Id, session ?? id), ProtocolJson.Options));
+            new FleetStopInput(1, request ?? Guid.NewGuid(), grant.Id, session ?? id, target), ProtocolJson.Options));
 
     // G10: a stop from another host of this account. The receiving host's own grant is the authority; the signed envelope only
     // carries the request. Same grant gate, counters, audit and stopper as a local stop, with no local credential to check.
@@ -1018,8 +1018,8 @@ public sealed partial class FleetStopTests : IDisposable
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
         unpushed: _ => { pendingReads++; return pending; }, stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null, oneShot: oneShot ?? (_ => true));
-    Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null) => handler.HandleAsync(caller,
-        JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id), ProtocolJson.Options));
+    Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null, string? target = null) => handler.HandleAsync(caller,
+        JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id, target), ProtocolJson.Options));
     // N4 (#6860): a worker is standing unless its retained launch request record says end-when-idle.
     readonly Microsoft.Extensions.Time.Testing.FakeTimeProvider requestClock = new(DateTimeOffset.UtcNow);
     Func<string, bool> Launched(bool? endWhenIdle, TimeSpan age = default)
@@ -1040,6 +1040,48 @@ public sealed partial class FleetStopTests : IDisposable
         var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 }, oneShot: Launched(endWhenIdle, TimeSpan.FromHours(hours))));
         Assert.Equal((reason is null ? "ended" : "refused", reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
     }
+    // #7512: --target names this host by its device id or its node id (agent_bridge_ + the id's first 16 hex); any other host is scope.
+    [Theory]
+    [InlineData(Device, null)]
+    [InlineData("agent_bridge_aaaaaaaaaaaaaaaa", null)]
+    [InlineData("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "scope")]
+    [InlineData("agent_bridge_bbbbbbbbbbbbbbbb", "scope")]
+    public async Task A_record_backed_end_takes_this_hosts_device_or_node_id_as_local(string target, string? reason)
+    {
+        var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 }), target: target);
+        Assert.Equal((reason is null ? "ended" : "refused", reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    [Theory]
+    [InlineData(Device, null)]
+    [InlineData("agent_bridge_aaaaaaaaaaaaaaaa", null)]
+    [InlineData("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "scope")]
+    [InlineData("agent_bridge_bbbbbbbbbbbbbbbb", "scope")]
+    public async Task A_granted_end_takes_this_hosts_device_or_node_id_as_local(string target, string? reason)
+    {
+        Own();
+        var receipt = await End(target: target);
+        Assert.Equal((reason is null ? "ended" : "refused", reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    // Reaper (Chief, Dec 15): a fleet launch that answered unconfirmed is recorded failed/unconfirmed with no session, even once its session
+    // registers. Its end-when-idle still counts when the launch is proven to have started this very session (the launch binding the host's
+    // own idle end uses), and never for a session the launch did not start.
+    [Theory]
+    [InlineData(true, null)]
+    [InlineData(false, "standing")]
+    public async Task An_unconfirmed_launchs_end_when_idle_counts_once_that_launch_is_proven_to_have_started_the_session(bool proven, string? reason)
+    {
+        var requests = AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(Folder, requestClock).Store!;
+        var key = AgentPipeLaunch.Key("agent:fixture/launcher", "r-unconfirmed");
+        requests.Enqueue(key, "launch", new LaunchRequest { Request = "r-unconfirmed", EndWhenIdle = true, DisplayRole = "reviewer" });
+        Assert.True(requests.Begin(key) && requests.Fail(key, "unconfirmed"));
+        var launch = AgentPipeLaunch.LaunchIdOfRecord(key)!.Value;
+        Func<Guid, string, bool> launchedBy = (request, session) => proven && request == launch && session == id;
+        var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 },
+            oneShot: session => FleetStopCommands.EndsWhenIdle(requests, session, launchedBy)));
+        Assert.Equal(reason, receipt.Reason);
+        Assert.Equal(proven ? key : null, FleetStopCommands.ReviewerRequest(requests, id, launchedBy));
+    }
+
     // An agent has no override: only a person ends a standing worker (#6860); an includeStanding field is an unknown one.
     [Fact]
     public async Task An_agent_cannot_override_standing_and_an_include_standing_field_is_refused()
@@ -1590,9 +1632,11 @@ public sealed partial class FleetStopTests : IDisposable
     {
         var receipt = await EndByRecord(Provenance((_, _) => true, pending: true));
         Assert.Equal(("refused", "policy", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        // git decides by default: a folder it cannot read is pending; one it says is in no repository is not (Chief ruling, Dec 15).
         var folder = Path.Combine(f.Root, "work");
-        Directory.CreateDirectory(folder);
         Assert.True(UnpushedWork.Pending(folder));
+        Directory.CreateDirectory(folder);
+        Assert.False(UnpushedWork.Pending(folder));
     }
     sealed class Worker(Func<string, SessionProcess?, bool> fleetWorker) : ISessionLauncher
     {

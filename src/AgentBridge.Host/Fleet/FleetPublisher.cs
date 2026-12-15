@@ -34,7 +34,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -85,6 +85,9 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var durable = share && relaySupportsDurableErrors && activations is not null && errors is not null
                 ? DurableErrors(ordered.Select(e => (e.Session, captured[e.Session.Id].Process)), activations, errors) : null;
             // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
+            // Cut 7 (#6122): the host's own version on every row, from the one machine-health reading this record also sends, never guessed.
+            var healthReading = relaySupportsExecutionIdentity || share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;
+            var hostVersion = relaySupportsExecutionIdentity ? RosterExecutionIdentity.Clean(healthReading?.HostVersion?.Value) : null;
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
@@ -110,11 +113,17 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         state,
                         since,
                         wait = relaySupportsWait && form is not null ? new { kind = RosterWait.Form, since } : null,
+                        laneHold = relaySupportsLaneHold && s.QueueDeferral is { Reason: "composerNotEmpty", DraftBlocked: true } draft
+                            ? new { kind = RosterLaneHold.Draft, since = draft.Since } : null,
+                        lastTool = relaySupportsLastTool ? RosterLastTool.From(LatestTool(s)) : null,
+                        turn = relaySupportsTurn ? RosterTurn.From(s) : null,
                         activationId = durableRow?.Activation,
                         errorSupport = durableRow?.Support,
                         error = durable is not null ? durableRow?.Error
                             : relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
                             ? new { kind = "not-responding", code = "lane-parked", reason } : null,
+                        agentKind = relaySupportsExecutionIdentity ? RosterExecutionIdentity.KindOf(s.Agent) : null,
+                        hostVersion = relaySupportsExecutionIdentity ? hostVersion : null,
                         startedAt = fields.Process is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),
@@ -126,7 +135,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var omittedGroups = new HashSet<string>(StringComparer.Ordinal);
             var sessions = ordered.Select(e => Project(e, null, omittedGroups)).ToList();
             ReportOmittedGroups(omittedGroups);
-            var observedHealth = share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;
+            var observedHealth = share && relaySupportsHealth ? healthReading : null;
             // An older relay refuses the unknown laneDelivery member, so it goes only to one that offers rosterLaneDeliveryV1.
             if (observedHealth is not null && !relaySupportsLaneDelivery) { observedHealth = observedHealth with { LaneDelivery = null }; }
             if (observedHealth is not null && !relaySupportsDevBoxKeepAwake) { observedHealth = observedHealth with { DevBoxKeepAwake = null }; }
@@ -166,6 +175,10 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
         }
         finally { publishing.Release(); }
     }
+
+    // The latest call, finished or not: the list form keeps only a running one, so a finished call comes from the session's history
+    // (oldest first) before the client budget, which can drop every entry.
+    ToolCall? LatestTool(Session s) => source.GetUnbudgeted(s.Id)?.Activity.History is { Count: > 0 } history ? history[^1] : s.Activity.CurrentTool;
 
     // Stuck-prompt evidence from state the host already holds (owner decision A1). The kinds are a closed set and carry no question text: a pending
     // question is "question"; an approval is not mapped in this change and a sign-in or error wait has no kind in the registry's vocabulary, so both

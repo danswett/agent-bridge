@@ -29,7 +29,7 @@ public static class ConfigCommands
     [
         "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
         "sessions.restoreOnStart", "fleet.share", "load.enabled",
-        "agents.fleetRoleLaunch",
+        "agents.fleetRoleLaunch", "agents.headless.copilot",
         "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
         "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
@@ -37,7 +37,7 @@ public static class ConfigCommands
         "homeAssistant.baseUrl", "homeAssistant.dashboardUrlPath", "homeAssistant.detailedActivity",
         "homeAssistant.machineName", "homeAssistant.disposable", "homeAssistant.agentUserIds",
         "usage.publish", "usage.intervalSeconds", "usage.idleIntervalSeconds", "usage.copilotAccounts",
-        "devBox.keepAwake", "devBox.intervalMinutes",
+        "devBox.keepAwake", "devBox.intervalMinutes", "mcp.shim",
         "agentMessaging.remote", "agentMessaging.scope", "agentMessaging.allowAllTargets", "agentMessaging.allowAllTargetSessions", "agentMessaging.allowAllLaunchedTargets", "agentMessaging.laneDelivery", "agentMessaging.claudeBusyQueue", "agentMessaging.copilotBusyQueue", "security.roster", "messageDelivery.mailbox", "messageDelivery.ttlMinutes",
     ];
 
@@ -146,7 +146,7 @@ public static class ConfigCommands
         };
         if (refusal is not null) { error.WriteLine(refusal); return 1; }
         output.WriteLine($"Approved {added.Path} as '{added.Label}' for launching sessions from your devices{(isolate ? "; each new session starts in a git worktree of its own" : "")}.");
-        output.WriteLine("Restart agent-bridge-host serve to apply it.");
+        output.WriteLine("The running host applies it to the next launch.");
         return 0;
     }
 
@@ -173,7 +173,7 @@ public static class ConfigCommands
         }
         if (removed == 0) { error.WriteLine($"no approved workspace is labelled or found at '{which}'"); return 1; }
         if (!Save(path, root, error)) { return 1; }
-        output.WriteLine($"Removed {removed} workspace(s). Restart agent-bridge-host serve to apply it.");
+        output.WriteLine($"Removed {removed} workspace(s). The running host applies it to the next launch.");
         return 0;
     }
 
@@ -195,6 +195,13 @@ public static class ConfigCommands
         using var held = HostConfigFile.Lock(Path.GetDirectoryName(path)!);
         var root = Read(path);
         var parent = root;
+        // agents: null is a person turning agents off; a set under it would quietly replace that with a
+        // section that reads as on (restrictions unstated), so it is refused like any malformed section.
+        if (parts[0] == "agents" && root.ContainsKey("agents") && root["agents"] is null)
+        {
+            error.WriteLine("agents is stated null (agents off); remove or fix it first");
+            return 1;
+        }
         foreach (var p in parts[..^1]) { parent = Object(parent, p); }
         if (value is null) { parent.Remove(parts[^1]); }
         else
@@ -205,7 +212,8 @@ public static class ConfigCommands
             parent[parts[^1]] = node;
         }
         if (!Save(path, root, error)) { return 1; }
-        output.WriteLine($"{(value is null ? "Unset" : "Set")} {key}." + (key.StartsWith("agentMessaging.", StringComparison.Ordinal) ? " It applies from the next message; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
+        output.WriteLine($"{(value is null ? "Unset" : "Set")} {key}." + (key.StartsWith("agentMessaging.", StringComparison.Ordinal) ? " It applies from the next message; no restart is needed."
+            : key == "agents.headless.copilot" ? " It applies from the next launch; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
         return 0;
     }
 

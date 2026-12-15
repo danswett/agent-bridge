@@ -39,16 +39,33 @@ const ENVELOPE = new RegExp(
   'u');
 const SESSION_MAX_BYTES = 32;
 const MACHINE_MAX_BYTES = 28;
+const MACHINE_ID = /^[0-9a-f]{32}$/u;
 
 // The sender and the words of a relayed message, or null for text without a readable envelope
 // (a person's own, or one with no machine to name): the sender as "<session> on <machine>", each
 // part cleaned and capped like any agent label, "an agent on <machine>" with no session.
-export function relayEnvelope(text) {
+// machineName(id) -> the name of a machine this app knows, or null: the header names the machine
+// by its id, which is drawn as its name when known (named: true).
+export function relayEnvelope(text, machineName = null) {
   const m = typeof text === 'string' ? ENVELOPE.exec(text) : null;
-  const machine = m ? promptFact(m[1], MACHINE_MAX_BYTES) : '';
+  if (!m) { return null; }
+  const id = m[1].trim();
+  const known = typeof machineName === 'function' && MACHINE_ID.test(id) ? promptFact(machineName(id) ?? '', MACHINE_MAX_BYTES) : '';
+  const machine = known || promptFact(m[1], MACHINE_MAX_BYTES);
   if (!machine) { return null; }
   const session = m[2] ? promptFact(m[2], SESSION_MAX_BYTES) : '';
-  return { label: promptFact(`${session || 'an agent'} on ${machine}`), body: m[3] };
+  // own: how the host's sender label (LiteDeliver.SenderLabel) begins for this header.
+  return { label: promptFact(`${session || 'an agent'} on ${machine}`), body: m[3], named: !!known, own: `${m[2] ? cleanLabel(m[2]).trim() : 'an agent'} on ` };
+}
+
+const ENVELOPE_MACHINE = new RegExp(`^\\[${BRAND.name} \\u00b7 from an agent on ([^\\]\\u00b7]+)`, 'u');
+
+// The name relayEnvelope would draw for the machine in text's header, or '': only the header is
+// read, so a view can tell cheaply whether a drawn sender's name has become known or changed.
+export function envelopeMachineName(text, machineName) {
+  const m = typeof text === 'string' && typeof machineName === 'function' ? ENVELOPE_MACHINE.exec(text) : null;
+  const id = m ? m[1].trim() : '';
+  return MACHINE_ID.test(id) ? promptFact(machineName(id) ?? '', MACHINE_MAX_BYTES) : '';
 }
 
 // A schedule's label as drawn: "#4" for a number, and anything else in quotes, so no label of an
@@ -70,11 +87,12 @@ function scheduleName(raw) {
 //   preview: the prompt on one line, for the two-line preview; text: all of it, for Show prompt.
 // Every word an agent chose has gone through promptFact or reveal: no hidden or bidi character
 // is drawn as nothing, and no label can read as the person's or the main agent's.
-export function promptOrigin(session, { repeat = false } = {}) {
+// machineName(id) -> a known machine's name, or null (relayEnvelope).
+export function promptOrigin(session, { repeat = false, machineName = null } = {}) {
   const a = session?.activity ?? {};
   const kind = a.kind === 'notification' ? 'notification' : a.kind === 'scheduled' ? 'schedule' : a.userMessageFrom ?? 'person';
   const legacy = kind === 'person' && a.userMessageFrom == null && a.userMessageLabel == null;
-  const relay = a.userMessage && (legacy || kind === 'agent') ? relayEnvelope(a.userMessage) : null;
+  const relay = a.userMessage && (legacy || kind === 'agent') ? relayEnvelope(a.userMessage, machineName) : null;
   if (legacy && relay) {
     const text = reveal(a.userMessage);
     const label = `Unverified sender: ${relay.label}`;
@@ -95,7 +113,10 @@ export function promptOrigin(session, { repeat = false } = {}) {
   }
   if (from === 'notification') { return { from, icon: 'driven', by: null, repeat: false, text, preview, facts: ['Notification'], spoken: 'Notification' }; }
   const by = from === 'agent' && session.driver === 'agent' && session.driverPrincipal ? promptFact(session.driverPrincipal, 128) || null : null;
-  const label = from === 'agent' ? promptFact(a.userMessageLabel) : '';
+  // The host's label names the machine by its id ("s-9 on 47e5a5f1…"), cut to fit; a machine this
+  // app knows is drawn by its name instead. Any other label the host gave wins, as before.
+  const hostLabel = from === 'agent' ? promptFact(a.userMessageLabel) : '';
+  const label = hostLabel && relay?.named && cleanLabel(a.userMessageLabel).startsWith(relay.own) ? relay.label : hostLabel;
   return from === 'agent'
     ? { from, icon: 'driven', by, repeat: false, text, preview, facts: [label ? `From: ${label}` : 'Sent by an agent'], spoken: label ? aloud(`From: ${label}`) : 'Prompt sent by an agent' }
     : { from: 'other', icon: 'driven', by: null, repeat: false, text, preview, facts: ['Automatic prompt'], spoken: 'Automatic prompt' };
@@ -103,8 +124,8 @@ export function promptOrigin(session, { repeat = false } = {}) {
 
 // The same, for the prompt of a turn in the stored conversation ({ text, from, label }, as
 // session.history sends it): an earlier prompt from an agent reads as the live one does.
-export const historyPromptOrigin = (prompt, kind = null) => (prompt?.text
-  ? promptOrigin({ activity: { kind, userMessage: prompt.text, userMessageFrom: prompt.from, userMessageLabel: prompt.label } })
+export const historyPromptOrigin = (prompt, kind = null, machineName = null) => (prompt?.text
+  ? promptOrigin({ activity: { kind, userMessage: prompt.text, userMessageFrom: prompt.from, userMessageLabel: prompt.label } }, { machineName })
   : null);
 
 // The disclosure's name (ui.md §9): whose prompt, then the words on it, "Scheduled 4, Show

@@ -7,21 +7,49 @@ internal sealed partial class DeliveryLaneScheduler
     // #6110: released parks whose words the agent may still record, observed at each later pass with no key and no hold on the lane,
     // for as long as the host's own late watch (Program's LateWatch): an idle session is not kept in the pump's work set for good.
     static readonly TimeSpan WatchFor = TimeSpan.FromMinutes(5);
+    // #6858: past WatchFor a watch no longer keeps the lane's passes going, but any later pass for its session still looks, keyless,
+    // for a day, so an agent that submits ours after a long turn still upgrades the record; the oldest go past MaxLingering.
+    static readonly TimeSpan LingerFor = TimeSpan.FromHours(24);
+    const int MaxLingering = 256;
     readonly List<(string Session, Parked Entry, DateTimeOffset Until)> watched = [];
-    bool Watching(string session) => watched.Exists(w => w.Session == session);
+    bool Watching(string session) { var now = time.GetUtcNow(); return watched.Exists(w => w.Session == session && w.Until > now); }
+    // #6858: a lingering watch is not pending work; the pump looks for it, keyless and with no console refresh, when its session changes.
+    internal bool Lingering(string session) { lock (sync) { return watched.Exists(w => w.Session == session); } }
+    internal Task ObserveLingeringAsync(string session) => ObserveAsync(session);
     internal bool CanResume(string session) { lock (sync) { return parked.ContainsKey(session); } }
     const string TypedUnconfirmed = "typed-unconfirmed";
     // Audit item 3: a typed send with no resume of its own waits for a positive empty composer read that began after the
     // park. Get answers only snapshots at most MaxAge old, so once more than MaxAge has passed since the park any answer was
     // read after it (Program wires the scheduler and LaneScreens to the same clock). It never types.
-    Func<Task<string?>> Settled(string session, long at) => () =>
+    // #6858: with the dispatch's read-only `recorded`, the agent's own later submit of what it queued (a busy session takes the keys
+    // and clears its box) delivers the parked sends, and an empty box with nothing recorded yet is watched rather than let go.
+    Func<Task<string?>> Settled(string session, long at, Func<bool?>? recorded = null)
     {
-        lock (sync)
+        var released = false;
+        var never = false;
+        return () =>
         {
-            return Task.FromResult<string?>(time.GetElapsedTime(at) > Lite.LaneScreens.MaxAge && screen(session) is { Empty: true }
-                ? null : TypedUnconfirmed);
-        }
-    };
+            bool? seen = false;
+            // A "never" is final: the box still decides when the lane goes on, but no later read delivers these sends.
+            if (!never)
+            {
+                try { seen = recorded?.Invoke(); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { seen = false; }
+                never = recorded is not null && seen == false;
+            }
+            if (seen == true) { return Task.FromResult<string?>(ReplyResult.ResumeDelivered); }
+            if (!released)
+            {
+                lock (sync)
+                {
+                    if (time.GetElapsedTime(at) <= Lite.LaneScreens.MaxAge || screen(session) is not { Empty: true })
+                    { return Task.FromResult<string?>(TypedUnconfirmed); }
+                }
+                released = true;
+            }
+            return Task.FromResult<string?>(recorded is not null && seen is null ? ReplyResult.ResumeWatching : null);
+        };
+    }
     async Task<LaneResult> ResumeParkedAsync(string session)
     {
         using var admission = gate.TryEnterDelivery();
@@ -52,7 +80,11 @@ internal sealed partial class DeliveryLaneScheduler
                 // #4791 item 4: the agent recorded the host's own recovery Enter, so the parked sends end delivered, not a
                 // stale unconfirmed receipt that invites a duplicate resend.
                 Deliver(session, delivered ? entry.Sent : []);
-                if (reason == ReplyResult.ResumeWatching) { watched.Add((session, entry, time.GetUtcNow() + WatchFor)); }
+                if (reason == ReplyResult.ResumeWatching)
+                {
+                    watched.Add((session, entry, time.GetUtcNow() + WatchFor));
+                    if (watched.Count > MaxLingering) { watched.RemoveAt(0); }
+                }
                 if (Head(session) is not null) { deferrals[session] = new() { Snapshot = Pending(session, entry.Deferral), Parked = true }; }
                 foreach (var (header, body) in entry.Sent)
                 {
@@ -101,8 +133,8 @@ internal sealed partial class DeliveryLaneScheduler
         (string Session, Parked Entry, DateTimeOffset Until)[] mine;
         lock (sync)
         {
-            // An expired watch ends with its sends left unconfirmed, as before #6110.
-            var now = time.GetUtcNow(); watched.RemoveAll(w => w.Until <= now);
+            // An expired watch ends with its sends left unconfirmed, as before #6110; #6858 keeps it a day past WatchFor.
+            var now = time.GetUtcNow(); watched.RemoveAll(w => w.Until + LingerFor <= now);
             mine = uncertain ? [] : [.. watched.Where(w => w.Session == session)];
         }
         foreach (var watch in mine)

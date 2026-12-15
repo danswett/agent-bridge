@@ -135,8 +135,8 @@ test.describe('on a phone', () => {
     expect(await log(page)).toEqual([]);
   });
 
-  test('a command, an over-long reply or an empty one is caught before it is sent', async ({ page }) => {
-    await openDemo(page);
+  test('a command, an over-long reply to a machine that takes no files, or an empty one is caught before it is sent', async ({ page }) => {
+    await openDemo(page, '&attach=0');
     const reply = box(page, IDLE);
     const input = reply.getByRole('textbox', { name: 'Reply' });
     await input.fill('  /clear');

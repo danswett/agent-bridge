@@ -25,8 +25,13 @@ static partial class RunnerRouting
     // Disjoint Windows labels apply without inventory admission; Linux always needs its own idle snapshot.
     internal const string ProductPools = "matrix.os == 'ubuntu-latest' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]' || github.event_name == 'push' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
     internal const string TrustedMainControl = "${{ vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]') || 'ubuntu-latest' }}";
-    internal const string ProductCapacity = "(vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))";
-    internal const string ProductHybrid = "${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && matrix.shard != '1' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard)) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '8' || matrix.shard == '9'))) && "
+    // A main push also takes the static lists in AB_CI_MAIN_PUSH_SHARDS and AB_CI_MAIN_PUSH_LINUX_SHARDS ("7,5,6"); unset admits none.
+    // A main push that plan spilled (main-spill: ab-ci-main backed up) takes no self-hosted Windows slot: not the static list,
+    // not runner-pool's admission and, without AB_CI_RUNNER_POOLS, not every shard; its Windows shards run hosted.
+    internal const string ProductCapacity = "(needs.plan.outputs.main-spill != 'true' && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || " + MainPushShards + "))";
+    internal const string MainPushShards = "contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard))";
+    internal const string MainPushLinuxShards = "contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard))";
+    internal const string ProductHybrid = "${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || " + MainPushLinuxShards + ")) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && "
         + ProductCapacity + ")) && " + Guard + " && fromJSON(" + ProductPools + ") || matrix.os }}";
     static readonly string[] Privileged = ["pull_request_target", "workflow_run"];
     // What the native plan producer may put in ci.yml product's matrix; the source pin holds the ordered map.
@@ -47,9 +52,6 @@ static partial class RunnerRouting
     // Anything else, "windows-x64" included, may be a self-hosted pool's label.
     [GeneratedRegex(@"^(ubuntu-[a-z0-9.-]+|windows-(latest|20\d\d|11-arm)|macos-[a-z0-9.-]+)$")]
     private static partial Regex Hosted();
-    // What a matrix built by an expression may read and still count as literals: github.event_name, nothing else.
-    [GeneratedRegex(@"\b(needs|vars|inputs|steps|env|secrets|matrix|jobs|strategy|runner)\.|github\.(?!event_name\b)")]
-    private static partial Regex ContextRead();
 
     public static IReadOnlyList<string> Violations(string yaml, string file)
     {
@@ -86,7 +88,7 @@ static partial class RunnerRouting
             if (file == "ci.yml" && name == "product" && jobs.ContainsKey("product-complete")
                 && (runsOn is not YamlScalarNode { Value: { } route }
                     || Regex.Replace(route, @"\s+", " ").Trim() != ProductHybrid))
-                problems.Add("ci.yml product must preserve hybrid routing: main on ab-ci, PR Windows shards 1-7 hosted and 8-9 on guarded ab-ci only with AB_CI_PR_SHARDS, forks and master-off hosted; with AB_CI_RUNNER_POOLS, disjoint pools, idle shards only, the rest hosted");
+                problems.Add("ci.yml product must preserve hybrid routing: main on ab-ci, PR Windows shards on guarded ab-ci only with AB_CI_PR_SHARDS (8-9 without AB_CI_RUNNER_POOLS), forks and master-off hosted; with AB_CI_RUNNER_POOLS, disjoint pools, idle shards only, the rest hosted");
             // A merge key (<<) can bring in runs-on, a matrix or a row this check never sees: fail closed (R8b P2).
             if (HasMergeKey(job)) { whys.Add("it uses a YAML merge key (<<), which this check doesn't follow"); }
             if (!booleanDispatch && routes.Any(r => Text(r).Contains("inputs.use_ab_ci", StringComparison.Ordinal)))
@@ -234,8 +236,11 @@ static partial class RunnerRouting
                 }
                 break;
             // Rows an expression builds from literals: every string it can yield is parsed as JSON, never scraped (B421 P2-1).
+            // B226 holds there: Strings refuses any read in a value position, so nothing the workflow doesn't hold reaches a row.
+            // A condition (an && arm before the last) only chooses among the literal rows, so it may read vars or needs
+            // (the release train's Arm64 app leg, docs/design/validation-rings-and-release-train.md §3.10).
             case YamlScalarNode { Value: { } built }:
-                if (ContextRead().IsMatch(built) || BuiltRows(built, key) is not { } rowValues) { return false; }
+                if (BuiltRows(built, key) is not { } rowValues) { return false; }
                 values.AddRange(rowValues);
                 break;
             case null: break;
@@ -274,31 +279,35 @@ static partial class RunnerRouting
     }
 
     // Every string a literal-only expression can yield (a literal, format of literals, or the arms of && and ||), or null
-    // if any arm is something else.
-    static List<string>? Strings(Expr expr)
+    // if any arm is something else. A && returns its first falsy operand, so where that operand would be the value (the
+    // last || arm, or no || at all) a condition could reach a row: fail closed. Before another || arm it only falls through.
+    static List<string>? Strings(Expr expr, bool escapes = true)
     {
-        var all = new List<string>();
-        foreach (var (value, _) in Values(expr, []))
+        switch (expr)
         {
-            switch (value)
-            {
-                case Expr.Literal { Value: string s }: all.Add(s); break;
-                // format of literal-only arguments (ci.yml's app include): every combination of the strings each can yield.
-                case Expr.Call { Name: var n, Args: [Expr.Literal { Value: string f }, .. var rest] } when n.Equals("format", StringComparison.OrdinalIgnoreCase):
-                    var combos = new List<object[]> { Array.Empty<object>() };
-                    foreach (var a in rest)
-                    {
-                        if (Strings(a) is not { } options) { return null; }
-                        combos = [.. combos.SelectMany(c => options.Select(o => (object[])[.. c, o]))];
-                        if (combos.Count > 64) { return null; }
-                    }
-                    try { all.AddRange(combos.Select(c => string.Format(System.Globalization.CultureInfo.InvariantCulture, f, c))); }
-                    catch (FormatException) { return null; }
-                    break;
-                default: return null;
-            }
+            case Expr.Or or:
+                var arms = new List<string>();
+                for (var i = 0; i < or.Arms.Length; i++)
+                {
+                    if (Strings(or.Arms[i], escapes && i == or.Arms.Length - 1) is not { } armStrings) { return null; }
+                    arms.AddRange(armStrings);
+                }
+                return arms;
+            case Expr.And and: return escapes ? null : Strings(and.Arms[^1], escapes: false);
+            case Expr.Literal { Value: string s }: return [s];
+            // format of literal-only arguments (ci.yml's app include): every combination of the strings each can yield.
+            case Expr.Call { Name: var n, Args: [Expr.Literal { Value: string f }, .. var rest] } when n.Equals("format", StringComparison.OrdinalIgnoreCase):
+                var combos = new List<object[]> { Array.Empty<object>() };
+                foreach (var a in rest)
+                {
+                    if (Strings(a) is not { } options) { return null; }
+                    combos = [.. combos.SelectMany(c => options.Select(o => (object[])[.. c, o]))];
+                    if (combos.Count > 64) { return null; }
+                }
+                try { return [.. combos.Select(c => string.Format(System.Globalization.CultureInfo.InvariantCulture, f, c))]; }
+                catch (FormatException) { return null; }
+            default: return null;
         }
-        return all;
     }
 
     // The source pin parses the native producer without executing it.

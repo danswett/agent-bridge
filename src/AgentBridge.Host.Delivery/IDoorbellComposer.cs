@@ -18,4 +18,8 @@ internal interface IDoorbellComposer
     DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter);
     // #5984: `enter` runs after the fresh own-prefix proof read, right before Enter; false refuses it with no key.
     bool? SubmitOwnPrefix(string session, string text, Func<bool> enter);
+    // Owner P0 (Dec 14): text this incarnation's box took whole whose Enter was sent, still there on a fresh exact read (absorbed),
+    // is entered once more; false (no key) without that evidence or that box. The ringer bounds how often it asks. `recovered` names a
+    // journal ring's incarnation (pid, start ticks) after a restart: that same live incarnation stands in for the lost write evidence.
+    bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null) => false;
 }

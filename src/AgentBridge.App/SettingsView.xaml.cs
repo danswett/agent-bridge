@@ -43,13 +43,13 @@ public sealed partial class SettingsView : UserControl
         if (e.PropertyName is "" or nameof(SettingsViewModel.AgentOffers)) { AnnounceOffers(); }
         if (e.PropertyName == nameof(SettingsViewModel.WorkspaceApprovalStatus))
         {
-            DispatcherQueue.TryEnqueue(() => FrameworkElementAutomationPeer.CreatePeerForElement(WorkspaceApprovalStatusLine)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged));
+            DispatcherQueue.TryEnqueueGuarded(() => FrameworkElementAutomationPeer.CreatePeerForElement(WorkspaceApprovalStatusLine)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged));
         }
     }
 
     // After the binding has put the new words in.
     void AnnounceUpdate() =>
-        DispatcherQueue.TryEnqueue(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(UpdateStatusText)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
+        DispatcherQueue.TryEnqueueGuarded(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(UpdateStatusText)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
 
     // The page came into view: the log is read then, not on every host event.
     public void Opened()
@@ -72,24 +72,49 @@ public sealed partial class SettingsView : UserControl
     void AnnounceOffers()
     {
         if (viewModel is null) { return; }
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() => AfterLayout(OfferList,
+            () => viewModel is not { } v || Descendants(OfferList).OfType<AgentOfferGroup>().Count() == v.AgentOffers.Count, SayOffers)));
+    }
+
+    void SayOffers()
+    {
+        var cards = Descendants(OfferList).OfType<AgentOfferGroup>().Select(g => (Group: g, Name: AutomationProperties.GetName(g))).ToList();
+        // A card that is gone is forgotten, so one that returns at the same version (after a failed
+        // setup, say) is said again.
+        offersSaid.IntersectWith(cards.Select(c => c.Name));
+        if (Visibility != Visibility.Visible) { return; }
+        foreach (var (group, name) in cards)
         {
-            OfferList.UpdateLayout();
-            var cards = Descendants(OfferList).OfType<AgentOfferGroup>().Select(g => (Group: g, Name: AutomationProperties.GetName(g))).ToList();
-            // A card that is gone is forgotten, so one that returns at the same version (after a failed
-            // setup, say) is said again.
-            offersSaid.IntersectWith(cards.Select(c => c.Name));
-            if (Visibility != Visibility.Visible) { return; }
-            foreach (var (group, name) in cards)
+            if (name.Length == 0 || !offersSaid.Add(name)) { continue; }
+            if ((FrameworkElementAutomationPeer.FromElement(group) ?? FrameworkElementAutomationPeer.CreatePeerForElement(group)) is { } peer)
             {
-                if (name.Length == 0 || !offersSaid.Add(name)) { continue; }
-                if ((FrameworkElementAutomationPeer.FromElement(group) ?? FrameworkElementAutomationPeer.CreatePeerForElement(group)) is { } peer)
-                {
-                    peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-                    OffersAnnounced.Add(peer.GetName());
-                }
+                peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+                OffersAnnounced.Add(peer.GetName());
             }
-        }));
+        }
+    }
+
+    // #7605: run once the list has drawn what run needs, by the list's own layout pass, never by forcing one. An UpdateLayout from a
+    // queued callback that lands inside a layout pass raised a layout cycle (0x88000FA8, 7 crash reports); a few in a row end the app.
+    // ready: what run needs is drawn. Otherwise after the list's next pass, or a few, then with what is there: a missed announcement is
+    // not a crash.
+    void AfterLayout(FrameworkElement list, Func<bool> ready, Action run)
+    {
+        if (ready()) { run(); return; }
+        var tries = 0;
+        void Once(object? sender, object e)
+        {
+            // All of it guarded (ready reads the drawn tree too); unhooked once it runs, on the last try, or if anything throws.
+            var done = true;
+            UiCallbacks.Guard.Run(() =>
+            {
+                if (!ready() && ++tries < 3) { done = false; return; }
+                list.LayoutUpdated -= Once;
+                run();
+            });
+            if (done) { list.LayoutUpdated -= Once; }
+        }
+        list.LayoutUpdated += Once;
     }
 
     internal ItemsControl Offers => OfferList;
@@ -231,15 +256,17 @@ public sealed partial class SettingsView : UserControl
     // on it once it is drawn, for "Setting up…" and again for the result, unless the row has moved
     // on from what it said when the raise was queued (AgentAnnouncements).
     internal void Announce(string id, string expected) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
+        AfterLayout(AgentList, () => AgentStatusOf(id)?.Text == expected, () => Say(id, expected))));
+
+    void Say(string id, string expected)
     {
-        AgentList.UpdateLayout();
         if (AgentStatusOf(id) is { } status && announcements.Take(id, expected, status.Text)
             && (FrameworkElementAutomationPeer.FromElement(status) ?? FrameworkElementAutomationPeer.CreatePeerForElement(status)) is { } peer)
         {
             peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             Announced.Add((id, peer.GetName()));
         }
-    }));
+    }
 
     // What was raised for Narrator, by agent, as Narrator names it, for the self-test to see.
     internal List<(string Id, string Text)> Announced { get; } = [];

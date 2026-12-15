@@ -36,7 +36,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     readonly string app = Path.Combine(Path.GetTempPath(), "abu-" + Guid.NewGuid().ToString("N")[..8]);
     // An update window open all day (#4468): these tests are of what happens inside it, at Make.T0 (21:00 Pacific, outside
     // the default 02:00-05:00). The window's own tests set the default back (DefaultWindow).
-    AppPreferences prefs = new() { InstallWindowStart = "00:00", InstallWindowEnd = "00:00" };
+    // Restart to update, chosen: these tests follow what a person's press does; each test of Install between turns sets it.
+    AppPreferences prefs = new() { InstallWindowStart = "00:00", InstallWindowEnd = "00:00", WhenUpdateReady = UpdateWhenReady.RestartToUpdate };
     Action<AppPreferences>? saved;
     HostConnection connection = null!;
     HostManager manager = null!;
@@ -46,6 +47,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     Func<string?>? othersProbe;
     // How the app's link reaches the host, when a test makes it hang.
     Func<CancellationToken, Task<LocalChannel>>? linkConnect;
+    // The UI the link posts to (its state among what it posts), when a test holds it back.
+    IUiDispatcher? linkUi;
     Func<CancellationToken, Task<LocalChannel>>? managerConnect;
     // The app's updater as Settings shares it, when a test plays Settings too.
     ObservedUpdater? shared;
@@ -57,6 +60,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     bool windowOpen;
     // The release of the host files installed beside the app (current\), when a test says (#2869).
     string? hostFiles;
+    // The app's diagnostics journal (#737), when a test reads what the updater recorded.
+    AgentBridge.Host.Core.Diagnostics.DiagnosticsJournal? journal;
+    AgentBridge.Host.Core.Diagnostics.IDiagnosticsJournal? stalledJournal;
     sealed class Updater : IUpdater
     {
         public int Checks;
@@ -119,6 +125,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         }
         public string? AppliedVersion;
         // As VelopackUpdater: only the release named, while it is the one ready.
+        // The mode the install was prepared in, as AutoUpdater passes it (D3c); null when not passed.
+        public bool? ApplyKeep;
+        public void ApplyAndRestart(string version, Action? handedOver, bool keepsHostRunning) { ApplyKeep = keepsHostRunning; if (keepsHostRunning != KeepsHostRunning) { throw new InvalidOperationException("mode changed"); } ApplyAndRestart(version, handedOver); }
         public void ApplyAndRestart(string version, Action? handedOver = null)
         {
             OnApply?.Invoke();
@@ -492,7 +501,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         host.Sessions.AddRange(sessions);
         host.Start();
         connection = linkConnect is { } connect
-            ? new HostConnection(connect, new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
+            ? new HostConnection(connect, linkUi ?? new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
             : host.Connect(new LockedDispatcher(), start: false);
         connection.Start();
         manager = new HostManager(new InstallLayout(app, host.Folder, "test"), tasks, processes,
@@ -512,6 +521,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         {
             WindowOpen = () => windowOpen,
             InstalledHostVersion = () => hostFiles,
+            Journal = stalledJournal ?? journal,
         };
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Status is not null && connection.Sessions.All.Count == sessions.Length && connection.Sessions.Complete, "the connection");
     }
@@ -1202,7 +1212,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [Theory]
     [InlineData("mcp", false, true)]
     [InlineData("mcp", true, false)]
-    [InlineData("mcp --profile work", true, true)]
+    [InlineData("keeper --profile work", true, true)]
     [InlineData("\"mcp\"", true, true)]
     [InlineData("serve --profile work", true, true)]
     public void The_update_host_inventory_keeps_unreadable_or_noncanonical_clients(string args, bool image, bool started)
@@ -1726,18 +1736,20 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     // hold it; unread sessions still do (#6500, #6530).
     void InstallBetweenTurns() => prefs = prefs with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns };
 
+    // Owner, Dec 14 15:09: machines take updates as often as they are offered. Unset is Install between turns, so every
+    // machine nobody set moves over; a person's explicit Restart to update stays.
     [Fact]
-    public void When_an_update_is_ready_is_Restart_to_update_on_a_machine_nobody_set()
+    public void When_an_update_is_ready_is_Install_between_turns_on_a_machine_nobody_set()
     {
-        Assert.Equal(UpdateWhenReady.RestartToUpdate, new AppPreferences().WhenReady);
+        Assert.Equal(UpdateWhenReady.InstallBetweenTurns, new AppPreferences().WhenReady);
         // Unset stays unset when saved, so a later default (Product's, for agent machines) reaches it.
         var file = Path.Combine(app, "prefs.json");
         new AppPreferences().Save(file);
         Assert.Null(AppPreferences.Load(file).WhenUpdateReady);
         Assert.DoesNotContain("whenReady", File.ReadAllText(file), StringComparison.Ordinal);
         Assert.DoesNotContain("whenUpdateReady", File.ReadAllText(file), StringComparison.Ordinal);
-        (new AppPreferences() with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns }).Save(file);
-        Assert.Equal(UpdateWhenReady.InstallBetweenTurns, AppPreferences.Load(file).WhenReady);
+        (new AppPreferences() with { WhenUpdateReady = UpdateWhenReady.RestartToUpdate }).Save(file);
+        Assert.Equal(UpdateWhenReady.RestartToUpdate, AppPreferences.Load(file).WhenReady);
     }
 
     [Fact]
@@ -3616,11 +3628,171 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         host.Start();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected && Volatile.Read(ref hang) == 0, "the link's attempt hung", TimeSpan.FromSeconds(30));
 
+        // Left its grace first, then made again.
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.ConnectingGrace);
         await auto.TickAsync();
 
         Assert.Contains(log, l => l.Contains("the host answers on its pipe", StringComparison.Ordinal) && l.Contains("ended the link's attempt under way and started a new one", StringComparison.Ordinal));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made again", TimeSpan.FromSeconds(30));
         Assert.Empty(processes.Started);
+    }
+
+    // A dev machine, Dec 14: the app's own start found its link still being made and ended it at once, cutting the start
+    // short (its update report's reply with it). A link still being made is left its grace; past it, a stuck one is made again.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_link_still_being_made_is_left_its_grace_before_it_is_made_again()
+    {
+        var hang = 0;
+        linkConnect = async ct =>
+        {
+            if (Interlocked.Exchange(ref hang, 0) == 1) { await Task.Delay(Timeout.Infinite, ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        // Its link dropped and its next attempt still under way, as at the app's own start.
+        Volatile.Write(ref hang, 1);
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connecting && Volatile.Read(ref hang) == 0, "the link's attempt under way", TimeSpan.FromSeconds(30));
+
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.ConnectingGrace - TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("still being made; left to finish", StringComparison.Ordinal));
+        Assert.Equal(LinkState.Connecting, connection.State);
+        Assert.Contains(log, l => l.Contains(AutoUpdater.HostGone, StringComparison.Ordinal) && !l.Contains("not running, so", StringComparison.Ordinal));
+
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Contains(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the stuck link made again", TimeSpan.FromSeconds(30));
+    }
+
+    // A grace ends with its attempt: a link that connected and later dropped gets a fresh grace, not the first one's leftover.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_later_attempt_gets_its_own_grace()
+    {
+        TaskCompletionSource? gate = null;
+        linkConnect = async ct =>
+        {
+            if (Volatile.Read(ref gate) is { } g) { await g.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        async Task DropAsync()
+        {
+            Volatile.Write(ref gate, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            await host.StopAsync();
+            host.Start();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the link's attempt under way", TimeSpan.FromSeconds(30));
+        }
+        await DropAsync();
+        await auto.TickAsync();
+        Volatile.Read(ref gate)!.TrySetResult();
+        Volatile.Write(ref gate, null);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made", TimeSpan.FromSeconds(30));
+
+        time.Advance(AutoUpdater.ConnectingGrace + TimeSpan.FromSeconds(1));
+        await DropAsync();
+        await auto.TickAsync();
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Volatile.Read(ref gate)?.TrySetResult();
+    }
+
+    // The link may move on while the host is being asked: an attempt made since then gets its own grace, never the old one's.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_attempt_made_while_the_host_was_asked_gets_its_own_grace()
+    {
+        TaskCompletionSource? gate = null, probe = null;
+        linkConnect = async ct =>
+        {
+            if (Volatile.Read(ref gate) is { } g) { await g.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        async Task DropAsync()
+        {
+            Volatile.Write(ref gate, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            await host.StopAsync();
+            host.Start();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the link's attempt under way", TimeSpan.FromSeconds(30));
+        }
+        await DropAsync();
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.ConnectingGrace + TimeSpan.FromSeconds(1));
+        Volatile.Write(ref probe, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var probeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        managerConnect = async ct =>
+        {
+            probeStarted.TrySetResult();
+            if (Volatile.Read(ref probe) is { } p) { await p.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
+
+        var tick = auto.TickAsync();
+        await probeStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        // While the host is asked: the old attempt connects, then the link drops into a new one.
+        Volatile.Read(ref gate)!.TrySetResult();
+        Volatile.Write(ref gate, null);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made", TimeSpan.FromSeconds(30));
+        await DropAsync();
+        Volatile.Read(ref probe)!.TrySetResult();
+        await tick;
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Volatile.Read(ref gate)?.TrySetResult();
+    }
+
+    // The same from a link that was not being made when the host was asked (its host said not running): an attempt started
+    // meanwhile gets its own grace.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_attempt_started_while_a_down_link_s_host_was_asked_gets_its_own_grace()
+    {
+        TaskCompletionSource? gate = null, probe = null;
+        var down = 0;
+        linkConnect = async ct =>
+        {
+            if (Volatile.Read(ref down) == 1) { throw new HostNotRunningException("not running"); }
+            if (Volatile.Read(ref gate) is { } g) { await g.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync();
+        Volatile.Write(ref down, 1);
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => connection.State == LinkState.NotRunning, "the link down", TimeSpan.FromSeconds(30));
+        Volatile.Write(ref probe, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var probeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        managerConnect = async ct =>
+        {
+            probeStarted.TrySetResult();
+            if (Volatile.Read(ref probe) is { } p) { await p.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
+
+        var tick = auto.TickAsync();
+        await probeStarted.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        // While the host is asked, the link comes back, then drops into a new attempt.
+        Volatile.Write(ref down, 0);
+        connection.Reconnect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the link made", TimeSpan.FromSeconds(30));
+        Volatile.Write(ref gate, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the link's attempt under way", TimeSpan.FromSeconds(30));
+        Volatile.Read(ref probe)!.TrySetResult();
+        await tick;
+
+        Assert.DoesNotContain(log, l => l.Contains("ended the link's attempt under way", StringComparison.Ordinal));
+        Volatile.Read(ref gate)?.TrySetResult();
     }
 
     sealed class TpmChannel : IClientChannel
@@ -5635,6 +5807,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await NowAsync(accept: OneTurn);
 
         Assert.True(updater.Applied);
+        // Still a slot install, its host stopped: the mode is the attempt's, not whether the host stays.
+        Assert.Equal(true, updater.ApplyKeep);
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
@@ -5656,6 +5830,32 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(Departed());
     }
 
+    // IUpdater's own check, for an updater that does not pin the mode itself: a mode that changed refuses, nothing applied.
+    [Fact]
+    public void An_updater_refuses_an_install_prepared_in_another_mode()
+    {
+        IUpdater shared = new SharedList();
+        Assert.Throws<InvalidOperationException>(() => shared.ApplyAndRestart("0.2.0", null, keepsHostRunning: true));
+        shared.ApplyAndRestart("0.2.0", null, keepsHostRunning: false);
+    }
+
+    // The setting switched off between the host's answer and the apply: the install's mode no longer holds, so nothing is
+    // installed (no slot install falls back to the legacy hand-over with its host left running).
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_slot_install_whose_mode_changes_before_the_apply_installs_nothing()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.KeepsHostRunning = true;
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.UpdateDepart, _ => { updater.KeepsHostRunning = false; return new UpdateDepartResult(UpdateDepartOutcome.Cleared); });
+
+        await NowAsync(accept: OneTurn);
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
     List<bool> KeptRunning() => [.. host.Sent(HostOps.UpdateDepart).Select(d => d.Deserialize<UpdateDepartRequest>(ProtocolJson.Options)!.KeepRunning)];
 
     // D3c (#7234): a slot install asks the host for the departure's checks without leaving, and installs on Cleared without
@@ -5674,6 +5874,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await NowAsync(accept: OneTurn);
 
         Assert.Equal(slot, updater.Applied);
+        Assert.Equal(slot ? true : null, updater.ApplyKeep);
         Assert.Equal([Press], Departed());
         Assert.Equal([slot], KeptRunning());
         Assert.Empty(host.Sent(HostOps.Stop));

@@ -139,9 +139,14 @@ if the dialog cannot open, the offer stays pending for the next ready foreground
 The recovery review starts expanded and shows the exact structured report; optional
 notes, screenshots and session turns are hidden. With an available sender the report is
 sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
-that upload finish. Proven-unsent failures wait for a later foreground launch; uncertain
+that upload finish. Settings > This app > **Send crash reports automatically** (on by default,
+#742) turns this off: the dialog then shows the report and a Send button, nothing goes until
+Send is pressed, and closing it unsent discards that report so it is not offered again. Proven-unsent failures wait for a later foreground launch; uncertain
 uploads are retained without automatic replay. A clean run can offer retained pending
-custody; demo and self-test runs do not offer recovery. The existing recipient-key, upload setting and
+custody, except on the start after an update ended the app (a newer version, the app's own update
+hand-over, a run marked by the update hook or closing for another profile's update, whether the
+update then succeeded or failed): no dialog then, and a later start offers it.
+Demo and self-test runs do not offer recovery. The existing recipient-key, upload setting and
 accepting-relay checks remain: when unavailable, the notice says the report was not sent and
 why (no feedback key issued yet, upload off in Settings, or service unreachable) and offers
 Close only, without collecting other feedback sources.
@@ -188,14 +193,22 @@ if rows were already prepended, the owed correction retries once at low priority
 A second cycle drops the retry. `app.log` records each dropped correction.
 If the previous run still ended in a layout cycle, startup sets `<profile>-window.json`, `-reading.json` and
 `-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
+A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's layout pass), and the run marker keeps
+that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
+exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
+at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
-posted through the UI thread's synchronization context, host and peer events the app posts to its UI thread, and the
-posted callbacks that force layout (Settings announcements and focus, a session row's focus, Tab into the conversation,
-sign-in banner focus) run inside `UiCallbackGuard`. It writes each exception to `crash.log` and survives at most three
+posted through the UI thread's synchronization context, host and peer events the app posts to its UI thread, and every
+callback the app queues itself (`TryEnqueueGuarded`) and every timer tick (`UiCallbacks.Ticks`, `TimerTicks`) run inside
+`UiCallbackGuard`; a source test keeps raw `TryEnqueue` and unguarded ticks out of the app (the owner's desktop P0, Dec 14: a host
+leaving while the reply box had focus raised a cycle in an unguarded callback, which ended the app though
+`App.UnhandledException` had handled it). The two quit paths stay unguarded, so a quit that fails midway still ends the
+process. The guard writes each exception to `crash.log` and survives at most three
 in ten seconds, counted apart from `App.UnhandledException`'s allowance; past that, or in the self-test, the exception
-leaves the callback as before. `app.log` says `UI callback exception survived` with the type and HRESULT only.
+leaves the callback as before. `app.log` says `UI callback exception survived` with the type and HRESULT only, and a
+survived layout cycle gets the window's one fallback to its first start's size, as one `App.UnhandledException` sees does.
 
 Flowing labels and button rows measure children only during measure, never during
 arrange. Wrapped text can desire less width than it was offered; measuring it again
@@ -224,8 +237,9 @@ there is no terminal step, relay approval or config writer in the app. A disconn
 read-only or older host cannot offer approval. Refusals are shown without claiming success.
 If the host rejects the folder details, replace the optional label with a simple name.
 Replies from an earlier host run cannot restore restart guidance after a restart.
-After a saved approval, use **Restart** under **Host on this machine** when safe, then
-reload launch choices; approval does not restart the host or existing sessions for you.
+After a saved approval, reload launch choices: the host applies the approval to the next
+launch without a restart (an older host that answers `restartRequired` still asks for
+**Restart** under **Host on this machine**). Approval does not restart existing sessions.
 CLI folder trust, hook trust, permissions and remote trust-answering remain separate,
 person-owned decisions. Listing/removing folders and subfolder scope are not added here.
 
@@ -828,6 +842,14 @@ controls consume that same contract; this extraction does not disable or remove 
   the app nor the host does: an x64 copy is never offered an Arm64 package, nor the reverse,
   whichever is newer (`HostUpdatesTests`). Moving x64 to another channel name would strand every
   installed copy on its last version, so it stays `win`.
+* **The wrong architecture's build** (#2756, `ArchitectureCheck`). An installed x64 copy on an Arm PC (Windows
+  runs it emulated, slower) says so once a version as the interactive app starts, when its window is in front and
+  before the recovery offer: "This is the Intel/AMD (x64) build of Slipgates, but this PC is Arm", with **Get the
+  Arm installer** (this version's `Slipgates-win-arm64-Setup.exe` from our own release; the releases page for a
+  version that is not a release) and **Continue anyway**, the default. Either answer is remembered for that version
+  (`architecture-notice.txt`); nothing is stopped or blocked, and the host, updates and headless starts never show it.
+  The PC's architecture is read with `IsWow64Process2`; when Windows cannot say, nothing is shown. An Arm copy on
+  an Intel/AMD PC never starts (Windows refuses it), so that direction is only in the check's tests.
   The additive offline `agent-bridge-quality app-package-machine --pe FILE` probe reads
   PE/COFF machine metadata; `--package FILE` reads exactly `lib/app/AgentBridge.exe`.
   It reports x64, arm64, x86 or `machine 0xXXXX`, with uppercase hex; exit 1 means
@@ -1476,7 +1498,12 @@ connector's Install button on a machine the dashboard drives.
   `deferred=true`; it leaves no release, draft or tag. Its changes are never dropped, even when main goes idle:
   `publish-pending.yml` runs the native Quality CLI's `publish-pending --repository OWNER/REPO` when each push run of CI on main finishes
   (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
-  can delay that schedule by hours on a busy repository). It takes main's newest finished CI run whose
+  can delay that schedule by hours on a busy repository). On the release train (`AB_CI_RELEASE_TRAIN`, with
+  `--release-train true`; Full finishing on main wakes it too) a push publishes nothing, so it instead dispatches `ci.yml`
+  with `release=train` at main's head once the newest release is 4 hours old, that head's R0 and R1 passed, the daily
+  ring isn't red, the head isn't the latest release, no release run is going and no train for that head got past
+  the plan guard (one the guard refused may go again after an hour). Otherwise
+  it takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
   still going (a run going 3 hours is stuck and holds nothing), that run's version is above every release and untagged,
   its commit follows the latest release's and the window is open, re-runs its `publish` job, at most 4 times. So a release
@@ -1488,7 +1515,8 @@ connector's Install button on a machine the dashboard drives.
   naming the override, who ran it and why; no reason, no publish. CI passes them from a `workflow_dispatch` on `main`, its
   `critical-release` box and `critical-reason` text, which only someone with write access can run (never a label or
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
-  Only Quality runs it, on an owner or Chief call. (The workflow parts are Quality's to apply; until then there is no
+  Only Quality runs it, on an owner or Chief call. A `release=dev` or `release=train` dispatch on `main` also releases
+  (only once main's R0 and R1 passed that commit, quality/README.md), but keeps the spacing. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)
 * **What:** `build/publish-prerelease.ps1` uploads `app-pack (win-x64)`'s folder with `vpk upload github
   --pre` as a draft, then the Arm64 producer's into the same draft (`--merge`, its own channel), adds
@@ -2171,7 +2199,14 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   identity, declared SPDX expression and repository URL/commit, the restored `.nupkg` SHA-512,
   and the upstream notice's SHA-256. The notice and provenance are bundled verbatim and hashed;
   no network lookup or SPDX-only fallback is allowed. Markdig 0.43.0 (BSD-2-Clause) and
-  Velopack 1.2.161 (MIT) supply their upstream notices this way. A package declaring only a
+  Velopack 1.2.161 (MIT) supply their upstream notices this way. When the package declares its
+  git repository but no commit, provenance pins the reviewed commit itself, with
+  `repositoryCommitEvidence` (a URL in that repository) and a notice source under
+  `<repositoryUrl>/blob/<commit>/`; archive and notice hashes stay mandatory. Optional
+  `additionalNotices` (`file`, `sourceUrl`, `sha256`) bundle further pinned upstream notices the
+  licence requires, such as an Apache-2.0 `NOTICE`. The SQLitePCLRaw 2.1.14 packages
+  (Apache-2.0, built from the untagged `maint_21` commit `a8975063`) supply `LICENSE.TXT` and
+  `NOTICE.TXT` this way. A package declaring only a
   licence URL may instead pin the material obtained through that exact declared URL:
   provenance must match the package's
   licence URL and copyright, its notice source must be that URL, and both archive and notice
