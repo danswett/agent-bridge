@@ -41,6 +41,13 @@ public interface IUpdater
     // handedOver: called once the installer has started, just before the app exits, so the next
     // start knows an install was attempted (#1167); never when anything threw first.
     void ApplyAndRestart(string version, Action? handedOver = null);
+    // The install mode the gates were passed in (D3c): refused when it has changed since, so a slot install never falls back to
+    // the legacy hand-over with its host left running, nor a legacy one, its host stopped, goes through the slots.
+    void ApplyAndRestart(string version, Action? handedOver, bool keepsHostRunning)
+    {
+        if (keepsHostRunning != KeepsHostRunning) { throw new InvalidOperationException("the install's mode changed while it was prepared; nothing was installed"); }
+        ApplyAndRestart(version, handedOver);
+    }
     // Where releases come from now (the feed, and Include pre-releases): what a check found, or a
     // download fetched, belongs to it.
     string Source => "";

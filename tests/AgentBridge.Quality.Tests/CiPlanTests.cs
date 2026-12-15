@@ -474,8 +474,8 @@ public class CiPlanTests
         // The waiver's steps come first; the check is the one that reads the needs.
         var check = steps.Children.Cast<YamlDotNet.RepresentationModel.YamlMappingNode>()
             .Single(step => step.Children.ContainsKey("run") && step["run"].ToString().Contains(".key == \"plan\" or .key == \"runner-pool\" or .key == \"product-complete\"", StringComparison.Ordinal));
-        Assert.Contains(".key == \"plan\" or .key == \"runner-pool\" or .key == \"product-complete\" or ($all and .key != \"app-pack\" and .key != \"app\" and .key != \"app-installer\") or $plan[.key] == \"true\"",
-            check["run"].ToString(), StringComparison.Ordinal);
+        Assert.Contains(".key == \"plan\" or .key == \"runner-pool\" or .key == \"product-complete\" or ($all and .key != \"app-pack\" and .key != \"app\" and .key != \"app-installer\") or $plan[.key] == \"true\")\n      | select(.key != \"runner-pool\" or .value.result != \"skipped\")\n",
+            check["run"].ToString().ReplaceLineEndings("\n"), StringComparison.Ordinal);
         // A pull request skips post-merge jobs, so its gate doesn't count them as selected (#3209).
         foreach (var part in new[] { "jq -r --arg off \"$PR_OFF\" '", "($off | split(\" \")) as $off", "| select(.key | IN($off[]) | not)" })
             Assert.Contains(part, check["run"].ToString(), StringComparison.Ordinal);

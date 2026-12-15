@@ -67,6 +67,9 @@ public static class HostOps
     // running or in its grace. Ordinary Stop waits until none is before stopping the host. For the app
     // alone, like every management op. An older host answers "unknown op": it runs no such probe.
     public const string ProbeHold = "host.probes.hold";
+    // The host's own newest crash records (#742), for the app to offer on its next launch. For the app alone, like every
+    // host.* op that is not a read; an older host answers "unknown op", and the app offers nothing.
+    public const string Crashes = "host.crashes";
     // Update now's departure (#1159, docs/protocol/v1-update.md, Going, step 3): the app, its
     // download checked and its probe hold over, asks the host to leave for the press it carries.
     // The host takes #805's quiet lease as purpose Update, compares what is busy with what the
@@ -115,6 +118,9 @@ public sealed record UpdateDepartResult(UpdateDepartOutcome Outcome, string? Cod
 // host.probes.hold's answer. Busy: a probe whose process goes with the host is running or in its
 // grace; Why says which, for the app's log.
 public sealed record ProbeHoldResult(bool Busy, string? Why = null);
+
+// host.crashes' answer: each record exactly as JournalCodec writes it (closed fields, no text), newest first.
+public sealed record HostCrashesResult(IReadOnlyList<System.Text.Json.JsonElement> Records);
 
 // A device's press of Check or Install, waiting for this machine's app: carried in the host's
 // status, which the app follows, until the app says it has taken it (UpdateReport.Taken). By:

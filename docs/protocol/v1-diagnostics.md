@@ -145,6 +145,7 @@ The same file holds `UpdateStep` records from the app's updater (#737 S5), one f
 
 Each has its duration. A wait (for quiet, a usage probe, a delivery or the host's status) is not a step and adds nothing.
 The journal never records the feed, a path or an exception's message.
+Send feedback carries that file's records instead, in the bundle's `diagnostics` item ([feedback-bundle.md](../feedback-bundle.md)).
 
 ## Bounds
 

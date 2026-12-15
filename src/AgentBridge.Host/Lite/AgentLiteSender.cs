@@ -341,8 +341,11 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
         async Task<LiteAck> SendOpenedAsync()
         {
             T channel;
+            // Any fault opening the channel (#7502: a refused or failed handshake, a dropped relay socket, an unanswered open) means
+            // nothing was sent: offline, so custody holds it for resend, never a lost channel that may have left and is never resent.
+            // The opening is not given `ct` (the caller's cancellation is WaitAsync's below), so even a cancellation here is the open's own.
             try { channel = await opening; }
-            catch (IOException e) { throw new LitePeerOfflineException(e.Message); }
+            catch (Exception e) when (e is not OutOfMemoryException) { throw new LitePeerOfflineException(e.Message); }
             try
             {
                 ct.ThrowIfCancellationRequested();

@@ -49,7 +49,11 @@ public partial class App : Application
         {
             CrashLog.Write(e.Exception);
             // A layout cycle is raised by the XAML layout pass with no managed frames, so record where the UI was instead.
-            if (LayoutReset.IsLayoutCycle(e.Exception)) { LogLayoutCycleState(); }
+            if (LayoutReset.IsLayoutCycle(e.Exception))
+            {
+                LogLayoutCycleState();
+                if (options.SelfTest is null) { window?.LayoutCycled(); }
+            }
             if (options.SelfTest is not null) { ExitCode = 2; }
             else if (uiGuard.Allow())
             {
@@ -233,9 +237,23 @@ public partial class App : Application
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
         var feedbackMain = main;
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
+        // #742: marks the host crash offered once its dialog has opened (whether or not it can send), never while its
+        // offer waits, so one never seen comes again.
+        Action? hostCrashOffered = null;
         FeedbackDialog CreateFeedbackDialog(PreviousRun? recovery = null)
         {
+            var dialog = NewFeedbackDialog(recovery);
+            if (recovery is { Component: HostCrashOffer.Component } && hostCrashOffered is { } offered) { dialog.Opened += (_, _) => offered(); }
+            return dialog;
+        }
+        FeedbackDialog NewFeedbackDialog(PreviousRun? recovery)
+        {
             if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery, availability: feedbackFactory.Availability); }
+            // #742: a host crash's report is built from its run, not read from the app's own custody store.
+            if (recovery is { Component: HostCrashOffer.Component })
+            {
+                return new FeedbackDialog(new RunRecoverySource(recovery), sender, recovery: recovery);
+            }
             if (recovery is not null)
             {
                 return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery)
@@ -248,16 +266,49 @@ public partial class App : Application
                     feedbackMain.AllMachines.Select(m => m.Host.Hello?.Machine.HostVersion).OfType<string>().ToArray()),
                 appData, prefsFile, _ => Task.FromResult(connection.Status?.Agents),
                 (id, limit, ct) => sessionHost is null ? Task.FromResult<HistoryResult?>(null)
-                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct));
+                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value };
             return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
         }
         window.CreateFeedbackDialog = () => CreateFeedbackDialog();
         if (options.SelfTest is null && !options.Demo)
         {
+            // #2756: an installed copy of the other architecture's build says so once a version (only from this
+            // interactive app; the host, updates and headless starts never see it).
+            var noticeFile = Path.Combine(appData, "architecture-notice.txt");
+            if (Lifecycle.Installed && MachineArchitecture.Read() is { } machine
+                && ArchitectureCheck.Check(System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture, machine, version) is { } wrong
+                && !ArchitectureCheck.Remembered(noticeFile, version))
+            {
+                window.OfferArchitectureNotice(wrong, () => ArchitectureCheck.Remember(noticeFile, version));
+            }
             var previous = Program.Marker?.Previous;
             if (previous is not { Unclean: true } && Program.Marker?.Reports.HasReports == true
                 && feedbackFactory.Availability is not (FeedbackAvailability.UploadOff or FeedbackAvailability.NoRecipientKey)) { previous = new(true); }
             window.OfferRecovery(previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability);
+            // #742: the host's newest crash not offered before, read once the host answers, unless the app's own run
+            // is offered now (that one first; the host's waits for a later start).
+            if (previous is not { Unclean: true })
+            {
+                var offeredFile = Path.Combine(appData, "runs", options.Profile, "host-crash-offered.txt");
+                var asked = 0;
+                async void AskHostCrashes()
+                {
+                    if (connection.State != LinkState.Connected || Interlocked.Exchange(ref asked, 1) == 1) { return; }
+                    connection.Changed -= AskHostCrashes;
+                    try
+                    {
+                        var crashes = await connection.CallAsync<HostCrashesResult>(HostOps.Crashes, timeout: TimeSpan.FromSeconds(10));
+                        if (HostCrashOffer.Newest(crashes, HostCrashOffer.OfferedIds(offeredFile)) is { } newest)
+                        {
+                            hostCrashOffered = () => HostCrashOffer.Offered(offeredFile, newest.Incident);
+                            window.OfferRecovery(newest.Run, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability);
+                        }
+                    }
+                    catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { AppLog.Write($"host crashes not read: {e.GetType().Name}"); }
+                }
+                connection.Changed += AskHostCrashes;
+                AskHostCrashes();
+            }
         }
         // The panes' widths as their dividers were left, beside them too (#297); the self-test's are its own.
         window.Sessions.Widths = new PaneWidths(options.SelfTest is null ? Path.Combine(appData, $"{options.Profile}-panes.json") : null);

@@ -32,4 +32,6 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Action? Ended { get; init; }
     // The keeper process started (pid and start time): the launch's agent credential is bound to it (H2).
     public Action<int, DateTimeOffset>? Spawned { get; init; }
+    // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.
+    public Func<string?>? StillFresh { get; init; }
 }
