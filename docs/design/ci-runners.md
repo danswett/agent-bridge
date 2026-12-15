@@ -94,7 +94,7 @@ with warnings for unavailable inventory.
 Each VM takes at most `AB_CI_PER_VM_CAP` (default 3, 1-16) CI jobs at once, Windows and Linux together. The check admits,
 per VM named in a Windows runner's name (`ab-ci-vmN-*`), at most the cap minus that VM's busy runners of any pool, Linux
 (`ab-ci-linux-vmN-*`) included; Linux shards then take only what the VM has left after those busy runners and the Windows
-shards just admitted (#7594: VM7's Linux runners timed out Host.Tests beside its Windows runners). A main push with static
+shards just admitted (#7594: one VM's Linux runners timed out Host.Tests beside its Windows runners). A main push with static
 shard lists skips this check (#7498), so a pull request's Linux shards cannot shut a push out. Above about 3 jobs on
 one VM, a shard took about twice as long as hosted (Dec 14, 683 shards: `Chief\builder-status\CI-SPEED-20261213.txt`).
 GitHub picks which idle runner takes a job, so the cap per VM is approximate; the total admitted is exact. The

@@ -49,7 +49,7 @@ public class CiRunnerPoolTests
     }
 
     // #7594: Linux shards take only what a VM has left after its busy runners (both pools) and the Windows shards just admitted
-    // there, so VM7's Linux and Windows runners can't oversubscribe it together. A Linux runner on no named VM is not capped.
+    // there, so one VM's Linux and Windows runners can't oversubscribe it together. A Linux runner on no named VM is not capped.
     [Theory]
     [InlineData(0, 0, 2, "[2,3]")]
     [InlineData(2, 0, 2, "[2]")]
@@ -58,9 +58,9 @@ public class CiRunnerPoolTests
     [InlineData(3, 0, 2, "[]")]
     public void Linux_shards_take_only_what_the_per_vm_cap_leaves(int idleWindows, int busyWindows, int idleLinux, string expected)
     {
-        var runners = Enumerable.Range(1, idleWindows).Select(i => Runner("ab-ci-pr", name: $"ab-ci-vm07-{i}"))
-            .Concat(Enumerable.Range(1, busyWindows).Select(i => Runner("ab-ci-pr", busy: true, name: $"ab-ci-vm07-b{i}")))
-            .Concat(Enumerable.Range(1, idleLinux).Select(i => Runner("ab-ci-linux", name: $"ab-ci-linux-vm07-{i}"))).ToArray();
+        var runners = Enumerable.Range(1, idleWindows).Select(i => Runner("ab-ci-pr", name: $"ab-ci-vm09-{i}"))
+            .Concat(Enumerable.Range(1, busyWindows).Select(i => Runner("ab-ci-pr", busy: true, name: $"ab-ci-vm09-b{i}")))
+            .Concat(Enumerable.Range(1, idleLinux).Select(i => Runner("ab-ci-linux", name: $"ab-ci-linux-vm09-{i}"))).ToArray();
         var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
         Assert.Equal(expected, RunPool("pull_request", pages).UbuntuProduct);
     }

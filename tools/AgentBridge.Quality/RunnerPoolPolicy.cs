@@ -94,7 +94,7 @@ static class RunnerPoolPolicy
                 $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
                 # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
                 # most the cap minus the VM's busy runners, Windows (any pool) and Linux (ab-ci-linux-vmN-*) alike, of its idle Windows
-                # ones (ab-ci-vmN-*), and route the rest hosted. Linux shards then take only what the VM has left (#7594: VM7's Linux
+                # ones (ab-ci-vmN-*), and route the rest hosted. Linux shards then take only what the VM has left (#7594: one VM's Linux
                 # runners timed out Host.Tests while its Windows runners ran beside them). A main push with static shard lists skips
                 # this check (#7498), so a pull request's Linux shards cannot shut a push out. A runner whose name names no VM is not
                 # capped. GitHub picks which idle runner takes a job, so the cap per VM is approximate; the total admitted is exact.
