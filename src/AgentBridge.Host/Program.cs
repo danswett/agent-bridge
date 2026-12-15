@@ -459,6 +459,9 @@ switch (command)
             var local = new OwnPeerCommands.Local(Wire.DeviceId(identity.Key.Public), identity.Account?.AccountId);
             return OwnPeerCommands.Run(rest, identity.Folder, local, Console.In.ReadLine, Console.Out, Console.Error);
         }
+    case "feedback-check":
+        // #7456: the feedback triage's fail-closed check on its exact final public text. Read only: no identity, no host.
+        return PublicFeedbackCheckCommand.Run(arguments, Console.Out, Console.Error);
     case "hooks" when arguments.ElementAtOrDefault(1) == "status":
         // Read only: the profile's folder is looked in, never created, and no identity is loaded.
         if (intakeFolder is null) { Console.Error.WriteLine("agent-bridge-host: --profile is not a valid profile name"); return 2; }
@@ -496,6 +499,7 @@ switch (command)
         Console.Error.WriteLine("       agent-bridge-host approve <session> <question> <request-uuid> <approve|deny> [--profile <name>]");
         Console.Error.WriteLine("       agent-bridge-host rename <session-id> \"<fleet name>\" [--profile <name>] (empty name clears)");
         Console.Error.WriteLine("       agent-bridge-host host-sign init [--profile <name>]");
+        Console.Error.WriteLine("       " + PublicFeedbackCheckCommand.Usage);
         Console.Error.WriteLine("       agent-bridge-host roster-pin set|show [--profile <name>] (set: a person types the genesis fingerprint)");
         Console.Error.WriteLine("       agent-bridge-host workspace list | workspace add <folder> [--label <label>] [--isolate] | workspace remove <label or folder> | config show | config set <key> <value> | config unset <key> | ha status | ha token set | ha token clear | ha shadow [--json] [--window <seconds>]");
         Console.Error.WriteLine("       " + OwnPeerCommands.Usage);
@@ -755,6 +759,8 @@ async Task<int> ServeAsync(HostHandover handover)
         renewalDays: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: var policy } ? policy.CredentialDays : null) : null;
     // Made here, not beside RemoteDiagnostics, because launches record into it too (#737).
     var diagnosticsJournal = new DiagnosticsJournal(TimeProvider.System, Path.Combine(identity.Folder, "diagnostics-journal.jsonl"));
+    // #742: an exception nothing caught is kept as its type and frames only, for the app to offer on its next launch.
+    AppDomain.CurrentDomain.UnhandledException += (_, e) => HostCrashes.RecordFatal(diagnosticsJournal, e.ExceptionObject, HostVersion());
     // Bound to the readiness scan once that exists: a launch asks the cached scan and never reads an agent's files.
     Func<string, bool> hooksNotSetUp = static _ => false;
     var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id), Fenced, inputOwnership, headless);
@@ -1121,6 +1127,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var senderOutbox = OperatingSystem.IsWindows() ? new AgentBridge.Host.Lite.LiteSenderOutbox(identity.Folder) : null;
     var control = new HostControl(new HostControlOptions
     {
+        Crashes = HostCrashes.Throttled(() => HostCrashes.From(diagnosticsJournal.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries, DateTimeOffset.UtcNow), TimeProvider.System),
         Profile = profile,
         Folder = identity.Folder,
         Version = HostVersion(),
@@ -1311,7 +1318,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
-                committed: headless.Committed)), Log); }
+                committed: headless.Committed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request)))), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);

@@ -619,7 +619,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     async Task<(List<Offered> Offered, bool Pending, Omission? Omitted)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, bool cached, CancellationToken ct, CancellationToken budget)
     {
         if (Config.ResumeCount <= 0) { return ([], false, null); }
-        var (candidates, pending) = await CandidatesAsync(executables, cached, ct);
+        var (candidates, pending, _) = await CandidatesAsync(executables, cached, ct);
         var once = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var ordered = candidates.Where(e => once.Add(e.Id))
             .OrderByDescending(e => e.Updated ?? DateTimeOffset.MinValue)
@@ -741,29 +741,44 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Every installed agent's stored sessions, each under the launcher that resumes it (Agency's own
     // list when it has one, Copilot's store otherwise), before any is checked or cut.
-    async Task<(IEnumerable<ResumeEntry> Entries, bool Pending)> CandidatesAsync(IReadOnlyDictionary<string, string> executables, bool cached, CancellationToken ct)
+    async Task<(IEnumerable<ResumeEntry> Entries, bool Pending, IReadOnlySet<string>? Cut)> CandidatesAsync(IReadOnlyDictionary<string, string> executables, bool cached, CancellationToken ct)
     {
         var kinds = new HashSet<string>(StringComparer.Ordinal);
         if (executables.ContainsKey("claude")) { kinds.Add("claude"); }
         if (executables.ContainsKey("codex")) { kinds.Add("codex"); }
         IReadOnlyList<ResumeEntry> fromAgency = [];
         var pending = false;
+        IReadOnlySet<string>? cut = null;
         if (executables.TryGetValue("agency", out var a))
         {
             if (cached) { var last = agency.CachedSessions(a); fromAgency = last.Entries; pending = !last.Ready; }
             else { fromAgency = await agency.SessionsAsync(a, ct); }
+            cut = (fromAgency as AgencyCatalog.CutSessions)?.Refused;
         }
         var copilotLauncher = executables.ContainsKey("copilot") ? "copilot" : executables.ContainsKey("agency") ? "agency" : null;
-        if (fromAgency.Count == 0 && copilotLauncher is not null) { kinds.Add("copilot"); }
+        if ((fromAgency.Count == 0 || cut is not null) && copilotLauncher is not null) { kinds.Add("copilot"); }
         var stored = await Task.Run(() => resumable.Read(kinds), ct);
 
+        // Agency's list cut at its newest (#7471) is topped up with Copilot's store, newest by transcript activity, as
+        // the sessions Agency would have listed past the cut: under Agency, and after its own, which win a repeat. Not
+        // one Agency's page said cannot be resumed, nor one with no conversation, which Agency does not list either.
+        var copilot = stored.Where(e => e.Agent == AgentKind.Copilot);
+        if (cut is not null) { copilot = copilot.Where(e => PastCut(cut, e.Id)); }
         var candidates = stored.Where(e => e.Agent != AgentKind.Copilot).Concat(fromAgency.Select(WithCopilotActivity))
-            .Concat(stored.Where(e => e.Agent == AgentKind.Copilot).Select(e => e with { Launcher = copilotLauncher! }));
+            .Concat(copilot.Select(e => e with { Launcher = cut is not null ? "agency" : copilotLauncher! }));
         // An agent whose discovery is held may have a live session discovery could not see, and
         // offering it would put two CLIs on one transcript; none of its sessions is offered
         // until a complete pass (§6.3 invariants 6 and 10).
         if (source.Held is { } held) { candidates = candidates.Where(e => !held.Agents.Contains(e.Agent)); }
-        return (candidates, pending);
+        return (candidates, pending, cut);
+    }
+
+    bool PastCut(IReadOnlySet<string> cut, string id) => !cut.Contains(id) && HasTranscript(id);
+
+    bool HasTranscript(string id)
+    {
+        try { return new FileInfo(Path.Combine(options.CopilotHome, "session-state", id, "events.jsonl")) is { Exists: true, Length: > 0 }; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
     }
 
     // Agency's updated_at can stay at launch time while a long-lived Copilot keeps appending.
@@ -795,14 +810,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Building the resume list just waited for a scan, so the list is taken as held: with no
         // scan that ever worked, waiting again doubled a restore's delay. With resume lists off
         // (resumeCount 0) nothing has scanned yet, and this does.
-        if ((await CandidatesAsync(executables, Config.ResumeCount > 0, ct)).Entries.FirstOrDefault(Same) is { } listed) { return listed; }
+        var (candidates, _, cut) = await CandidatesAsync(executables, Config.ResumeCount > 0, ct);
+        if (candidates.FirstOrDefault(Same) is { } listed) { return listed; }
         var kinds = new HashSet<string>(StringComparer.Ordinal);
         if (executables.ContainsKey("claude")) { kinds.Add("claude"); }
         if (executables.ContainsKey("codex")) { kinds.Add("codex"); }
         var copilotLauncher = executables.ContainsKey("copilot") ? "copilot" : executables.ContainsKey("agency") ? "agency" : null;
         if (copilotLauncher is not null) { kinds.Add("copilot"); }
         if (await Task.Run(() => resumable.Find(id, kinds), ct) is not { } found) { return null; }
-        if (found.Agent == AgentKind.Copilot) { found = found with { Launcher = copilotLauncher! }; }
+        // Past a cut Agency list, as in the top-up: Agency would have listed it, and resumes it with its profile.
+        if (found.Agent == AgentKind.Copilot) { found = found with { Launcher = cut is not null && PastCut(cut, found.Id) ? "agency" : copilotLauncher! }; }
         return source.Held is { } held && held.Agents.Contains(found.Agent) ? null : found;
     }
 
@@ -1180,13 +1197,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // Copilot account in it as for a console launch (#1518). The pilot is a new Copilot session in a plain approved workspace. An audited launch
     // is held to what a console launch is (MESSAGING's m144): the audit's intent and the launch's record before the keeper starts; once the
     // session the keeper named registers (Copilot's hooks register an ACP session as a console one), the record bound to its process, the
-    // audit's terminal row and RequestRegistered. An agent's is the plain ungranted worker's only; no agent credential is issued yet (H2).
+    // audit's terminal row and RequestRegistered. An agent's is the plain ungranted worker's only; its credential is named once its session is bound, and not yet delivered (H2, dark).
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {
-        // #7338 P1: this path does not run a remote launch's required slot proof (StartAsync does), so such a launch is refused and its
-        // proof dropped before anything starts. Lifted once HeadlessAsync runs and honors the proof.
-        if (slotProofs.TryRemove(key, out _)) { return Refused("unavailable: a remote headless launch cannot run its source's slot proof yet; nothing was started"); }
+        // #7338 follow-up: a remote launch's slot proof is taken now, so every refusal below still drops it; it is run once checks pass.
+        slotProofs.TryRemove(key, out var proof);
         if (options.Headless is not { Composed: true } headless) { return Refused("headless launch is not available on this host"); }
         if (plan.Launcher.Id != "copilot" || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
         { return Refused("a headless launch is a new Copilot session in a plain approved workspace"); }
@@ -1220,6 +1236,22 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
         var account = await CheckAccount(key, ct);
         if (account.Refusal is { } why) { return Refused(why); }
+        // A remote launch's slot proof (#7338 follow-up), as StartAsync runs it: once, after every awaited check above and before anything is
+        // prepared or started; a refusal or a throw starts nothing, and an agent's is audited. Its freshness is asked again at the keeper's
+        // spawn (HeadlessStart.StillFresh). This path takes no queue turn, so the proof is bounded only by the caller's cancellation.
+        Func<string?>? proofFresh = null;
+        if (proof is not null)
+        {
+            SlotProof proved;
+            try { proved = await proof(ct); }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                log($"launch {Short(key)}: the slot proof failed: {e.GetType().Name}");
+                proved = new("unavailable");
+            }
+            if (proved.Refusal is { } unproven) { return agentPrincipal is null ? Refused(unproven) : RefuseAudited(key, agentPrincipal, unproven, "the slot proof refusal"); }
+            proofFresh = proved.StillFresh ?? (() => null);
+        }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
         environment[Launchers.SessionVariable] = "launched";
@@ -1231,6 +1263,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Marked headless, so a restart before the keeper's launch row exists is still recovered (RecoverHeadless).
         provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: agentPrincipal is not null ? 1 : 0,
             sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true);
+        // H2 (Eng ruling, Dec 14): the session's agent credential, issued before Copilot chooses the session's id, one per launch under the
+        // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
+        // names its session (NameLaunched, on the first keeper.session ack). DARK (Eng's hold condition 3): the token is not delivered (not in
+        // the keeper's environment), so nothing reads it; delivering it is a later PR, when the pilot needs it.
+        if (credentials is not null)
+        {
+            try { _ = credentials.PrepareHeadless(Provisional(key), Provisional(key), agentPrincipal is not null ? 1 : 0); }
+            catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+            { log($"launch {Short(key)}: no agent credential was issued: {e.GetType().Name}"); }
+        }
         // The launching call's own follow: the first commit (or Started answer) starts it, and only its result answers this launch.
         var registered = new TaskCompletionSource<LaunchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var following = 0;
@@ -1242,12 +1284,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: the headless launch record could not be given up: {e.Message}"); return; }
             if (!gone) { return; }
+            DropCredential(key);
             if (failed) { RequestFailed?.Invoke(key); } else { RequestNotStarted?.Invoke(key); }
         }
         // The keeper's commit, or a Started answer with no commit (the keeper path found the session already named): one follower either way.
         void Committed(string session)
         {
             if (Interlocked.Exchange(ref following, 1) != 0) { return; }
+            NameCredential(key, session);
             _ = FollowHeadless(key, session, peer, launched, auditRegistered).ContinueWith(t => registered.TrySetResult(t.Result), TaskScheduler.Default);
         }
         log($"launch {Short(key)}: headless Copilot in {plan.Where}");
@@ -1255,7 +1299,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
-                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true) }, ct);
+                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
@@ -1303,10 +1347,43 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 log($"launch {Short(key)}: a headless launch left unfinished by a restart could not be read ({e.GetType().Name}); its record is kept");
                 continue;
             }
-            if (session is not null) { _ = FollowHeadless(key, session, null, null, null); continue; }
+            if (session is not null) { NameCredential(key, session); _ = FollowHeadless(key, session, null, null, null); continue; }
             log($"launch {Short(key)}: a headless launch left unfinished by a restart named no session; its launch record is given up");
-            try { provenance.AbandonUnbound(key); } catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
+            try { if (provenance.AbandonUnbound(key)) { DropCredential(key); } }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
         }
+    }
+
+    // H2: the provisional session an unnamed headless credential is issued under. Made from the launch's key but never a session id an
+    // agent gives (those are dashed UUIDs), so a caller choosing its request id cannot make Prepare's one-per-session rule revoke a live
+    // session's credential.
+    internal static string Provisional(Guid key) => "h" + key.ToString("N");
+
+    // H2: the credential answers only inside the keeper's tree from its spawn on, and only once the keeper has named its session.
+    void BindCredential(Guid key, int pid, DateTimeOffset startedAt)
+    {
+        try { credentials?.Bind(Provisional(key), pid, startedAt); }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+        { log($"launch {Short(key)}: the agent credential could not be bound to the keeper: {e.GetType().Name}"); }
+    }
+
+    void NameCredential(Guid key, string session)
+    {
+        try
+        {
+            if (credentials?.NameLaunched(Provisional(key), session) == false)
+            { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+        { log($"launch {Short(key)}: the agent credential could not be named: {e.GetType().Name}"); }
+    }
+
+    // A headless launch given up: its unnamed credential (H2) is dead too.
+    void DropCredential(Guid key)
+    {
+        try { credentials?.AbandonUnnamed(Provisional(key)); }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+        { log($"launch {Short(key)}: the unnamed agent credential could not be given up: {e.GetType().Name}"); }
     }
 
     // The keeper named this session: followed until it registers from a process under that keeper (IHeadlessLauncher.Owns; a console launch's
@@ -1329,6 +1406,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 if (provenance.AbandonUnbound(key))
                 {
+                    DropCredential(key);
                     log($"launch {Short(key)}: headless session {Short(session)} was not seen registering; its launch record is given up");
                     RequestFollowingEnded?.Invoke(key, null);
                 }
@@ -1865,6 +1943,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // before the process starts (StillFresh), and the discovery hold below is checked after it. A refusal or a throw starts
             // nothing; an agent's is audited.
             Func<string?>? proofFresh = null;
+            Func<CancellationToken, Task<SlotProof>>? reprove = null;
             if (slotProofs.TryRemove(key, out var proof))
             {
                 var left = queueLeft.Value?.Invoke();
@@ -1881,6 +1960,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (queueLeft.Value?.Invoke() <= TimeSpan.Zero) { RequestNotStarted?.Invoke(key); return QueueTimedOut; }
                 if (proved.Refusal is { } unproven) { return agentPrincipal is null ? Refused(unproven) : RefuseAudited(key, agentPrincipal, unproven, "the slot proof refusal"); }
                 proofFresh = proved.StillFresh;
+                reprove = proof;
             }
             // And again last thing: preparing a worktree takes seconds, in which a hold can begin.
             // The reservation and any staged attachments are released below.
@@ -1942,6 +2022,36 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             LaunchResult? lapsed = null;
             Started started;
             string? Stale() => proofFresh is null ? null : proofFresh() is var fresh && queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh;
+            // #7492: evidence whose window passed only through this host's own waits (`unavailable`, the queue deadline still open) is
+            // proved again once, by a fresh challenge, at whichever look first finds it so: here or the starter's last look, before the
+            // agent runs. Never a retry of a lost reply; a kill switch, a deadline, a refusal or a second lapse still refuses.
+            async Task<string?> ProvedAgainAsync(CancellationToken token)
+            {
+                Func<CancellationToken, Task<SlotProof>> prove;
+                lock (pendingGate)
+                {
+                    if (Stale() is var stale && (stale != "unavailable" || reprove is null)) { return stale; }
+                    (prove, reprove) = (reprove, null);
+                }
+                log($"launch {Short(key)}: the slot proof's window passed during the start; proving it again once");
+                var left = queueLeft.Value?.Invoke();
+                using var queueDeadline = left is { } budget ? new CancellationTokenSource(budget > TimeSpan.Zero ? budget : TimeSpan.Zero, options.Time) : new CancellationTokenSource();
+                using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct, token, queueDeadline.Token);
+                SlotProof proved;
+                try { proved = await prove(bounded.Token); }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    log($"launch {Short(key)}: the second slot proof failed: {e.GetType().Name}");
+                    proved = new("unavailable");
+                }
+                lock (pendingGate)
+                {
+                    if (queueLeft.Value?.Invoke() <= TimeSpan.Zero) { return "queue-timeout"; }
+                    if (proved.Refusal is { } refused) { return refused; }
+                    proofFresh = proved.StillFresh ?? (static () => null);
+                    return Stale();
+                }
+            }
             LaunchResult Lapsed(string stale) { log($"launch {Short(key)}: the slot proof lapsed before the start: {stale}"); return stale == "queue-timeout" ? QueueTimedOut : new(LaunchOutcome.Refused, stale); }
             LaunchResult Settle(LaunchResult result)
             {
@@ -1950,10 +2060,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             try
             {
-                lock (pendingGate)
+                // A window that passes between that look and this one goes round once more, to the unused re-prove.
+                for (var lookAgain = true; lookAgain;)
                 {
-                    if (Stale() is { } stale) { lapsed = Lapsed(stale); }
-                    else { creatingConsole = plan.Launcher.Kind == AgentKind.Copilot ? new(sessionId, 0, options.Time.GetUtcNow(), DateTimeOffset.MaxValue) : null; }
+                    var beforeStart = proofFresh is null ? null : await ProvedAgainAsync(ct);
+                    lock (pendingGate)
+                    {
+                        var stale = beforeStart ?? Stale();
+                        lookAgain = beforeStart is null && stale == "unavailable" && reprove is not null;
+                        if (lookAgain) { continue; }
+                        if (stale is not null) { lapsed = Lapsed(stale); }
+                        else { creatingConsole = plan.Launcher.Kind == AgentKind.Copilot ? new(sessionId, 0, options.Time.GetUtcNow(), DateTimeOffset.MaxValue) : null; }
+                    }
                 }
                 if (lapsed is not null)
                 {
@@ -1962,7 +2080,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     return Settle(lapsed);
                 }
                 // The bootstrap waits for registration before resuming the suspended client.
-                started = await starter.StartAsync(proofFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } } }, identity =>
+                started = await starter.StartAsync(proofFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } }, Reprove = ProvedAgainAsync }, identity =>
                 {
                     lock (pendingGate)
                     {

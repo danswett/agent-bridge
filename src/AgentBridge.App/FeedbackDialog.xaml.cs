@@ -14,6 +14,7 @@ public sealed partial class FeedbackDialog : ContentDialog
     readonly FeedbackSendViewModel? send;
     readonly Func<Task<byte[]?>>? pickScreenshot;
     readonly bool recovery;
+    readonly bool host;
     readonly FeedbackAvailability availability;
     readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     bool closed;
@@ -24,10 +25,11 @@ public sealed partial class FeedbackDialog : ContentDialog
     {
         this.pickScreenshot = pickScreenshot;
         this.recovery = recovery is not null;
+        host = recovery?.Component == HostCrashOffer.Component;
         InitializeComponent();
         if (this.recovery)
         {
-            Title = "Report the previous app run";
+            Title = host ? "Report the host's crash" : "Report the previous app run";
             this.availability = source is not null && sender is not null ? FeedbackAvailability.Available : availability;
             RecoveryNotice.Visibility = Visibility.Visible;
         }
@@ -43,7 +45,7 @@ public sealed partial class FeedbackDialog : ContentDialog
             review.PropertyChanged += Changed;
             send.PropertyChanged += Changed;
         }
-        clock.Tick += (_, _) => send?.RefreshRetry();
+        clock.Tick += UiCallbacks.TimerTicks((_, _) => send?.RefreshRetry());
         Opened += (_, _) =>
         {
             if (GetTemplateChild("CloseButton") is Button close)
@@ -63,7 +65,7 @@ public sealed partial class FeedbackDialog : ContentDialog
     void Draw()
     {
         Unavailable.Text = review is null && !recovery ? FeedbackSenderFactory.UnavailableText : "";
-        if (recovery) { RecoveryNotice.Text = RecoveryOffer.Notice(send is { Failed: false }, availability); }
+        if (recovery) { RecoveryNotice.Text = RecoveryOffer.Notice(send is { Failed: false }, availability, host); }
         ReviewControls.Visibility = Ui.Show(review is not null);
         var editable = !recovery && send is { IsSending: false, State: not FeedbackSendState.Sent };
         Note.Visibility = Screenshot.Visibility = Turns.Visibility = Ui.Show(!recovery);

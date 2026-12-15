@@ -191,14 +191,22 @@ if rows were already prepended, the owed correction retries once at low priority
 A second cycle drops the retry. `app.log` records each dropped correction.
 If the previous run still ended in a layout cycle, startup sets `<profile>-window.json`, `-reading.json` and
 `-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
+A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's layout pass), and the run marker keeps
+that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
+exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
+at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
-posted through the UI thread's synchronization context, host and peer events the app posts to its UI thread, and the
-posted callbacks that force layout (Settings announcements and focus, a session row's focus, Tab into the conversation,
-sign-in banner focus) run inside `UiCallbackGuard`. It writes each exception to `crash.log` and survives at most three
+posted through the UI thread's synchronization context, host and peer events the app posts to its UI thread, and every
+callback the app queues itself (`TryEnqueueGuarded`) and every timer tick (`UiCallbacks.Ticks`, `TimerTicks`) run inside
+`UiCallbackGuard`; a source test keeps raw `TryEnqueue` and unguarded ticks out of the app (the owner's desktop P0, Dec 14: a host
+leaving while the reply box had focus raised a cycle in an unguarded callback, which ended the app though
+`App.UnhandledException` had handled it). The two quit paths stay unguarded, so a quit that fails midway still ends the
+process. The guard writes each exception to `crash.log` and survives at most three
 in ten seconds, counted apart from `App.UnhandledException`'s allowance; past that, or in the self-test, the exception
-leaves the callback as before. `app.log` says `UI callback exception survived` with the type and HRESULT only.
+leaves the callback as before. `app.log` says `UI callback exception survived` with the type and HRESULT only, and a
+survived layout cycle gets the window's one fallback to its first start's size, as one `App.UnhandledException` sees does.
 
 Flowing labels and button rows measure children only during measure, never during
 arrange. Wrapped text can desire less width than it was offered; measuring it again

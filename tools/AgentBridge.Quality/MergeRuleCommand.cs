@@ -285,6 +285,8 @@ static partial class MergeRuleCommand
     {
         /// <summary>The CODEX_WAIVER variable is "on" (codex_waiver); unset is off.</summary>
         public bool CodexWaiver { get; init; }
+        /// <summary>The AB_CI_RELEASE_TRAIN variable is "true" (main_green.train_may_omit); unset is off.</summary>
+        public bool ReleaseTrain { get; init; }
         /// <summary>The time, for how long a main run has been unreadable.</summary>
         public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
         /// <summary>Starts one run's job-list read. A test passes one that has finished before the walk looks at it (#4704).</summary>
@@ -491,6 +493,8 @@ static partial class MergeRuleCommand
             StartRead = startRead ?? OnOwnThread,
             CodexWaiver = config.CodexWaiver is { } codexWaiver && codexWaiver.Switch == "CODEX_WAIVER" && (variable ?? Environment.GetEnvironmentVariable)(codexWaiver.Switch) == "on",
             PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
+            // Case-insensitive, as ci.yml's vars.AB_CI_RELEASE_TRAIN == 'true' compares.
+            ReleaseTrain = string.Equals((variable ?? Environment.GetEnvironmentVariable)("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
         };
         var problems = 0;
 
@@ -587,7 +591,7 @@ static partial class MergeRuleCommand
         {
             // A probe cannot reuse settled answers from the generation being drained; main_green at a commit (GreenAt) never changes, so it may.
             var fresh = new Session(github, config, slug, session.Arm64Waiver)
-                { Now = session.Now, StartRead = session.StartRead, PostMerge = session.PostMerge, GreenBySha = session.GreenBySha };
+                { Now = session.Now, StartRead = session.StartRead, PostMerge = session.PostMerge, GreenBySha = session.GreenBySha, ReleaseTrain = session.ReleaseTrain };
             fresh.Main = ReadMain(fresh, out _);
             session.AddCost(fresh);
             probedAt = session.Now();
@@ -991,7 +995,7 @@ static partial class MergeRuleCommand
         if (newest is not { } first || !Unfinished(first)) { return null; }
         // Its own session: nothing it reads or fails to read (job lists, main_green reads) is left for the walk, which decides as before.
         var probe = new Session(session.GitHub, config, session.Slug, session.Arm64Waiver)
-            { Now = session.Now, StartRead = session.StartRead, PostMerge = session.PostMerge, CodexWaiver = session.CodexWaiver };
+            { Now = session.Now, StartRead = session.StartRead, PostMerge = session.PostMerge, CodexWaiver = session.CodexWaiver, ReleaseTrain = session.ReleaseTrain };
         probe.Keep(path, page);
         try
         {
@@ -1151,6 +1155,10 @@ static partial class MergeRuleCommand
                 if (latest.TryGetValue(name, out var job))
                     return Green(job);
                 var family = name.Split(" (", StringSplitOptions.None)[0];
+                // A release-train push leaves these legs to the release dispatch (design §3.10); a sibling that ran shows the family wasn't lost.
+                if (session.ReleaseTrain && green.TrainMayOmit.Contains(name, StringComparer.Ordinal)
+                    && latest.Keys.Any(k => k.StartsWith($"{family} (", StringComparison.Ordinal)))
+                    return true;
                 // GitHub doesn't expand a matrix when the selector skips the whole family.
                 return latest.Any(j => SkippedFamily(j.Key, family, j.Value));
             }

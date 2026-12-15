@@ -53,6 +53,7 @@ sealed class MergeRuleConfig
         config.MainGreen.Jobs ??= [];
         config.MainGreen.LegFamilies ??= [];
         config.MainGreen.InfraSteps ??= [];
+        config.MainGreen.TrainMayOmit ??= [];
         config.CopilotWaiver ??= new();
         config.CopilotWaiver.Labels ??= [];
         config.CopilotWaiver.OneReviewPaths ??= [];
@@ -73,6 +74,8 @@ sealed class MergeRuleConfig
         if (config.MainGreen.InfraSteps.Any(p => string.IsNullOrWhiteSpace(p.Key)
             || p.Value is null || p.Value.Count == 0 || p.Value.Any(string.IsNullOrWhiteSpace)))
             missing.Add("valid main_green.infra_steps");
+        if (config.MainGreen.TrainMayOmit.Any(n => n is null || !n.Contains(" (", StringComparison.Ordinal) || !config.MainGreen.Jobs.Contains(n, StringComparer.Ordinal)))
+            missing.Add("valid main_green.train_may_omit");
         if (config.MainGreen.RelianceRecordFrom is { } recordFrom && !DateTimeOffset.TryParse(recordFrom, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out _))
             missing.Add("valid main_green.reliance_record_from");
         if (config.SensitivePaths.Count == 0) missing.Add("sensitive_paths");
@@ -126,6 +129,8 @@ sealed class MainGreenConfig
     public List<string> Jobs { get; set; } = [];
     public List<List<string>> LegFamilies { get; set; } = [];
     public Dictionary<string, List<string>> InfraSteps { get; set; } = [];
+    /// <summary>Pinned matrix legs a push run may leave out while the AB_CI_RELEASE_TRAIN variable is "true", when another leg of their family ran (design §3.10). Present, they count as before.</summary>
+    public List<string> TrainMayOmit { get; set; } = [];
     /// <summary>When main's plan job began recording what each run relied on (#2454): a run created from then on with no record holds main, never "relied on nothing". Unset: relied on nothing.</summary>
     public string? RelianceRecordFrom { get; set; }
 }
