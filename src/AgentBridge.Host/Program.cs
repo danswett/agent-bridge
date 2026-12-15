@@ -1448,6 +1448,18 @@ async Task<int> ServeAsync(HostHandover handover)
             updates.Attach(relay);
             manage.Attach(relay);
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
+            // The relay renewed this connection's sign-in (TokenRenewal): kept like a sign-in, only while that sign-in, with the relay
+            // that issued it, is still this profile's; a sign-in since, here or in another process, wins.
+            if (relay.Renewal is { } renewal)
+            {
+                lock (samePcPin.AccountGate)
+                {
+                    var saved = identity.Account == account && ServeRelay() == relayUri && relay.AccountId == account.AccountId
+                        && identity.SaveRenewal(account.Token, renewal.Token);
+                    if (saved) { PublishCredential(); }
+                    Log(saved ? $"sign-in renewed until {renewal.ExpiresAt:yyyy-MM-dd} UTC" : "sign-in renewal not saved; the sign-in before it is kept");
+                }
+            }
             control.SetRelay(RelayState.Connected, $"as {relay.Login}");
             backoff.Reset();
             refusals = 0;

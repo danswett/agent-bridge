@@ -87,6 +87,8 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             ? caps.EnumerateArray().Where(c => c.ValueKind == JsonValueKind.String).Select(c => c.GetString()!).ToHashSet(StringComparer.Ordinal)
             : new HashSet<string>();
     public string Login { get; private set; } = "";
+    // A fresh token for this account the relay gave this connection as it was admitted (TokenRenewal), to save like a sign-in.
+    public (string Token, DateTimeOffset ExpiresAt)? Renewal { get; private set; }
     PresenceSnapshot snapshot = new([], null);
     // Both lists from the same presence message: read this, not Presence then Known, wherever the
     // two must agree (who the account's machines are).
@@ -346,6 +348,11 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             if (ready.GetProperty("device").GetString() != c.DeviceId) { throw new CryptographicException("relay assigned a different device id"); }
             c.AccountId = early ? ready.GetProperty("account").GetString()! : challenge.GetProperty("account").GetString()!;
             c.Login = ready.GetProperty("login").GetString() ?? "";
+            // A renewed token (the relay's TokenRenewal), only from this admitted connection's ready; absent or malformed is none.
+            if (ready.TryGetProperty("renewal", out var renewal) && renewal.ValueKind == JsonValueKind.Object
+                && renewal.TryGetProperty("token", out var renewedToken) && renewedToken.ValueKind == JsonValueKind.String && renewedToken.GetString() is { Length: > 0 and <= 4096 } fresh
+                && renewal.TryGetProperty("expiresAt", out var renewedUntil) && renewedUntil.ValueKind == JsonValueKind.String && renewedUntil.TryGetDateTimeOffset(out var until))
+            { c.Renewal = (fresh, until); }
             c.Capabilities = ReadCapabilities(ready);
             c.RegistryRecordMaxBytes = RegistryStreamProtocol.RecordBudget(ready);
             if (ready.TryGetProperty("feedback", out var fb) && fb.ValueKind == JsonValueKind.Object && fb.TryGetProperty("max", out var fmax) && fmax.TryGetInt64(out var fm)) { c.FeedbackMaxBytes = Math.Max(0, fm); }

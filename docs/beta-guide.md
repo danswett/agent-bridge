@@ -410,7 +410,7 @@ fact we do not yet know, not one we are leaving out.
 - **Location and access.** The reviewed relay compute is in Azure West US 2, United States.
   GitHub and Cloudflare processing locations, visitor-data categories and provider or
   administrative access roles have not yet been confirmed.
-- **Retention and requests.** The Slipgates account token is valid for 30 days; that is not a
+- **Retention and requests.** The Slipgates account token is valid for 30 days, renewed for another 30 while a host keeps connecting (design.md, "Token renewal"); that is not a
   30-day deletion promise. The deployed relay application-code review found GitHub tokens handled
   in memory during sign-in, not stored or logged by that application code. Automatic GitHub-token
   revocation was not configured according to the settings review. You can revoke the application's

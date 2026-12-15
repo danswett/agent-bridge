@@ -100,6 +100,31 @@ public sealed class Identity
         WritePrivate(Path.Combine(Folder, "account.json"), JsonSerializer.Serialize(account));
     }
 
+    // A renewed token for the sign-in a connection was made with (renewing: its token), from the relay's TokenRenewal: kept only while
+    // that sign-in is still this profile's, held here and on disk (another process, the CLI's sign-in, may have replaced it since),
+    // then written whole to a new file and moved over the old, so a failed or interrupted save leaves the token before it in place and
+    // in use. False, and nothing changed, otherwise.
+    public bool SaveRenewal(string renewing, string token)
+    {
+        if (Account is not { } current || current.Token != renewing || string.IsNullOrEmpty(token)) { return false; }
+        var renewed = current with { Token = token };
+        var path = Path.Combine(Folder, "account.json");
+        var temp = path + ".renew";
+        try
+        {
+            if (JsonSerializer.Deserialize<SignInResult>(File.ReadAllText(path)) != current) { return false; }
+            WritePrivate(temp, JsonSerializer.Serialize(renewed));
+            File.Move(temp, path, overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            try { File.Delete(temp); } catch (Exception d) when (d is IOException or UnauthorizedAccessException) { }
+            return false;
+        }
+        Account = renewed;
+        return true;
+    }
+
     // Reads account.json again, for a long-running host: another process (the CLI's sign-in)
     // may have signed this profile in since. True when the account changed.
     public bool ReloadAccount()

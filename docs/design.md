@@ -464,6 +464,24 @@ Each connection tries, in order:
    Devices that don't ask (Apple's, older versions) are admitted as before. `Relay:EarlyChallenge`
    (default on) turns it off.
 
+   **Token renewal** (owner decision, Dec 15 2026: "Tokens should auto renew"; Eng's conditions, with
+   the owner's override of their 180-day cap: renewal goes on while the device keeps proving its key
+   and is not removed). An account token lasts 30 days and is checked only as a connection opens, so a
+   host connected past its end was refused at its next reconnect and stayed off its fleet until a
+   person signed it in again. Now `ready` carries `renewal: { token, expiresAt }` to a **host** that has
+   just passed both the token and the key proof, when its token is still valid with under 10 days left,
+   its device is admitted (open, or approved by an enforced roster; never pending or removed) and was
+   already in the account's machine roster before this connection, at most once a day per device. The
+   fresh token is the same account's, for a new 30 days. It travels only in that frame, is never logged
+   (the relay logs a fixed `token renewed` line naming the account and device by keyed digests), and the
+   host saves it whole beside the old one and moves it over, keeping the old one if that fails. An
+   expired token is never renewed: a person signs in again. Older hosts ignore the member;
+   `Relay:TokenRenewal:Enabled` turns it off. Tokens are not bound to a device (a machine's app connects
+   with its host's token and its own key), so a token taken from a machine and used as a new host is
+   renewed after that new machine's first connection, which shows it in the account's machine list;
+   binding the token to the host and its app together is Eng's to rule on. Renewal on a connection that
+   stays open past the window (a fresh in-session challenge) is the next slice.
+
 The WebRTC data channel (step 4 of §5.8) is a **core latency path, not a later
 optimization**. It uses the relay for signaling and STUN, connects directly through NAT,
 and the channel upgrades in place from relayed to direct. The relay remains the fallback,
