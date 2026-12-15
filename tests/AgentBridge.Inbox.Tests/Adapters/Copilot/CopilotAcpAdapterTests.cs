@@ -19,8 +19,10 @@ public sealed class CopilotAcpAdapterTests
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
         public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
         public string? DuringPrompt; // turn content delivered and handled while the prompt write is still in progress
+        public Action? OnPrompt; // runs once while the next prompt is being written
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
+            if (OnPrompt is { } on && line.Contains("\"session/prompt\"")) { OnPrompt = null; on(); }
             if (DuringPrompt is { } kind && line.Contains("\"session/prompt\"")) { Update(kind); Say("""{"jsonrpc":"2.0","method":"_ping"}"""); DuringPrompt = null; }
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were handled
             await fromClient.Writer.WriteAsync(line, ct);
@@ -649,7 +651,46 @@ public sealed class CopilotAcpAdapterTests
         backoff.SetResult();
         await Prompted("second");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-end:error", "turn-start"], await Events(5));
         Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, turn), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.NativeId) : default);
+    }
+    // While it is being written again it can be neither withdrawn nor yet cancelled; a cancel then is unknown and not kept, so the next reaches it.
+    [Fact]
+    public async Task Cancel_while_a_prompt_is_written_again_is_unknown_and_a_later_cancel_reaches_it()
+    {
+        Clocked();
+        await Ready();
+        var turn = (await adapter.SendAsync(Env("first"), default)).NativeId!;
+        Fail(await Prompted("first"));
+        Task<AdapterResult>? during = null;
+        agent.OnPrompt = () => during = adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default);
+        (await clock.Pending(TimeSpan.FromSeconds(2))).SetResult();
+        var again = await Prompted("first");
+        Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:prompt-resending"), await during!.WaitAsync(HangGuard) is var d ? (d.Outcome, d.Reason) : default);
+        var cancel = adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default);
+        Assert.Equal("session/cancel", (await agent.Next()).GetProperty("method").GetString());
+        agent.Reply(again, """{"stopReason":"cancelled"}""");
+        Assert.Equal(Outcome.CancelUnknown, (await cancel.WaitAsync(HangGuard)).Outcome);
+    }
+    // A prompt gone again keeps its turn id, so a question asked in an earlier attempt, even under the same native id, is never the new one.
+    [Fact]
+    public async Task A_question_from_an_attempt_that_errored_never_answers_the_attempt_after_it()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        var prompt = await Prompted("first");
+        AskPermission();
+        var old = await Asked();
+        Fail(prompt);
+        (await clock.Pending(TimeSpan.FromSeconds(2))).SetResult();
+        Assert.Equal("cancelled", (await agent.Next()).GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString());
+        await Prompted("first");
+        AskPermission();
+        var fresh = (await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "question").Take(2).ToListAsync().AsTask().WaitAsync(HangGuard))[1].QuestionId!.Value;
+        Assert.NotEqual(old, fresh);
+        Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(old, Answer(old, "allow_once"), default)).Outcome);
+        Assert.NotNull(adapter.Question(fresh));
     }
     // An error answering a prompt being cancelled (it may come instead of "cancelled") ends it: the cancel is not undone by sending it again.
     [Fact]

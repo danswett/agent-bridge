@@ -41,8 +41,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public CancellationTokenRegistration Withdrawal;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
+        public int Attempts; // times its prompt went again after an error answer
     }
-    sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End) { public readonly CancellationTokenSource Stall = new(); }
+    sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End) { public readonly CancellationTokenSource Stall = new(); public readonly int Attempt = Op.Attempts; }
     // An open session/request_permission: the agent's request id, to answer it, its tool call (for resolution evidence), the turn it was
     // asked in (closed at that turn's end) and what is shown.
     sealed record Asked(JsonElement NativeId, string? ToolCall, string Turn, AcpQuestion Question);
@@ -245,6 +246,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             if (writing is not null || current is not null || holdPrompts > 0 || quiesced || lost || retrying || held.Count == 0) { return; }
             // A prompt going again after an error answer keeps its turn id: its admission, receipt and any cancel all name that one.
+            if (held[0].Now.Turn is not null) { held[0].Attempts++; }
             (writing, early) = (turn = new(held[0].Now.Turn ?? $"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
             held[0].Withdrawal.Unregister();
             held.RemoveAt(0);
@@ -304,9 +306,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // nothing is proven.
     AdapterResult? Withdrawn(string turn)
     {
+        // One being written again cannot be withdrawn nor yet cancelled: unknown, and not kept, so a later cancel can still reach its turn.
+        if (writing?.Id == turn) { return new(Outcome.CancelUnknown, turn, "outcome-unknown:prompt-resending", State: CancelUnknown); }
         if (held.FirstOrDefault(o => o.Now.Turn == turn) is not { } op) { return null; }
         (op.Prompt, op.Now.Settled, ended[turn]) = (null, true, "error");
         held.Remove(op);
+        Emit("turn-end:error", new(turn, op, new()), null);
         return cancels[turn] = CancelResult(turn, "error");
     }
     // Under gate.
@@ -469,10 +474,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (session != sessionId || lost) { return; }
             // prompt-turn#cancellation: a request for a turn being cancelled is answered "cancelled", never opened to anyone. So is one past
             // the open-question cap: failing closed (the tool does not run) rather than evicting a question someone may be answering.
-            // The question's identity includes its turn: a native id reused in a later turn is a different question, which no answer meant
-            // for an earlier one can ever claim.
-            var turn = (current ?? writing)?.Id;
-            var qid = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{session}|{turn}|{id.GetRawText()}")).AsSpan(0, 16));
+            // The question's identity includes its turn, and the attempt of a prompt gone again: a native id reused in a later turn or
+            // attempt is a different question, which no answer meant for an earlier one can ever claim.
+            var at = current ?? writing;
+            var turn = at?.Id;
+            var qid = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{session}|{turn}{(at is { Attempt: > 0 } ? $"#{at.Attempt}" : "")}|{id.GetRawText()}")).AsSpan(0, 16));
             if (questions.ContainsKey(qid) || retired.ContainsKey(qid)) { return; }
             var toolCall = Text(call, "toolCallId");
             var known = toolCall is null ? default : tools.GetValueOrDefault(toolCall);
