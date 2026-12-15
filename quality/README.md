@@ -801,8 +801,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    of `ci.yml` on main is the release dispatch (validation-rings design §3.10): before any build, the plan job's
    guard refuses it unless that commit's `ci.yml` push run and its `Full <sha>` run (not skipped or cancelled) are
    green, the latest finished daily `schedule` run isn't red, and the commit isn't already the latest release; `dev`
-   is also refused once 4 `dev` or `critical` releases succeeded or are running in the last 24 hours (`critical`
-   counts but is never refused; `train` doesn't count). It keeps the spacing, so a deferred one publishes nothing
+   is also refused once 4 `dev` or `critical` releases are running, succeeded or published (a red run whose `publish`
+   job succeeded) in the last 24 hours (`critical` counts but is never refused; `train` doesn't count). Under the
+   publish lock, `publish` checks again: main's head must be the commit or one whose R0 and R1 passed, and the commit
+   must not have become the latest release; otherwise nothing publishes. It keeps the spacing, so a deferred one publishes nothing
    (`publish-pending` re-runs push runs only). Its run is titled `Release <mode> <sha>`. One reaching
    `publish` after a newer release publishes nothing. `publish` runs exactly when
    `publish-gate` succeeded (`!cancelled()`, pinned by the catalog check), since the implicit
