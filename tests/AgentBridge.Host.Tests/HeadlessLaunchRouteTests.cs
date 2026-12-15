@@ -159,8 +159,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.True(reread.Unfinished(console));
     }
 
-    // H2 (Eng ruling, Dec 14): the session's agent credential is issued before the keeper starts (in its environment, one per launch under
-    // the launch's provisional session), bound to the keeper at spawn, named on the keeper's commit, or given up with the launch.
+    // H2 (Eng ruling, Dec 14): the session's agent credential is issued before the keeper starts (one per launch under the launch's
+    // provisional session), bound to the keeper at spawn, named on the keeper's commit, or given up with the launch. DARK (Eng's hold
+    // condition 3): nothing reads it yet, so it is not put in the keeper's environment; delivering it is a later PR, when the pilot needs it.
     sealed class Issued : ILaunchCredentials
     {
         public readonly List<string> Calls = [];
@@ -183,9 +184,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var key = LaunchService.Provisional(Guid.Parse(request.Request));
         await Launcher(Config(), headless: playing, credentials: issued).LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
         var start = Assert.Single(playing.Seen);
-        Assert.Equal("issued-token", start.Environment[Launchers.TokenVariable]);
+        Assert.Null(start.Environment.GetValueOrDefault(Launchers.TokenVariable)); // null: cleared for the keeper, never an inherited token
         Assert.Equal(how == "started" ? [$"prepare {key} {key} 1", $"bind {key} 7000", $"name {key} {Session}"] : [$"prepare {key} {key} 1", $"unnamed {key}"], issued.Calls);
-        // Eng's (5): the token reaches the keeper by its environment only: never the request, its arguments or the host's log.
+        // Eng's (5): the token never reaches the request, its arguments or the host's log.
         Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(start.Request));
         Assert.DoesNotContain(logged, l => l.Contains("issued-token"));
     }

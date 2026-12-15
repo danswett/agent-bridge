@@ -136,6 +136,57 @@ public sealed class AgentCredentialJobTests : IDisposable
         Assert.Null(store.Check(revokedToken, Inside()).Accepted);
     }
 
+    // Eng's H2 hold condition (2), Dec 14: naming is atomic. A save that fails mid-naming leaves the session's old credential intact (still
+    // answering, its job still held) and the headless token unnamed, in memory and on disk; the next naming then binds the new one fully.
+    [AgentBridge.Transport.Tests.WindowsFact("a held file fails the save only on Windows")]
+    public void A_naming_whose_save_fails_leaves_the_old_credential_intact_and_the_next_binds_the_new_one_fully()
+    {
+        var jobs = new FakeJobs();
+        var store = Store(jobs);
+        var (older, olderKey) = Launched(store, jobs, session: "sess-a", launch: "launch-old", rootPid: 150);
+        var olderTree = new ProcessAncestry([new PeerProcess(300, CallerStarted, "pwsh.exe"), new PeerProcess(150, Started, "agent.exe")], true);
+        var provisional = "h" + Guid.NewGuid().ToString("N");
+        var token = store.PrepareHeadless(provisional, provisional, 1)!;
+        store.Bind(provisional, 100, Started);
+
+        using (new FileStream(Path.Combine(root, AgentCredentials.FileName), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.ThrowsAny<Exception>(() => store.NameLaunched(provisional, "sess-a"));
+        }
+        Assert.Equal("sess-a", store.Check(older, olderTree).Accepted?.Session);
+        Assert.DoesNotContain(olderKey, jobs.Released);
+        Assert.Null(store.Check(token, Inside()).Accepted);
+        Assert.Equal("sess-a", Store(new FakeJobs()).Check(older, olderTree).Accepted?.Session);
+
+        Assert.True(store.NameLaunched(provisional, "sess-a"));
+        Assert.Equal("sess-a", store.Check(token, Inside()).Accepted?.Session);
+        Assert.Null(store.Check(older, olderTree).Accepted);
+        Assert.Contains(olderKey, jobs.Released);
+    }
+
+    // Eng's H2 hold condition (2): an unnamed headless token does not survive a host restart. Its launch's pending start is gone with the old
+    // host, so nothing can name it: the restarted store drops it at load rather than holding it for its commit window.
+    [Fact]
+    public void A_host_restart_drops_an_unnamed_headless_token()
+    {
+        var store = Store(new FakeJobs());
+        var provisional = "h" + Guid.NewGuid().ToString("N");
+        var token = store.PrepareHeadless(provisional, provisional, 1)!;
+        store.Bind(provisional, 100, Started);
+        var named = "h" + Guid.NewGuid().ToString("N");
+        var namedToken = store.PrepareHeadless(named, named, 1)!;
+        store.Bind(named, 100, Started);
+        Assert.True(store.NameLaunched(named, "sess-n"));
+
+        var lines = new List<string>();
+        var restarted = Store(new FakeJobs(), lines);
+        Assert.False(restarted.NameLaunched(provisional, "sess-late"));
+        Assert.Null(restarted.Check(token, Inside()).Accepted);
+        Assert.Equal("sess-n", restarted.Check(namedToken, Inside()).Accepted?.Session);
+        Assert.Contains(lines, l => l.Contains("did not survive a host restart", StringComparison.Ordinal));
+        Assert.DoesNotContain(provisional, File.ReadAllText(Path.Combine(root, AgentCredentials.FileName)));
+    }
+
     [Fact]
     public void A_caller_whose_chain_does_not_reach_the_root_but_who_is_in_the_sessions_job_is_accepted()
     {

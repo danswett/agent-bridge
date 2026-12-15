@@ -113,6 +113,9 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         this.time = time ?? TimeProvider.System;
         this.log = log ?? (_ => { });
         Load();
+        // H2 (Eng's hold condition 2): an unnamed headless token's launch did not survive the old host (its pending start is gone), so nothing
+        // can name it; it is dropped now rather than held for the rest of its commit window.
+        if (problem is null) { lock (gate) { Remove(r => r.Credential.Kind == "session" && Provisional(r.Credential.Session), "its headless launch did not survive a host restart"); } }
         ReenrollLive();
     }
 
@@ -427,7 +430,8 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
 
     // On keeper.session commit: names the session once, in one save, and gives the token a session credential's life. One credential per
     // session: any other of it is revoked, as a relaunch's is. False when there is no provisional token to name (never issued, expired, or
-    // named already: a second naming is never a rename).
+    // named already: a second naming is never a rename). Atomic (Eng's H2 hold condition 2): the named store is written first, and only once
+    // it is on disk do the records change and the replaced credential's job let go; a failed save changes nothing and throws.
     public bool NameLaunched(string provisional, string session)
     {
         if (!ValidSession(session) || Provisional(session)) { return false; }
@@ -439,12 +443,13 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
             bool Unnamed(Record r) => r.Credential.Kind == "session" && r.Credential.Session == provisional && r.Credential.ExpiresAt > now;
             if (records.FindIndex(Unnamed) < 0) { return false; }
             var replaced = records.Where(r => r.Credential.Session == session).ToList();
+            var next = records.Where(r => r.Credential.Session != session).ToList();
+            var i = next.FindIndex(Unnamed);
+            next[i] = next[i] with { Credential = next[i].Credential with { Session = session, ExpiresAt = now + TimeSpan.FromDays(DefaultDays) } };
+            Save(next);
+            records.Clear();
+            records.AddRange(next);
             foreach (var r in replaced) { LetGo(r.Hash); log($"agent credentials: revoked {r.Credential.Id} for {PrincipalOf(r.Credential)}: {EndedCredentials.Replaced}"); }
-            records.RemoveAll(r => r.Credential.Session == session);
-            var i = records.FindIndex(Unnamed);
-            records[i] = records[i] with { Credential = records[i].Credential with { Session = session, ExpiresAt = now + TimeSpan.FromDays(DefaultDays) } };
-            try { Save(); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Fault($"could not save: {e.Message}"); throw; }
             if (replaced.Count > 0) { Remember(replaced, EndedCredentials.Replaced); }
         }
         return true;
@@ -926,11 +931,13 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         log($"agent credentials: {why}; no agent credential is accepted or issued until it is fixed");
     }
 
-    void Save()
+    void Save() => Save(records);
+
+    void Save(IReadOnlyCollection<Record> which)
     {
         if (problem is not null) { throw new IOException("the credential store is faulted; no changes were saved"); }
         var temp = path + ".tmp";
-        File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(new Saved(1, [.. records]), Json));
+        File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(new Saved(1, [.. which]), Json));
         File.Move(temp, path, overwrite: true);
     }
 
