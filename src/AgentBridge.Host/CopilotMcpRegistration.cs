@@ -26,7 +26,7 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
     static byte[] Edit(byte[] bytes, int start, int end, byte[] replacement)
         => [.. bytes.AsSpan(0, start), .. replacement, .. bytes.AsSpan(end)];
 
-    public static CopilotMcpRegistration Plan(string home, string profile, string executable, bool install, bool refreshOnly = false, string? configPath = null)
+    public static CopilotMcpRegistration Plan(string home, string profile, string executable, bool install, bool refreshOnly = false, string? configPath = null, string[]? args = null)
     {
         var path = configPath ?? System.IO.Path.Combine(home, "mcp-config.json");
         var ownerPath = System.IO.Path.Combine(home, "agent-bridge-mcp.json");
@@ -48,7 +48,7 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
             throw new InvalidOperationException("Both slipgates and agent-bridge MCP entries exist; inspect them before setup. No changes made.");
         property ??= legacy;
         var native = new Dictionary<string, object> { ["type"] = configPath == null ? "local" : "stdio",
-            ["command"] = executable, ["args"] = new[] { "mcp" } };
+            ["command"] = executable, ["args"] = args ?? ["mcp"] };
         if (configPath == null) native["tools"] = new[] { "*" };
         var manual = JsonSerializer.SerializeToElement(native);
         native["env"] = new Dictionary<string, string>

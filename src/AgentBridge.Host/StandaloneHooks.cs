@@ -435,7 +435,30 @@ public sealed partial class StandaloneHooks(
             throw new InvalidOperationException("Turn on agent messaging before setting up its MCP server.");
         if (enabled && !File.Exists(executable))
             throw new InvalidOperationException("The native MCP server is missing beside the hook; reinstall the app.");
-        return CopilotMcpRegistration.Plan(homes.Copilot, profile, executable, enabled, refreshOnly);
+        var command = enabled ? Mcp() : McpCommand.Direct(executable);
+        return CopilotMcpRegistration.Plan(homes.Copilot, profile, command.Command, enabled, refreshOnly, args: command.Args);
+    }
+
+    McpCommand? mcp;
+
+    // Why the last staging fell back to the host itself, for the host's log; null when it did not.
+    internal string? McpShimProblem { get; private set; }
+
+    // The command agents' CLIs run as this profile's MCP server (McpShimStage), worked out once per host: its files do not change under it.
+    internal McpCommand Mcp() => mcp ??= McpShimStage.Prepare(profile, Path.GetDirectoryName(Path.GetFullPath(hookSource))!,
+        new[] { "copilot", "claude", "codex" }.Select(agent => Path.Combine(Home(agent), "agent-bridge-mcp.json")).Select(ReadOrEmpty),
+        problem => McpShimProblem = problem);
+
+    // At serve start: a profile whose registrations ever used the shim gets this host in the shim's pointer, whichever agent registered it.
+    internal void RefreshMcpPointer()
+    {
+        if (Directory.Exists(Path.Combine(Runtime, "mcp"))) { _ = Mcp(); }
+    }
+
+    static string ReadOrEmpty(string path)
+    {
+        try { return File.ReadAllText(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ""; }
     }
 
     internal AgentMcpRegistrationNotice? MessagingMcp(bool enabled, bool ownedOnly = false)

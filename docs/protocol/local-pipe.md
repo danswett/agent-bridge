@@ -1113,18 +1113,26 @@ and older apps never implicitly opt in. `host.settings` accepts the same explici
 when messaging is on. Messaging off removes only this profile's owned Copilot MCP entry.
 Setup/settings results and `host.status.mcpRegistration` expose `{configPath, backupPath?,
 migrated}` only after a changed registration; repeated/no-op operations clear the notice.
-Registration uses the packaged `agent-bridge-host.exe mcp`, never a repository or Node script.
+Registration uses the packaged host, never a repository or Node script: an installed host (one running from
+`<root>\current` or `<root>\slots\<name>`, with `<root>\Update.exe`) registers the MCP shim below; anything else
+registers `agent-bridge-host.exe mcp` as before, as does an installed host whose shim cannot be staged (the
+host's log says why).
 On startup/update only a previously owned registration is refreshed, subject to read-only
 and messaging/kill guards; a deleted entry requires fresh setup consent, not automatic recreation.
 Existing stdio MCP children are not serving-host update blockers.
 
 The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
-is not registered yet. Run from outside the installation, it relays stdio to `agent-bridge-host mcp`, started
-only from the host its pointer names inside `--install`, with every recorded SHA-256 matching and the files held
-open until the start. When an update ends that server, its unanswered calls get an error saying they may have
-taken effect; the next call starts it again, replaying the client's `initialize` first. The token reaches the
-server only through inherited environment. A host whose parent is the shim and that has no agent above it is
-classed Other, never the host's command line.
+is what Copilot, Claude and Codex run, from a copy outside the installation, since Update.exe ends every
+process inside it: `<profile>\runtime\mcp`, private to the user (a protected DACL granting only them), holds
+`<sha256>\agent-bridge-mcp.exe`, never overwritten, and `host.json`, the pointer: the serving host's path and
+the SHA-256 of `agent-bridge-host.exe` and `agent-bridge-host.dll`. Each host start rewrites the pointer when the
+folder exists, and deletes older copies no ownership record names and no CLI still runs. The startup refresh
+moves an owned Copilot entry to the shim; Claude and Codex entries move at their next setup. The shim relays
+stdio to `agent-bridge-host mcp`, started only from the host its pointer names inside `--install`, with every
+recorded SHA-256 matching and the files held open until the start. When an update ends that server, its
+unanswered calls get an error saying they may have taken effect; the next call starts it again, replaying the
+client's `initialize` first. The token reaches the server only through inherited environment. A host whose
+parent is the shim and that has no agent above it is classed Other, never the host's command line.
 
 ## The host without the relay
 
