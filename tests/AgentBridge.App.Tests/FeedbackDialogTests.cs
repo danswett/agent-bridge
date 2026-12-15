@@ -18,8 +18,9 @@ public sealed class FeedbackDialogTests
         while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AgentBridge.slnx"))) { dir = dir.Parent; }
         return dir!.FullName;
     }
-    static object Make(Source? source = null, Sender? sender = null, PreviousRun? recovery = null, FeedbackAvailability availability = FeedbackAvailability.NoRelay) => Activator.CreateInstance(Dialog.Value,
-        BindingFlags.Instance | BindingFlags.NonPublic, null, [source, sender, "session-one", "Build fix", (Func<Task<byte[]?>>)(() => Task.FromException<byte[]?>(new InvalidDataException())), recovery, availability], null)!;
+    static object Make(Source? source = null, Sender? sender = null, PreviousRun? recovery = null, FeedbackAvailability availability = FeedbackAvailability.NoRelay,
+        bool autoSend = true, Action<FeedbackBundle>? declined = null) => Activator.CreateInstance(Dialog.Value,
+        BindingFlags.Instance | BindingFlags.NonPublic, null, [source, sender, "session-one", "Build fix", (Func<Task<byte[]?>>)(() => Task.FromException<byte[]?>(new InvalidDataException())), recovery, availability, autoSend, declined], null)!;
     static object? Read(object view, string name) => Dialog.Value.GetProperty(name)!.GetValue(view);
     static void Act(object view, string name) => Dialog.Value.GetMethod(name)!.Invoke(view, null);
 
@@ -74,6 +75,23 @@ public sealed class FeedbackDialogTests
         Assert.StartsWith(result, (string)Read(view, "ResultText")!);
         Assert.Contains(notice, (string)Read(view, "RecoveryText")!);
         Assert.Equal("", Read(view, "Availability"));
+    }
+
+    [Fact]
+    public void With_automatic_crash_reports_off_the_recovery_dialog_offers_send_and_closing_declines()
+    {
+        var source = new Source();
+        var sender = new Sender("sent");
+        var declined = new List<FeedbackBundle>();
+        var view = Make(source, sender, new PreviousRun(true, "1.2.3"), autoSend: false, declined: declined.Add);
+        Act(view, "Open");
+        Assert.Contains("ready to send if you choose Send", (string)Read(view, "RecoveryText")!);
+        Assert.Empty(sender.Bundles);
+        Assert.True((bool)Read(view, "SendVisible")!);
+        Assert.False((bool)Read(view, "OptionalVisible")!);
+        Act(view, "CloseReport");
+        Assert.Same(source.Bundle, Assert.Single(declined));
+        Assert.Empty(sender.Bundles);
     }
 
     [Theory]

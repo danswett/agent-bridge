@@ -253,11 +253,12 @@ public partial class App : Application
             // #742: a host or hook crash's report is built from its run, not read from the app's own custody store.
             if (HostCrashOffer.IsComponent(recovery))
             {
-                return new FeedbackDialog(new RunRecoverySource(recovery!), sender, recovery: recovery);
+                return new FeedbackDialog(new RunRecoverySource(recovery!), sender, recovery: recovery, autoSend: prefs.AutoSendCrashReports);
             }
             if (recovery is not null)
             {
-                return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery)
+                return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery,
+                    autoSend: prefs.AutoSendCrashReports, declined: report => marker.Reports.Discard(report))
                     : new FeedbackDialog(recovery: recovery);
             }
             var selected = feedbackMain.Selected;

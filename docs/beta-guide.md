@@ -659,7 +659,9 @@ them. "What's included" lists each part, and the preview shows exactly what is s
 When the app did not close cleanly, the next launch opens a crash report and sends it once without a
 click. A crash report holds only the app version, when and at which stage it stopped, how long it
 was stalled, how many unclean exits there were, and the exception's type and error code: no stack,
-log text, paths or session content.
+log text, paths or session content. To review each one first, turn off Settings > This app >
+**Send crash reports automatically**: the report then waits for **Send**, and closing it unsent
+discards it.
 
 ## Uninstall
 
