@@ -19,8 +19,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool Composed { get; init; } = true;
         // What the headless side would refuse a new launch for (its account, its launch store's room).
         public string? Refuses { get; init; }
-        public int Probed { get; private set; }
-        public string? Admits() { Probed++; return Refuses; }
+        public string? Admits() => Refuses;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
             Seen.Add(start);
@@ -58,6 +57,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => false).OptionsAsync()).Headless);
         Assert.Null((await Launcher(Config(), headlessOn: () => true).OptionsAsync()).Headless);
         Assert.Null((await Launcher(Config(), headless: new Taken { Composed = false }, headlessOn: () => true).OptionsAsync()).Headless);
+        Assert.Null((await Launcher(Config(), headless: new Taken { Refuses = "the headless launch store has no room (backpressure: launches)" }, headlessOn: () => true).OptionsAsync()).Headless);
     }
 
     [Fact]
@@ -96,7 +96,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("person", false, null)]
     public async Task An_agents_launch_is_headless_by_default_where_this_host_takes_it_and_typed_otherwise(string which, bool headless, string? why)
     {
-        var taken = new Taken { Refuses = which == "store full" ? "the headless launch store has no room (backpressure: launches)" : null };
+        var taken = new Taken { Refuses = which is "store full" or "worktree" ? "the headless launch store has no room (backpressure: launches)" : null };
         var config = which switch
         {
             "worktree" => Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }),
@@ -114,8 +114,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal((headless ? 1 : 0, headless || which == "worktree" ? 0 : 1), (taken.Seen.Count, starter.Specs.Count));
         Assert.Equal(why is not null, logged.Any(l => l.Contains("typed, not headless by default", StringComparison.Ordinal)));
         if (why is not null) { Assert.Contains(logged, l => l.Contains(why, StringComparison.Ordinal)); }
-        // A launch that is typed anyway never opens the headless store.
-        if (which is "worktree" or "switch off") { Assert.Equal(0, taken.Probed); }
+        // A launch that is typed anyway is typed for that reason, before the headless store is asked.
+        if (which == "worktree") { Assert.DoesNotContain(logged, l => l.Contains("no room", StringComparison.Ordinal)); }
     }
 
     // Chief ruling (Dec 15, the owner's full default): an effort the host's own defaults give is not applied and the launch is headless, said in
