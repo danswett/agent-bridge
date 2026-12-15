@@ -272,4 +272,88 @@ public sealed class CopilotMcpSetupTests : IDisposable
         await Assert.ThrowsAsync<InvalidOperationException>(() => Scope(control, "same-person", consent: true));
         Assert.False(File.Exists(Config));
     }
+
+    string Ownership => Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-mcp.json");
+    JsonNode? Slipgates() => JsonNode.Parse(File.ReadAllText(Config), documentOptions: new() { CommentHandling = JsonCommentHandling.Skip })!["mcpServers"]!["slipgates"];
+
+    [Fact]
+    public async Task Serve_start_registers_slipgates_once_messaging_is_on_and_Copilot_is_set_up()
+    {
+        PersonalConfig();
+        Assert.Null(setup.AutoRegisterMcp());
+        Assert.Null(Slipgates());
+        Assert.True((await Install(false)).Completed);
+        Assert.Null(Slipgates());
+
+        var line = setup.AutoRegisterMcp();
+
+        Assert.StartsWith($"[{StandaloneHooks.AutoMcpCode}] slipgates registered", line);
+        Assert.Equal(Source, (string?)Slipgates()!["command"]);
+        Assert.Contains("personal", File.ReadAllText(Config));
+        Assert.NotNull(setup.McpRegistration);
+        Assert.Null(setup.AutoRegisterMcp());
+    }
+
+    [Fact]
+    public async Task Serve_start_does_not_register_while_messaging_is_off_or_the_host_is_read_only()
+    {
+        PersonalConfig();
+        var original = File.ReadAllBytes(Config);
+        Assert.True((await Install(false)).Completed);
+        readOnly = "fixture read-only";
+        Assert.Null(setup.AutoRegisterMcp());
+        readOnly = null;
+        new AgentBridge.Host.Lite.LiteKill(Profile).Kill();
+        Assert.Null(setup.AutoRegisterMcp());
+        Assert.Equal(original, File.ReadAllBytes(Config));
+    }
+
+    [Fact]
+    public async Task Serve_start_never_writes_over_a_foreign_slipgates_entry()
+    {
+        Assert.True((await Install(false)).Completed);
+        File.WriteAllText(Config, """{"mcpServers":{"slipgates":{"type":"local","command":"C:\\someone-else.exe","args":["mcp"],"tools":["*"]}}}""");
+        var original = File.ReadAllBytes(Config);
+
+        var line = setup.AutoRegisterMcp();
+
+        Assert.StartsWith($"[{StandaloneHooks.AutoMcpCode}] not registered: ", line);
+        Assert.Equal(original, File.ReadAllBytes(Config));
+        Assert.False(File.Exists(Ownership));
+    }
+
+    [Fact]
+    public async Task An_entry_the_person_removed_is_not_added_again_until_they_turn_messaging_on_themselves()
+    {
+        PersonalConfig();
+        Assert.True((await Install(false)).Completed);
+        Assert.NotNull(setup.AutoRegisterMcp());
+        PersonalConfig();
+        var removed = File.ReadAllBytes(Config);
+
+        Assert.Contains("not added again", setup.AutoRegisterMcp());
+        Assert.False(File.Exists(Ownership));
+        Assert.Contains("removed slipgates earlier", setup.AutoRegisterMcp());
+        Assert.Equal(removed, File.ReadAllBytes(Config));
+
+        Assert.NotNull(setup.MessagingMcp(true));
+        Assert.NotNull(Slipgates());
+        Assert.Null(setup.AutoRegisterMcp());
+    }
+
+    [Fact]
+    public async Task Removing_Copilots_setup_keeps_slipgates_out_of_a_later_setup_without_the_MCP_tick()
+    {
+        PersonalConfig();
+        Assert.True((await Install()).Completed);
+        Assert.True((await setup.ApplyAsync(new("copilot", "remove"))).Completed);
+        Assert.True((await Install(false)).Completed);
+
+        Assert.Contains("removed slipgates earlier", setup.AutoRegisterMcp());
+        Assert.Null(Slipgates());
+
+        Assert.True((await Install()).Completed);
+        Assert.NotNull(Slipgates());
+        Assert.Null(setup.AutoRegisterMcp());
+    }
 }

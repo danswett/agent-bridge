@@ -295,7 +295,7 @@ public sealed partial class StandaloneHooks(
         if (otherMcp != null) { await otherMcp(ct); }
         RefreshHook();
         mcp?.Apply(output);
-        if (mcp != null) { McpRegistration = mcp.Notice; }
+        if (mcp != null) { McpRegistration = mcp.Notice; ClearMcpOptOut(); }
         instructions.Apply(InstructionBackup(agent));
         if (root is not null) { DurableFile.Replace(path, Bytes(root), before); }
         else
@@ -373,6 +373,8 @@ public sealed partial class StandaloneHooks(
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, MigrationRecord.Hash(owner));
         mcp?.Apply(output);
+        // A person removing Copilot's setup removed slipgates with it; a later setup without the MCP tick must not bring it back at serve start.
+        if (agent == "copilot") { SetMcpOptOut("the person removed Copilot's setup"); }
         if (agent == "codex")
         {
             if (present)
@@ -484,7 +486,75 @@ public sealed partial class StandaloneHooks(
         if (active() is { } why) { throw new InvalidOperationException($"MCP setup is unavailable while this host is read-only: {why}"); }
         var plan = McpPlan(enabled, refreshOnly: ownedOnly);
         plan.Apply();
+        // A person's own press (Settings messaging on, with its confirm) is a fresh consent: it clears an earlier opt-out.
+        if (enabled && !ownedOnly) { ClearMcpOptOut(); }
         return McpRegistration = plan.Notice;
+    }
+
+    // The fixed code the serve-start registration's one log line starts with (Chief, Dec 15).
+    internal const string AutoMcpCode = "mcp-auto-register";
+    // Written when the person removed the slipgates entry the host registered, or removed Copilot's setup; while it is
+    // there the serve-start registration never adds slipgates again. Only a person's own registration clears it.
+    string McpOptOut => Path.Combine(profile, "mcp-optout.json");
+    void ClearMcpOptOut()
+    {
+        if (File.Exists(McpOptOut)) { File.Delete(McpOptOut); }
+    }
+    void SetMcpOptOut(string why)
+    {
+        if (!File.Exists(McpOptOut)) { DurableFile.Replace(McpOptOut, Bytes(new JsonObject { ["version"] = 1, ["why"] = why, ["at"] = DateTimeOffset.UtcNow.ToString("O") }), null); }
+    }
+
+    // At serve start: with agent messaging on and Copilot set up for this profile, the host registers slipgates as
+    // Copilot's MCP server itself, so no person has to press anything for their agents to message (Chief, Dec 15). It
+    // never writes over a foreign or edited entry (the plan refuses one), never re-adds an entry the person removed
+    // (McpOptOut), and registers what Mcp() says: the shim, or the host itself while mcp.shim is false. Returns the one
+    // line to log, starting with [mcp-auto-register], or null when there is nothing to say (already owned, messaging
+    // off, Copilot not set up).
+    internal string? AutoRegisterMcp()
+    {
+        using var held = Lock(profile);
+        if (active() is not null || !AgentBridge.Host.Lite.LiteKill.IsOn(profile)) { return null; }
+        var copilotOwner = Path.Combine(homes.Copilot, OwnerFile);
+        JsonObject? setup;
+        try { setup = File.Exists(copilotOwner) ? Read(copilotOwner) : null; }
+        catch (Exception e) when (e is JsonException or InvalidDataException or IOException or UnauthorizedAccessException) { setup = null; }
+        if (setup is null || (bool?)setup["setupCompleted"] != true || (string?)setup["profile"] is not { } owner || !Same(owner, profile)) { return null; }
+        var config = Path.Combine(homes.Copilot, "mcp-config.json");
+        var ownership = Path.Combine(homes.Copilot, "agent-bridge-mcp.json");
+        try
+        {
+            if (File.Exists(ownership))
+            {
+                if (McpEntryPresent(config)) { return null; }
+                // The host registered it and the person took it out: drop the host's claim and remember the choice.
+                McpPlan(false).Apply();
+                SetMcpOptOut("the person removed the slipgates entry the host registered");
+                return $"[{AutoMcpCode}] slipgates was removed from {config} by hand, so it is not added again; turning agent messaging on in Settings registers it";
+            }
+            if (File.Exists(McpOptOut)) { return $"[{AutoMcpCode}] not registered: the person removed slipgates earlier ({McpOptOut}); turning agent messaging on in Settings registers it"; }
+            var plan = McpPlan(true);
+            plan.Apply();
+            McpRegistration = plan.Notice;
+            return $"[{AutoMcpCode}] slipgates registered as Copilot's MCP server in {config}, running {Mcp().Command}, as agent messaging is on";
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            return $"[{AutoMcpCode}] not registered: {e.Message}";
+        }
+    }
+
+    static bool McpEntryPresent(string config)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllBytes(config), new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+            return document.RootElement.TryGetProperty("mcpServers", out var servers) && servers.ValueKind == JsonValueKind.Object
+                && (servers.TryGetProperty("slipgates", out _) || servers.TryGetProperty("agent-bridge", out _));
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        // Unreadable is not "removed": leave it to the owned refresh, which reports it.
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return true; }
     }
 
     public static void Refresh(string profile, string source)
