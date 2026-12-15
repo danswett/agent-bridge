@@ -809,6 +809,30 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Empty(updates.Asks);
     }
 
+    // Eng's conditions for dropping Update now's cap: Update now stays a person's signed press (never another machine's host, where an
+    // agent acts), and manage.restart keeps the remote-restart cap exactly as it was. Update nows spend none of it, so a
+    // person's remote restarts get every slot, and the one past them is still refused.
+    [Fact]
+    public async Task Without_its_cap_Update_now_is_still_a_persons_press_only_and_manage_restart_keeps_its_cap()
+    {
+        var (phone, ch) = await OpenAsync();
+        await UpdateNowAsync(phone, ch);
+        Compose();
+        await UpdateNowAsync(phone, ch);
+        Compose();
+        for (var i = 0; i < Shared; i++) { await RemoteRestartAsync(phone, ch); }
+
+        var response = await ch.RequestAsync(ManageProtocol.Restart, new ManageCommand { Command = Sign(phone.Key, null, ManageProtocol.Restart) });
+        var capped = response.GetProperty("result").Deserialize<ManageResult>(ProtocolJson.Options)!;
+        Assert.Equal((ManageOutcome.Refused, ManageReason.RateLimited), (capped.Outcome, capped.Reason));
+
+        var asks = updates.Asks.Count;
+        var (box, boxCh) = await OpenAsync("Box", "host");
+        var refused = await PressAsync(boxCh, Press(box));
+        Assert.Equal(UpdateAck.Refused, refused.Outcome);
+        Assert.Equal(asks, updates.Asks.Count);
+    }
+
     [Fact]
     public async Task Update_now_spends_no_restart_slot()
     {
