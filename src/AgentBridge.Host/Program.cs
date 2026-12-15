@@ -1170,6 +1170,18 @@ async Task<int> ServeAsync(HostHandover handover)
     hostRoster.Changed += liteRegistry.Refresh;
     var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteMode, () => identity.Account?.AccountId, samePcPin.AccountGate,
         recentFleetActivity, displayRoster: liteRegistry);
+    // HOLD plan B1b: a stuck box is flagged to the Chief's seat holder (its host from the registry, as fleet.find role finds it), here or by
+    // agent.mailbox.flag on the peer link, and a same-account host's flag is served here. Neither while FleetMode is off or this host is read-only.
+    if (liteDeliver.OfferFlag is { } offerFlag)
+    {
+        bool FlagsOn() => liteMode.On && ServeReadOnly() is null;
+        string? ChiefRole() => HostSettings.Load(identity.Folder).Settings.Agents.ChiefRole;
+        bool Live(string id) => source.ProcessOf(id) is not null;
+        liteDeliver.MailboxFlag = new AgentBridge.Host.Lite.MailboxFlagSender(FlagsOn, ChiefRole, roleSeats,
+            (id, ct) => AgentBridge.Host.Fleet.FleetList.HostOfAsync(liteFleetRoster, id, null, ct), liteLink, offerFlag, Live, Log).Flag;
+        service.MailboxFlags = new AgentBridge.Host.Lite.MailboxFlagReceiver(FlagsOn, ChiefRole, roleSeats,
+            async (machine, id, ct) => await AgentBridge.Host.Fleet.FleetList.HostOfAsync(liteFleetRoster, id, machine, ct) == machine, Live, offerFlag, log: Log);
+    }
     launcher.NamedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log).RunAsync;
     AgentPipeLaunch? grantPipe = null;
     FleetStopCommands? fleetStop = null;

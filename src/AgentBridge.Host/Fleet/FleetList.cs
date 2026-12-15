@@ -654,6 +654,18 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             : throw new InvalidOperationException($"refused: fleet.find role {name} has no holder");
     }
 
+    // HOLD plan B1b: where a session runs now, by fleet.find's own match over one fresh registry read: the machine of its one live row
+    // (present, for the lite registry), else null. A role seat names its holder's session; its host comes only from here.
+    internal static async Task<string?> HostOfAsync(IScopedFleetRoster registry, string sessionId, string? machine, CancellationToken ct)
+    {
+        using var pin = RegistryReads.PinAccount();
+        using var fresh = RegistryReads.Scope(true);
+        var snapshot = await registry.ReadForIdAsync(sessionId, machine, ct);
+        if (string.IsNullOrWhiteSpace(snapshot.FleetScope)) { throw new InvalidOperationException("refused: fleet.find has no authenticated account scope"); }
+        var found = snapshot.CompleteRead(() => Find(snapshot, sessionId, machine, DateTimeOffset.UtcNow, out var outcome) is var r && outcome == "found" ? r : "");
+        return found is string ? null : JsonSerializer.SerializeToNode(found, ProtocolJson.Options)?["session"]?["machine"]?.GetValue<string>();
+    }
+
     // A row or coverage refusal may clear with the next publication, so it gets the same bounded backoff as an outage.
     internal static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.ReconnectPending
         || e is InvalidOperationException && (e.Message is "refused: " + FleetLookupOutcome.CoverageUnknown or "refused: " + FleetLookupOutcome.TargetUnreachable or PublicationPending

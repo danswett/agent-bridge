@@ -5,7 +5,7 @@ using AgentBridge.Host.Lite;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-// HOLD plan B1a: agent.mailbox.flag's receiver, dark (docs/design/doorbell-mailbox-delivery.md, "The stuck flag across hosts").
+// HOLD plan B1a: agent.mailbox.flag's receiver (docs/design/doorbell-mailbox-delivery.md, "The stuck flag across hosts").
 public sealed class MailboxFlagReceiverTests
 {
     const string S = "11111111-2222-4333-8444-555555555555", Chief = "66666666-7777-4888-8999-aaaaaaaaaaaa", Since = "2026-12-13T10:00:00+00:00";
@@ -30,7 +30,7 @@ public sealed class MailboxFlagReceiverTests
     readonly MailboxFlagReceiver receiver;
 
     public MailboxFlagReceiverTests() => receiver = new(() => on, () => role, seats,
-        (m, s) => { listedReads++; return m == Peer.PeerId && s == S && listedOk; }, c => liveOk,
+        (m, s, _) => { listedReads++; return Task.FromResult(m == Peer.PeerId && s == S && listedOk); }, c => liveOk,
         (c, t) => { if (offerThrows) { throw new InvalidOperationException(); } offered.Add((c, t)); }, clock);
 
     static string Body(string session = S, string reason = "\"reader-unproven\"", string held = "2", string since = "\"" + Since + "\"",

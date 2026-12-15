@@ -70,6 +70,16 @@ public static class LiteComposition
         gates = [.. gates, new RestrictionsOffGate(open, currentSettings)];
         var targetFence = TargetFence(launches, fenceSettings, modeOn, open);
         InboxReadOps? inbox = null;
+        LiteDeliver? deliver = null;
+        // A stuck box's flag to the Chief session live here (HOLD plan B1b: its seat's holder, from MailboxFlagSender or a peer's checked
+        // agent.mailbox.flag), as ordinary agent-class mail from the host, so it is filed or typed like any other.
+        void OfferFlag(string chief, string text)
+        {
+            var process = source.ProcessOf(chief) ?? throw new InvalidOperationException("the Chief is not live here");
+            var request = Guid.NewGuid();
+            var item = new DeliveryQueueItem(request, chief, chief, new DeliverySender("agent-bridge-host"), text, account() ?? "", process, DateTimeOffset.UtcNow);
+            lane!.Offer(request, chief, item.Sender, text, () => true, durable: item);
+        }
         if (gate is not null)
         {
             // O1 (amendment a): a relay item also needs its sender host still pinned in this account's own-peer record.
@@ -83,22 +93,18 @@ public static class LiteComposition
                 recovery: recovery) { RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
                     id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers),
-                // Owner (Dec 13): a stuck box is flagged to the Chief; until role send ships only this host's own Chief session is reached
-                // (Chief S53, plan A), as ordinary agent-class mail from the host, so it is filed or typed like any other.
-                Flag = (stuck, text) =>
+                // Owner (Dec 13): a stuck box is flagged to the Chief. HOLD plan B1b: to its seat's holder, here or on its host, through the
+                // sender the host sets once its seat client, registry and peer link exist (Program); until then it is logged only.
+                Flag = (stuck, hold) =>
                 {
-                    if (HostSettings.Load(folder).Settings.Agents.ChiefRole is not { } role ||
-                        source.Snapshot().FirstOrDefault(s => launcher.LaunchRole(s.Id) == role)?.Id is not { } chief || chief == stuck ||
-                        source.ProcessOf(chief) is not { } process) { log($"mailbox stuck: no Chief session on this host; logged only ({stuck})"); return; }
-                    var request = Guid.NewGuid();
-                    var item = new DeliveryQueueItem(request, chief, chief, new DeliverySender("agent-bridge-host"), text, account() ?? "", process, DateTimeOffset.UtcNow);
-                    lane!.Offer(request, chief, item.Sender, text, () => true, durable: item);
+                    if (deliver?.MailboxFlag is { } flag) { flag(stuck, hold); }
+                    else { log($"mailbox stuck: flag to the Chief not offered (unavailable) session={stuck}"); }
                 } };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
-        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
+        return deliver = new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, OfferFlag = lane is null ? null : OfferFlag, Notices = notices };
     }
 
     // The mailbox setting the lane runs: only the default profile on a writable host uses it; any other host is off.

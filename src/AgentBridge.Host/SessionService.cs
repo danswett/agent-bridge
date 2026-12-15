@@ -270,7 +270,7 @@ public sealed class SessionService
     // #5551 S3 row 2: answers a target host's start-slot revalidation for a launch this host forwarded; set where the credential store exists.
     public Lite.LaunchSlotResponder? LaunchSlotResponder { get; set; }
     public Lite.FleetFlags? FleetFlags { get; init; } // fleet.flags.set (#6873), LocalApi admits only the person; agent.fleet.flags from peers
-    public Lite.MailboxFlagReceiver? MailboxFlags { get; init; } // agent.mailbox.flag from peers (HOLD plan B1a); dark: nothing sets it until B1b
+    public Lite.MailboxFlagReceiver? MailboxFlags { get; set; } // agent.mailbox.flag from peers (HOLD plan B1); set beside the sender (Program)
     public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
     // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
     // null until the mailbox is activated (#5865), as on the pipe.

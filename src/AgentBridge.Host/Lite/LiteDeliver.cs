@@ -53,6 +53,10 @@ public sealed class LiteDeliver(
     internal LaneNoticeSink? Notices { get; init; }
     // #5865: the lane's mailbox reads (LocalApi inbox.read); null without a lane.
     internal InboxReadOps? Inbox { get; init; }
+    // HOLD plan B1b: offers a stuck box's flag to the Chief session live here (null without a lane); and the sender the host sets once
+    // its seat client, registry and peer link exist (null: a stuck flag is logged only).
+    internal Action<string, string>? OfferFlag { get; init; }
+    internal Action<string, MailboxStuck>? MailboxFlag { get; set; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
 

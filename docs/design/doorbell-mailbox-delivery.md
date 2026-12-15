@@ -582,15 +582,15 @@ too, and migration tries again every minute (`Refile`). The setting turned off i
 of the typed route, not a fallback, so it releases the hold. A hold still standing after 10 minutes
 (`StuckAfter`) is flagged once in the host log, and owner words going first do not restart its clock:
 `mailbox stuck: session=<id> reason=reader-unproven|probe-unfit|mailbox-unfiled held=<count> since=<time>`,
-beside the `mailbox hold:` line logged when it starts. The stuck box is also flagged to the Chief: a host
-running the Chief's session (`agents.chiefRole`) offers it one message from `agent-bridge-host` (session,
-reason, held count), at most once per stuck session per hour; other hosts log only until B1 (below) ships. Every host also shows it on the session itself, `mailboxStuck` (reason, the agent and system mail held now, since; [v1-sessions.md](../protocol/v1-sessions.md)), the app's and the PWA's Details row "Mail stuck", gone once the hold ends or holds nothing. A restarted process gets its own probe at once. Owner
+beside the `mailbox hold:` line logged when it starts. The stuck box is also flagged to the Chief: the host
+offers one message from `agent-bridge-host` (session, reason, held count) to the holder of its `agents.chiefRole`
+seat, here or on the holder's host (B1, below), and tries again at most once per stuck session per hour while the hold stands. Every host also shows it on the session itself, `mailboxStuck` (reason, the agent and system mail held now, since; [v1-sessions.md](../protocol/v1-sessions.md)), the app's and the PWA's Details row "Mail stuck", gone once the hold ends or holds nothing. A restarted process gets its own probe at once. Owner
 words never wait, and a granted urgent agent item, which stays typed even for a proven reader, does
 not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
 `--profile` is named: only the `default` profile activates the mailbox.
 
-**The stuck flag across hosts (HOLD plan B1; B1a, the receiver, is built dark, nothing constructs it,
-so the op stays unknown until B1b wires it; the rest is design only).** Chief S53
+**The stuck flag across hosts (HOLD plan B1; built: B1a, the receiver, and B1b, the sender and the
+composition).** Chief S53
 ruled (Dec 14, 2026, 04:34 PT) that B2, the card field above, goes first, and B1 after production role
 seats. B1 lets the host holding a stuck box reach the Chief wherever the Chief runs. It reuses what
 exists: the role seat store (`roleSeatsV1`, `IRoleSeatClient`), the registry lookup `fleet.find role`
@@ -600,12 +600,14 @@ principal, so it has no chain or provenance to carry, and the op carries no text
 
 - **Finding the Chief.** At each flag, the host reads the seat of its own `agents.chiefRole` through its
   seat client and takes the holder's host from the registry, never from the seat, as `fleet.find role`
-  does. A holder on this host gets today's local item. This also fixes a gap in the local path, which
-  finds the Chief by `launcher.LaunchRole` and so misses a person-started Chief that claimed its seat
+  does. A holder on this host gets today's local item. This also fixes a gap in the old local path, which
+  found the Chief by `launcher.LaunchRole` and so missed a person-started Chief that claimed its seat
   with `agents claim-seat`. With no `chiefRole`, no seat (`unavailable`), no holder, or a holder whose
-  host is not present, the host logs `mailbox stuck: flag to the Chief not offered (<code>)`.
-- **Retry.** Today a hold is flagged once, when it first passes `StuckAfter`, and `FlagEvery` is only
-  a cooldown, so a flag that is not offered is lost. B1 makes `FlagEvery` a retry: while the hold
+  host is not present, the host logs `mailbox stuck: flag to the Chief not offered (<code>)`. A holder
+  elsewhere is sent the op below on the peer link remote launch uses (one hop, own account); a refusal
+  is logged `mailbox stuck: flag to the Chief refused (<code>)` and a failure `... failed (<error>)`.
+- **Retry.** Before B1 a hold was flagged once, when it first passed `StuckAfter`, and `FlagEvery` was only
+  a cooldown, so a flag that was not offered was lost. B1 makes `FlagEvery` a retry: while the hold
   stands, the lane's first look at least `FlagEvery` after the last try flags it again, whether that try
   was offered, refused or failed. The lane looks at least every `Reprobe` or `Refile` while it holds.
 - **The op.** `agent.mailbox.flag`, host role only (RemoteAuthorization), one hop, never forwarded.

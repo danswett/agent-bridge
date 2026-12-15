@@ -1675,9 +1675,10 @@ anything else is an error and changes nothing. Result: `{ "applied": bool, "vers
 Applied only when newer (higher `version`, then greater `origin`); never forwarded as such, and never lifts a kill
 ([fleet-flags.md](../design/fleet-flags.md#propagation-slice-1b)).
 
-### `agent.mailbox.flag` (stuck mailbox flag to the Chief, HOLD plan B1a; dark)
+### `agent.mailbox.flag` (stuck mailbox flag to the Chief, HOLD plan B1)
 
-Built but not wired: nothing constructs the receiver yet, so a host answers it as an unknown op until B1b
+A host whose session's mailbox is stuck sends it to the host of its `agents.chiefRole` seat's holder (HOLD plan B1b), and the receiver
+serves it once the host's lane, seat client and peer link exist
 ([doorbell-mailbox-delivery.md](../design/doorbell-mailbox-delivery.md), "The stuck flag across hosts").
 Host to host only, one hop, never forwarded. Request `data`, exactly these fields, each once:
 `{ "v": 1, "session": "<full id>", "reason": "reader-unproven"|"probe-unfit"|"mailbox-unfiled", "held": 1-10000,

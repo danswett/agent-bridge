@@ -88,8 +88,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
     // The mailbox setting read without opening the lane, for a person route asked before the mailbox was ever opened.
     internal Func<bool>? MailboxOff { get; init; }
-    // A stuck mailbox hold's flag (stuck session, text), offered to this host's Chief session if it runs one (LiteComposition).
-    internal Action<string, string>? Flag { get; init; }
+    // A stuck mailbox hold's flag (stuck session, its hold), sent to the Chief's seat holder (LiteComposition, MailboxFlagSender).
+    internal Action<string, MailboxStuck>? Flag { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.

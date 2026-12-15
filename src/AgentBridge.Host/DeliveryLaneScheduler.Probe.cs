@@ -20,13 +20,13 @@ internal sealed partial class DeliveryLaneScheduler
     // Each held session's current hold, for its once-only log lines.
     readonly Dictionary<string, (DoorbellTarget Target, string Reason, DateTimeOffset Since, bool Flagged)> holds = new(StringComparer.Ordinal);
     readonly Dictionary<string, DateTimeOffset> refile = new(StringComparer.Ordinal);
-    // Owner (Dec 13): a stuck box is flagged to the Chief. Until role send ships, only a host running the Chief's session sends it, one
-    // system message per stuck session per FlagEvery (Chief S53, plan A); other hosts log only.
+    // Owner (Dec 13): a stuck box is flagged to the Chief, one system message per stuck session per FlagEvery (Chief S53, plan A).
+    // HOLD plan B1b: FlagEvery is a retry; while the hold stands, a look at least FlagEvery after the last try flags it again.
     internal static readonly TimeSpan FlagEvery = TimeSpan.FromHours(1);
-    // (stuck session, text): offered to this host's Chief, outside the scheduler lock, by the composition (LiteComposition).
-    internal Action<string, string>? Flag { get; init; }
+    // (stuck session, its hold): sent to the Chief's seat holder, outside the scheduler lock, by the composition (MailboxFlagSender).
+    internal Action<string, MailboxStuck>? Flag { get; init; }
     readonly Dictionary<string, DateTimeOffset> flagged = new(StringComparer.Ordinal);
-    readonly List<(string Session, string Text)> flags = [];
+    readonly List<(string Session, MailboxStuck Hold)> flags = [];
     // Incarnations whose probe sits whole in the box without its Enter, to submit as the composer's own text.
     readonly HashSet<DoorbellTarget> leftover = [];
 
@@ -64,7 +64,8 @@ internal sealed partial class DeliveryLaneScheduler
     // Under sync: the head is held mail the mailbox could not file (owner words or a granted urgent item at the head are not).
     bool HeldUnfiled(string session) => refile.ContainsKey(session) && Head(session) is { Sender: not DeliveryClass.Owner, Receiver: null };
 
-    // Under sync: logs a hold once when it starts (or its reason changes), and once more if it still stands after StuckAfter.
+    // Under sync: logs a hold once when it starts (or its reason changes), and once more if it still stands after StuckAfter; a stuck
+    // hold is flagged to the Chief at each look, at most once per FlagEvery (FlagChief).
     void Hold(string session, DoorbellTarget target, string reason, DateTimeOffset now)
     {
         var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).Count(i => i.Sender != DeliveryClass.Owner) : 0;
@@ -73,12 +74,13 @@ internal sealed partial class DeliveryLaneScheduler
             holds[session] = hold = (target, reason, now, false);
             Mailbox?.Log?.Invoke($"mailbox hold: session={session} reason={reason} held={count}");
         }
-        if (!hold.Flagged && now - hold.Since >= StuckAfter)
+        if (now - hold.Since < StuckAfter) { return; }
+        if (!hold.Flagged)
         {
             holds[session] = hold with { Flagged = true };
             Mailbox?.Log?.Invoke($"mailbox stuck: session={session} reason={reason} held={count} since={hold.Since:O}");
-            FlagChief(session, reason, count, hold.Since, now);
         }
+        FlagChief(session, reason, count, hold.Since, now);
     }
 
     // The session card's mailboxStuck (Chief S53, HOLD plan B2): a hold flagged stuck, with the mail it holds now; read on each commit.
@@ -92,12 +94,13 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
-    // Under sync: queues one flag per stuck session per FlagEvery; the next dispatch pass hands it to Flag outside the lock.
+    // Under sync: queues one try per stuck session per FlagEvery, whether the last was offered, refused or failed; the next dispatch
+    // pass hands it to Flag outside the lock.
     void FlagChief(string session, string reason, int count, DateTimeOffset since, DateTimeOffset now)
     {
         if (Flag is null || flagged.TryGetValue(session, out var last) && now - last < FlagEvery) { return; }
         flagged[session] = now;
-        flags.Add((session, StuckText(session, reason, count, since)));
+        flags.Add((session, new(reason, count, since)));
     }
 
     // The flag's one text, written by the host offering it: its own hold, or a checked agent.mailbox.flag naming the sending machine's id.
@@ -108,11 +111,11 @@ internal sealed partial class DeliveryLaneScheduler
     // Outside the scheduler lock, at the start of a dispatch pass. A flag that cannot be offered is logged, never thrown into the pass.
     void SendFlags()
     {
-        (string Session, string Text)[] due;
+        (string Session, MailboxStuck Hold)[] due;
         lock (sync) { due = [.. flags]; flags.Clear(); }
-        foreach (var (session, text) in due)
+        foreach (var (session, hold) in due)
         {
-            try { Flag!(session, text); }
+            try { Flag!(session, hold); }
             catch (Exception e) when (e is not OutOfMemoryException) { Mailbox?.Log?.Invoke($"mailbox stuck: flag to the Chief not offered ({e.GetType().Name})"); }
         }
     }
