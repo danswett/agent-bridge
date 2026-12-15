@@ -683,7 +683,9 @@ The CLI `send` and MCP `send_to_agent_session` share a typed send operation.
 The CLI alone projects its result to the [four CLI outcomes and exits](../host-replies.md#native-send-outcomes).
 CLI `--priority normal|urgent` (legacy `--urgent` remains),
 `--reason`, `--expects-reply`, `--session-id` and `--role` correspond to MCP `priority`,
-`reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`). MCP's optional `machine` is an exact
+`reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`); CLI `--attach <path>` (repeatable,
+resolved to a full path) corresponds to MCP `attachments` and the pipe's `attachments` array of full paths, at most 10
+([attachments](agent-lite.md#attachments-additive-slice-s1-no-version-change)). MCP's optional `machine` is an exact
 device-id pin. UUID/short-id and reply-requested sends resolve and freshly
 recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
 Both preserve `correlation`, `nothingSent`, `attention` and the request id.

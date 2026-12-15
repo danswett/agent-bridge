@@ -248,13 +248,13 @@ public static class McpTools
     // signs it as this session's credential, judges the target by the same-person rule (#5881) and audits it; every rule and code is the
     // host's. The common mapper preserves its evidence; MCP stays single-attempt so a caller timeout cannot leave a retry running.
     public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string? session, string text, CancellationToken ct = default,
-        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null)
+        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null, IReadOnlyList<string>? attachments = null)
     {
         // By role (R2, #6866) the target is the role's seat holder, resolved like an ID; the typed send checks the role.
         var byId = role is not null || machine is null || expectsReply || session!.Length != 29;
         using var error = new StringWriter();
-        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, Role: role)
-            : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply),
+        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, Role: role, Attachments: attachments)
+            : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply, Attachments: attachments),
             "", "default", null, CallAsync, error, ct: ct, retryBusy: false);
         var answer = JsonSerializer.SerializeToNode(result.Reply, ProtocolJson.Options)!.AsObject();
         answer["machine"] = machine;
