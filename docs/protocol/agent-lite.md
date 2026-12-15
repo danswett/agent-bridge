@@ -68,7 +68,14 @@ before its separate publication; a mismatch requires a new scope decision.
 `agent-bridge-host send --session-id <id> --text-file - [--machine <device-id>]
 [--request-id <id>] [--urgent --reason <text>] [--topic <word>] [--profile <name>]` reads UTF-8 text verbatim from stdin;
 `--text-file <path>` reads a UTF-8 file instead. Choose exactly one text source.
-The existing 4096-character and control-character limits still apply.
+The control-character limits still apply. Text over 4096 characters (u69), up to 104,857,600 characters,
+goes whole only to a session on this host (the target's device ID is the one this host's `hello` names):
+the command saves it as a UTF-8 `<guid>.md` in the `long-messages` folder of the data root, and
+`agent.send` carries a note naming that file instead (`This message is N characters, too long to send
+as text, so it is saved whole in <path>. Read that file in full.`). The receiving agent runs as the same
+user on the same machine, so it can read the file. A saved file goes when a later long send finds it
+over a week old, or at once when the host vouches nothing was sent. Over 4096 to another machine is
+refused `textTooLong` with `nothingSent: true` and nothing saved; the MCP tool keeps the 4096 limit.
 The ID may be a node, its bare 16 lowercase hex digits, or an exact published
 canonical UUID. After authenticating, the command calls `fleet.find` once,
 validates its live own-account match (including an optional exact device pin),

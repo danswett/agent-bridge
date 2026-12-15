@@ -74,13 +74,12 @@ public static class SendCommands
                 using var file = textFile == "-" ? null : File.OpenText(textFile);
                 using var stdin = textFile == "-" && input is null
                     ? new StreamReader(standardInput?.Invoke() ?? Console.OpenStandardInput(), new UTF8Encoding(false, true), true, leaveOpen: true) : null;
-                var reader = file ?? input ?? stdin!;
-                var buffer = new char[LiteAgentSend.MaxText + 1];
-                text = new string(buffer, 0, await reader.ReadBlockAsync(buffer, 0, buffer.Length));
+                text = await LongMessages.ReadAsync(file ?? input ?? stdin!);
             }
-            if (text is { Length: > LiteAgentSend.MaxText })
+            // Over 4096 characters goes as a saved file to a session on this machine (LongMessages); only past that is it refused here.
+            if (text is { Length: > LongMessages.MaxChars })
             {
-                error.WriteLine($"send: refused; textTooLong: text is over {LiteAgentSend.MaxText} characters");
+                error.WriteLine($"send: refused; textTooLong: text is over {LongMessages.MaxChars} characters");
                 return Finish(new("refused", "textTooLong", ""));
             }
             if (string.IsNullOrWhiteSpace(text) ||
@@ -88,7 +87,7 @@ public static class SendCommands
             if (string.IsNullOrWhiteSpace(token))
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", "")); }
             var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role),
-                root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay);
+                root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay, longMessages: Path.Combine(root, LongMessages.Folder));
             return Finish(result.Reply);
         }
         catch (ArgumentException e)
@@ -131,12 +130,14 @@ public static class SendCommands
     internal static async Task<(LiteSendReply Reply, int Exit)> ExecuteAsync(Input input, string root, string profile,
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextWriter error,
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, CancellationToken ct = default,
-        bool retryBusy = true)
+        bool retryBusy = true, string? longMessages = null)
     {
         var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo, role) = input;
         var byId = sessionId is not null || role is not null;
         var sent = false;
         var busyExhausted = false;
+        // The saved file of a long send (LongMessages), removed again if the host vouches nothing left it.
+        string? saved = null;
         try
         {
             DeliveryPriorityRequest.Validate(priority, reason, topic);
@@ -144,9 +145,10 @@ public static class SendCommands
                 (byId ? !ById(sessionId, role) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
                 expects && !byId || replyTo == Guid.Empty || requestId is not null && !AgentLiteSender.ValidRequest(requestId) ||
-                string.IsNullOrWhiteSpace(text) || text.Length > LiteAgentSend.MaxText ||
+                string.IsNullOrWhiteSpace(text) || text.Length > (longMessages is null ? LiteAgentSend.MaxText : LongMessages.MaxChars) ||
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             var reply = await SendAsync();
+            if (reply is { Outcome: "off" or "undeliverable" } or { Outcome: "refused", NothingSent: true }) { LongMessages.Forget(saved); }
             var exit = busyExhausted ? 8 : reply.Outcome switch
             {
                 "delivered" => 0, "pending" or "queued" => 6, "unconfirmed" or "discarded" => 2,
@@ -161,9 +163,13 @@ public static class SendCommands
                 exchange ??= async (op, data) => op == Ops.Hello
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
                     : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout : null);
+                // This host's own device id, from hello: a long send goes only to a session on this machine.
+                string? self = null;
                 if (token is not null)
                 {
-                    await exchange(Ops.Hello, null);
+                    var hello = await exchange(Ops.Hello, null);
+                    self = hello.ValueKind == JsonValueKind.Object && hello.TryGetProperty("machine", out var own) && own.ValueKind == JsonValueKind.Object
+                        && own.TryGetProperty("id", out var ownId) && ownId.ValueKind == JsonValueKind.String && Wire.IsDeviceId(ownId.GetString()) ? ownId.GetString() : null;
                     await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
                 }
                 Func<Task<LiteSendReply?>>? recheckTarget = null;
@@ -333,6 +339,17 @@ public static class SendCommands
                             }
                         }
                     }
+                }
+                if (text.Length > LiteAgentSend.MaxText)
+                {
+                    if (longMessages is null || self is null || machine != self)
+                    {
+                        error.WriteLine($"send: refused; textTooLong: text over {LiteAgentSend.MaxText} characters goes only to a session on this machine; nothing was sent");
+                        return new("refused", "textTooLong", AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: true);
+                    }
+                    var length = text.Length;
+                    saved = LongMessages.Stage(longMessages, text, DateTimeOffset.UtcNow);
+                    text = LongMessages.Note(saved, length);
                 }
                 // #5412: a busy refusal is retried, and only it, at most three times, like the retired reply-session.ps1;
                 // retries carry the first send time. Any other outcome or code is final.
