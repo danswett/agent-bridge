@@ -139,9 +139,13 @@ also exits 2.
 
 Headless is the default (owner, Dec 15): a grantless launch that names neither `--headless` nor `--typed` is
 started headless by the host whenever it can take it (Copilot, a new session in a plain workspace, no worker role,
-agent scope, attachments, effort, context or launch profile, the headless path composed and
-`agents.headless.copilot` on), and typed otherwise, with the reason in the host's log; it is never refused for that.
-`--typed` (`"headless": false` in `--json`) starts a typed session. An older host refuses `--typed`
+agent scope, attachments, asked-for effort or context, or launch profile, the headless path composed,
+`agents.headless.copilot` on, the host signed in and its headless launch store with room), and typed otherwise, with the
+reason in the host's log. All of it is checked before anything is persisted or started, so it is not refused for being
+headless (only a store filled by another launch in between still refuses). An effort or context only the host's own
+defaults for the agent give is not applied (the headless runtime applies only the model), said in one log line (owner,
+Dec 15). The headless launch store keeps its 128 launch rows (no reclaim yet), so a host that has used them all starts
+these launches typed. `--typed` (`"headless": false` in `--json`) starts a typed session, on any route. An older host refuses `--typed`
 `bad-argument`; it launches typed anyway, so leave the flag off there.
 `--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
 Copilot session: it runs under a keeper over ACP and its input is inbox-owned

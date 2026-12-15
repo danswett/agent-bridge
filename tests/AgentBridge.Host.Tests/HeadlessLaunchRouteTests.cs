@@ -17,6 +17,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         public readonly List<HeadlessStart> Seen = [];
         public bool Composed { get; init; } = true;
+        // What the headless side would refuse a new launch for (its account, its launch store's room).
+        public string? Refuses { get; init; }
+        public string? Admits() => Refuses;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
             Seen.Add(start);
@@ -86,16 +89,16 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("default", true, null)]
     [InlineData("switch off", false, "agents.headless.copilot is off")]
     [InlineData("worktree", false, "a new worktree runs typed")]
-    [InlineData("configured effort", false, "an effort or context")] // the host's own default for the agent counts, not only the request's
+    // #7634 P1 (both families): the launch store's 128 rows are never reclaimed; a full store is typed, never a refusal.
+    [InlineData("store full", false, "the headless launch store has no room (backpressure: launches)")]
     [InlineData("typed", false, null)]
     [InlineData("person", false, null)]
     public async Task An_agents_launch_is_headless_by_default_where_this_host_takes_it_and_typed_otherwise(string which, bool headless, string? why)
     {
-        var taken = new Taken();
+        var taken = new Taken { Refuses = which == "store full" ? "the headless launch store has no room (backpressure: launches)" : null };
         var config = which switch
         {
             "worktree" => Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }),
-            "configured effort" => Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Effort = "high", Efforts = ["low", "high"] } } }),
             _ => Config(),
         };
         var request = Request() with { Headless = which == "typed" ? false : null };
@@ -110,6 +113,26 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal((headless ? 1 : 0, headless || which == "worktree" ? 0 : 1), (taken.Seen.Count, starter.Specs.Count));
         Assert.Equal(why is not null, logged.Any(l => l.Contains("typed, not headless by default", StringComparison.Ordinal)));
         if (why is not null) { Assert.Contains(logged, l => l.Contains(why, StringComparison.Ordinal)); }
+    }
+
+    // Chief ruling (Dec 15, the owner's full default): an effort the host's own defaults give is not applied and the launch is headless, said in
+    // one log line; an effort the launcher asked for keeps it typed.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_default_effort_is_dropped_for_headless_and_an_asked_for_one_keeps_the_launch_typed(bool asked)
+    {
+        var taken = new Taken();
+        var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Effort = "high", Efforts = ["low", "high"] } } });
+        var request = Request() with { Headless = null, Effort = asked ? "low" : null };
+        var launcher = Launcher(config, headless: taken, headlessOn: () => true, wait: TimeSpan.FromMilliseconds(200));
+
+        var result = await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+
+        Assert.NotEqual(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal((asked ? 0 : 1, asked ? 1 : 0), (taken.Seen.Count, starter.Specs.Count));
+        Assert.Equal(!asked, logged.Any(l => l.Contains("headless by default; the host's default effort 'high' and context '' are not applied", StringComparison.Ordinal)));
+        Assert.Equal(asked, logged.Any(l => l.Contains("typed, not headless by default: an effort or context was asked for", StringComparison.Ordinal)));
     }
 
     [Fact]

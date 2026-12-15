@@ -17,6 +17,18 @@ public sealed partial class InboxStore
 {
     internal const int MaxLaunches = 128;
 
+    // What BeginLaunch would refuse a new request for now (its cap, or the WAL threshold for new custody), read without writing or waiting:
+    // a caller with another way to start the session (a defaulted headless launch goes typed) chooses it before anything is persisted.
+    public string? LaunchRoom()
+    {
+        using (new HostGate(host))
+        lock (gate)
+        {
+            return Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches ? "backpressure: launches"
+                : Measure().Wal + LaunchWal > limits.WalBackpressure ? "backpressure: wal" : null;
+        }
+    }
+
     public LaunchRow? Launch(Guid requestId) => Rows("SELECT nonce, keeper, started FROM launches WHERE request = $0",
         r => LaunchRow.Read(r.GetGuid(0), r.IsDBNull(1) ? null : r.GetString(1), new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero)), requestId).SingleOrDefault();
 

@@ -1077,7 +1077,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (request.Headless is null && worker && !fleet && peer.StartsWith("agent:", StringComparison.Ordinal))
             {
                 if (TypedByDefault(plan, request) is { } why) { log($"launch {Short(key)}: typed, not headless by default: {why}"); }
-                else { request = request with { Headless = true }; }
+                else
+                {
+                    // Owner ruling (Dec 15, full default): an effort or context only the host's own defaults give is not applied (the runtime
+                    // applies only the model); one asked for keeps the launch typed (TypedByDefault).
+                    if (plan.Effort.Length > 0 || plan.Context.Length > 0)
+                    { log($"launch {Short(key)}: headless by default; the host's default effort '{plan.Effort}' and context '{plan.Context}' are not applied"); }
+                    request = request with { Headless = true };
+                }
             }
             if (request.Headless == true) { return await HeadlessAsync(plan, request, key, peer, ct, prepare, fleet, dispatch, worker); }
 
@@ -1143,18 +1150,21 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // is held to what a console launch is (MESSAGING's m144): the audit's intent and the launch's record before the keeper starts; once the
     // session the keeper named registers (Copilot's hooks register an ACP session as a console one), the record bound to its process, the
     // audit's terminal row and RequestRegistered. An agent's is the plain ungranted worker's only; its credential is named once its session is bound (H2).
-    // Why an agent's launch that leaves headless unset is typed on this host, or null when it is headless (HeadlessAsync's own conditions).
+    // Why an agent's launch that leaves headless unset is typed on this host, or null when it is headless: HeadlessAsync's own conditions, and
+    // the headless side's own (its account and its launch store's room, IHeadlessLauncher.Admits), so a defaulted launch is never refused for
+    // being headless. All read before anything is persisted or started.
     string? TypedByDefault(Plan plan, LaunchRequest request) =>
         options.Headless is not { Composed: true } ? "this host's headless path is not composed"
         : options.HeadlessOn?.Invoke() != true ? "agents.headless.copilot is off"
+        : options.Headless.Admits() is { } refused ? refused
         : plan.Launcher.Id != "copilot" ? "only Copilot runs headless"
         : plan.Resume is not null || plan.Transfer is not null || plan.OneShot ? "only a new session runs headless"
         : plan.Isolated is not null ? "a new worktree runs typed"
         : request.Attachments is { Count: > 0 } ? "it has attachments"
         : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
         : plan.AgentScope is not null ? "the agent launch scope runs typed"
-        // Resolved, so the host's own defaults for the agent count too, not only what the request named.
-        : plan.Effort.Length > 0 || plan.Context.Length > 0 ? "an effort or context (the headless runtime applies only the model)"
+        // Asked for by the launcher; the host's own defaults alone do not keep it typed (they are not applied, logged in RunAsync).
+        : request.Effort is not null || request.Context is not null ? "an effort or context was asked for (the headless runtime applies only the model)"
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
         : null;
 

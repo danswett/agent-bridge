@@ -99,7 +99,10 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Null(await Keeper(spawner.Spawned[0].Nonce).RegisterAsync()); // registers before the grace ends
         now += HeadlessLaunch.RegistrationGrace;
         Assert.Equal((0, 1), (await host.SweepAsync(), spawner.Spawned.Count));
+        Assert.Null(store!.LaunchRoom());
         for (var i = 1; i < InboxStore.MaxLaunches; i++) { Assert.Equal(LaunchStatus.Starting, (await host.LaunchAsync(Guid.NewGuid())).Status); }
+        // #7634: a caller reads the cap before it persists anything, as BeginLaunch then refuses.
+        Assert.Equal("backpressure: launches", store.LaunchRoom());
         Assert.Equal(new LaunchReply(LaunchStatus.Refused, "backpressure: launches"), await host.LaunchAsync(Guid.NewGuid()));
     }
 
