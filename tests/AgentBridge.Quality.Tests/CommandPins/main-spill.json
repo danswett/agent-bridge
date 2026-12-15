@@ -1,6 +1,6 @@
 {"Order":100,"Args":["--repository","not a repo"],"Code":1,"Text":"Give --repository OWNER/REPO","Usage":[
   "  main-spill [--repository OWNER/REPO]",
   "      Write the plan job's main-spill output: 'true' when AB_CI_MAIN_SPILL_AHEAD",
-  "      or more earlier main-push ci.yml runs are unfinished, so this run's",
+  "      or more earlier main-push ci.yml runs still hold ab-ci-main, so this run's",
   "      product shards and product-complete run hosted, not on ab-ci-main."
 ]}

@@ -43,7 +43,10 @@ or mutation. A grant cannot call either. Phone issuance is a later slice.
 exact node (device) id, never a machine name; the local node id counts as local.
 They do not replace the person `stop <session> [--confirm <token>]` verb, which is
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
-fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
+fleet-grants.md for agent use. `--target` is never ignored: a `fleet launch`, with
+or without `--target` (the local node id or `auto` included), whose caller the host
+does not see as an agent with a live session credential is refused `scope`, and
+nothing starts locally. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
 Explicit remote launches refresh the same account-scoped native roster used by
 `fleet list` before sending. An offline or missing machine refuses `target-offline`;
@@ -107,8 +110,14 @@ error too, so an ordinary end never terminates a parked lane.
   (see [Uncertain outcomes](#uncertain-outcomes-never-auto-retry)). The same id with
   the same binding returns the recorded outcome and acts at most once.
 - Dedupe memory is bounded per owner: **30 days and 4096 ids** (owner decision,
-  Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full store
-  refuses new admissions `duplicate-store-full`; it never evicts an unexpired binding.
+  Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full grant counter store
+  refuses new admissions `duplicate-store-full`; it never evicts an unexpired binding. The host's
+  launch request store (`launch-requests.json`, ungranted and auto-placed launches) never refuses for
+  being full (owner, Dec 14, 2026: a launch is never refused for the host's own bookkeeping). At its
+  caps (1024 requests, 4096 ids) it keeps the newest: the oldest finished outcome becomes a used id early,
+  then the oldest finished id is forgotten, each with a host log line, and the launch goes ahead. A
+  forgotten id sent again would launch again. Queued or launching requests, and ids holding a kept
+  intent, are never dropped.
 - Remote envelopes differ: each carries a fresh nonce and short expiry, and a replay
   is refused even if the request id is remembered. A retry uses a new envelope with
   the same request id. Stop bindings last through grant expiry plus the envelope window.
@@ -362,7 +371,11 @@ itself asks once by request id, reconnecting if the pipe closed: the grantless `
 `launch.watch`, which never launch. It reports the recorded outcome (`started`, a recorded refusal or failure); a
 request the host does not keep, or a read that fails too, stays exit 7 with reason `unconfirmed` or `unavailable`.
 A lost `--target auto` answer is not resolved this way (the chosen machine came only in that answer) and stays
-exit 7 `unavailable`.
+exit 7 `unavailable`. An ungranted launch without `--wait` that the host answers `unconfirmed`, or whose answer is lost, is
+followed the same way for up to 90 seconds (Chief, Dec 15): a late registration, such as a host that has just restarted or a
+headless keeper warming up, reports `started` (exit 0), and one still unknown stays exit 7 `unconfirmed`. MCP
+`launch_agent_session` does the same, local or pinned to a machine: it holds for the host's answer as long as the CLI does,
+then follows an `unconfirmed` result by its request id.
 The reservation stays held and consumes hour and
 day capacity. Rules:
 

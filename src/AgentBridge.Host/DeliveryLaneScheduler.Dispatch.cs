@@ -549,7 +549,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
             }
             if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
-            if ((result.ResumeHandoff ?? (typedUnconfirmed ? Settled(session, time.GetTimestamp()) : null)) is { } resume && !journal.Uncertain)
+            if ((result.ResumeHandoff ?? (typedUnconfirmed ? Settled(session, time.GetTimestamp(), result.Recorded) : null)) is { } resume && !journal.Uncertain)
                 lock (sync)
                 {
                     var since = time.GetUtcNow();

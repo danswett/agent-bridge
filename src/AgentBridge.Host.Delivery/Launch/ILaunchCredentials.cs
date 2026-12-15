@@ -29,4 +29,6 @@ public interface ILaunchCredentials
 
     // The keeper named a second, different session: its launch's token is revoked.
     void RevokeLaunch(string launchId) { }
+    // Any other end of a launch's credential, with why (a headless session named but never seen registering).
+    void RevokeLaunch(string launchId, string why) => RevokeLaunch(launchId);
 }

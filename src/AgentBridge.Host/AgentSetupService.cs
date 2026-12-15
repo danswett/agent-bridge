@@ -28,6 +28,19 @@ public sealed class AgentSetupService(StandaloneHooks hooks, Func<string?> readO
         finally { mutations.Release(); }
     }
 
+    public string? AutoRegisterMcp()
+    {
+        mutations.Wait(stopping);
+        try
+        {
+            if (readOnly() is not null) { return null; }
+            var line = hooks.AutoRegisterMcp();
+            McpRegistration = hooks.McpRegistration;
+            return line;
+        }
+        finally { mutations.Release(); }
+    }
+
     public async Task<AgentSetupResult> ApplyAsync(AgentSetupRequest request)
     {
         var agent = request.Agent == "agency" ? "copilot" : request.Agent;

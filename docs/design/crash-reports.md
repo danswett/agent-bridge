@@ -214,6 +214,12 @@ reported: the last 64 counted markers are remembered, so one read again after a 
 is not counted again. A run an update ended is never counted, and a count that cannot be kept is
 sent as null, never guessed. The field is optional when read, so reports stored before it
 existed stay valid. Consent, quotas and other proposed behavior remain unshipped.
+**Setting ([#742](https://github.com/danswett/agent-bridge/issues/742)).** Settings > This app >
+"Send crash reports automatically" (`autoSendCrashReports`, default on per #6741) gates the
+no-click send for app, host and hook reports alike. Off, the dialog shows the same projection
+with a Send button and sends only when pressed; closing it unsent deletes that pending custody
+entry (matched by `bundleId`), so it is never offered again. A failed or uncertain send keeps
+the rules above.
 
 Automatic crash reports are **off by default, worldwide**. A person's local
 Settings choice explains exactly which closed metadata is sent, its destination,

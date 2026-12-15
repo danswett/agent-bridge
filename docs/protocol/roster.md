@@ -509,6 +509,12 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   It refreshes on the existing heartbeat and uses the same signature/age checks. `fleet.list`
   appends `Dev Box may hibernate` to machine `attention` without replacing a lane warning.
   Success clears it; a busy pass or diagnostic dry run does not. No account or diagnostic text is sent.
+  Optional `hostChannel` (`release` or `dev`, the host's build) and `hostArch` (`x64`, `arm64` or `x86`, its process
+  architecture) are `{value, observedAt}` beside `hostVersion`, on every heartbeat (owner, Dec 15: the fleet view shows each
+  machine's version, channel and architecture from the roster only). They require `rosterHostBuildV1` in `ready`; other values
+  or extra fields reject the record. A reader from before them drops the whole health block, so hosts read them now and publish
+  them only once `MachineHealth.PublishHostBuild` is turned on in a later release, after every host reads them. `fleet.list`
+  carries them in `health`, and its text line appends `<channel>/<arch>` after `minimum=` when the roster has either.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

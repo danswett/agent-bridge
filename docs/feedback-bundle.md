@@ -17,10 +17,12 @@ Schema `slipgates-feedback.v1`, the PWA's, with `platform: "Windows"`. In order:
 | lastState | the newest "UI hang: the last UI state" line in the log, masked the same way, or `none recorded` | 400 chars |
 | crashes | recent crash records as closed fields only (Eng ruling m266): the time in UTC, each exception's type and HRESULT (a type outside `System.`, `Microsoft.`, `Windows.` and `AgentBridge.` becomes `<type masked>`) and up to 20 frames in the app's own code as type and method (a name that mentions a credential becomes `<frame masked>`); messages, paths, other frames and any other text are never sent | 5 records, 10 types and 20 frames of 256 chars each |
 | logWindow | the log window's `from` (60 s before the report time) and actual `to`, in UTC | 2 timestamps |
+| additionalDiagnostics | whether the person chose "Include additional diagnostic data" for this report (the consent record; never remembered) | true or false |
 | diagnostics | the app's [diagnostics journal](protocol/v1-diagnostics.md) (#737), newest first: each record exactly as `JournalCodec` writes it (kind, outcome, code, duration, version, our own exception types and frames; no text). A record with a name or string the sender's checks would refuse, or one naming this machine or user, is left out and counted in `omitted`, with any the journal kept beyond what was read. Written compact, so the whole item is within its bound | 200 records, 64 KiB |
 | note | the tester's text, with secrets replaced by `[redacted]` | 1000 chars |
 | screenshot | optional PNG, base64 | 1 MiB |
 | sessionTurns | optional, off by default, one session the person names | 20 turns of 2000 chars |
+| additionalLog | optional, off by default: "Include additional diagnostic data" (Eng ruling m266). The activity log before the report (no 60 s floor; up to 10 s after), masked and left out entry by entry exactly as `journal`; if masking fails, nothing is sent | the newest 2000 lines of 400 chars, and at most 256 KB as written in the bundle |
 
 The whole bundle is capped at 2 MiB and gathering at 10 s. A source that cannot be read
 becomes `"unavailable"`; the error is never recorded, since it could carry content.
