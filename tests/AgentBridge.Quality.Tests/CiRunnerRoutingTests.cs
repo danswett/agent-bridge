@@ -165,32 +165,34 @@ public sealed class CiRunnerRoutingTests
         }));
     }
 
-    // Dec 15: a release dispatched on main with use_ab_ci (the guard's one alternative) routes as a same-repo pull request:
-    // admitted idle ab-ci-pr, the rest hosted. Unticked, another ref, or a shard not admitted stays hosted.
+    // Dec 15 (Chief ruling): a release dispatched on main with use_ab_ci (the guard's one alternative, on by default) routes as a
+    // main push does: admitted idle ab-ci-main, the rest hosted. Unticked, another ref, or a shard not admitted stays hosted.
     [Theory]
-    [InlineData("refs/heads/main", "true", "true", 7, "windows-latest", true, "ab-ci-pr")]
+    [InlineData("refs/heads/main", "true", "true", 7, "windows-latest", true, "ab-ci-main")]
     [InlineData("refs/heads/main", "true", "true", 7, "windows-latest", false, "windows-latest")]
     [InlineData("refs/heads/main", null, "true", 7, "windows-latest", true, "windows-latest")]
     [InlineData("refs/heads/other", "true", "true", 7, "windows-latest", true, "windows-latest")]
-    [InlineData("refs/heads/main", "true", "false", 7, "windows-latest", true, "ab-ci-pr")]
+    [InlineData("refs/heads/main", "true", "false", 7, "windows-latest", true, "ab-ci-main")]
     [InlineData("refs/heads/main", "true", "true", 1, "windows-11-arm", true, "windows-11-arm")]
     [InlineData("refs/heads/main", "true", "true", 2, "ubuntu-latest", true, "ubuntu-latest")]
     [InlineData("refs/heads/main", "true", "true", 2, "ubuntu-latest", true, "ubuntu-latest", "true", "[2,3,4]")]
     // Without AB_CI_RUNNER_POOLS a dispatch still needs admission: shards 8-9 don't take ab-ci-pr unadmitted as a pull request's do.
     [InlineData("refs/heads/main", "true", "true", 8, "windows-latest", false, "windows-latest", "")]
     [InlineData("refs/heads/main", "true", "true", 9, "windows-latest", false, "windows-latest", "false")]
-    [InlineData("refs/heads/main", "true", "true", 8, "windows-latest", true, "ab-ci-pr", "")]
-    public void A_release_dispatch_with_use_ab_ci_takes_admitted_idle_pr_runners(
+    [InlineData("refs/heads/main", "true", "true", 8, "windows-latest", true, "ab-ci-main", "")]
+    public void A_release_dispatch_with_use_ab_ci_takes_admitted_idle_main_runners(
         string gitRef, string? useAbCi, string enabled, int shard, string os, bool admitted, string expected, string pools = "true", string linux = "[]")
         => Assert.Equal(expected, ProductRoute("workflow_dispatch", shard, enabled, "true", false, os, pools, admitted, linux,
             extra: new() { ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi }));
 
-    // ... and only that dispatch reads the runner inventory for its admission, as a pull request does; unticked or another ref reads none.
+    // ... and only that dispatch reads the runner inventory for its admission; unticked, another ref, or AB_CI_SELF_HOSTED off
+    // (the master switch, so admission is empty and every shard runs hosted) reads none.
     [Theory]
     [InlineData("refs/heads/main", "true", true)]
     [InlineData("refs/heads/main", null, false)]
     [InlineData("refs/heads/other", "true", false)]
-    public void A_release_dispatch_with_use_ab_ci_reads_the_runner_inventory(string gitRef, string? useAbCi, bool expected)
+    [InlineData("refs/heads/main", "true", false, "false")]
+    public void A_release_dispatch_with_use_ab_ci_reads_the_runner_inventory(string gitRef, string? useAbCi, bool expected, string selfHosted = "true")
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(RepositoryWorkflow()));
@@ -200,7 +202,28 @@ public sealed class CiRunnerRoutingTests
         Assert.Equal(expected, MergeRuleTests.IfExpression.Evaluate(step["if"].ToString(), new Dictionary<string, string?>
         {
             ["github.event_name"] = "workflow_dispatch", ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi,
-            ["vars.AB_CI_SELF_HOSTED"] = "true", ["github.repository"] = "owner/repo", ["github.event.pull_request.draft"] = null,
+            ["vars.AB_CI_SELF_HOSTED"] = selfHosted, ["github.repository"] = "owner/repo", ["github.event.pull_request.draft"] = null,
+        }));
+    }
+
+    // ... and its product-complete runs on ab-ci-main as a main push's does, unless unticked, off main, the master switch is off or plan spilled.
+    [Theory]
+    [InlineData("refs/heads/main", "true", "true", "", "ab-ci-main")]
+    [InlineData("refs/heads/main", null, "true", "", "ubuntu-latest")]
+    [InlineData("refs/heads/other", "true", "true", "", "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "false", "", "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "true", "true", "ubuntu-latest")]
+    public void A_release_dispatch_with_use_ab_ci_runs_product_complete_on_main_runners(string gitRef, string? useAbCi, string selfHosted, string spill, string expected)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        var route = ((YamlMappingNode)jobs["product-complete"])["runs-on"].ToString()[3..^2]
+            .Replace("fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]')", "'ab-ci-main'", StringComparison.Ordinal);
+        Assert.Equal(expected, MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
+        {
+            ["github.event_name"] = "workflow_dispatch", ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi,
+            ["github.repository"] = "owner/repo", ["vars.AB_CI_SELF_HOSTED"] = selfHosted, ["needs.plan.outputs.main-spill"] = spill,
         }));
     }
 

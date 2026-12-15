@@ -1515,8 +1515,8 @@ connector's Install button on a machine the dashboard drives.
   naming the override, who ran it and why; no reason, no publish. CI passes them from a `workflow_dispatch` on `main`, its
   `critical-release` box and `critical-reason` text, which only someone with write access can run (never a label or
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
-  Only Quality runs it, on an owner or Chief call; ticking `use_ab_ci` lets its idle-admitted Windows product shards run on
-  `ab-ci-pr` instead of waiting for hosted runners (quality/README.md, routing guard). A `release=dev` or `release=train` dispatch on `main` also releases
+  Only Quality runs it, on an owner or Chief call; `use_ab_ci` (on by default) runs its idle-admitted Windows product shards
+  and product-complete on `ab-ci-main`, as a main push does, instead of waiting for hosted runners (quality/README.md, routing guard). A `release=dev` or `release=train` dispatch on `main` also releases
   (only once main's R0 and R1 passed that commit, quality/README.md), but keeps the spacing. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)
 * **What:** `build/publish-prerelease.ps1` uploads `app-pack (win-x64)`'s folder with `vpk upload github

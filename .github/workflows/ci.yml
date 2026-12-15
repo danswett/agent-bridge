@@ -30,9 +30,9 @@ on:
         type: string
         default: ''
       use_ab_ci:
-        description: Run this release's Windows product shards on idle ab-ci-pr runners (admitted like a pull request's; the rest stay hosted) instead of waiting for hosted ones. Signing, packing and publishing stay hosted
+        description: Run this release's admitted Windows product shards and product-complete on idle ab-ci-main runners, as a main push does (Chief ruling Dec 15; the rest stay hosted, and AB_CI_SELF_HOSTED still turns it off). Untick to run it all hosted. Plan, signing, packing and publishing stay hosted
         type: boolean
-        default: false
+        default: true
   # Daily, off peak (04:17 PST / 05:17 PDT), on main only: the whole ring with both Arm64 legs, to catch runner image and
   # SDK drift a main push that touches no app path would miss (#2567). Never a release, never a cache write, never main_green
   # (which reads push runs); a red run is one comment on the standing ring-drift issue (ring-drift job, #6020).
@@ -491,7 +491,7 @@ jobs:
     steps:
       - name: Runner pool credentials available
         id: pool-credentials
-        if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci
+        if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) || vars.AB_CI_SELF_HOSTED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci
         shell: pwsh
         env:
           HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
@@ -558,11 +558,12 @@ jobs:
                 @('self-hosted', 'linux', 'x64', 'ab-ci-linux').Where({ $_ -notin $labels }).Count -eq 0
             }).Count
             $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
-            $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
+            # A release dispatch of main (use_ab_ci) is main's own code: main's pool, leaving the next main push's runner as a push does.
+            $pool = if ($env:EVENT -in 'push', 'workflow_dispatch') { 'ab-ci-main' } else { 'ab-ci-pr' }
             # Lightest Windows shards first, push and pull request alike: a self-hosted runner runs a shard slower than a hosted one, so
             # shards 1-2 stay hosted longest. A pull request takes idle ab-ci-pr runners too (Dec 14: its hosted shards 4-9 waited 4-15 min).
             $eligible = @(7, 5, 6, 8, 9, 3, 4, 1, 2)
-            $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
+            $kept = if ($env:EVENT -in 'push', 'workflow_dispatch') { 1 } else { 0 }
             # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
             # most the cap minus the VM's busy runners, Windows (any pool) and Linux (ab-ci-linux-vmN-*) alike, of its idle Windows
             # ones (ab-ci-vmN-*), and route the rest hosted. Linux shards then take only what the VM has left (#7594: one VM's Linux
@@ -677,9 +678,9 @@ jobs:
     # Main and PR pool labels stay disjoint even without inventory admission, so PR work cannot take main's control runners.
     # Same-repo PR Windows shards need AB_CI_PR_SHARDS: with AB_CI_RUNNER_POOLS, the shards admitted to idle ab-ci-pr runners; without, 8-9.
     # Linux stays hosted until its independently gated pool has been qualified.
-    # A release dispatch on main with use_ab_ci (the routing guard's one alternative) takes admitted idle ab-ci-pr for Windows only; its Linux stays hosted.
+    # A release dispatch on main with use_ab_ci (the routing guard's one alternative) takes admitted idle ab-ci-main for Windows only; its Linux stays hosted.
     # A main push also takes the shards listed in AB_CI_MAIN_PUSH_SHARDS (Windows) and AB_CI_MAIN_PUSH_LINUX_SHARDS (Linux); a spilled one (plan's main-spill) takes no self-hosted Windows slot at all.
-    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.plan.outputs.main-spill != 'true' && ((vars.AB_CI_RUNNER_POOLS != 'true' && github.event_name != 'workflow_dispatch') || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard)))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && '["self-hosted","linux","x64","ab-ci-linux"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
+    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.plan.outputs.main-spill != 'true' && ((vars.AB_CI_RUNNER_POOLS != 'true' && github.event_name != 'workflow_dispatch') || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard)))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && '["self-hosted","linux","x64","ab-ci-linux"]' || (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
@@ -992,8 +993,9 @@ jobs:
     needs: [plan, product]
     if: always()
     # main_green waits on this job, a minute of work that queued 8-14 min for a hosted runner behind the shards and app jobs
-    # (Dec 14). A push to main runs it on main's own pool, as plan does, unless plan spilled the run (main-spill); everything else stays hosted.
-    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.main-spill != 'true' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    # (Dec 14). A push to main runs it on main's own pool, as plan does, unless plan spilled the run (main-spill), and so does a
+    # release dispatch of main with use_ab_ci while AB_CI_SELF_HOSTED is on; everything else stays hosted.
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.plan.outputs.main-spill != 'true' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
