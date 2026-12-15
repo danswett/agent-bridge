@@ -170,7 +170,7 @@ public sealed class HaltPolicyIoTests : IDisposable
         Assert.True(renewed.Fresh);
     }
 
-    // A renewal that never finished (the app killed mid-request on DSWETT-HOME, Dec 14, left the policy revoked for the
+    // A renewal that never finished (the app killed mid-request on a dev machine, Dec 14, left the policy revoked for the
     // hour): its state file, as that process left it, is read by the next process. Within a live renewal's bound nothing
     // changes; past it, the reservation becomes a retry after the first backoff, and the policy is renewed then. Its old
     // freshness is never given back (a writer that could not save may have verified newer halts).
