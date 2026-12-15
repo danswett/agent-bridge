@@ -1285,10 +1285,42 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 continue;
             }
             if (session is not null) { NameCredential(key, session); _ = FollowHeadless(key, session, null, null, null); continue; }
+            // Its keeper still running (negotiating ACP when the host stopped): it reconnects and names the session, so the record is kept.
+            if (KeeperAlive(headless, key)) { _ = FollowUnnamedAsync(headless, key); continue; }
             log($"launch {Short(key)}: a headless launch left unfinished by a restart named no session; its launch record is given up");
             try { if (provenance.AbandonUnbound(key)) { DropCredential(key); } }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException) { }
         }
+    }
+
+    bool KeeperAlive(IHeadlessLauncher headless, Guid key)
+    {
+        try { return headless.KeeperAlive(key); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(key)}: its keeper could not be read ({e.GetType().Name})"); return false; }
+    }
+
+    // After a restart: a launch whose keeper still runs but had not named its session yet. Followed (each PollInterval, within FollowFor) until
+    // the keeper names it, then bound as any recovered launch; its keeper gone, or FollowFor past, it is given up as one that named nothing.
+    async Task FollowUnnamedAsync(IHeadlessLauncher headless, Guid key)
+    {
+        var until = options.Time.GetUtcNow() + options.FollowFor;
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(options.PollInterval, options.Time);
+                if (!provenance.Unfinished(key)) { return; }
+                string? session = null;
+                try { session = headless.Named(key); }
+                catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(key)}: its launch could not be read ({e.GetType().Name})"); }
+                if (session is not null) { _ = FollowHeadless(key, session, null, null, null); return; }
+                if (!KeeperAlive(headless, key) || options.Time.GetUtcNow() >= until) { break; }
+            }
+            log($"launch {Short(key)}: a headless launch left unfinished by a restart named no session; its launch record is given up");
+            provenance.AbandonUnbound(key);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        { log($"launch {Short(key)}: a headless launch left unfinished by a restart could not be followed ({e.GetType().Name}); its record is kept"); }
     }
 
     // H2: the provisional session an unnamed headless credential is issued under. Made from the launch's key but never a session id an

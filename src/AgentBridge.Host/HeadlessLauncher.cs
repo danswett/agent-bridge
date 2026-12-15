@@ -116,6 +116,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             && chain.Skip(1).Any(p => p.Id == keeper.Pid && p.StartedAt is { } started && Near(started, keeper.StartedAt));
     }
 
+    public bool KeeperAlive(Guid key) => alive is not null && Stored(key) is { } keeper && alive(keeper);
+
     KeeperProcess? Stored(Guid key)
     {
         if (Existing()?.Launch(key)?.Keeper is not { } identity) { return null; }
