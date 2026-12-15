@@ -101,3 +101,16 @@ Unclassified bundles use a separate issue keyed by a hash of the bundle name. Th
 requires exactly one writer at a time; the deployment must enforce that invariant. Duplicate
 group issues stop processing for manual reconciliation. The adapter does not implement a
 receipt store, credential provider or scheduled worker and is tested only against fakes.
+
+## Run once
+
+`feedback-inbox-run` (`tools/AgentBridge.FeedbackInboxRun`, logic in `FeedbackInboxRunOnce`) is one sweep for the beta
+worker: a scheduled workflow in `danswett/slipgates-feedback` signs in to Azure through GitHub OIDC (`azure/login`, read
+by `DefaultAzureCredential`) and runs it with that repository's `GITHUB_TOKEN`. It takes `--container` and `--vault`
+(https only), `--key` (the recipient key ID), `--secret` and an optional `--secret-version`, and `--public-key`, the
+recorded public key. The secret must carry content type `x25519-raw-base64url` and derive that public key; any other key
+stops the run before anything is filed. Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
+there is no public issue store and no receipt store, so each run reads every stored bundle again and the private store
+files each one once. The workflow's concurrency group keeps one writer. It prints one fixed line and exits 0 (done),
+1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public) or 4 (unavailable for now:
+pending bundles retry at the next run). It never prints decrypted content, a key or an exception message.
