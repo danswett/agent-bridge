@@ -662,7 +662,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // types, stops or launches still looks afresh, immediately before it acts.
     var haProbe = OperatingSystem.IsWindows() ? new AgentHaBridgeProbe() : null;
     var g5 = new SharedAgentHaBridgeProbe((IAgentHaBridgeProbe?)haProbe ?? new NoAgentHaBridge());
-    // Headless launch (L3c-2, inbox-contract §6): dark until the person turns agents.headless.copilot on. The keeper is this executable's
+    // Headless launch (L3c-2, inbox-contract §6): admitted while agents.headless.copilot is on (the default; a person may state false). The keeper is this executable's
     // `keeper` verb, started with nothing inherited; its process handle is not kept (the keeper is found again by pid and start time).
     var headless = new HeadlessLauncher(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true },
         hostInbox.OrCreate, () => identity.Account?.AccountId, Path.Combine(identity.Folder, "inbox"),
@@ -1324,7 +1324,7 @@ async Task<int> ServeAsync(HostHandover handover)
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))
             .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), mailbox: liteDeliver.Inbox, replyMarkers: replyMarkers,
-            // Headless launch (L1a-2b): dark until agents.headless.copilot; the registration is composed with the launch path (L3).
+            // Headless launch (L1a-2b): admitted while agents.headless.copilot is on; the registration is composed with the launch path (L3).
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,

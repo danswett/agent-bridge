@@ -245,7 +245,7 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    your machines through the same route as `fleet launch --target`. An optional `headless: true`
    starts a headless Copilot session, as `fleet launch --headless` (only Copilot, a workspace that
    is not a new worktree, no effort or context, and only while that host's `agents.headless.copilot`
-   is on; another machine refuses it until it can honor the source's start-slot proof).
+   is on, the default; another machine refuses it until it can honor the source's start-slot proof).
    `end_agent_session` has only the narrow agent-started target route below.
    Registration does not restore legacy reply or widen the end route.
 
