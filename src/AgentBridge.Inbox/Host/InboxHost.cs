@@ -33,22 +33,29 @@ public sealed class InboxHost : IDisposable
     readonly string account;
     readonly IInboxAdapter adapter;
     readonly Func<DateTimeOffset> clock;
+    readonly string? session;
     readonly Lock gate = new();
     readonly HashSet<Guid> live = [];
     bool started;
     HostPhase phase = HostPhase.Starting;
     DateTimeOffset phaseAt;
 
-    // The host owns the store and disposes it; the adapter (the keeper's runtime) outlives any host incarnation.
-    public InboxHost(InboxStore store, string account, IInboxAdapter adapter, Func<DateTimeOffset> clock) =>
-        (this.store, this.account, this.adapter, this.clock, phaseAt) = (store, account, adapter, clock, clock());
+    // The host owns the store and disposes it; the adapter (the keeper's runtime) outlives any host incarnation. With a session (L5: the keeper's own,
+    // over that session's adapter), it reconciles and dispatches only operations addressed to that logical session: another session's claims belong
+    // to its own keeper, live or not, and are never marked, reconciled or sent here.
+    public InboxHost(InboxStore store, string account, IInboxAdapter adapter, Func<DateTimeOffset> clock, string? session = null) =>
+        (this.store, this.account, this.adapter, this.clock, this.session, phaseAt) = (store, account, adapter, clock, session, clock());
+
+    bool Mine(Guid id) => session is null || store.Load(id) is { } env && Mine(env);
+    bool Mine(Envelope env) => session is null || env.Fields.Destination.LogicalSessionId == session;
 
     // Test-only crash points; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action<string>? Fault { get; set; }
     internal InboxStore Store => store;
     public HostPhase Phase { get { lock (gate) { return phase; } } }
 
-    // §7.5 reattach: mark the previous incarnation's claims, reconcile them where the adapter can answer, then dispatch never-handed-off work.
+    // §7.5 reattach: mark the previous incarnation's claims, reconcile them where the adapter can answer, then dispatch never-handed-off work
+    // (an unscoped host only; a session-scoped one leaves that to its keeper's ordered pass).
     // Runs once; external dispatch is refused until it finishes, and a claim in this incarnation's live set is never treated as foreign.
     public async Task StartAsync(CancellationToken ct = default)
     {
@@ -57,7 +64,7 @@ public sealed class InboxHost : IDisposable
             if (phase != HostPhase.Starting || started) { return; }
             started = true;
         }
-        var ops = store.Outbox(0).Select(o => o.Op).Distinct().ToList();
+        var ops = store.Outbox(0).Select(o => o.Op).Distinct().Where(Mine).ToList();
         foreach (var id in ops)
         {
             if (!Live(id) && store.Outcome(id) is { Receipt: { Reconciling: true, Reason: Dispatching } r } o) { store.Transition(id, o.Revision, r with { Reason = PossibleEffect }); }
@@ -65,7 +72,9 @@ public sealed class InboxHost : IDisposable
         if (await Negotiate(ct) is { } n)
         {
             if (n.Capabilities.Allows(Cap.DurableIngestionQuery)) { foreach (var id in ops) { await ReconcileAsync(id, ct); } }
-            foreach (var id in ops) { await Dispatch(id, ct); }
+            // A session-scoped host leaves the first dispatch to its keeper's ordered pass (KeeperDrain), whose retry barrier keeps later mail
+            // from overtaking an operation that is still queued for a retry.
+            if (session is null) { foreach (var id in ops) { await Dispatch(id, ct); } }
         }
         lock (gate) { if (phase == HostPhase.Starting) { (phase, phaseAt) = (HostPhase.Running, clock()); } }
     }
@@ -110,7 +119,7 @@ public sealed class InboxHost : IDisposable
     async Task<HostReply> DispatchOwned(Guid operationId, CancellationToken ct)
     {
         if (store.Outcome(operationId) is not { Receipt: { State: Queued, Reconciling: false } r, Revision: var revision }
-            || store.Load(operationId) is not { Fields.Verb: Verb.Append } env) { return Reply(operationId); }
+            || store.Load(operationId) is not { Fields.Verb: Verb.Append } env || !Mine(env)) { return Reply(operationId); }
         var f = env.Fields;
         if (f.ExpiresAt <= clock()) { return Settle(operationId, revision, r.Move(Expired)); }
         if (r.Reason?.StartsWith(Held, StringComparison.Ordinal) == true) { return Reply(operationId); }
