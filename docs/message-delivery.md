@@ -248,8 +248,9 @@ Before reservation, the visible composer further bounds the batch: the framed te
 word-wrapped as the CLI wraps (a space ends each line, a word that does not fit moves down, wide characters take two cells) (#6110); sizing never removes a still-fitting stale member.
 A head larger than a readable visible composer is refused once, before reservation or typing, as
 `tooLargeToVerify` (#5875), and later items drain; an unreadable box never refuses and keeps it pending.
-Each new Lite offer reads the target's composer at send time; a readable too-small read refuses the offer with that code, so its
-sender hears it (a wide enough window is delivered, an unreadable read leaves it pending).
+Each new Lite offer the lane would type reads the target's composer at send time; a readable too-small read refuses the offer with that code, so its
+sender hears it (a wide enough window is delivered, an unreadable read leaves it pending). Mail the mailbox files skips that read, so its
+ack never waits on the injector behind typing (owner P0, messages never time out: up to 21 s on Dec 14).
 Nothing is pasted into a known undersized box.
 After pasting, the whole complete composer is read again and held, with its current
 footer and mode, to the separately fenced Enter; while it passes every check and shows only the start of the words it is read again every 50 ms for up to 2 s, as Copilot draws a paste over several frames (#6110). A fresh narrow window rejects a working

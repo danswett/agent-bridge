@@ -47,6 +47,10 @@ internal sealed partial class DeliveryLaneScheduler
     internal Func<string, AgentKind> Adapter { private get; init; } = _ => AgentKind.Copilot;
     // #5865: null, or messageDelivery.mailbox off, leaves every offer on the typed route exactly as before.
     internal MailboxDelivery? Mailbox { private get; init; }
+    // Owner P0, messages never time out: whether Offer would file this offer, asked before it (a probe, no trim) so a sender's ack
+    // never waits on a composer read filed mail never uses. A full store or a route flip falls back to the read or to Offer's own decision.
+    internal bool Files(DeliveryQueueItem? durable, DeliverySender sender, DeliveryPriorityRequest? priority) =>
+        durable is { Owner: null } && (sender.Owner || priority?.Priority != "urgent") && Mailbox?.Choose(durable, probe: true).Route == MessageRoute.Mailbox;
 
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
