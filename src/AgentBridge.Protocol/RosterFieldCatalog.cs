@@ -34,6 +34,7 @@ public static class RosterFieldCatalog
     public static readonly RosterFieldGroup DurableError = new("durableError", RosterDurableError.RelayCapability);
     public static readonly RosterFieldGroup Wait = new("wait", RosterWait.RelayCapability);
     public static readonly RosterFieldGroup ExecutionIdentity = new("executionIdentity", RosterExecutionIdentity.RelayCapability);
+    public static readonly RosterFieldGroup LaneHold = new("laneHold", RosterLaneHold.RelayCapability);
 
     // Whole-row readers check cross-member rules, so every member of a group shares one instance and runs it once.
     // They refuse rather than throw; the base checks below throw as the relay always has, so their order is kept.
@@ -56,6 +57,7 @@ public static class RosterFieldCatalog
         new("state", Session, 'E', Host, row => Text(row, "state", RegistrySessionStates.IsKnown)),
         new("since", Session, 'E', Host, row => !row.TryGetProperty("since", out var since) || Time(since, out _)),
         new(RosterWait.Member, Wait, 'E', Host, Guard(RosterWait.ValidRow)),
+        new(RosterLaneHold.Member, LaneHold, 'E', Host, Guard(RosterLaneHold.ValidRow)),
         new("model", ModelContext, 'E', Host, ModelContextValid),
         new("contextUse", ModelContext, 'E', Host, ModelContextValid),
         // Before the evidence check, so a refused durable group is trimmed first and a durable error then fails as a lane error.
