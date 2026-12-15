@@ -1254,7 +1254,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
-                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh }, ct);
+                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh,
+                Depth = agentPrincipal is not null ? 1 : 0 }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
@@ -1313,6 +1314,57 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // Once the local pipe is listening and the host serves: a resumed keeper connects to it at once.
+    public void ResumeSuspended(CancellationToken ct)
+    {
+        if (options.Headless is { } headless) { _ = Task.Run(() => ResumeSuspendedAsync(headless, ct)); }
+    }
+
+    // After an app update (inbox-contract §7.6): each headless launch whose keeper the update suspended between turns is resumed, one at a
+    // time, by a keeper that loads its session. The session's environment is made again as at its launch: the account checked now, and a new
+    // agent credential at the launch's depth, bound to the new keeper and named to the session once it is named again (it replaces the old
+    // keeper's). One that cannot be resumed is given up, and the account's devices told.
+    async Task ResumeSuspendedAsync(IHeadlessLauncher headless, CancellationToken ct)
+    {
+        try
+        {
+            foreach (var s in headless.Suspended())
+            {
+                try { await ResumeOneAsync(headless, s, ct); }
+                catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
+                { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
+    }
+
+    async Task ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, CancellationToken ct)
+    {
+        var account = await CheckAccount(s.Key, ct);
+        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return; }
+        var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
+            locator.ChildPath(), options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
+        environment[Launchers.SessionVariable] = "launched";
+        environment[Launchers.TokenVariable] = null;
+        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
+        var provisional = Provisional(Guid.NewGuid());
+        if (credentials is not null && options.AgentsOn?.Invoke() == true)
+        {
+            try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(provisional, provisional, s.Depth); }
+            catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+            { log($"launch {Short(s.Key)}: no agent credential was issued for its resume: {e.GetType().Name}"); }
+        }
+        var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
+        {
+            Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
+        };
+        log($"launch {Short(s.Key)}: resuming its headless session after an app update");
+        string? failed = "its resume stopped";
+        try { failed = await headless.ResumeAsync(start, s.Session, ct); }
+        finally { if (failed is not null) { DropCredential(s.Key, failed, provisional); } }
+    }
+
     bool KeeperAlive(IHeadlessLauncher headless, Guid key)
     {
         try { return headless.KeeperAlive(key); }
@@ -1349,9 +1401,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     internal static string Provisional(Guid key) => "h" + key.ToString("N");
 
     // H2: the credential answers only inside the keeper's tree from its spawn on, and only once the keeper has named its session.
-    void BindCredential(Guid key, int pid, DateTimeOffset startedAt)
+    void BindCredential(Guid key, int pid, DateTimeOffset startedAt, string? provisional = null)
     {
-        try { credentials?.Bind(Provisional(key), pid, startedAt); }
+        try { credentials?.Bind(provisional ?? Provisional(key), pid, startedAt); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: the agent credential could not be bound to the keeper: {e.GetType().Name}"); }
     }
@@ -1367,14 +1419,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     static readonly TimeSpan NamingWindow = TimeSpan.FromSeconds(110), NamingFirstRetry = TimeSpan.FromMilliseconds(100), NamingMaxRetry = TimeSpan.FromSeconds(5);
 
-    async Task NameWithRetryAsync(Guid key, string session)
+    async Task NameWithRetryAsync(Guid key, string session, string? provisional = null)
     {
         var (delay, left) = (NamingFirstRetry, NamingWindow);
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                if (credentials!.NameLaunched(Provisional(key), session) == false)
+                if (credentials!.NameLaunched(provisional ?? Provisional(key), session) == false)
                 { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
                 return;
             }
@@ -1401,9 +1453,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // A headless launch given up: its credential (H2) is dead too, revoked by its launch whether it is named yet or not, in one step under the
     // store's lock. An unnamed-only drop would miss one named already (the keeper committed, then its session was never bound, or a naming
     // racing this give-up) and leave it valid for days; a naming after this finds nothing to name.
-    void DropCredential(Guid key, string why)
+    void DropCredential(Guid key, string why, string? provisional = null)
     {
-        try { credentials?.RevokeLaunch(Provisional(key), why); }
+        try { credentials?.RevokeLaunch(provisional ?? Provisional(key), why); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: the unnamed agent credential could not be given up: {e.GetType().Name}"); }
     }
