@@ -347,7 +347,9 @@ never fall back to another route.
 ## Uncertain outcomes: never auto-retry
 
 Exit 7 (`accepted`, `unconfirmed`, or a lost response on a remote call) means the
-launch or stop may have happened. The reservation stays held and consumes hour and
+launch or stop may have happened. `fleet launch` without `--wait` waits up to 12 minutes
+for the host's own answer on every target, this host and `auto` included (not the
+pipe's 15-second default), so a slow start or a late refusal is reported as itself. The reservation stays held and consumes hour and
 day capacity. Rules:
 
 1. **Never retry automatically** and never retry with a fresh request id: a fresh id
