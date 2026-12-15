@@ -254,6 +254,15 @@ public partial class App : Application
         window.CreateFeedbackDialog = () => CreateFeedbackDialog();
         if (options.SelfTest is null && !options.Demo)
         {
+            // #2756: an installed copy of the other architecture's build says so once a version (only from this
+            // interactive app; the host, updates and headless starts never see it).
+            var noticeFile = Path.Combine(appData, "architecture-notice.txt");
+            if (Lifecycle.Installed && MachineArchitecture.Read() is { } machine
+                && ArchitectureCheck.Check(System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture, machine, version) is { } wrong
+                && !ArchitectureCheck.Remembered(noticeFile, version))
+            {
+                window.OfferArchitectureNotice(wrong, () => ArchitectureCheck.Remember(noticeFile, version));
+            }
             var previous = Program.Marker?.Previous;
             if (previous is not { Unclean: true } && Program.Marker?.Reports.HasReports == true
                 && feedbackFactory.Availability is not (FeedbackAvailability.UploadOff or FeedbackAvailability.NoRecipientKey)) { previous = new(true); }

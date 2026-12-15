@@ -314,3 +314,20 @@ sealed class WinRtImageShrinker : IImageShrinker
         }
     }
 }
+
+// #2756: the PC's own architecture, not this process's (an x64 build runs emulated on Arm); null whenever Windows cannot say.
+static class MachineArchitecture
+{
+    internal static System.Runtime.InteropServices.Architecture? Read()
+    {
+        try { return IsWow64Process2(GetCurrentProcess(), out _, out var native) ? ArchitectureCheck.Machine(native) : null; }
+        catch (Exception e) when (e is EntryPointNotFoundException or DllNotFoundException) { return null; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    static extern bool IsWow64Process2(IntPtr process, out ushort processMachine, out ushort nativeMachine);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+}
