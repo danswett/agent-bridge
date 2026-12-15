@@ -322,7 +322,8 @@ a name of at most 255 UTF-8 bytes with no control characters.
   Claude session takes them directly (slice S3), as a person's attached reply goes (host-replies.md): idle only, never queued, and never
   through the delivery lane, which journals text only. The host claims them under the sender's
   principal, stages them and types each as `@path` ahead of the framed words, with no fenced handoff (it would drop the mentions), so a
-  strict-composer target still needs a strictly empty box. A Codex session, and a request the lane already holds or its journal names (even with the lane off), refuse files
+  strict-composer target still needs a strictly empty box. A Claude screen that still shows a turn or a dialog refuses `busy`
+  even when discovery says idle. A Codex session, and a request the lane already holds or its journal names (even with the lane off), refuse files
   `unsupported:attachments`, before anything is typed. A file the replier cannot claim or stage is refused `attachmentFailed: <why>`
   with nothing typed.
 - **How, on this machine.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment

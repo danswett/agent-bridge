@@ -730,6 +730,28 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_idle_only_send_with_files_types_nothing_while_a_stale_idle_screen_still_shows_a_turn()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        Assert.Equal(SessionStatus.Idle, source.Get(ClaudeId)!.Status);
+        console.Rows = ClaudeIdle();
+        console.Rows[^1] += " · esc to interrupt";
+        var shot = Upload(Png(100));
+        ReplyRequest Send() => new() { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "look", RequireIdle = true,
+            Attachments = [new AttachmentRef { Id = shot }] };
+
+        var result = await Replier().ReplyAsync(Send(), Peer);
+
+        Assert.Equal((AnswerOutcome.Refused, ReplyRefusal.Busy, ReplyKeyDisposition.NoKeysSent), (result.Outcome, result.Refusal, result.KeyDisposition));
+        Assert.Empty(console.Plans);
+        // The file stays for a retry once the turn has ended.
+        console.Rows = ClaudeIdle();
+        await Replier().ReplyAsync(Send(), Peer);
+        Assert.NotEmpty(console.Plans);
+    }
+
+    [Fact]
     public async Task A_Claude_reply_whose_file_is_never_read_is_unconfirmed()
     {
         console.Rows = ClaudeIdle();
