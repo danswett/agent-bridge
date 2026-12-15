@@ -369,6 +369,8 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
 
     // Quotes, comma, newline and the four-space indent of an array element in the bundle.
     const int JsonLineOverhead = 8;
+    // The array's "[", and its closing newline, two-space indent and "]".
+    const int JsonArrayOverhead = 5;
 
     // Writes a masked log as cleaned lines, the newest whose indented JSON fits in maxBytes; the count written, or -1 when it was left out whole.
     int WriteLog(Utf8JsonWriter w, string name, IReadOnlyList<string>? log, int maxBytes)
@@ -383,7 +385,7 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
             w.WriteStringValue(JournalOmitted);
             return -1;
         }
-        var bytes = 0;
+        var bytes = JsonArrayOverhead;
         var newest = lines.AsEnumerable().Reverse().TakeWhile(l => (bytes += JsonEncodedText.Encode(l, System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping).EncodedUtf8Bytes.Length + JsonLineOverhead) <= maxBytes).Reverse().ToList();
         w.WriteStartArray();
         foreach (var line in newest) { w.WriteStringValue(line); }

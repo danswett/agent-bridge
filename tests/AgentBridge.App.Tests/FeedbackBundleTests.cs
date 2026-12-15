@@ -918,6 +918,20 @@ public class FeedbackBundleTests
     }
 
     [Fact]
+    public async Task Additional_diagnostic_data_that_exactly_fills_256_KB_of_lines_still_fits_with_its_brackets()
+    {
+        // 1024 lines of 248 characters: 256 bytes each as written, so the array's brackets leave room for only 1023.
+        var body = string.Concat(Enumerable.Repeat(" busy", 41)) + " end";
+        var wide = Enumerable.Range(0, 1100).Select(i => $"2026-11-08T09:00:00.0000000+00:00 s{i:0000}" + body).ToList();
+        Assert.All(wide, l => Assert.Equal(248, l.Length));
+        var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
+        using var doc = JsonDocument.Parse(on.Text);
+        var log = doc.RootElement.GetProperty("additionalLog");
+        Assert.Equal(1023, log.GetArrayLength());
+        Assert.InRange(Encoding.UTF8.GetByteCount(log.GetRawText()), FeedbackLimits.MaxAdditionalLogBytes - 256, FeedbackLimits.MaxAdditionalLogBytes);
+    }
+
+    [Fact]
     public async Task Additional_diagnostic_data_with_a_line_cap_only_keeps_the_newest_2000_lines()
     {
         var wide = Enumerable.Range(0, 2600).Select(i => $"2026-11-08T09:00:00.0000000+00:00 s{i}").ToList();
