@@ -237,6 +237,9 @@ public sealed class AutoUpdater
     string? installTpmDeferred;
     bool installNeedsRevet;
     string? installStatusRecovered;
+    // The main link's connection whose status read failed (HostConnection.ConnectionNumber), until
+    // the main link answers one again.
+    long installStatusLostLink = -1;
     volatile bool checkNow;
     // From stopping the host for an install until it fails (success ends the app).
     volatile bool installing;
@@ -1475,14 +1478,16 @@ public sealed class AutoUpdater
         }
     }
 
-    // A successful independent status read does not mean the main link has reconnected.
+    // A successful independent status read does not mean the main link has reconnected. Nor does a
+    // link still Connected: the one whose read failed may not have seen its own closure yet.
     bool DeferInstallForReconnect(string? expected = null)
     {
         lock (asks)
         {
             if (installRequest is not { } request || installStatusRecovered != request
                 || expected is not null && expected != request
-                || host.State is not (LinkState.Connecting or LinkState.NotRunning)) { return false; }
+                || host.State is not (LinkState.Connecting or LinkState.NotRunning)
+                    && !(host.State == LinkState.Connected && host.ConnectionNumber == installStatusLostLink)) { return false; }
             installNeedsRevet = true;
             return true;
         }
@@ -1490,12 +1495,18 @@ public sealed class AutoUpdater
 
     async Task<HostStatus> ReadInstallStatusAsync(string? request)
     {
-        try { return await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10)); }
+        var link = host.ConnectionNumber;
+        try
+        {
+            var status = await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10));
+            lock (asks) { installStatusLostLink = -1; }
+            return status;
+        }
         catch (Exception e) when (e is IOException and not LocalRefusedException or TimeoutException)
         {
             log($"update status: {e.GetType().Name}; reconciling on a fresh local pipe");
             var fresh = await manager.ReadStatusForUpdateAsync();
-            lock (asks) { if (request is not null && installRequest == request) { installStatusRecovered = request; } }
+            lock (asks) { if (request is not null && installRequest == request) { (installStatusRecovered, installStatusLostLink) = (request, link); } }
             return fresh;
         }
     }
@@ -1941,6 +1952,8 @@ public sealed class AutoUpdater
     // watchdog (departure-stuck).
     async Task DepartAsync(string because, Action beforeHandoff)
     {
+        // The install's mode, read once for the whole attempt (D3c): the request, the answer's reading and the apply all follow it.
+        var slots = updater.KeepsHostRunning;
         UpdateNowAsk? terms;
         string? request, by;
         lock (asks) { (terms, request, by) = (installNow, installRequest, installBy); }
@@ -1978,14 +1991,14 @@ public sealed class AutoUpdater
         }
         UpdateDepartResult left;
         // D3c (#7234): a slot install asks the host for the same checks without leaving; only then is KeepRunning sent.
-        try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request, updater.KeepsHostRunning), timeout: DepartWait); }
+        try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request, slots), timeout: DepartWait); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
             Finish(ref installRequest, request, UpdateOutcome.Refused, $"the host could not be asked to leave for the update: {e.Message}", code: ManageReason.Unavailable);
             return;
         }
         // Cleared answers only KeepRunning; to a legacy request it is no answer to install on.
-        if (left.Outcome == UpdateDepartOutcome.Cleared && !updater.KeepsHostRunning) { left = left with { Outcome = UpdateDepartOutcome.Refused, Code = ManageReason.Unavailable }; }
+        if (left.Outcome == UpdateDepartOutcome.Cleared && !slots) { left = left with { Outcome = UpdateDepartOutcome.Refused, Code = ManageReason.Unavailable }; }
         switch (left.Outcome)
         {
             case UpdateDepartOutcome.Committed:
@@ -1994,7 +2007,7 @@ public sealed class AutoUpdater
                 log($"update now: pressed on {by ?? "another device"}, going over {(accept is null ? "nothing busy" : $"{accept.Working} with a turn running and {accept.Waiting} with a question or approval waiting{(accept.Unknown == true ? ", with sessions not yet reported" : "")}")}");
                 // The host left for this press: it is the one installed and answered, even should
                 // another have replaced it while the host was asked.
-                await InstallAsync(because, (request, true), fileBudget: fileBudget, beforeHandoff: beforeHandoff, keepHost: left.Outcome == UpdateDepartOutcome.Cleared);
+                await InstallAsync(because, (request, true), fileBudget: fileBudget, beforeHandoff: beforeHandoff, keepHost: left.Outcome == UpdateDepartOutcome.Cleared, slotMode: slots);
                 return;
             case UpdateDepartOutcome.Waiting:
                 var code = UpdateProtocol.IsCode(left.Code) ? left.Code : UpdateWaitingCode.Unknown;
@@ -2075,7 +2088,7 @@ public sealed class AutoUpdater
     // not, still on this version with the host back. answers: the press this install answers, as
     // the tick decided it, and whether the host departed for it (an Update now), which it then
     // answers whatever press has come since; else the one being carried out now.
-    async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null, Action? beforeHandoff = null, LocalInstall? consent = null, bool? keepHost = null)
+    async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null, Action? beforeHandoff = null, LocalInstall? consent = null, bool? keepHost = null, bool? slotMode = null)
     {
         var started = time.GetTimestamp();
         var handedOff = false;
@@ -2086,7 +2099,10 @@ public sealed class AutoUpdater
         var departed = answers is { Departed: true } ? request : null;
         // D3c: the hosts stay for a slot install, automatic or Cleared (#7234); a departure the host committed is stopped as
         // ever, even by the slot updater (an older host that ignored KeepRunning), so it is never left fenced.
-        var keep = keepHost ?? (departed is null && updater.KeepsHostRunning);
+        // The install's mode (slots or legacy), pinned for the apply; and whether the host stays, which a departure the host
+        // committed (an older host) overrides even in slot mode.
+        var mode = slotMode ?? updater.KeepsHostRunning;
+        var keep = keepHost ?? (departed is null && mode);
         var local = answers is null;
         var asked = !local && request is not null;
         if (consent is not null) { consent.Request ??= request; }
@@ -2149,7 +2165,7 @@ public sealed class AutoUpdater
                 Journalled(UpdateStepCode.Install, started, to);
                 handedOff = true;
                 JournalWrites.Wait(JournalFlushAtMost);
-                updater.ApplyAndRestart(to, HandedOver(prefs, save));
+                updater.ApplyAndRestart(to, HandedOver(prefs, save), mode);
             }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep);
             return null;
         }

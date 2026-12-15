@@ -49,6 +49,23 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Empty(logged);
     }
 
+    // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
+    // agent's later mail does; a person's launch stays a person's.
+    [Theory]
+    [InlineData("agent:launcher-session", AgentBridge.Inbox.Contract.OriginKind.Agent, "launcher-session")]
+    [InlineData("phone", AgentBridge.Inbox.Contract.OriginKind.Person, null)]
+    public async Task A_first_prompt_keeps_the_launching_agents_origin(string peer, AgentBridge.Inbox.Contract.OriginKind kind, string? sender)
+    {
+        if (!OperatingSystem.IsWindows()) { return; } // the inbox store is DPAPI-sealed
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        var launch = Guid.NewGuid();
+        delivery.Hold(launch, "go", peer);
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.DeliverFirstPromptAsync(launch, "s1", default))!.Outcome);
+        var origin = inbox.OrCreate()!.Load(launch)!.Origin;
+        Assert.Equal((kind, sender), (origin.Kind, origin.Session));
+    }
+
     // The prompt belongs to the account it launched under: signed out or signed in as another, it waits (busy) and goes nowhere else.
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_first_prompt_waits_for_its_own_account_and_a_launch_with_none_held_appends_nothing()

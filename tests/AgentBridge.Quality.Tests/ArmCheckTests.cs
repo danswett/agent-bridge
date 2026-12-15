@@ -79,6 +79,33 @@ public sealed class ArmCheckTests : IDisposable
             }
         }));
 
+    // Dec 15: a newer duplicate run, cancelled, never hides the older run's green required check; a newer one that failed does.
+    [Theory]
+    [InlineData("CANCELLED", 0)]
+    [InlineData("FAILURE", 1)]
+    public void A_newer_cancelled_required_check_never_hides_the_older_green_one(string newer, int exit)
+    {
+        var result = Run(pr =>
+        {
+            var suites = pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!;
+            suites["totalCount"] = 2;
+            suites["nodes"]!.AsArray().Add(JsonNode.Parse("""{"app":{"slug":"github-actions","databaseId":15368},"workflowRun":{"databaseId":10,"event":"pull_request","workflow":{"name":"CI"}},"status":"COMPLETED","conclusion":"NEWER","checkRuns":{"totalCount":1,"nodes":[{"databaseId":91,"name":"quality-gate","status":"COMPLETED","conclusion":"NEWER"}]}}""".Replace("NEWER", newer, StringComparison.Ordinal)));
+        });
+        if (exit == 1) No("required-check", result);
+        else Clear(result);
+    }
+
+    // Within one run its latest attempt counts, as merge-rule reads it: a cancelled retry of a green job never arms, even
+    // with an earlier merge-rule success still on the head.
+    [Fact]
+    public void A_cancelled_retry_within_the_run_never_falls_back_to_the_earlier_green_attempt() =>
+        No("required-check", Run(pr =>
+        {
+            var suite = pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!["nodes"]![0]!;
+            suite["conclusion"] = "CANCELLED";
+            suite["checkRuns"] = JsonNode.Parse("""{"totalCount":2,"nodes":[{"databaseId":90,"name":"quality-gate","status":"COMPLETED","conclusion":"SUCCESS"},{"databaseId":92,"name":"quality-gate","status":"COMPLETED","conclusion":"CANCELLED"}]}""");
+        }));
+
     [Fact]
     public void Guard1_a_closing_reference_arms_only_with_the_last_slice_label()
     {

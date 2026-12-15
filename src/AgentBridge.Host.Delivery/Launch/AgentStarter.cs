@@ -13,6 +13,12 @@ public sealed record StartSpec(string Executable, IReadOnlyList<string> Argument
 {
     // S3 row 3: asked after the starter's own waits, before the agent runs; a reason refuses the start (StartLapsedException).
     public Func<string?>? StillFresh { get; init; }
+    // #7492: asked only when StillFresh lapses: the launcher may prove the slot again once, with a fresh challenge; its reason, or null.
+    public Func<CancellationToken, Task<string?>>? Reprove { get; init; }
+
+    // The starter's last look: null when the agent may run, else why not.
+    public async Task<string?> LapsedAsync(CancellationToken cancellationToken) =>
+        StillFresh?.Invoke() is not { } lapsed ? null : Reprove is { } again ? await again(cancellationToken) : lapsed;
 }
 
 public sealed class StartLapsedException(string reason) : Exception(reason);
@@ -77,15 +83,15 @@ public interface IAgentStarter
     Started Start(StartSpec spec);
 
     // Discovery waits only from client creation through register, never for asynchronous setup.
-    Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+    async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
         creation?.Wait();
         try
         {
-            if (spec.StillFresh?.Invoke() is { } lapsed) { throw new StartLapsedException(lapsed); }
+            if (await spec.LapsedAsync(CancellationToken.None) is { } lapsed) { throw new StartLapsedException(lapsed); }
             var started = Start(spec);
             register(started);
-            return Task.FromResult(started);
+            return started;
         }
         finally { creation?.Release(); }
     }
@@ -144,7 +150,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
             var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
-            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation, spec.StillFresh); }
+            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation, spec.StillFresh is null ? null : spec.LapsedAsync); }
             catch (StartLapsedException) { throw; } // the console ends its unresumed agent itself; killing it first would orphan it
             catch { TerminateProcess(started.Process, 1); throw; }
             finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }

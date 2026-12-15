@@ -108,7 +108,8 @@ static partial class CiPlan
     // Tiers (quality/README.md §4.9, #3209): a pull request runs only blocking legs, main both. A
     // job with some post-merge legs lists them in its matrix include only off pull requests.
     const string NotPullRequest = "github.event_name != 'pull_request'";
-    [GeneratedRegex(@"^\$\{\{ fromJSON\(format\('\[\{0\}\{1\}\]', '(?<blocking>[^']*)', github\.event_name != 'pull_request' && ',(?<post>[^']*)' \|\| ''\)\) \}\}$")]
+    // A push on the release train may also leave the post-merge legs to the release dispatch (docs/design/validation-rings-and-release-train.md §3.10).
+    [GeneratedRegex(@"^\$\{\{ fromJSON\(format\('\[\{0\}\{1\}\]', '(?<blocking>[^']*)', github\.event_name != 'pull_request'(?: && !\(github\.event_name == 'push' && vars\.AB_CI_RELEASE_TRAIN == 'true' && needs\.plan\.outputs\.app-installer != 'true'\))? && ',(?<post>[^']*)' \|\| ''\)\) \}\}$")]
     private static partial Regex TierInclude();
     [GeneratedRegex(@"\$\{\{ matrix\.([A-Za-z0-9_-]+) \}\}")]
     private static partial Regex MatrixName();

@@ -123,17 +123,23 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
             using var fresh = RegistryReads.Scope(true);
-            try
+            // Eng (#7524 follow-up): a failed roster read is read once more within the same 30 s, then refused with the roster's own code.
+            for (var read = 1; available is null; read++)
             {
-                var snapshot = await roster.ReadScopedAsync(deadline.Token);
-                deadline.Token.ThrowIfCancellationRequested();
-                if (snapshot.FleetScope != account) { return Refuse("policy"); }
-                available = (HashSet<string>)snapshot.CompleteRead(() => snapshot.Machines.Where(m => m.Online)
-                    .Select(m => m.Id).ToHashSet(StringComparer.Ordinal));
+                try
+                {
+                    var snapshot = await roster.ReadScopedAsync(deadline.Token);
+                    deadline.Token.ThrowIfCancellationRequested();
+                    if (snapshot.FleetScope != account) { return Refuse("policy"); }
+                    available = (HashSet<string>)snapshot.CompleteRead(() => snapshot.Machines.Where(m => m.Online)
+                        .Select(m => m.Id).ToHashSet(StringComparer.Ordinal));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
+                    or InvalidOperationException or TimeoutException or OperationCanceledException)
+                {
+                    if (read == 2 || deadline.IsCancellationRequested) { cause.Value = "roster-" + e.GetType().Name; return Refuse("roster-unavailable"); }
+                }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
-                or InvalidOperationException or TimeoutException or OperationCanceledException)
-            { return Refuse("unavailable"); }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
             if (!On()) { return Refuse("kill-switch"); }
             if (link.Account != account || link.Self != source) { return Refuse("policy"); }

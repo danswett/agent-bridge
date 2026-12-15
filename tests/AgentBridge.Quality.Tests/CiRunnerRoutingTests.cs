@@ -66,6 +66,38 @@ public sealed class CiRunnerRoutingTests
         string eventName, int shard, string enabled, bool fork, string admitted, string expected, string linuxEnabled = "true")
         => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, "", fork, "ubuntu-latest", "", true, admitted, linuxEnabled));
 
+    // Eng ruling (Dec 14): light-node, light-dotnet and light-pwa take ab-ci-linux only for a push to main with both
+    // switches on, unadmitted; AB_CI_LINUX_PRODUCT off puts them back on hosted. Every pull request and fork stays hosted.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "true", "true", false, "ab-ci-linux")]
+    [InlineData("push", "refs/heads/main", "true", "false", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "false", "true", false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/other", "true", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "true", true, "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", "true", false, "ubuntu-latest")]
+    public void Light_jobs_take_ab_ci_linux_only_for_a_main_push_with_the_linux_switch_on(
+        string eventName, string gitRef, string enabled, string linuxEnabled, bool fork, string expected)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        foreach (var job in new[] { "light-node", "light-dotnet", "light-pwa" })
+        {
+            var route = ((YamlMappingNode)jobs[job])["runs-on"].ToString()[3..^2]
+                .Replace("fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]')", "'ab-ci-linux'", StringComparison.Ordinal);
+            Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
+            Assert.Equal(expected, MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
+            {
+                ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["github.repository"] = "owner/repo",
+                ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? (fork ? "fork/repo" : "owner/repo") : null,
+                ["vars.AB_CI_SELF_HOSTED"] = enabled, ["vars.AB_CI_LINUX_PRODUCT"] = linuxEnabled,
+            }));
+        }
+        Assert.Equal("ubuntu-latest", ((YamlMappingNode)jobs["ha-integration"])["runs-on"].ToString());
+    }
+
     // Eng ruling Dec 14: a main push with AB_CI_MAIN_PUSH_SHARDS skips the hosted runner-pool check and sends exactly the
     // listed shards to ab-ci-main (AB_CI_MAIN_PUSH_LINUX_SHARDS: ab-ci-linux, never shard 1), whatever the inventory said.
     // Unset, another branch, a pull request, a fork or the master switch off admit nothing from the lists; without the
