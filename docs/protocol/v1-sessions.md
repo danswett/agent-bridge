@@ -1725,12 +1725,14 @@ the channel facts it was checked against and its unsigned fields) as a job in `<
 private to the user; if it cannot, it refuses `blobUnavailable` instead, so custody never falls between the hosts. A
 fetch that fails for a passing reason (a dropped transfer, the relay's `unavailable`) keeps the job and the blob and is
 tried again after 1 minute, then 5 minutes, or sooner on the next relay connection; with no relay connection a job
-waits without spending an attempt. A job that cannot be read for now is kept. Resumed jobs share the MaxBlobFetches`r
+waits without spending an attempt, and an attempt that cannot be saved is not made. A job that cannot be read for now is
+kept and tried again in 5 minutes, until its lifetime ends. Resumed jobs share the MaxBlobFetches`r
 slots with new ones; the rest wait saved for a free slot. A host resumes its saved jobs each time it connects to the relay, checking each again (envelope signature against
 `blob.sha256` and its accept time, peer machine, channel key and target) and recording it `queued`/`blobFetching`
 for the receipt lookup. A job is dropped, and its blob deleted, after 3 fetch attempts, 24 hours (the relay ticket's
 lifetime), when messaging is off, or when it no longer verifies. Just before typing, the job is marked delivering;
-a job found so marked after a restart is dropped, never delivered again (at most once). A finished, failed or
+a job found so marked after a restart is dropped, never delivered again (at most once). If the job can be neither
+marked nor removed, the message is refused `deliveryFailed` rather than typed. A finished, failed or
 refused request leaves no job.
 
 ### `agent.fleet.flags` (fleet flags propagation, #6873)

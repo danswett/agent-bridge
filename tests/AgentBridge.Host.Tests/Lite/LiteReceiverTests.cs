@@ -1226,6 +1226,38 @@ public class LiteReceiverTests
         }
     }
 
+    [Fact]
+    public async Task A_long_send_whose_job_can_be_neither_marked_delivering_nor_removed_is_not_typed()
+    {
+        var folder = LongFolder();
+        HeldBlobs? held = null;
+        try
+        {
+            var signed = Encoding.UTF8.GetBytes(new string('x', 5000));
+            held = new HeldBlobs(signed);
+            using var r = new Rig(blobs: held, longMessages: folder, start: DateTimeOffset.UtcNow);
+            Assert.Equal("queued", (await r.Send(r.LongRequest(signed))).Status);
+            await held.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            using (new FileStream(Assert.Single(Jobs(folder)), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                held.Release.SetResult();
+                await r.Receiver.LastBlobWork;
+            }
+            Assert.Equal(0, r.Deliver.Calls);
+            Assert.Equal(1, held.Forgotten);
+            lock (r.Log) { Assert.Contains(r.Log, l => l.Contains("could not be marked delivering", StringComparison.Ordinal)); }
+            // Finished, it is never resumed; once let go its file is removed.
+            Assert.Equal(0, r.Receiver.ResumeLongSends());
+            Assert.Empty(Jobs(folder));
+            Assert.Equal(1, held.Starts);
+        }
+        finally
+        {
+            held?.Release.TrySetResult();
+            if (Directory.Exists(folder)) { Directory.Delete(folder, true); }
+        }
+    }
+
     sealed class FlakyBlobs(byte[] bytes, int failures, Func<Exception>? failure = null) : AgentBridge.Host.Delivery.Staging.IBlobSource
     {
         public long MaxBytes => LongMessages.MaxBytes;

@@ -76,7 +76,10 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     // interrupted one may be tried again without a new relay connection: 1 minute after its first failure, 5 after its second.
     readonly HashSet<string> running = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string, DateTimeOffset> retryAt = new(StringComparer.OrdinalIgnoreCase);
+    // Finished jobs whose file could not be removed (held open elsewhere): never resumed by this host, removed on a later pass.
+    readonly HashSet<string> finished = new(StringComparer.OrdinalIgnoreCase);
     internal static TimeSpan RetryDelay(int attempts) => TimeSpan.FromMinutes(attempts <= 1 ? 1 : 5);
+    static readonly TimeSpan TimerSlack = TimeSpan.FromSeconds(1);
 
     public async Task<object?> ServeAsync(SecureChannel channel, JsonElement data, CancellationToken ct)
     {
@@ -267,7 +270,14 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // With no relay connection there is nothing to try: the next connection resumes it, without spending an attempt.
         if (Blobs!.MaxBytes <= 0) { log?.Invoke($"lite: long send {body.Request} waits for the relay"); return; }
         var attempt = saved with { Attempts = saved.Attempts + 1 };
-        try { WriteJob(job, attempt); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { }
+        // An attempt not saved is not spent, so none is made: the job is tried again later, within its lifetime.
+        try { WriteJob(job, attempt); }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException)
+        {
+            var later = Later(job, RetryDelay(attempt.Attempts));
+            log?.Invoke($"lite: long send {body.Request} could not save its attempt ({x.GetType().Name}); tried again in {later.TotalMinutes:0} min");
+            return;
+        }
         string? part = null;
         string text;
         try
@@ -283,9 +293,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         }
         catch (Exception x) when (Retryable(x) && attempt.Attempts < MaxJobAttempts)
         {
-            var delay = RetryDelay(attempt.Attempts);
-            lock (running) { retryAt[job] = time.GetUtcNow() + delay; }
-            _ = RetryLaterAsync(delay);
+            var delay = Later(job, RetryDelay(attempt.Attempts));
             log?.Invoke($"lite: long send {body.Request} fetch interrupted ({x.GetType().Name}); tried again in {delay.TotalMinutes:0} min or on the next relay connection");
             return;
         }
@@ -299,7 +307,13 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         try { note = LongMessages.Note(LongMessages.Stage(LongMessagesFolder!, body.Target.Machine + "/" + body.Target.Session, text, time.GetUtcNow()), text.Length); }
         catch (Exception x) { await ForgetAsync(blob); Fail("refused", BlobFailed, x.GetType().Name); return; }
         // Unmarked, a restart would fetch and type it again: without the mark it goes now, at most once.
-        try { WriteJob(job, attempt with { Delivering = true }); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { DeleteJob(job); }
+        // Not typed unless a restart is sure not to type it again: no mark and no job left to resume means it is not delivered.
+        try { WriteJob(job, attempt with { Delivering = true }); }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException)
+        {
+            DeleteJob(job);
+            if (File.Exists(job)) { await ForgetAsync(blob); Fail("refused", DeliveryFailed, "its job could not be marked delivering"); return; }
+        }
         await ForgetAsync(blob);
         LiteDelivery result;
         try
@@ -320,6 +334,13 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     // store failing for now). Anything else (no relay now, a dropped connection, a stalled transfer) may.
     static bool Retryable(Exception x) => x is BlobRefusedException { Reason: "unavailable" }
         || x is not (InvalidDataException or BlobRefusedException or BlobIntegrityException or DecoderFallbackException or UnauthorizedAccessException);
+
+    TimeSpan Later(string job, TimeSpan delay)
+    {
+        lock (running) { retryAt[job] = time.GetUtcNow() + delay; }
+        _ = RetryLaterAsync(delay);
+        return delay;
+    }
 
     async Task RetryLaterAsync(TimeSpan delay)
     {
@@ -372,15 +393,22 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         var resumed = 0;
         foreach (var path in Directory.EnumerateFiles(folder, "*.json"))
         {
+            DateTimeOffset prior;
+            bool done;
+            lock (running) { done = finished.Contains(path); }
+            if (done) { DeleteJob(path); continue; }
             lock (running)
             {
-                if (!early && retryAt.TryGetValue(path, out var at) && at > time.GetUtcNow()) { continue; }
+                // A timer may fire a little before the clock reads its deadline; it counts as due.
+                if (!early && retryAt.TryGetValue(path, out var at) && at - time.GetUtcNow() > TimerSlack) { continue; }
                 if (!running.Add(path)) { continue; }
+                // Cleared before its worker starts, so a deadline that worker sets is never lost; kept if it does not start.
+                retryAt.Remove(path, out prior);
             }
             var started = false;
             try { started = Resume(path); }
             catch (Exception x) { log?.Invoke($"lite: a saved long send could not be resumed ({x.GetType().Name})"); }
-            finally { lock (running) { if (started) { retryAt.Remove(path); } else { running.Remove(path); } } }
+            finally { lock (running) { if (!started) { running.Remove(path); if (prior != default) { retryAt.TryAdd(path, prior); } } } }
             if (started) { resumed++; }
         }
         lock (running) { foreach (var gone in retryAt.Keys.Where(p => !File.Exists(p)).ToList()) { retryAt.Remove(gone); } }
@@ -397,7 +425,13 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             if (job is not null) { using var d = JsonDocument.Parse(job.Blob); blob = LongBlob.Read(d.RootElement); }
         }
         // Not readable now (in use, gone) is not out of shape: it stays for the next pass.
-        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { log?.Invoke($"lite: a saved long send could not be read now ({x.GetType().Name})"); return false; }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException)
+        {
+            if (Written(path) is { } at && time.GetUtcNow() - at > JobLifetime) { DeleteJob(path); log?.Invoke("lite: a saved long send unreadable past its blob's lifetime is dropped"); return false; }
+            var later = Later(path, RetryDelay(2));
+            log?.Invoke($"lite: a saved long send could not be read now ({x.GetType().Name}); tried again in {later.TotalMinutes:0} min");
+            return false;
+        }
         catch (JsonException) { }
         if (job is null || blob is null) { DeleteJob(path); log?.Invoke("lite: a saved long send was unreadable and is dropped"); return false; }
         bool Drop(string why)
@@ -454,10 +488,20 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         catch { try { File.Delete(temp); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { } throw; }
     }
 
+    static DateTimeOffset? Written(string path)
+    {
+        try { return File.Exists(path) ? new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero) : null; }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { return null; }
+    }
+
     void DeleteJob(string path)
     {
-        try { File.Delete(path); }
-        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { log?.Invoke($"lite: a saved long send could not be removed ({x.GetType().Name})"); }
+        try { File.Delete(path); lock (running) { finished.Remove(path); } }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException)
+        {
+            lock (running) { finished.Add(path); }
+            log?.Invoke($"lite: a saved long send could not be removed ({x.GetType().Name})");
+        }
     }
 
     // What a long send's resume needs: the request as it arrived (envelope, signing key, blob), the channel facts it was checked against
