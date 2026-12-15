@@ -35,7 +35,7 @@ internal static partial class MergeRuleCommand
     // Still called under the workflow's global writer lock. This boundary cannot widen or checkpoint.
     static HeadPublication PublishHead(Session session, string sha,
         List<(PullRequestFacts Pr, MergeVerdict Verdict)> judged, bool post, bool invalidated,
-        string? listCut, Func<bool> evidenceChanged, string? targetUrl, bool recheck = false)
+        string? listCut, Func<bool> evidenceChanged, string? targetUrl, bool recheck = false, Func<bool>? recorded = null)
     {
         var config = session.Config;
         var combined = MergeRule.Combine(judged);
@@ -66,6 +66,10 @@ internal static partial class MergeRuleCommand
             if (earlier.State == "success") combined = combined with { State = "pending" };
             else kept = true;
         }
+        // Success only on a generation recorded as main's current one (Chief ruling, Dec 14): otherwise pending, so an armer
+        // that reads only success never arms on a stale or unrecorded generation.
+        if (post && !kept && invalidated && combined.State == "success" && recorded is not null && !recorded())
+            combined = combined with { State = "pending", Description = UnrecordedDescription };
         var unchanged = kept || Unchanged(config, judged[0].Pr, combined, targetUrl);
         // Barrier slice 3: a success never overwrites a hold without proving main hasn't moved since this run judged it.
         // A hold means main moved under some writer's judgement; if main has moved past this run's too, the hold is the newer

@@ -1996,7 +1996,9 @@ pending or success (publication barrier slice 3, Engineering ruling A, Dec 14). 
 checkpoint refuses too, so nothing arms between a main push and the sweep that judges it, and an armed pull request is
 disarmed until a success tagged with the new generation lands. On a main commit whose checkpoint status budget is spent
 (merge-rule warns `status budget`), the retained checkpoint no longer names the current generation, so merge-rule posts
-its verdicts untagged and nothing arms there until main moves; with a closing reference
+its verdicts untagged and never as success, and nothing arms there until main moves. merge-rule posts success only on
+a generation the checkpoint on main's commit names (Chief ruling, Dec 14: an armer that reads only success must be safe
+too); otherwise pending, until a sweep records and judges it; with a closing reference
 but no `auto_arm.last_slice_label` (`last-slice`); when either receipt present (`independent-review`,
 `independent-review-2`) isn't clean, or an unresolved review thread's first comment
 contains `P1`; for a new, copied or renamed-in `.ps1`, or a `.ps1` edit that adds lines; over 460

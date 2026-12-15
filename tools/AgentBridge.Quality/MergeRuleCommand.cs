@@ -514,6 +514,30 @@ static partial class MergeRuleCommand
         var marker = markerHead is null ? null : ReadSweepMarker(session, markerHead, output, out markerReadable);
         var markerCoversMain = marker is { State: "success" } && marker.Main == generation[..16];
         string? openDigest = null;
+        // Barrier slice 3 (Chief ruling, Dec 14): merge-rule posts success only on a generation recorded as main's current one,
+        // the merge-rule-generation checkpoint on main's commit (pending or success, not a retained one), so an armer that
+        // reads only success (the Chief watcher) never arms on a generation main has left. Known from Checkpoint or
+        // CompletedGeneration when they ran; read once otherwise.
+        bool? recorded = null;
+        bool Recorded()
+        {
+            if (recorded is { } known) return known;
+            try
+            {
+                if (origin.BaseCommit is null) return (recorded = false).Value;
+                var history = ReadCheckpointHistory(session, origin.BaseCommit, "merge-rule-generation");
+                var current = history.Current;
+                recorded = history.Count < CheckpointStatusLimit - 1
+                    && current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
+                    && current.GetProperty("state").GetString() is "pending" or "success";
+            }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                output.WriteLine($"::warning::merge-rule: generation checkpoint unreadable ({e.Message}); no success can be posted.");
+                recorded = false;
+            }
+            return recorded.Value;
+        }
         bool CompletedGeneration()
         {
             try
@@ -521,9 +545,11 @@ static partial class MergeRuleCommand
                 if (origin.BaseCommit is null) return false;
                 var history = ReadCheckpointHistory(session, origin.BaseCommit, "merge-rule-generation");
                 var current = history.Current;
-                return history.Count < CheckpointStatusLimit - 1
+                var completed = history.Count < CheckpointStatusLimit - 1
                     && current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
                     && current.GetProperty("state").GetString() == "success";
+                if (completed) recorded = true;
+                return completed;
             }
             catch (Exception e) when (IsReadFailure(e))
             {
@@ -569,16 +595,18 @@ static partial class MergeRuleCommand
                     // The retained checkpoint no longer names main's current generation, and arm-check reads it as current:
                     // post verdicts untagged, which arm-check refuses, so nothing arms on this main commit by the tag.
                     postUrl = WithGeneration(options.GetValueOrDefault("target-url"), null);
+                    recorded = false;
                     return true;
                 }
                 var current = history.Current;
                 if (current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() == generation
                     && current.GetProperty("state").GetString() is "pending" or "success"
                     && (state == "pending" || current.GetProperty("state").GetString() == state)
-                    && !(state == "pending" && (marker is { State: "success" } || !markerReadable) && current.GetProperty("state").GetString() == "success")) return true;
+                    && !(state == "pending" && (marker is { State: "success" } || !markerReadable) && current.GetProperty("state").GetString() == "success"))
+                    return (recorded = true).Value;
                 github.PostStatus(slug, origin.BaseCommit, state, "merge-rule-generation", generation, options.GetValueOrDefault("target-url"));
                 RecordCheckpoint(session, origin.BaseCommit, "merge-rule-generation", state, generation);
-                return true;
+                return (recorded = true).Value;
             }
             catch (Exception e) when (IsReadFailure(e))
             {
@@ -682,7 +710,7 @@ static partial class MergeRuleCommand
                 Timing("not judged");
                 continue;
             }
-            var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, postUrl, recheck: coalesce);
+            var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, postUrl, recheck: coalesce, recorded: Recorded);
             dirty = publication.MainChanged;
             // Writers of one head may now run beside each other, so a newer verdict may have landed after this run's last
             // read of main: a scoped writer (head-locked or not) reads main again after a success, and if it changed,
@@ -786,6 +814,7 @@ static partial class MergeRuleCommand
     /// <summary>How many times a head-locked writer judges its head while main keeps changing under it.</summary>
     internal const int HeadLockPasses = 3;
     internal const string HoldDescription = "Main changed while this head was judged; waiting for a sweep to judge it again";
+    internal const string UnrecordedDescription = "Judged on a main generation not recorded yet; waiting for a sweep to record and judge it";
 
     sealed record HeadAssessment(string Sha, List<(PullRequestFacts Pr, MergeVerdict? Verdict)> Facts, long ReadyMs);
 
