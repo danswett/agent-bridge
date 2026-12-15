@@ -2212,7 +2212,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   plain cancel leaves its always() judge in the lock queue. Without it the sweep is the script's. `agent-bridge-quality merge-rule-sweep
   [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--ghost-file FILE]
   [--holder-file FILE] [--holder-max-minutes 10] [--dry-run]`
-  ports `quality/merge-rule-sweep.ps1` with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and
+  ports the retired `quality/merge-rule-sweep.ps1` (deleted Dec 15 with its test) with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and
   force-cancel (force only past twice a run's limit, by age, never after a refused cancel), HTTP 409 logged and skipped,
   the ghost file (a run GitHub says was never queued is remembered, never called again, and forgotten once
   unlisted), dead weight (a waiting run whose head's pull request is merged, closed or moved to a newer head, resolved

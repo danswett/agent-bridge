@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality;
 
-// Native port of quality/merge-rule-sweep.ps1 (#4956): the same reads, limits, cancel and force-cancel, dead-weight rule,
+// Native port of quality/merge-rule-sweep.ps1 (#4956; the script was retired Dec 15): the same reads, limits, cancel and force-cancel, dead-weight rule,
 // ghost file and output lines, with every run re-read just before its write.
 static class MergeRuleSweepCommand
 {
@@ -13,7 +13,7 @@ static class MergeRuleSweepCommand
           merge-rule-sweep [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15]
                            [--ghost-file FILE] [--holder-file FILE] [--holder-max-minutes 10] [--dry-run]
               Cancel Merge rule runs stuck past a limit, or whose pull request merged, closed or moved on, as
-              quality/merge-rule-sweep.ps1 does, re-reading each run just before cancelling it; dry run makes
+              the retired merge-rule-sweep.ps1 did, re-reading each run just before cancelling it; dry run makes
               no writes. With --holder-file (Dec 15): a judge holding the lock while it waits for a runner,
               seen so on sweeps at least --holder-max-minutes apart, is force-cancelled; queued runs are read
               first; and a run that hasn't started is force-cancelled, never plainly cancelled.
@@ -126,15 +126,19 @@ static class MergeRuleSweepCommand
         var newGhosts = new List<long>();
         // Lock holders (Dec 15: one judge held the global lock 2.7 h waiting for a hosted runner that never came). GitHub
         // records no time a job took the lock, so each sweep remembers when it first saw a judge queued for a runner:
-        // "job id, first seen" lines. Its runner wait never times out, so past holderMax between sightings it is forced.
-        var holders = new Dictionary<long, DateTimeOffset>();
+        // "job id, first seen, run id" lines. Its runner wait never times out, so past holderMax between sightings it is forced.
+        // A holder this sweep didn't see (its read failed or waited for the budget) keeps its first sighting while its run is
+        // still listed; only a fresh sighting ever cancels.
+        var holders = new Dictionary<long, (DateTimeOffset Seen, long Run)>();
         if (holderFile.Length > 0 && !dryRun) using (new FileStream(holderFile, FileMode.OpenOrCreate, FileAccess.Write)) { }
         if (holderFile.Length > 0 && File.Exists(holderFile))
             foreach (var l in File.ReadLines(holderFile))
-                if (Regex.Match(l, @"^\s*(\d{1,19}) (\S+)\s*$") is { Success: true } m && DateTimeOffset.TryParse(m.Groups[2].Value, CultureInfo.InvariantCulture,
+                if (Regex.Match(l, @"^\s*(\d{1,19}) (\S+)(?: (\d{1,19}))?\s*$") is { Success: true } m && DateTimeOffset.TryParse(m.Groups[2].Value, CultureInfo.InvariantCulture,
                         DateTimeStyles.AssumeUniversal, out var seen) && seen <= now)
-                    holders[long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)] = seen;
-        var stillHeld = new Dictionary<long, DateTimeOffset>();
+                    holders[long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)] =
+                        (seen, m.Groups[3].Success ? long.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture) : 0);
+        var stillHeld = new Dictionary<long, (DateTimeOffset Seen, long Run)>();
+        var seenJudges = new HashSet<long>();
         // The Dec 15 rules (lock holders, queued runs read first, unstarted runs forced) come with the holder file; without it
         // the sweep is the script's.
         var locks = holderFile.Length > 0;
@@ -290,13 +294,14 @@ static class MergeRuleSweepCommand
                 jobCount != jobs.Count || !(unstarted || state is "queued" or "waiting" or "pending" || started is not null))
             { lines.Add($"skipped run {entry.Id} ({status}): its jobs gave no complete judge evidence; never cancelled blind"); continue; }
             var running = started is not null;
+            foreach (var judge in judges) if (Field(judge, "id") is { } judgeId) seenJudges.Add(Number(judgeId));
             // A judge queued for a runner holds the lock (its run is listed queued); seen so on two sweeps holderMax apart, it is
             // stuck, the newest per key too: nothing of it has started.
             if (locks && !running && status == "queued" && state == "queued" && Field(judges[0], "id") is { } jobId)
             {
                 var job = Number(jobId);
-                var first = holders.TryGetValue(job, out var seenAt) ? seenAt : now;
-                stillHeld[job] = first;
+                var first = holders.TryGetValue(job, out var seenAt) ? seenAt.Seen : now;
+                stillHeld[job] = (first, entry.Id);
                 if ((now - first).TotalMinutes >= holderMax)
                 {
                     var holdWhat = $"run {entry.Id} ({status}, judge {job} holding the lock queued for a runner since at least {first:yyyy-MM-dd'T'HH:mm'Z'})";
@@ -330,8 +335,11 @@ static class MergeRuleSweepCommand
         if (holderFile.Length > 0 && !dryRun)
             try
             {
-                File.WriteAllLines(holderFile, stillHeld.OrderBy(h => h.Key)
-                    .Select(h => $"{h.Key.ToString(CultureInfo.InvariantCulture)} {h.Value.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'}"), new UTF8Encoding(false));
+                foreach (var (job, held) in holders)
+                    if (!seenJudges.Contains(job) && held.Run != 0 && listed.Contains(held.Run)) stillHeld.TryAdd(job, held);
+                File.WriteAllLines(holderFile, stillHeld.OrderBy(h => h.Key).Select(h =>
+                    $"{h.Key.ToString(CultureInfo.InvariantCulture)} {h.Value.Seen.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'} {h.Value.Run.ToString(CultureInfo.InvariantCulture)}"),
+                    new UTF8Encoding(false));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed++; lines.Add($"FAILED to save the holder file: {Diagnostic(e.Message)}"); }
         if (known > 0) lines.Add($"skipped {known} run(s) GitHub said earlier were never queued (no call)");

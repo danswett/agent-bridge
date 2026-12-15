@@ -4,7 +4,7 @@ using Xunit;
 
 namespace AgentBridge.Quality.Tests;
 
-// Parity with quality/test-merge-rule-sweep.ps1 for slice 2 (planning, dry run, cancel, force-cancel and ghosts), plus the
+// Parity with the retired quality/test-merge-rule-sweep.ps1 (its workflow pins are ported below) for slice 2 (planning, dry run, cancel, force-cancel and ghosts), plus the
 // port's fail-closed narrowings: the same offline stand-in for gh, which answers a run's re-read with its current state
 // and records every POST in order.
 public sealed class MergeRuleSweepTests
@@ -135,7 +135,7 @@ public sealed class MergeRuleSweepTests
             Set("queued", Run(70, 40, judgeQueued: true));
             var first = MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, false, Gh, holderFile: holders, holderMax: 10);
             Assert.Equal(("", 0), (Writes(), first.Acted));
-            Assert.Equal($"701 {Now.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'}", Assert.Single(File.ReadAllLines(holders)));
+            Assert.Equal($"701 {Now.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'} 70", Assert.Single(File.ReadAllLines(holders)));
             // Five minutes on it is not yet stuck; ten minutes after it was first seen it is, though it is the newest run.
             MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now.AddMinutes(5), false, Gh, holderFile: holders, holderMax: 10);
             Assert.Equal("", Writes());
@@ -155,7 +155,23 @@ public sealed class MergeRuleSweepTests
             Set("pending", Run(73, 2, pr: 2, judgeQueued: true));
             MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, false, Gh, holderFile: holders, holderMax: 10);
             Assert.Equal(("", 0), (Writes(), Calls("/runs/73/")));
-            Assert.Equal($"721 {Now.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'}", Assert.Single(File.ReadAllLines(holders)));
+            Assert.Equal($"721 {Now.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'} 72", Assert.Single(File.ReadAllLines(holders)));
+
+            // A sweep that can't read the holder's jobs keeps its first sighting while its run is listed; the next sweep that sees
+            // it still queued, ten minutes on, forces it. Once its run is no longer listed it is forgotten.
+            Reset(); File.WriteAllText(holders, "");
+            Set("queued", Run(74, 40, judgeQueued: true));
+            MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, false, Gh, holderFile: holders, holderMax: 10);
+            jobsFail = [74];
+            MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now.AddMinutes(5), false, Gh, holderFile: holders, holderMax: 10);
+            Assert.Equal(("", $"741 {Now.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'} 74"), (Writes(), Assert.Single(File.ReadAllLines(holders))));
+            jobsFail = [];
+            MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now.AddMinutes(10), false, Gh, holderFile: holders, holderMax: 10);
+            Assert.Equal("f:74", Writes());
+            Reset(); File.WriteAllText(holders, $"741 {Now.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'} 74\n");
+            Set("pending", Keeper());
+            MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, false, Gh, holderFile: holders, holderMax: 10);
+            Assert.Empty(File.ReadAllLines(holders));
 
             // A waiting run past its limit: forced with the holder file, plainly cancelled without it.
             Reset(); Set("pending", Run(71, 45), Keeper());
@@ -173,20 +189,62 @@ public sealed class MergeRuleSweepTests
     [Fact]
     public void The_sweep_workflow_runs_the_native_sweep_with_holders_on_its_cron_and_after_mains_ci()
     {
-        var yaml = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "merge-rule-sweep.yml"));
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule-sweep.yml")).ReplaceLineEndings("\n");
         var doc = new YamlDotNet.RepresentationModel.YamlStream();
         doc.Load(new StringReader(yaml));
-        var root = (YamlDotNet.RepresentationModel.YamlMappingNode)doc.Documents[0].RootNode;
-        var on = (YamlDotNet.RepresentationModel.YamlMappingNode)root["on"];
-        var run = (YamlDotNet.RepresentationModel.YamlMappingNode)on["workflow_run"];
+        var workflow = (YamlDotNet.RepresentationModel.YamlMappingNode)doc.Documents[0].RootNode;
+        YamlDotNet.RepresentationModel.YamlMappingNode Map(YamlDotNet.RepresentationModel.YamlNode n, string key) =>
+            (YamlDotNet.RepresentationModel.YamlMappingNode)((YamlDotNet.RepresentationModel.YamlMappingNode)n)[key];
+        static string Flow(YamlDotNet.RepresentationModel.YamlNode n) => "[" + string.Join(",", ((YamlDotNet.RepresentationModel.YamlSequenceNode)n).Children) + "]";
+
+        // Nothing a fork can start: its cron, a dispatch, and CI's push run on main finishing (GitHub drops the cron under load).
+        var on = Map(workflow, "on");
+        Assert.Equal(["schedule", "workflow_dispatch", "workflow_run"], on.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
+        var run = Map(on, "workflow_run");
         Assert.Equal(("[CI]", "[completed]", "[main]"), (Flow(run["workflows"]), Flow(run["types"]), Flow(run["branches"])));
-        var job = (YamlDotNet.RepresentationModel.YamlMappingNode)((YamlDotNet.RepresentationModel.YamlMappingNode)root["jobs"])["sweep"];
+        // Off-minutes: GitHub drops schedules on the quarter hour under load.
+        var cron = Assert.Single(((YamlDotNet.RepresentationModel.YamlSequenceNode)on["schedule"]).Children.Cast<YamlDotNet.RepresentationModel.YamlMappingNode>())["cron"].ToString();
+        Assert.Equal("7,22,37,52 * * * *", cron);
+        Assert.DoesNotContain(cron.Split(' ')[0].Split(',').Select(int.Parse), m => m % 15 == 0);
+
+        // The least token: none at the top, the job actions: write, contents: read, pull-requests: read only; no secrets.
+        Assert.Empty(Map(workflow, "permissions").Children);
+        var job = Map(Map(workflow, "jobs"), "sweep");
+        Assert.Equal(["actions=write", "contents=read", "pull-requests=read"],
+            Map(job, "permissions").Children.Select(p => $"{p.Key}={p.Value}").Order(StringComparer.Ordinal));
+        Assert.DoesNotContain("secrets.", yaml, StringComparison.Ordinal);
+        // Its own group, never cancelling a sweep in flight.
+        var concurrency = Map(workflow, "concurrency");
+        Assert.Equal(("merge-rule-sweep", "false"), (concurrency["group"].ToString(), concurrency["cancel-in-progress"].ToString()));
+        // Main's own checkout, no credentials kept; and only CI's push run on main from this repository starts it.
+        var steps = ((YamlDotNet.RepresentationModel.YamlSequenceNode)job["steps"]).Children.Cast<YamlDotNet.RepresentationModel.YamlMappingNode>().ToList();
+        var checkout = Assert.Single(steps, s => s.Children.TryGetValue("uses", out var u) && u.ToString().StartsWith("actions/checkout@", StringComparison.Ordinal));
+        Assert.Equal(("main", "false"), (Map(checkout, "with")["ref"].ToString(), Map(checkout, "with")["persist-credentials"].ToString()));
         var condition = Regex.Replace(job["if"].ToString(), @"\s+", " ");
         Assert.Contains("github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository", condition, StringComparison.Ordinal);
+
+        // The native sweep with the holder rule, never a script.
         Assert.Contains("agent-bridge-quality.dll merge-rule-sweep", yaml, StringComparison.Ordinal);
-        Assert.Contains("--holder-file .sweep/holders.txt --holder-max-minutes 10", yaml, StringComparison.Ordinal);
+        Assert.Contains("--ghost-file .sweep/ghosts.txt --holder-file .sweep/holders.txt --holder-max-minutes 10", yaml, StringComparison.Ordinal);
         Assert.DoesNotContain(".ps1", yaml, StringComparison.Ordinal);
-        static string Flow(YamlDotNet.RepresentationModel.YamlNode n) => "[" + string.Join(",", ((YamlDotNet.RepresentationModel.YamlSequenceNode)n).Children) + "]";
+
+        // Ghost and holder lists: the repository's pinned actions/cache, restored by prefix, saved under a key of their
+        // contents, never one per run.
+        Assert.Equal(4, Regex.Matches(yaml, @"uses: actions/cache/(restore|save)@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\.1\.0").Count);
+        foreach (var list in new[] { "ghosts", "holders" })
+        {
+            Assert.Contains($"          key: merge-rule-sweep-{list}-\n          restore-keys: merge-rule-sweep-{list}-\n", yaml, StringComparison.Ordinal);
+            Assert.Contains($"          key: merge-rule-sweep-{list}-${{{{ hashFiles('.sweep/{list}.txt') }}}}\n", yaml, StringComparison.Ordinal);
+        }
+        Assert.DoesNotContain("run_id", yaml, StringComparison.Ordinal);
+
+        // The judge pattern matches every name merge-rule.yml's evaluate job renders, and not the backstop.
+        var mergeRule = File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml"));
+        var names = Regex.Matches(mergeRule, @"'(merge-rule-[a-z]+-v\d+)'").Select(m => m.Groups[1].Value).Distinct().ToList();
+        Assert.True(names.Count >= 2);
+        Assert.All(names, n => Assert.Matches(MergeRuleSweepCommand.Judge, n));
+        Assert.DoesNotMatch(MergeRuleSweepCommand.Judge, "backstop");
     }
 
     [Fact]
