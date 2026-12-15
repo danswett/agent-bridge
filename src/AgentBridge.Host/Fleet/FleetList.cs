@@ -601,8 +601,10 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var sessionId = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("sessionId", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
         // A role is checked here with the other selectors; its seat is read only once every other input has passed.
         var role = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("role", out var named) ? RoleSelector(data, named) : null;
+        // #6865 slice 4b: a class and a typed subject resolve the subject's custody holder, custody first.
+        var custody = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("roleClass", out var custodyClass) ? CustodySelector(data, custodyClass) : ((string RoleClass, JsonElement Subject)?)null;
         var target = JsonSerializer.Serialize(sessionId is { Length: > 64 } ? sessionId[..(char.IsHighSurrogate(sessionId[63]) ? 63 : 64)] + "..." : sessionId ?? "<missing>");
-        if (discovery is null && role is null && (sessionId is null || !FleetSessionMatch.IsId(sessionId) || data.TryGetProperty("name", out _) || data.TryGetProperty("machineName", out _)))
+        if (discovery is null && role is null && custody is null && (sessionId is null || !FleetSessionMatch.IsId(sessionId) || data.TryGetProperty("name", out _) || data.TryGetProperty("machineName", out _)))
         { throw new InvalidOperationException($"refused: fleet.find sessionId {target} needs an exclusive session ID; names never route"); }
         string? machine = null;
         if (data.TryGetProperty("machine", out var m) && m.ValueKind != JsonValueKind.Null)
@@ -624,10 +626,20 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
         SeatHolder? seat = null;
         if (role is not null) { seat = await HolderAsync(role, ct); sessionId = seat.HolderSessionId; }
+        long? custodyRevision = null;
+        string? custodyAccount = null;
+        Func<bool>? custodyCurrent = null;
+        if (custody is { } c)
+        {
+            var (held, revision, account, current) = await CustodyHolderAsync(c.RoleClass, c.Subject, ct);
+            (seat, custodyRevision, sessionId, custodyAccount, custodyCurrent) = (held, revision, held.HolderSessionId, account, current);
+        }
         var clock = time ?? TimeProvider.System;
         var started = clock.GetTimestamp();
         var outcome = "unavailable";
         using var pin = sessionId is not null ? RegistryReads.PinAccount() : null;
+        // By custody, the registry is read only for the account the custody and its seat were read for (gpt #7216 P1).
+        if (custodyAccount is not null) { RegistryReads.LookupAccount!.Value = custodyAccount; }
         // A client that hangs up ends the wait: no further registry read or backoff runs for it (#6877).
         using var gone = CancellationTokenSource.CreateLinkedTokenSource(ct);
         async Task UntilGone(Task work)
@@ -650,6 +662,12 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     await UntilGone(read);
                     var snapshot = await read;
                     if (string.IsNullOrWhiteSpace(snapshot.FleetScope)) { throw new InvalidOperationException("refused: fleet.find has no authenticated account scope"); }
+                    if (custodyAccount is not null && snapshot.FleetScope != custodyAccount)
+                    { throw new InvalidOperationException($"refused: fleet.find roleClass {custody!.Value.RoleClass}: the registry answered for another account than the custody; held, never routed elsewhere"); }
+                    // The custody and its seat were read on one connection: once it is replaced (even for the same account), what they said
+                    // is not joined to this registry read; the caller asks again.
+                    if (custodyCurrent is not null && !custodyCurrent())
+                    { throw new InvalidOperationException($"refused: fleet.find roleClass {custody!.Value.RoleClass}: the relay connection the custody was read on was replaced; ask again"); }
                     var pending = "found";
                     var found = discovery is null ? Find(snapshot, sessionId!, machine, clock.GetUtcNow(), out pending) : Discover(snapshot, discovery);
                     var result = snapshot.CompleteRead(() => Complete(caller, found));
@@ -659,6 +677,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     if (seat is not null && JsonSerializer.SerializeToNode(result, ProtocolJson.Options) is System.Text.Json.Nodes.JsonObject answer)
                     {
                         answer["seat"] = new System.Text.Json.Nodes.JsonObject { ["roleId"] = seat.RoleId, ["epoch"] = seat.Epoch };
+                        // By custody, the revision it was resolved at, so a later step can recheck it has not moved.
+                        if (custodyRevision is { } revision) { answer["custody"] = new System.Text.Json.Nodes.JsonObject { ["revision"] = revision }; }
                         return answer;
                     }
                     return result;
@@ -721,6 +741,56 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         return name is not null && LaunchProtocol.IsRole(name) && !data.TryGetProperty("sessionId", out _) && !data.TryGetProperty("displayRole", out _)
             && !data.TryGetProperty("name", out _) && !data.TryGetProperty("machineName", out _) ? name
             : throw new InvalidOperationException("refused: fleet.find role needs one catalog role name (letters, digits and hyphens, up to 64) and no other selector");
+    }
+
+    // fleet.find { roleClass, subject }: exactly those two, and no other selector. The subject is the relay's typed object
+    // ({kind:pr|issue, provider, repository, number} or {kind:lane, namespace, key}), rebuilt here under the relay's own member rules,
+    // so only a small canonical object is ever forwarded: one that escaping grows past a relay frame would cost this host its relay.
+    static (string RoleClass, JsonElement Subject) CustodySelector(JsonElement data, JsonElement roleClass)
+    {
+        var name = roleClass.ValueKind == JsonValueKind.String ? roleClass.GetString() : null;
+        return name is not null && LaunchProtocol.IsRole(name) && data.TryGetProperty("subject", out var given) && CustodySubject(given) is { } subject
+            && !data.TryGetProperty("role", out _) && !data.TryGetProperty("sessionId", out _) && !data.TryGetProperty("displayRole", out _)
+            && !data.TryGetProperty("name", out _) && !data.TryGetProperty("machineName", out _) ? (name, subject)
+            : throw new InvalidOperationException("refused: fleet.find roleClass needs one class (letters, digits and hyphens, up to 64) and a subject object, and no other selector");
+    }
+
+    // Exactly the members of one kind, each once, as SubjectCustodyRegistry.Subject takes them; anything else is null.
+    internal static JsonElement? CustodySubject(JsonElement s)
+    {
+        if (s.ValueKind != JsonValueKind.Object) { return null; }
+        var members = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var p in s.EnumerateObject()) { if (!members.TryAdd(p.Name, p.Value)) { return null; } }
+        string? Text(string member) => members.TryGetValue(member, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        static bool Id(string? text) => text is { Length: >= 1 and <= 128 } && char.IsAsciiLetterOrDigit(text[0])
+            && text.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '/' or '-');
+        var kind = Text("kind");
+        if (kind is "pr" or "issue" && members.Count == 4 && Text("provider") is "github" or "ado" or "other" && Id(Text("repository"))
+            && members.TryGetValue("number", out var n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt32(out var number) && number > 0)
+        { return JsonSerializer.SerializeToElement(new { kind, provider = Text("provider"), repository = Text("repository"), number }); }
+        return kind == "lane" && members.Count == 3 && Id(Text("namespace")) && Id(Text("key"))
+            ? JsonSerializer.SerializeToElement(new Dictionary<string, string> { ["kind"] = "lane", ["namespace"] = Text("namespace")!, ["key"] = Text("key")! })
+            : null;
+    }
+
+    // Custody first (roster-custody-index.md): an assigned subject resolves only its seat's holder now. Unknown custody, or an
+    // assigned seat with no holder, HOLDS; a proven no-match would fall back to the least-loaded seat, which is not built yet.
+    async Task<(SeatHolder, long, string, Func<bool>)> CustodyHolderAsync(string roleClass, JsonElement subject, CancellationToken ct)
+    {
+        if (Seats is null) { throw new InvalidOperationException("refused: fleet.find roleClass: this host reads no role seats"); }
+        var held = await Seats.ResolveCustodyAsync(roleClass, subject, ct);
+        var at = $"refused: fleet.find roleClass {roleClass}";
+        if (held.Error is { } why) { throw new InvalidOperationException($"{at}: custody {why}"); }
+        return held.Outcome switch
+        {
+            "assigned" when held.RoleId is { } roleId && held.HolderSessionId is { } holder && FleetSessionMatch.IsId(holder) && held.Epoch >= 1
+                => string.IsNullOrWhiteSpace(held.Account) || held.Current is null
+                    ? throw new InvalidOperationException($"{at}: custody unknown (no account it was read for); held, never routed elsewhere")
+                    : (new SeatHolder(null, roleId, holder, held.Epoch), held.Revision, held.Account, held.Current),
+            "assigned" => throw new InvalidOperationException($"{at}: the subject's seat has no holder now; held, never routed elsewhere"),
+            "noMatch" => throw new InvalidOperationException($"{at}: no custody for that subject; least-loaded fallback is not built yet"),
+            _ => throw new InvalidOperationException($"{at}: custody unknown (expired or unconfirmed); held, never routed elsewhere"),
+        };
     }
 
     async Task<SeatHolder> HolderAsync(string name, CancellationToken ct)

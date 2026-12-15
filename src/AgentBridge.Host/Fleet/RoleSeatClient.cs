@@ -40,6 +40,8 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     readonly ITimer timer;
     // Test seam: answers a request in place of the relay connection.
     readonly Func<Func<long, object>, CancellationToken, Task<JsonElement?>>? send;
+    // Test seam with send: the connection now attached and its account, in place of the relay's.
+    internal Func<(object Connection, string Account)?>? Connection { get; init; }
     RelayClient? relay;
 
     public RoleSeatClient(TimeProvider? time = null, Action<string>? log = null) : this(time, log, null) { }
@@ -183,17 +185,57 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
         return null;
     }
 
-    async Task<JsonElement?> RequestAsync(Func<long, object> message, CancellationToken ct) => (await SendAsync(message, ct)).Reply;
+    async Task<JsonElement?> RequestAsync(Func<long, object> message, CancellationToken ct, string? alsoNeeds = null, RelayClient? on = null) =>
+        (await SendAsync(message, ct, alsoNeeds: alsoNeeds, on: on)).Reply;
+
+    (object Connection, string Account)? Current() =>
+        send is not null ? Connection?.Invoke() : Volatile.Read(ref relay) is { } r ? (r, r.AccountId) : null;
+
+    // #6865 slice 4b: custody first (roster-custody-index.md). Assigned resolves only that seat's current holder; anything the
+    // relay cannot confirm is unknown. Needs a relay offering subjectCustodyV1 as well as roleSeatsV1.
+    public async Task<CustodyHolder> ResolveCustodyAsync(string roleClass, JsonElement subject, CancellationToken ct = default)
+    {
+        const string Custody = "subjectCustodyV1";
+        // Both reads go on one connection, for one account (gpt #7216 P1): a relay replaced between or during them (another account,
+        // or a reconnect) makes the answer unknown rather than one account's custody joined to another's seat.
+        if (Current() is not { Account.Length: > 0 } pinned) { return new("unavailable", "unknown", null, null, 0, 0); }
+        var on = pinned.Connection as RelayClient;
+        bool Same() => Current() is { } now && ReferenceEquals(now.Connection, pinned.Connection) && now.Account == pinned.Account;
+        var read = await RequestAsync(id => new { t = "custody-read", id, roleClass, subject }, ct, Custody, on);
+        if (!Same()) { return new("unavailable", "unknown", null, null, 0, 0); }
+        if (Error(read) is { } refused) { return new(refused, "unknown", null, null, 0, 0); }
+        try
+        {
+            var r = read!.Value;
+            var outcome = r.GetProperty("outcome").GetString();
+            var custody = r.TryGetProperty("custody", out var c) && c.ValueKind == JsonValueKind.Object ? c : (JsonElement?)null;
+            var roleId = custody?.GetProperty("roleId").GetString();
+            var revision = custody?.GetProperty("revision").GetInt64() ?? 0;
+            if (outcome is not ("assigned" or "noMatch")) { return new(null, "unknown", roleId, null, 0, revision); }
+            if (outcome == "noMatch") { return new(null, outcome, roleId, null, 0, revision, pinned.Account); }
+            if (roleId is null) { return new("unavailable", "unknown", null, null, 0, revision); }
+            var seatRead = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct, on: on);
+            if (!Same()) { return new("unavailable", "unknown", null, null, 0, 0); }
+            if (Error(seatRead) is { } seatRefused) { return new(seatRefused, "assigned", roleId, null, 0, revision); }
+            var seat = seatRead!.Value.GetProperty("seat");
+            var binding = seat.GetProperty("binding");
+            return new(null, "assigned", roleId, binding.GetProperty("state").GetString() == "active" ? binding.GetProperty("holderSessionId").GetString() : null,
+                seat.GetProperty("holderEpoch").GetInt32(), revision, pinned.Account, Same);
+        }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return new("unavailable", "unknown", null, null, 0, 0); }
+    }
 
     // Sent: the request was handed to a connection, so a missing reply leaves its outcome unknown.
-    async Task<(JsonElement? Reply, bool Sent)> SendAsync(Func<long, object> message, CancellationToken ct, Action? handedOff = null)
+    // on: send on exactly this connection, not whichever is attached when the request is made.
+    async Task<(JsonElement? Reply, bool Sent)> SendAsync(Func<long, object> message, CancellationToken ct, Action? handedOff = null, string? alsoNeeds = null,
+        RelayClient? on = null)
     {
         await inFlight.WaitAsync(ct);
         var sent = false;
         try
         {
             if (send is not null) { sent = true; handedOff?.Invoke(); return (await send(message, ct), true); }
-            if (Volatile.Read(ref relay) is not { } r || !r.Capabilities.Contains(Capability)) { return (null, false); }
+            if ((on ?? Volatile.Read(ref relay)) is not { } r || !r.Capabilities.Contains(Capability) || alsoNeeds is not null && !r.Capabilities.Contains(alsoNeeds)) { return (null, false); }
             sent = true;
             handedOff?.Invoke();
             return (await r.SeatRequestAsync(message, ct), true);

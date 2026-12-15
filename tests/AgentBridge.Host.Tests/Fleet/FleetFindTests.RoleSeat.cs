@@ -7,9 +7,12 @@ using Xunit;
 // R2 (#6866): fleet.find { role } resolves a catalog role's seat holder through the relay's seat store, then finds it by its ID.
 public sealed partial class FleetFindTests
 {
-    sealed class Seats(SeatHolder holder) : IRoleSeatClient
+    sealed class Seats(SeatHolder holder, CustodyHolder? custody = null) : IRoleSeatClient
     {
         public readonly List<string> Read = [];
+        public readonly List<(string RoleClass, string Subject)> Custody = [];
+        public Task<CustodyHolder> ResolveCustodyAsync(string roleClass, JsonElement subject, CancellationToken ct = default)
+        { Custody.Add((roleClass, subject.GetRawText())); return Task.FromResult(custody ?? new CustodyHolder("unavailable", "unknown", null, null, 0, 0)); }
         public Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default) { Read.Add(roleName); return Task.FromResult(holder); }
         public Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
@@ -67,5 +70,132 @@ public sealed partial class FleetFindTests
         Assert.Empty(seats.Read);
         var none = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(null, machine), new { role = "chief" }));
         Assert.Equal("refused: fleet.find role: this host reads no role seats", none.Message);
+    }
+
+    // #6865 slice 4b: a class and a typed subject resolve the subject's custody holder, custody first, then find it by its ID.
+    static readonly object Pr = new { kind = "pr", provider = "github", repository = "danswett/agent-bridge", number = 6865 };
+
+    [Fact]
+    public async Task A_subject_in_custody_finds_its_seat_holder_and_says_the_seat_and_revision()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(null, "", null, 0), new(null, "assigned", RoleSeatId.For("builder-1"), Uuid, 2, 7, "account-a", () => true));
+        var row = new FleetSession(Node, "Builder", "idle", Started, SessionId: Uuid);
+
+        var result = await Find(WithSeats(seats, DiscoveryMachine("a", row) with { Verified = true }), new { roleClass = "builder", subject = Pr });
+
+        Assert.Equal("found", result.GetProperty("result").GetString());
+        Assert.Equal((RoleSeatId.For("builder-1"), 2), (result.GetProperty("seat").GetProperty("roleId").GetString(), result.GetProperty("seat").GetProperty("epoch").GetInt32()));
+        Assert.Equal(7, result.GetProperty("custody").GetProperty("revision").GetInt64());
+        var (roleClass, subject) = Assert.Single(seats.Custody);
+        Assert.Equal(("builder", 6865), (roleClass, JsonDocument.Parse(subject).RootElement.GetProperty("number").GetInt32()));
+        Assert.Empty(seats.Read);
+    }
+
+    // gpt #7216 P1: custody read for one account never finds a holder through another account's registry, nor without an account,
+    // nor once the connection it was read on has been replaced (even for the same account).
+    [Theory]
+    [InlineData("account-b", true, "answered for another account")]
+    [InlineData(null, true, "no account it was read for")]
+    [InlineData("account-a", false, "was replaced; ask again")]
+    public async Task A_subjects_holder_is_found_only_in_the_account_and_connection_its_custody_was_read_on(string? account, bool current, string says)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(null, "", null, 0), new(null, "assigned", RoleSeatId.For("builder-1"), Uuid, 2, 7, account, () => current));
+        var row = new FleetSession(Node, "Builder", "idle", Started, SessionId: Uuid);
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            Find(WithSeats(seats, DiscoveryMachine("a", row) with { Verified = true }), new { roleClass = "builder", subject = Pr }));
+
+        Assert.StartsWith("refused: fleet.find roleClass", refused.Message);
+        Assert.Contains(says, refused.Message);
+    }
+
+    // Custody first: an assigned seat with no holder, unknown custody or an unreadable store HOLDS (never another seat); a proven
+    // no-match would fall back to the least-loaded seat, which is not built yet.
+    [Theory]
+    [InlineData("assigned", null, null, "the subject's seat has no holder now; held")]
+    [InlineData("unknown", null, null, "custody unknown")]
+    [InlineData("noMatch", null, null, "least-loaded fallback is not built yet")]
+    [InlineData("unknown", "unavailable", null, "custody unavailable")]
+    [InlineData("assigned", null, "not-a-session-id", "has no holder now")]
+    public async Task A_subject_whose_custody_names_no_holder_now_is_refused(string outcome, string? error, string? holder, string says)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(null, "", null, 0), new(error, outcome, RoleSeatId.For("builder-1"), holder, holder is null ? 0 : 1, 3));
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(seats, DiscoveryMachine("a") with { Verified = true }), new { roleClass = "builder", subject = Pr }));
+
+        Assert.StartsWith("refused: fleet.find roleClass builder", refused.Message);
+        Assert.Contains(says, refused.Message);
+    }
+
+    [Fact]
+    public async Task A_role_class_without_one_subject_object_or_mixed_with_another_selector_never_reads_custody()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(null, "", null, 0), new(null, "assigned", RoleSeatId.For("builder-1"), Uuid, 1, 1));
+        var machine = DiscoveryMachine("a") with { Verified = true };
+        foreach (var data in new object[] { new { roleClass = "builder" }, new { roleClass = "builder", subject = "pr:github:x:1" }, new { roleClass = "Not a class", subject = Pr },
+            new { roleClass = "builder", subject = Pr, role = "chief" }, new { roleClass = "builder", subject = Pr, sessionId = Uuid },
+            // Rebuilt under the relay's rules before anything is forwarded: never a member it would refuse, nor one that grows when escaped.
+            new { roleClass = "builder", subject = new { kind = "pr", provider = "github", repository = new string('a', 129), number = 1 } },
+            new { roleClass = "builder", subject = new { kind = "pr", provider = "github", repository = new string('<', 12000), number = 1 } },
+            new { roleClass = "builder", subject = new { kind = "pr", provider = "gitlab", repository = "x/y", number = 1 } },
+            new { roleClass = "builder", subject = new { kind = "pr", provider = "github", repository = "x/y", number = 0 } },
+            new { roleClass = "builder", subject = new { kind = "lane", @namespace = "roster", key = "seats", extra = 1 } } })
+        {
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(seats, machine), data));
+            Assert.True(refused.Message.StartsWith("refused: fleet.find roleClass needs", StringComparison.Ordinal) || refused.Message.StartsWith("refused: fleet.find role needs", StringComparison.Ordinal), refused.Message);
+        }
+        Assert.Empty(seats.Custody);
+        var none = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(null, machine), new { roleClass = "builder", subject = Pr }));
+        Assert.Equal("refused: fleet.find roleClass: this host reads no role seats", none.Message);
+    }
+
+    [Theory]
+    [InlineData("pr:github:danswett/agent-bridge:6865", "pr")]
+    [InlineData("issue:ado:org/project:12", "issue")]
+    [InlineData("lane:roster:seats", "lane")]
+    [InlineData("pr:github:danswett/agent-bridge:0", null)]
+    [InlineData("pr:github::5", null)]
+    [InlineData("lane:roster", null)]
+    [InlineData("title:Fix it", null)]
+    public void The_command_line_subject_is_the_relays_typed_object_or_nothing(string spec, string? kind)
+    {
+        var subject = SessionsFindCommands.Subject(spec);
+        Assert.Equal(kind, subject is null ? null : JsonSerializer.SerializeToElement(subject).GetProperty("kind").GetString());
+    }
+
+    [Fact]
+    public async Task The_command_line_asks_fleet_find_for_a_class_and_typed_subject_and_matches_the_holder()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        JsonElement? asked = null;
+
+        var code = await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--role-class", "builder", "--subject", "pr:github:danswett/agent-bridge:6865", "--json"],
+            output, error, "fixture-token", (op, data) =>
+            {
+                if (op != FleetList.FindOp) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+                asked = JsonSerializer.SerializeToElement(data);
+                return Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    result = "found", fleetScope = "account",
+                    session = new { node = Node, machine = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", state = "idle", online = true, trust = LiteFleetRoster.Trust, sessionId = Uuid },
+                    seat = new { roleId = RoleSeatId.For("builder-1"), epoch = 2 },
+                }));
+            });
+
+        Assert.True(code == 0, output.ToString() + error.ToString());
+        var request = asked!.Value;
+        Assert.Equal("builder", request.GetProperty("roleClass").GetString());
+        Assert.Equal(("pr", "github", "danswett/agent-bridge", 6865), (request.GetProperty("subject").GetProperty("kind").GetString(), request.GetProperty("subject").GetProperty("provider").GetString(),
+            request.GetProperty("subject").GetProperty("repository").GetString(), request.GetProperty("subject").GetProperty("number").GetInt32()));
+        Assert.False(request.TryGetProperty("role", out _) || request.TryGetProperty("sessionId", out _));
+        Assert.Equal("found", JsonDocument.Parse(output.ToString()).RootElement.GetProperty("result").GetString());
+        Assert.Equal(2, await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--role-class", "builder", "--subject", "title:x", "--json"], output, error, "t", (_, _) => throw new NotSupportedException()));
+        Assert.Equal(2, await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--role-class", "builder", "--subject", "lane:a:b", "--role", "chief"], output, error, "t", (_, _) => throw new NotSupportedException()));
+        Assert.Equal(2, await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--subject", "lane:a:b"], output, error, "t", (_, _) => throw new NotSupportedException()));
     }
 }
