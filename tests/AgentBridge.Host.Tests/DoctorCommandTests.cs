@@ -13,7 +13,7 @@ public sealed class DoctorCommandTests
     static DoctorCommand.ScheduledTaskEntry Task(string path, string command, string arguments = "", bool enabled = true) =>
         new(path, enabled, Xml((command, arguments)));
 
-    // The VM4 snapshot of Dec 15 05:30 PT, as Task Scheduler gives it.
+    // A fleet machine's tasks as Task Scheduler gives them (a snapshot of Dec 15 05:30 PT).
     static readonly DoctorCommand.ScheduledTaskEntry[] Machine =
     [
         Task(@"\AgentBridgeHost_default_c11137fd", @"""C:\Users\u\AppData\Local\AgentBridgeApp\current\agent-bridge-hostw.exe""", "serve --profile default"),
