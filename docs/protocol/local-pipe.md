@@ -1145,4 +1145,9 @@ and keeps running when it is not, or when the relay refuses it, so an app can si
 over the pipe. A sign-in made with `agent-bridge-host sign-in` while it runs is picked up
 within a few seconds. The relay of a sign-in made during the run is the one the host then
 uses, over `--relay` and `AGENT_BRIDGE_RELAY`, so a token only ever goes to the relay that
-issued it. `serve --local-only` never uses the relay.
+issued it; at start, the account is bound the same way to the relay saved with it (the one it
+last signed in to), over them, and a pipe sign-in that names no relay goes there too. They
+apply to a profile with no account, or one signed in before its relay was saved, and to
+`agent-bridge-host sign-in`. A refused token or proof (4001,
+4002) leaves the host refused, waiting for a sign-in, and trying the relay again after 2, 4,
+8 and 16 minutes, then every 30. `serve --local-only` never uses the relay.
