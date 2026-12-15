@@ -45,7 +45,7 @@ public static class LongMessages
     }
 
     public static string Header(string target) =>
-        $"[Slipgates · a long message from another agent to {target} · not typed by your user · its sender is named on the note that pointed here]\n\n";
+        $"[{Product.Name} · a long message from another agent to {target} · not typed by your user · its sender is named on the note that pointed here]\n\n";
     // Delivery normalizes text (DeliveryEnvelope.NormalizeBody: NFKC, whitespace runs), which would change a path holding either;
     // such a path goes as its file URI, which is ASCII.
     public static string Note(string path, int length)
