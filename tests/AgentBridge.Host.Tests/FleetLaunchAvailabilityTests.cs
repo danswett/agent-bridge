@@ -67,7 +67,7 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
         Assert.Equal(0, link.Launches);
     }
 
-    // VM5 to HOME (Dec 15): a sender still publishing its own registry update after a restart waits it out rather than refusing.
+    // Dec 15: a sender still publishing its own registry update after a restart waits it out rather than refusing.
     [Fact]
     public async Task A_roster_read_still_publishing_is_waited_out_then_the_launch_is_sent()
     {
@@ -78,7 +78,7 @@ public sealed class FleetLaunchAvailabilityTests : IDisposable
         Assert.Equal((LaunchOutcome.Started, 5, 1), (result.Result.Outcome, roster.Reads, link.Launches));
     }
 
-    // HOME (Dec 15): a refused roster read says which refusal it was, in a fixed word, never the message.
+    // Dec 15: a refused roster read says which refusal it was, in a fixed word, never the message.
     [Theory]
     [InlineData("refused: off: own-account messaging is off or killed", "roster-off")]
     [InlineData("refused: notConnected: this host has no relay connection right now (signed in as account ...1234)", "roster-notConnected")]

@@ -138,7 +138,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                     or InvalidOperationException or TimeoutException or OperationCanceledException)
                 {
                     var why = RosterCause(e);
-                    // VM5 to HOME, Dec 15: a host that has just restarted or updated is briefly still publishing its own registry update.
+                    // Dec 15: a sending host that has just restarted or updated is briefly still publishing its own registry update.
                     // That is waited out, a read every PendingRetry until the same 30 s deadline, not counted as one of the two failures.
                     if (why is "roster-publicationPending" or "roster-registryUnavailable" && !deadline.IsCancellationRequested)
                     {
@@ -249,7 +249,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         return matches.Count == 1 ? matches[0] : null;
     }
 
-    // Which roster refusal stopped a launch, as a fixed word for the sending host's log line (HOME, Dec 15: the type alone,
+    // Which roster refusal stopped a launch, as a fixed word for the sending host's log line (Dec 15: the type alone,
     // roster-InvalidOperationException, could not say which of eight refusals it was). Never the message, which can name accounts.
     internal static readonly TimeSpan PendingRetry = TimeSpan.FromMilliseconds(250);
 
