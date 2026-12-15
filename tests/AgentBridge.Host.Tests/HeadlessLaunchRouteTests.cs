@@ -80,6 +80,32 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // Owner decision (Dec 15, headless by default): an agent's ungranted fleet launch that leaves headless unset is headless whenever this host
+    // takes it, and typed otherwise, the reason logged and never a refusal; false (--typed) is typed; a person's unset launch stays typed.
+    [Theory]
+    [InlineData("default", true, null)]
+    [InlineData("switch off", false, "agents.headless.copilot is off")]
+    [InlineData("worktree", false, "a new worktree runs typed")]
+    [InlineData("typed", false, null)]
+    [InlineData("person", false, null)]
+    public async Task An_agents_launch_is_headless_by_default_where_this_host_takes_it_and_typed_otherwise(string which, bool headless, string? why)
+    {
+        var taken = new Taken();
+        var config = which == "worktree" ? Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }) : Config();
+        var request = Request() with { Headless = which == "typed" ? false : null };
+        var launcher = Launcher(config, headless: taken, headlessOn: () => which != "switch off", wait: TimeSpan.FromMilliseconds(200));
+
+        var result = which == "person" ? await launcher.LaunchAsync(request, "phone")
+            : await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+
+        // A worktree's typed agent launch needs the host's agent worktree check, which this fixture has not: refused for that, never for headless.
+        if (which == "worktree") { Assert.DoesNotContain("headless", result.Reason ?? ""); }
+        else { Assert.True(result.Outcome != LaunchOutcome.Refused, result.Reason + " | " + string.Join(" | ", logged)); }
+        Assert.Equal((headless ? 1 : 0, headless || which == "worktree" ? 0 : 1), (taken.Seen.Count, starter.Specs.Count));
+        Assert.Equal(why is not null, logged.Any(l => l.Contains("typed, not headless by default", StringComparison.Ordinal)));
+        if (why is not null) { Assert.Contains(logged, l => l.Contains(why, StringComparison.Ordinal)); }
+    }
+
     [Fact]
     public async Task Without_a_headless_path_it_is_refused_and_never_starts_a_console()
     {

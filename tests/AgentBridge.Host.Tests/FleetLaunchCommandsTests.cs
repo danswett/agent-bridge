@@ -755,8 +755,27 @@ public sealed class FleetLaunchCommandsTests
         Assert.DoesNotContain("headless", JsonSerializer.Serialize(Input, ProtocolJson.Options));
     }
 
+    // Owner (Dec 15): headless is the host's default where it can take it; --typed sends false (any agent, any workspace, effort or context
+    // kept), and with --headless, or given twice, is a bad argument before the host is contacted.
+    [Fact]
+    public async Task The_typed_switch_is_sent_as_false_and_keeps_effort_and_context()
+    {
+        FleetLaunchInput? sent = null;
+        var result = await Run(["fleet", "launch", "--request", Request.ToString(), "--name", Input.Name, "--workspace", "repo", "--agent", "copilot",
+            "--typed", "--effort", "high"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty }) : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal((false, "high"), (sent!.Headless, sent.Effort));
+        Assert.Contains("\"headless\":false", JsonSerializer.Serialize(sent, ProtocolJson.Options));
+    }
+
     [Theory]
     [InlineData("--headless")]
+    [InlineData("--typed")]
     [InlineData("--isolated")]
     [InlineData("--grant b7e5a0de-4f3c-4a52-8e1f-2d9c6a1b7c33")]
     [InlineData("--effort high")] // its ACP runtime applies only the model: refused, never dropped
@@ -770,13 +789,20 @@ public sealed class FleetLaunchCommandsTests
 
     [Theory]
     [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"claude","headless":true}""")]
-    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","headless":false}""")]
     [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","effort":"high","headless":true}""")]
     [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","context":"long_context","headless":true}""")]
-    public void Headless_input_for_another_agent_set_false_or_with_effort_or_context_is_a_bad_argument(string json)
+    public void Headless_input_for_another_agent_or_with_effort_or_context_is_a_bad_argument(string json)
     {
         using var document = JsonDocument.Parse(json);
         Assert.Equal("bad-argument", Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(document.RootElement)).Message);
+    }
+
+    // headless false (--typed) is a typed launch, for any agent, with effort and context.
+    [Fact]
+    public void Headless_false_input_parses_for_any_agent_with_effort_and_context()
+    {
+        using var document = JsonDocument.Parse("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"claude","effort":"high","headless":false}""");
+        Assert.False(FleetGrantLaunch.Parse(document.RootElement).Headless);
     }
 
     [Theory]

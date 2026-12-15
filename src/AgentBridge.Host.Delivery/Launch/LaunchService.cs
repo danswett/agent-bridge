@@ -1071,6 +1071,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             var (plan, problem) = Settle(request, resolved);
             if (plan is null) { return Refused(problem!); }
+            // Owner decision (Dec 15, headless by default): an agent's ungranted fleet launch that leaves headless unset is headless whenever this
+            // host would take it as one, and otherwise typed, said in the log, never refused for it. false (--typed) is typed; true is asked for,
+            // and refused when it cannot be. A person's, a script's and a granted launch are as before.
+            if (request.Headless is null && worker && !fleet && peer.StartsWith("agent:", StringComparison.Ordinal))
+            {
+                if (TypedByDefault(plan, request) is { } why) { log($"launch {Short(key)}: typed, not headless by default: {why}"); }
+                else { request = request with { Headless = true }; }
+            }
             if (request.Headless == true) { return await HeadlessAsync(plan, request, key, peer, ct, prepare, fleet, dispatch, worker); }
 
             Claim? claim = null;
@@ -1135,6 +1143,20 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // is held to what a console launch is (MESSAGING's m144): the audit's intent and the launch's record before the keeper starts; once the
     // session the keeper named registers (Copilot's hooks register an ACP session as a console one), the record bound to its process, the
     // audit's terminal row and RequestRegistered. An agent's is the plain ungranted worker's only; its credential is named once its session is bound (H2).
+    // Why an agent's launch that leaves headless unset is typed on this host, or null when it is headless (HeadlessAsync's own conditions).
+    string? TypedByDefault(Plan plan, LaunchRequest request) =>
+        options.Headless is not { Composed: true } ? "this host's headless path is not composed"
+        : options.HeadlessOn?.Invoke() != true ? "agents.headless.copilot is off"
+        : plan.Launcher.Id != "copilot" ? "only Copilot runs headless"
+        : plan.Resume is not null || plan.Transfer is not null || plan.OneShot ? "only a new session runs headless"
+        : plan.Isolated is not null ? "a new worktree runs typed"
+        : request.Attachments is { Count: > 0 } ? "it has attachments"
+        : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
+        : plan.AgentScope is not null ? "the agent launch scope runs typed"
+        : request.Effort is not null || request.Context is not null ? "an effort or context (the headless runtime applies only the model)"
+        : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
+        : null;
+
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {

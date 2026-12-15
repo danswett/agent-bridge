@@ -137,11 +137,17 @@ workspace and no unpushed or uncommitted work; otherwise its log says
 `lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
 also exits 2.
 
+Headless is the default (owner, Dec 15): a grantless launch that names neither `--headless` nor `--typed` is
+started headless by the host whenever it can take it (Copilot, a new session in a plain workspace, no worker role,
+agent scope, attachments, effort, context or launch profile, the headless path composed and
+`agents.headless.copilot` on), and typed otherwise, with the reason in the host's log; it is never refused for that.
+`--typed` (`"headless": false` in `--json`) starts a typed session. An older host refuses `--typed`
+`bad-argument`; it launches typed anyway, so leave the flag off there.
 `--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
 Copilot session: it runs under a keeper over ACP and its input is inbox-owned
 ([session-adoption.md section 4](session-adoption.md)). It needs the all-zero grant,
-`--agent copilot` and no `--isolated`; otherwise, or as `"headless": false` or given
-twice, it refuses `bad-argument` (exit 2) before contacting the host. The host still
+`--agent copilot` and no `--isolated`; otherwise, or given with `--typed` or twice, it refuses `bad-argument` (exit 2)
+before contacting the host. The host still
 refuses it unless `agents.headless.copilot` is on and its headless path is composed,
 the workspace is a plain approved one, and no worker `role` (launch.workerMcp) or
 agent scope is asked for. A remote (`--target`) headless launch runs its source's
