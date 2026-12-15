@@ -157,7 +157,9 @@ public enum RelayState { Off, SignedOut, Connecting, Connected, Refused }
 [UnknownAs(Idle)]
 public enum SignInState { Idle, Pending, Failed }
 
-public sealed record HostAccount(string Login, string AccountId);
+// ExpiresAt: when the relay's sign-in ends (its token's own expiry, RelayToken), so the app can say to sign in again before a
+// reconnect is refused; null when the token does not say.
+public sealed record HostAccount(string Login, string AccountId, DateTimeOffset? ExpiresAt = null);
 
 // Off: this host never goes to the relay (--local-only). SignedOut: nobody has signed in on
 // this profile. Refused: the relay turned the account down; sign in again.

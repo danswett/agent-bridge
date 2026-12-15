@@ -313,7 +313,19 @@ public sealed partial class SettingsViewModel : Observable
         : $"Checked at {report.CheckedAt.ToLocalTime():g}. Detection alone does not verify sign-in, hook trust or a new session."
             + (Status.ReadOnly is { } why ? $" This host is read-only: {why}." : "");
 
-    public string AccountText => Status?.Account is { } a ? $"Signed in as {a.Login}" : "Not signed in: this machine's sessions are only in this app";
+    public string AccountText => AccountWords(Status?.Account, clock.GetUtcNow());
+
+    // How long before a sign-in ends the account line says to sign in again (#7608: a sign-in lasts 30 days and a host connected past
+    // its end is refused at its next reconnect).
+    public static readonly TimeSpan SignInEndsWarning = TimeSpan.FromDays(7);
+
+    public static string AccountWords(HostAccount? account, DateTimeOffset now) => account switch
+    {
+        null => "Not signed in: this machine's sessions are only in this app",
+        { ExpiresAt: { } ends } when ends <= now => $"Signed in as {account.Login}, but that sign-in ended on {ends.ToLocalTime():d}: sign in again",
+        { ExpiresAt: { } ends } when ends - now <= SignInEndsWarning => $"Signed in as {account.Login} until {ends.ToLocalTime():g}: sign in again before then to stay connected",
+        _ => $"Signed in as {account.Login}",
+    };
     public string RelayText => Status?.Relay is not { } r ? "" : r.State switch
     {
         RelayState.Connected => $"Connected to {Host(r.Url)}",
