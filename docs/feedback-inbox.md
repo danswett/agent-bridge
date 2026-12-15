@@ -107,7 +107,7 @@ group issue, with a completion marker written last. Retries reuse completed chun
 private first-seen timestamp marker keeps chunk content stable across retries, even when
 the processor observes a different time. A completed bundle is not written twice even
 when its receipt has not yet been saved.
-Unclassified bundles use a separate issue keyed by a hash of the bundle name. Each issue's title and header say what the report is (`FeedbackIssueSummary`): its kind (`crash`, `hang`, `unclean-exit`, `clean-exit` or `feedback`), app version, report time, and for a previous-run report its start, exception type and HResult (with a name for common ones). The person's note follows in a fenced block. Every value is checked against a strict shape, so a value that fails it shows as `unknown` and no other sender text reaches the title. An issue filed before this, titled only with its group, is retitled once. The record stays in the comments. This design
+Unclassified bundles use a separate issue keyed by a hash of the bundle name. Each issue's title and header say what the report is (`FeedbackIssueSummary`): its kind (`crash`, `hang`, `unclean-exit`, `clean-exit` or `feedback`), app version, report time, and for a previous-run report its start, exception type and HResult (with a name for common ones). The person's note follows in a fenced block, verbatim except that `PublicFeedbackCheck.Mask` (the #7456 check's own patterns, Eng ruling m242) replaces each identifying word with a typed placeholder: `<path>`, `<user>`, `<machine>`, `<email>`, `<secret>` (bearer values, key or token pairs, long opaque tokens), `<url>` (with a query or user info), `<ip>` and `<id>`. The reporters' user and machine names the worker is given (`FEEDBACK_MASK_USERS` and `FEEDBACK_MASK_MACHINES`, comma lists in its environment, from the workflow's secrets) are masked wherever they appear. If masking fails, nothing is posted for that report and it stays in storage. Every value is checked against a strict shape, so a value that fails it shows as `unknown` and no other sender text reaches the title. An issue filed before this, titled only with its group, is retitled once. The record stays in the comments. This design
 requires exactly one writer at a time; the deployment must enforce that invariant. Duplicate
 group issues stop processing for manual reconciliation. The adapter does not implement a
 credential provider and is tested only against fakes; the receipt store and the scheduled worker's
@@ -125,3 +125,45 @@ there is no public issue store and no receipt store, so each run reads every sto
 files each one once. The workflow's concurrency group keeps one writer. It prints one fixed line and exits 0 (done),
 1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public) or 4 (unavailable for now:
 pending bundles retry at the next run). It never prints decrypted content, a key or an exception message.
+
+## Dispatch
+
+GitHub drops sub-hourly scheduled runs, so a small Azure Function, `feedback-dispatch` (`src/AgentBridge.FeedbackDispatch`,
+slipgates-feedback#10), starts the workflows itself as the `slipgates-dispatch` GitHub App (Actions write, installed on
+agent-bridge and slipgates-feedback only). A bundle arriving in the `feedback` container (Event Grid `BlobCreated`, filtered
+to that container) starts slipgates-feedback `inbox.yml`. A timer starts agent-bridge `publish-pending.yml` every 15
+minutes, and the inbox again hourly as a backstop. `GitHubWorkflowDispatch` holds the logic:
+- It signs the App's JWT through Key Vault. The key is a non-exportable Key Vault key the Function's identity may only sign with.
+- It takes an installation token for the one repository and Actions write, and refuses any wider grant.
+- It calls `workflow_dispatch` for that one fixed workflow on `main` with no inputs, then revokes the token.
+Nothing from the event reaches GitHub. A failed dispatch throws, so Event Grid retries it (capped, then dead-lettered). The
+inbox is idempotent and single-writer, so a repeat does nothing. Settings: `DISPATCH_APP_ID`, `DISPATCH_INSTALLATION_ID`,
+`DISPATCH_KEY_ID` (the Key Vault key URI) and `AZURE_CLIENT_ID`, none secret. The infrastructure (S2) and its deploy
+workflow (S3) follow.
+
+## Public text check (#7456)
+
+Before the feedback triage creates or edits a public `agent-bridge` issue, it runs
+`agent-bridge-host feedback-check --file <json> [--deny <file>] [--known-ids <file>]` on the exact
+final public text: a JSON object of exactly `title`, `body`, `labels`, `repro` and `reportId`. It
+prints `allow` (exit 0) or `block <code>` (exit 1); anything unexpected, a usage error or an
+unreadable file included, blocks. A blocked report stays private and is labelled `needs-owner`.
+`PublicFeedbackCheck` (Host.Core Diagnostics) is deterministic and fails closed:
+
+- The body is fields only, one fixed template per line or blank: `Version:`, `OS:`, `Area:`,
+  `Reason:`, `Symptom:`, `Exception:` (System, Microsoft or AgentBridge types), `Count:`, the
+  headings `## Summary`, `## Details`, `## Frames` and `## Report`, frames `at AgentBridge.<...>`
+  (our namespaces, no paths or arguments) and exactly one `Report: <reportId>`.
+- The title and each triager-written repro step are generic words. In order, each has its own code:
+  `quoted-text` (any quote or a `>` quote), `url`, `path`, `email`, `foreign-guid` (any GUID not on
+  `--known-ids`), `name` (a `--deny` entry, or this machine's name or user, as whole words, also inside
+  our identifiers; a listed number of four or more digits anywhere in the digits of the text, even padded or split between adjacent digits),
+  `machine-name`, `opaque-token` (16 or more characters with a digit), `character` for anything
+  outside letters, digits, spaces and `.,:;()?!+-`, then `unknown-word` for any word not on the reviewed
+  list (`PublicFeedbackWords`), so an alias nobody listed, a secret or encoded data cannot pass. Labels
+  and the Area, Symptom and Reason values get the same rules; each part of a frame or exception name
+  must be a reviewed word.
+- `non-ascii` blocks any character outside printable ASCII anywhere, which takes Unicode
+  lookalikes and invisible characters with it; `length`, `label`, `report-id` (`fb-<private issue
+  number>`, no reporter, host or path), `body-line`, `foreign-frame`, `malformed` and `internal`
+  complete the codes. The `--deny` list is private and never committed.

@@ -102,6 +102,8 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     // until this process ends. It is in this profile's own folder, which no other profile's updater
     // writes, so the bytes checked are the ones Update.exe opens once the app has exited (#984).
     static FileStream? handedOver;
+    // The coordinator's staged copy, held until this process exits (D3c W2).
+    static IDisposable? slotHandedOver;
 
     // A release an earlier run downloaded and nobody has restarted into yet (#516): ready from this
     // start on, before any check, so the app offers Restart to update offline, or while the feed
@@ -168,6 +170,10 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     }
 
     public bool ReportsDownloadFacts => true;
+
+    // D3c (C2/C3): the hosts stay for a slot install, which only the activation setting turns on (SlotInstall).
+
+    public bool KeepsHostRunning => VelopackLocator.IsCurrentSet && SlotInstall.On(VelopackLocator.Current.RootAppDir);
     public PackageDigest? PendingDigest => pending is { } p ? PackageDigest.Of(p.TargetFullRelease.SHA256, p.TargetFullRelease.SHA1)
         : local is { } cached && source is not null ? mark.DigestFor(cached.Version.ToString(), source) : null;
     public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, (_, _) => { });
@@ -199,6 +205,15 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     // Only the release named, downloaded here from the source selected now (Ready, which the mark
     // vouches for): anything else throws, before anything is replaced. A check or a download from
     // Settings may have replaced the one the person chose while the host stopped (r4487830884).
+    // The mode the install's gates were passed in (D3c); null when the caller did not say.
+    bool? pinnedKeep;
+    public void ApplyAndRestart(string version, Action? handedOverTo, bool keepsHostRunning)
+    {
+        pinnedKeep = keepsHostRunning;
+        try { ApplyAndRestart(version, handedOverTo); }
+        finally { pinnedKeep = null; }
+    }
+
     public void ApplyAndRestart(string version, Action? handedOverTo = null)
     {
         if (Ready is not { } ready) { throw new InvalidOperationException("no downloaded update to install; check for updates again"); }
@@ -223,6 +238,13 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         if (LifecycleGuard.Refusal() is { } why) { throw new InvalidOperationException($"this is running {why}, so nothing was installed: updating is for a person"); }
         handedOver?.Dispose();
         handedOver = null;
+        var slots = SlotInstall.On(root);
+        if (pinnedKeep is { } keep && keep != slots) { throw new InvalidOperationException("the install's mode changed while it was prepared (the slot setting was switched); nothing was installed"); }
+        if (slots)
+        {
+            ApplyThroughSlots(root, packages, file, version, profileFolder!, SlotInstall.Digest(mark, version, source!), handedOverTo);
+            return;
+        }
         var copy = handoff.Prepare(file, version, source!);
         // #3343: started through a copy of this app outside the installation, which installs in place when a held file refuses Update.exe.
         var helper = InPlaceHandoff.CopyHelper(Path.Combine(root, "current"), Path.Combine(profileFolder!, "app-update-helper"), "AgentBridge.exe");
@@ -235,8 +257,35 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         try { handedOverTo?.Invoke(); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log?.Invoke($"update: the hand-over could not be recorded: {e.Message}"); }
         // The helper waits for this process to exit before Update.exe starts.
+        Program.EndingForUpdate();
         Program.CompleteRun();
         locator.Process.Exit(0);
+    }
+
+    // D3c W2: the coordinator, from this installation's slot-apply hostw, publishes the prepared slot once this app has
+    // exited and starts the app from it; the hosts keep running. Nothing else of the legacy hand-over runs.
+    void ApplyThroughSlots(string root, string packages, string file, string version, string folder, PackageDigest digest, Action? handedOverTo)
+    {
+        slotHandedOver?.Dispose();
+        slotHandedOver = null;
+        using var me = System.Diagnostics.Process.GetCurrentProcess();
+        var request = new UpdateCoordinatorRequest(root, packages, file, digest, "AgentBridgeApp", version,
+            ["--background", "--profile", profile], me.Id, me.StartTime.ToUniversalTime().Ticks);
+        var (copy, start) = SlotInstall.Stage(new CoordinatorHandoff(Path.Combine(folder, "app-update-coordinator"), CoordinatorHandoff.RuntimeTarget),
+            request, Path.Combine(AppContext.BaseDirectory, "agent-bridge-hostw.exe"),
+            (package, target, verified) => new SlotMigration(root, CoordinatorHandoff.RuntimeTarget).Prepare(package, target, verified));
+        slotHandedOver = copy;
+        // The root aliases exist now (SlotMigration.Prepare): every enabled logon task and the Run entry, if on, start the
+        // stable entry from here, before the switch (D3c). Hosts are neither started nor stopped.
+        var routed = App.ManagerFor(profile).RouteSignInThroughStableEntry();
+        log?.Invoke($"update: {routed} logon task(s) routed through the stable entry");
+        var signIn = new RunKey(Path.Combine(root, "AgentBridge.exe"));
+        if (signIn.Enabled) { signIn.Set(true); }
+        using (System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("the update coordinator did not start; nothing was installed")) { }
+        try { handedOverTo?.Invoke(); }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log?.Invoke($"update: the hand-over could not be recorded: {e.Message}"); }
+        Program.CompleteRun();
+        VelopackLocator.Current.Process.Exit(0);
     }
 }
 
@@ -313,4 +362,21 @@ sealed class WinRtImageShrinker : IImageShrinker
             return null;
         }
     }
+}
+
+// #2756: the PC's own architecture, not this process's (an x64 build runs emulated on Arm); null whenever Windows cannot say.
+static class MachineArchitecture
+{
+    internal static System.Runtime.InteropServices.Architecture? Read()
+    {
+        try { return IsWow64Process2(GetCurrentProcess(), out _, out var native) ? ArchitectureCheck.Machine(native) : null; }
+        catch (Exception e) when (e is EntryPointNotFoundException or DllNotFoundException) { return null; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    static extern bool IsWow64Process2(IntPtr process, out ushort processMachine, out ushort nativeMachine);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
 }

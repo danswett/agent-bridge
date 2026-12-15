@@ -19,16 +19,22 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
 {
     public const string Op = "fleet.end";
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
-    internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session) => EndWhenIdleRequest(requests, session) is not null;
+    internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
+        EndWhenIdleRequest(requests, session, launchedBy) is not null;
     // The id of the session's latest launched request record when that record says end-when-idle (or, below, display role reviewer);
     // null otherwise or unreadable.
-    internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session) => Latest(requests, session) is { EndWhenIdle: true } r ? r.Id : null;
-    internal static string? ReviewerRequest(Core.Launch.LaunchRequestStore? requests, string session) => Latest(requests, session) is { DisplayRole: "reviewer" } r ? r.Id : null;
-    static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session)
+    internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
+        Latest(requests, session, launchedBy) is { EndWhenIdle: true } r ? r.Id : null;
+    internal static string? ReviewerRequest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
+        Latest(requests, session, launchedBy) is { DisplayRole: "reviewer" } r ? r.Id : null;
+    // The session's record: one launched under it, or (reaper, Dec 15) one whose launch answered unconfirmed and so recorded no session, when
+    // launchedBy proves that very launch started this session (its launch record binds the session's process, as the host's idle end checks).
+    static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy)
     {
         try
         {
-            return requests?.All().Where(r => r.State == Core.Launch.LaunchRequestState.Launched && string.Equals(r.Session, session, StringComparison.OrdinalIgnoreCase))
+            return requests?.All().Where(r => r.State == Core.Launch.LaunchRequestState.Launched && string.Equals(r.Session, session, StringComparison.OrdinalIgnoreCase)
+                    || r.Session is null && launchedBy is not null && AgentPipeLaunch.LaunchIdOfRecord(r.Id) is { } launch && launchedBy(launch, session))
                 .MaxBy(r => r.ChangedAt);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return null; }

@@ -440,6 +440,12 @@ public class CiPlanTests
         new[] { "app (win-arm64)", "ha-integration" },
         new[] { "ci.yml job app runs post-merge leg app (win-arm64) on pull requests",
             "ci.yml job app leaves app (win-x86) to main, but the catalog doesn't make it post-merge" })]
+    // A release-train push leaves the post-merge legs to the release dispatch unless the installers run (design §3.10): still the tier shape.
+    [InlineData("github.event_name != 'pull_request' && ',", "github.event_name != 'pull_request' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true' && needs.plan.outputs.app-installer != 'true') && ',",
+        new[] { "app (win-arm64)", "ha-integration" }, new string[0])]
+    [InlineData("github.event_name != 'pull_request' && ',", "github.event_name != 'pull_request' && !(github.event_name == 'push' && vars.AB_CI_RELEASE_TRAIN == 'true') && ',",
+        new[] { "app (win-arm64)", "ha-integration" },
+        new[] { "ci.yml job app has post-merge legs in the catalog, but which legs pull requests run can't be told: give its matrix include the tier shape" })]
     [InlineData("github.event_name != 'pull_request' && ',", "github.event_name == 'push' && ',", new[] { "app (win-arm64)", "ha-integration" },
         new[] { "ci.yml job app has post-merge legs in the catalog, but which legs pull requests run can't be told: give its matrix include the tier shape" })]
     public void Pull_requests_skip_exactly_the_catalog_post_merge_jobs_and_legs(string from, string to, string[] tierJobs, string[] expected)
