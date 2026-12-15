@@ -421,6 +421,30 @@ session replaces its old one, so a resumed session's old token is dead. This sli
 holds a credential; what each scope may do, and minting at launch, follow in later slices. Until
 then an agent connection is refused the acting ops exactly as before.
 
+### Without a token: attribution by ancestry (#7427)
+
+A host that does this advertises `agent.hello.ancestry` in plain `hello` to agent callers; an older host never gets a
+tokenless hello. `{ "op": "agent.hello", "data": {} }` (no `token`) is for a Copilot session the host did not launch: one
+started at a terminal, resumed, or running from before an update. Nothing the caller sends is read. The caller must class
+as an agent, and its ancestry, read in full by the host, must hold exactly one live Copilot session the host discovered,
+by that session's own process id and start time (within 1 s, as the mailbox binding). The reply is the same
+`{ "principal", "scope", "expiresAt" }`: Phase 1 is grantless, so `read+reply+launch` at depth 0. The host records an
+ordinary session credential bound to that process, with a random hash no token matches (`launchId` `ancestry`). It
+expires, ends with its process, is replaced when the session resumes under a new process, and is revoked by
+`agent.revoke` like any other. A session launched with its own credential gets that credential back, with its own scope
+and expiry. A new record writes one audit row (`agent.hello`, `accepted`, `attributed by process ancestry`); if it cannot
+be written the record is removed and the hello refused `audit-unavailable`.
+
+Refusals: `ancestry-unreadable` (the walk stopped early, or a session's pid in it has no readable start),
+`ancestry-ambiguous` (two sessions' processes in the chain), `outside-session` (not an agent caller, no discovered Copilot
+session's process in the chain, a reused pid with another start, or a Claude or Codex session), `revoked`, and
+`store-unavailable`. `revoked`: after a person's `agent.revoke`, the session's process at that time (and any process its
+credential was bound to) is not attributed again until it ends or the session resumes under a new process, or the person
+adopts it. That list is kept in `agent-credentials-revoked.json`, and a file that exists but can't be read refuses every
+tokenless hello `revoked`. A revoke whose block can't be saved still ends the credential and blocks the process for this run,
+but is answered with an error saying it holds only until the host restarts. A Copilot CLI (`copilot` image) in the chain whose session the host has not discovered yet, or a
+launch whose process is not bound yet, gets `{ "retryAfterMs": 2000, "pending": true }` and nothing is granted.
+
 ### Renewing: `agent.renew`
 
 `{ "id": 3, "op": "agent.renew", "data": {} }` after `agent.hello` replies `{ "principal", "scope", "expiresAt", "renewed" }`,

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.AgentEnvelope;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -198,7 +199,7 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         lock (gate)
         {
             if (problem is not null) { throw new InvalidOperationException($"agent credentials are unavailable: {problem}"); }
-            if (records.Any(r => r.Credential.Session == session && r.Credential.LaunchId != AdoptedLaunch))
+            if (records.Any(r => r.Credential.Session == session && r.Credential.LaunchId is not (AdoptedLaunch or AncestryLaunch)))
             {
                 throw new InvalidOperationException("this session was launched with its own credential; adoption is only for sessions the host did not launch");
             }
@@ -213,6 +214,7 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
                 { return new(session, rootPid, rootStartUtc, scope, issued.ExpiresAt); }
             }
             pending.RemoveAll(p => p.ExpiresAt <= now || p.Session == session);
+            Unblock(session);
             if (pending.Count >= MaxPending) { throw new InvalidOperationException("too many adoptions waiting"); }
             // A new yes replaces the old one now, not when the session next asks: the earlier
             // credential (maybe a wider scope) and its open connections end here.
@@ -268,13 +270,19 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     }
 
     // The person withdraws an adoption or the credential it gave. True when anything was there.
-    public bool Revoke(string session, string why)
+    // Its process (live, if the host has one) and any its credential was bound to are no longer attributed by ancestry (#7427).
+    public bool Revoke(string session, string why, SessionProcess? live = null)
     {
         lock (gate)
         {
             var waiting = pending.RemoveAll(p => p.Session == session) > 0;
             if (waiting) { log($"agent credentials: adoption of session {session} withdrawn: {why}"); }
-            return Remove(r => r.Credential.Kind == "session" && r.Credential.Session == session, why) || waiting;
+            var bound = records.Where(r => r.Credential.Kind == "session" && r.Credential.Session == session).Select(r => (r.Credential.RootPid, r.Credential.RootStartUtc));
+            var (_, unsaved) = BlockIncarnations(session, live is { Id: > 0, StartedAt: { } at } ? bound.Append((live.Id, at)).ToArray() : bound.ToArray());
+            var removed = Remove(r => r.Credential.Kind == "session" && r.Credential.Session == session, why);
+            // The credential is gone and this run blocks the process, but a restart would attribute it again: say so.
+            if (unsaved is not null) { throw new InvalidOperationException($"the revocation holds only until the host restarts: {unsaved}"); }
+            return removed || waiting;
         }
     }
 

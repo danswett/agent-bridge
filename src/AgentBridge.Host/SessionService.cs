@@ -112,6 +112,10 @@ public sealed class SessionService
             FleetNames ?? throw new InvalidOperationException("refused: fleet-name storage is not available on this host"),
             machine.Id, roster, Time, log).RenameAsync(data, closed);
 
+    // The live Copilot sessions and their processes, for agent.hello by ancestry (#7427).
+    internal IReadOnlyList<(string Session, SessionProcess Process)> CopilotProcesses() =>
+        [.. source.Snapshot().Where(s => s.Agent == AgentKind.Copilot).Select(s => (s.Id, Process: source.ProcessOf(s.Id))).Where(s => s.Process is not null).Select(s => (s.Id, s.Process!))];
+
     internal SessionProcess? ProcessForAdoption(string session)
     {
         var process = source.ProcessOf(session);

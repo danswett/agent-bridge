@@ -202,7 +202,9 @@ public static class LocalApi
                     var revoke = data.Deserialize<AgentRevokeRequest>(ProtocolJson.Options);
                     if (string.IsNullOrEmpty(revoke?.Session) || !AgentCredentials.ValidSession(revoke.Session))
                     { throw new ArgumentException("agent.revoke needs a valid session"); }
-                    var revoked = credentials.Revoke(revoke.Session, $"revoked by a person ({person.Description})");
+                    AgentBridge.Host.Core.SessionProcess? live;
+                    try { live = sessions?.ProcessForAdoption(revoke.Session); } catch (InvalidOperationException) { live = null; } // a launched session: its record names its process
+                    var revoked = credentials.Revoke(revoke.Session, $"revoked by a person ({person.Description})", live);
                     if (credentials.Problem is not null) { throw new InvalidOperationException("refused: the credential store is unavailable"); }
                     return new AgentRevokeResult(revoke.Session, revoked);
                 }
@@ -282,6 +284,7 @@ public static class LocalApi
                 try { request = data.Deserialize<AgentHelloRequest>(ProtocolJson.Options) ?? throw new ArgumentException("agent.hello needs a token"); }
                 catch (JsonException) { throw new ArgumentException("agent.hello needs a token"); }
                 var ancestry = (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown;
+                if (request.Token is null) { return HelloByAncestry(credentials, sessions, callers, audit, log, channel, ancestry); }
                 var scriptPrincipal = credentials.ScriptPrincipal(request.Token);
                 var decision = credentials.Check(request.Token, ancestry, agentCaller: callers.Classify(channel, fresh: true).Kind == CallerKind.Agent);
                 if (decision.Accepted is not { } credential)
@@ -474,7 +477,8 @@ public static class LocalApi
                 .. control.HasAgentInstall ? new[] { HostOps.AgentInstallCapability } : [],
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
-            CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains)] },
+            CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains),
+                .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : []] },
             _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability))] },
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
@@ -552,6 +556,33 @@ public static class LocalApi
         try { if (audit?.Append(new("local", Guid.NewGuid().ToString("D"), principal, [], AgentProtocol.Renew, principal, outcome)) == true) { return; } }
         catch (Exception e) when (e is not OutOfMemoryException) { }
         log?.Invoke($"local pipe: the audit row for agent.renew ({outcome}) for {principal} could not be written");
+    }
+
+    // A tokenless agent.hello (#7427): attributed to the one live Copilot session whose process is among the caller's ancestors, or pending
+    // while a Copilot CLI in the chain has not been discovered yet. A new incarnation's record is audited before it is used.
+    static object HelloByAncestry(AgentCredentials credentials, SessionService sessions, ICallerGuard callers, AgentAuditLog? audit, Action<string>? log,
+        IProtocolChannel channel, ProcessAncestry ancestry)
+    {
+        var decision = credentials.Attribute(ancestry, sessions.CopilotProcesses(), agentCaller: callers.Classify(channel, fresh: true).Kind == CallerKind.Agent);
+        if (decision.RetryAfterMs is { } retry) { return new AgentHelloPending(retry); }
+        if (decision.Accepted is not { } credential)
+        {
+            log?.Invoke($"local pipe: refused tokenless agent.hello: {decision.Refusal}");
+            throw new InvalidOperationException($"refused: {decision.Refusal}");
+        }
+        if (decision.Issued && audit is not null)
+        {
+            var entry = new AgentAuditEntry("local", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(credential), [], AgentProtocol.Hello,
+                "credential", "accepted", "attributed by process ancestry");
+            bool written;
+            try { written = audit.Append(entry); } catch (Exception) { written = false; }
+            if (!written)
+            {
+                credentials.RevokeSession(credential.Session, "its attribution could not be audited");
+                throw new InvalidOperationException("refused: audit-unavailable");
+            }
+        }
+        return credentials.Accept(channel, credential);
     }
 
     static void AuditScriptAction(string? principal, string op, string outcome, AgentAuditLog? audit, string? refusal = null)
