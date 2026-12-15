@@ -36,12 +36,12 @@ public sealed class CopilotAcpAdapterTests
     static Envelope Env(string text, Guid? op = null, int pad = 0) => Encoding.UTF8.GetBytes(text + new string('x', pad)) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
         new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
         Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null)) : null!;
-    async Task<Negotiation> Ready()
+    async Task<Negotiation> Ready(string capabilities = """{"loadSession":true}""")
     {
         var negotiate = adapter.NegotiateAsync(default);
         var init = await agent.Next();
         Assert.Equal(("initialize", 1), (init.GetProperty("method").GetString(), init.GetProperty("params").GetProperty("protocolVersion").GetInt32()));
-        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}""");
+        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":""" + capabilities + ""","authMethods":[]}""");
         var (session, p) = await agent.Next() is var s ? (s, s.GetProperty("params")) : default;
         Assert.Equal(("session/new", @"C:\work", 0), (session.GetProperty("method").GetString(), p.GetProperty("cwd").GetString(), p.GetProperty("mcpServers").GetArrayLength()));
         agent.Reply(session, """{"sessionId":"sess_1"}""");
@@ -55,6 +55,51 @@ public sealed class CopilotAcpAdapterTests
         return prompt;
     }
     Task<List<string>> Events(int count) => adapter.SubscribeAsync(0, default).Take(count).Select(e => e.Kind).ToListAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+    // A reply's attachments (InboxPrompt): its words, then each staged file, an image inline only when the agent declared it takes images,
+    // anything else (or with images off) a resource_link to the staged copy. A body that is not a prompt is refused without effect.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_prompt_with_attachments_sends_its_words_then_each_file_inline_or_as_a_link(bool images)
+    {
+        var dir = Directory.CreateTempSubdirectory("acp-attach-").FullName;
+        try
+        {
+            var png = Path.Combine(dir, "a-shot.png");
+            var pdf = Path.Combine(dir, "b-doc.pdf");
+            File.WriteAllBytes(png, [0x89, 0x50, 0x4E, 0x47, 1, 2]);
+            File.WriteAllBytes(pdf, "%PDF-1"u8.ToArray());
+            await Ready(images ? """{"loadSession":true,"promptCapabilities":{"image":true}}""" : """{"loadSession":true}""");
+            Assert.Equal(images, adapter.TakesImages);
+            var bad = Encoding.UTF8.GetBytes("""{"text":"x","files":[{"path":"relative.png","name":"r","mimeType":"image/png","size":1}]}""");
+            Assert.Equal((Outcome.Unsupported, "unsupported:prompt-body"), await adapter.SendAsync(Prompt(bad), default) is var r ? (r.Outcome, r.Reason) : default);
+
+            var body = InboxPrompt.Encode("see these", [new(png, "shot.png", "image/png", 6), new(pdf, "doc.pdf", "application/pdf", 6)]);
+            _ = adapter.SendAsync(Prompt(body), default);
+            var blocks = (await agent.Next()).GetProperty("params").GetProperty("prompt");
+            Assert.Equal(3, blocks.GetArrayLength());
+            Assert.Equal(("text", "see these"), (blocks[0].GetProperty("type").GetString(), blocks[0].GetProperty("text").GetString()));
+            if (images)
+            {
+                Assert.Equal(("image", "image/png", Convert.ToBase64String(File.ReadAllBytes(png)), new Uri(png).AbsoluteUri), (blocks[1].GetProperty("type").GetString(),
+                    blocks[1].GetProperty("mimeType").GetString(), blocks[1].GetProperty("data").GetString(), blocks[1].GetProperty("uri").GetString()));
+            }
+            else
+            {
+                Assert.Equal(("resource_link", "shot.png", new Uri(png).AbsoluteUri, 6), (blocks[1].GetProperty("type").GetString(),
+                    blocks[1].GetProperty("name").GetString(), blocks[1].GetProperty("uri").GetString(), blocks[1].GetProperty("size").GetInt32()));
+            }
+            Assert.Equal(("resource_link", "doc.pdf", "application/pdf", new Uri(pdf).AbsoluteUri), (blocks[2].GetProperty("type").GetString(),
+                blocks[2].GetProperty("name").GetString(), blocks[2].GetProperty("mimeType").GetString(), blocks[2].GetProperty("uri").GetString()));
+            Assert.False(blocks[2].TryGetProperty("data", out _));
+        }
+        finally { Directory.Delete(dir, true); }
+
+        static Envelope Prompt(byte[] bytes) => Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1,
+            Verb.Append, MessageClass.Normal, Schedule.NextTurn, null, null, null, InboxPrompt.ContentType, bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)),
+            bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null));
+    }
 
     [Fact]
     public async Task Negotiation_initializes_creates_a_session_and_declares_steer_unsupported()
