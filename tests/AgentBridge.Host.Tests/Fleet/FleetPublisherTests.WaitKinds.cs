@@ -12,6 +12,8 @@ public sealed partial class FleetPublisherTests
     [InlineData(false, SessionStatus.Waiting, null)]
     [InlineData(true, SessionStatus.Working, null)]
     [InlineData(true, SessionStatus.Ending, null)]
+    // An errored session reads "waiting" to a relay without lane errors; its prompt is still no wait.
+    [InlineData(true, SessionStatus.Errored, null)]
     public async Task An_approval_prompt_on_a_waiting_row_is_an_approval_wait_only_where_taken(bool kinds, SessionStatus status, string? expected)
     {
         var asked = Ask(QuestionKind.Approval) with { AskedAt = Fixture.T0.AddMinutes(3) };
@@ -22,6 +24,18 @@ public sealed partial class FleetPublisherTests
         if (expected is null) { Assert.False(row.TryGetProperty("wait", out _)); return; }
         Assert.Equal("waiting", row.GetProperty("state").GetString());
         Assert.Equal((expected, asked.AskedAt), RosterWait.Read(row));
+    }
+
+    // Dark until an SRE-confirmed reader floor: an older reader host refuses a wait kind it lacks. A flip is a reviewed change to this pin.
+    [Fact]
+    public void Production_keeps_approval_waits_dark()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        var publication = program[program.IndexOf("fleetPublication.RunAsync(", StringComparison.Ordinal)..];
+        publication = publication[..publication.IndexOf(")));", StringComparison.Ordinal)];
+        Assert.Contains("relaySupportsWaitKinds: false,", publication);
     }
 
     [Fact]
