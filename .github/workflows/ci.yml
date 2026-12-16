@@ -1246,8 +1246,8 @@ jobs:
           dotnet-version: '10.0.404'
       # Pulled first, with retries: a Docker Hub token-auth blip (main run 49897297974, Dec 16) reddened main. Mosquitto comes
       # from Google's Docker Hub mirror (mirror.gcr.io, as Trivy's database does), then Docker Hub itself, and is tagged with the
-      # name the job runs; Home Assistant from ghcr.io gets the same retries. The image is the same, wherever it came from.
-      - name: Pull the Home Assistant and Mosquitto images
+      # name the job runs. The image is the same, wherever it came from.
+      - name: Pull the Mosquitto image
         run: |
           pull() {
             local delay=5
@@ -1262,7 +1262,6 @@ jobs:
           }
           got=$(pull "mirror.gcr.io/library/$MOSQUITTO_IMAGE" "docker.io/library/$MOSQUITTO_IMAGE")
           [ "$got" = "$MOSQUITTO_IMAGE" ] || docker tag "$got" "$MOSQUITTO_IMAGE"
-          pull "$HA_IMAGE" > /dev/null
       - name: Start a disposable Home Assistant and Mosquitto
         run: |
           docker network create ha
