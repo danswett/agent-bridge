@@ -146,7 +146,7 @@ public sealed class AgentPipeLaunch
         await watching;
         fleetGrants!.CheckWatch(context, caller.Credential);
         var record = store.Get(key) ?? throw new FleetLaunchDenied("scope");
-        var receipt = fleetGrants!.Finish(context, Told(record));
+        var receipt = fleetGrants!.Finish(context, Told(record, LaunchId(caller.Principal, input.Request.ToString("D"))));
         // The launch's own recorded refusal is terminal: no reason code, so the CLI reports it refused instead of pending.
         return record.State == LaunchRequestState.Refused ? receipt with { Reason = null } : receipt;
     }
@@ -180,7 +180,8 @@ public sealed class AgentPipeLaunch
         // Ungranted (restrictions off): FleetGrantLaunch.Subject already checked the credential and dispatch checks the workspace.
         if (!ungranted && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
-        if (ungranted && request.Agent is not null && !approved.Contains(request.Workspace, StringComparer.Ordinal))
+        // A resume reopens in the session's own folder, which the launch service holds to an approved workspace.
+        if (ungranted && request.Agent is not null && request.Resume is null && !approved.Contains(request.Workspace, StringComparer.Ordinal))
         { throw new FleetLaunchDenied("workspace"); }
         if (ungranted ? request.Agent is null
             : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
@@ -197,14 +198,14 @@ public sealed class AgentPipeLaunch
         try { held = store.Enqueue(key, binding, request); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { throw Refusal("the launch request record could not be written; nothing was launched"); }
-        if (held.Status == EnqueueStatus.Existing) { return Told(held.Record!); }
+        if (held.Status == EnqueueStatus.Existing) { return Told(held.Record!, LaunchId(principal, request.Request)); }
         if (held.Status != EnqueueStatus.Added)
         {
             throw Refusal(held.Status switch
             {
                 EnqueueStatus.Conflict => "requestReused: this request id was used already for a different launch; nothing was launched",
                 EnqueueStatus.Used => "requestUsed: this request id was used already and its outcome is no longer kept; it is not launched again",
-                _ => "busy: too many launch requests are kept on this machine; try again in a moment",
+                _ => "the launch request id is not valid; nothing was launched",
             });
         }
         var verdict = ungranted ? gate.CheckPolicy() : gate.CheckLaunch(principal, request.Request, binding);
@@ -346,6 +347,17 @@ public sealed class AgentPipeLaunch
     // A launch service refusal's fixed code, kept on the request's record so a repeat of it is told the same code.
     static readonly string[] KeptCodes = [LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode,
         LaunchService.WorkspaceCode, LaunchService.BadArgumentCode];
+    // #7799: an unfinished record this host is still queueing, starting or following is said to be starting, so a caller follows it
+    // by its id instead of launching again under a new one. One left launching by a restart reads failed ("restarted") on load.
+    LaunchResult Told(LaunchRequestRecord r, Guid id)
+    {
+        bool live;
+        lock (unconfirmed) { live = unconfirmed.ContainsKey(id); }
+        return !r.Finished && live
+            ? new(LaunchOutcome.Unconfirmed, "starting: this request is still starting on this machine; it is not launched again, so follow it by this request id")
+            { Code = LaunchService.StartingCode }
+            : Told(r);
+    }
     static LaunchResult Told(LaunchRequestRecord r) => r.State switch
     {
         LaunchRequestState.Launched => new(LaunchOutcome.Started) { Session = r.Session },

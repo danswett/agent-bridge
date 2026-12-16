@@ -21,12 +21,12 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock, launchOffers: () => new(1, true, [], []));
     public Task InitializeAsync() => Task.CompletedTask;
     void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false, bool screenProof = false, bool modelContext = false,
-        bool health = false, bool devBoxKeepAwake = false, bool hostBuild = false)
+        bool health = false, bool devBoxKeepAwake = false, bool hostBuild = false, bool hostState = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true,
             relaySupportsFieldObservedAt: observations, relaySupportsModelContext: modelContext, relaySupportsScreenProof: screenProof,
-            relaySupportsHealth: health, relaySupportsDevBoxKeepAwake: devBoxKeepAwake, relaySupportsHostBuild: hostBuild);
+            relaySupportsHealth: health, relaySupportsDevBoxKeepAwake: devBoxKeepAwake, relaySupportsHostBuild: hostBuild, relaySupportsHostState: hostState);
     }
     Task Put(JsonElement record, CancellationToken token)
     {
@@ -133,6 +133,21 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         Assert.Equal(devBoxKeepAwake, record.GetProperty("health").TryGetProperty("devBoxKeepAwake", out _));
         Assert.Equal(devBoxKeepAwake ? new HealthObservation("may-hibernate", clock.GetUtcNow()) : null,
             MachineHealth.Read(record.GetProperty("health"))!.DevBoxKeepAwake);
+    }
+
+    // View only and a discovery hold go only to a relay offering rosterHostStateV1, and a hold's since stays put while it lasts.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task View_only_and_a_discovery_hold_go_only_to_a_relay_that_offers_them(bool hostState)
+    {
+        var since = clock.GetUtcNow().AddMinutes(-5);
+        publication = new(source, "machine", share: true, time: clock,
+            health: now => new(new("0.1.123", now), null, ViewOnly: new("agent-ha-bridge", now), DiscoveryHeld: new("held", since, now)));
+        Start(health: true, hostState: hostState);
+        var health = MachineHealth.Read((await Read()).GetProperty("health"))!;
+        Assert.Equal("0.1.123", health.HostVersion!.Value);
+        Assert.Equal((hostState ? "agent-ha-bridge" : null, hostState ? since : (DateTimeOffset?)null), (health.ViewOnly?.Value, health.DiscoveryHeld?.Since));
     }
 
     // An older relay refuses unknown health members: channel and architecture go only to one offering rosterHostBuildV1.

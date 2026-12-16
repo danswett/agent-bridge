@@ -117,14 +117,17 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, FleetGrantLaunch.Ungranted(input)); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         HashSet<string>? available = null;
+        string? unread = null;
         var source = link.Self;
         if (AvailabilityRoster is { } roster)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
             using var fresh = RegistryReads.Scope(true);
-            // Eng (#7524 follow-up): a failed roster read is read once more within the same 30 s, then refused with the roster's own code.
-            for (var read = 1; available is null; read++)
+            // Eng (#7524 follow-up): a failed roster read is read once more within the same 30 s. Owner (Dec 14): a launch is never refused for the
+            // host's own bookkeeping, so a roster that still can't be read only skips this precheck. The target must still be a present host, and an
+            // offline one answers target-offline from the send itself.
+            for (var read = 1; available is null && unread is null; read++)
             {
                 try
                 {
@@ -137,9 +140,21 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
                     or InvalidOperationException or TimeoutException or OperationCanceledException)
                 {
-                    if (read == 2 || deadline.IsCancellationRequested) { cause.Value = "roster-" + e.GetType().Name; RosterRefused?.Invoke(cause.Value); return Refuse("roster-unavailable"); }
+                    if (ct.IsCancellationRequested) { return Refuse("unavailable"); }
+                    var why = RosterCause(e);
+                    // Dec 15: a sending host that has just restarted or updated is briefly still publishing its own registry update.
+                    // That is waited out, a read every PendingRetry until the same 30 s deadline, not counted as one of the two failures.
+                    if (why is "roster-publicationPending" or "roster-registryUnavailable" && !deadline.IsCancellationRequested)
+                    {
+                        try { await Task.Delay(PendingRetry, time, deadline.Token); read--; continue; }
+                        catch (OperationCanceledException) { }
+                    }
+                    if (ct.IsCancellationRequested) { return Refuse("unavailable"); }
+                    if (read >= 2 || deadline.IsCancellationRequested) { unread = why; RosterRefused?.Invoke(why); }
                 }
             }
+            if (unread is not null)
+            { Log?.Invoke($"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
             if (!On()) { return Refuse("kill-switch"); }
             if (link.Account != account || link.Self != source) { return Refuse("policy"); }
@@ -231,7 +246,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     }
 
     // A 32-hex device id, or the 29-character node id (agent_bridge_ + first 16 hex) resolved against present hosts only.
-    // RosterStats: each launch the roster read refused, by its cause.
+    // RosterStats: each launch whose roster read failed (its availability precheck skipped), by its cause.
     internal Action<string>? RosterRefused { get; init; }
 
     string? Resolve(string? target)
@@ -243,4 +258,23 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var matches = hosts.Where(id => id.StartsWith(target[13..], StringComparison.Ordinal)).Distinct().ToList();
         return matches.Count == 1 ? matches[0] : null;
     }
+
+    // Which roster refusal stopped a launch, as a fixed word for the sending host's log line (Dec 15: the type alone,
+    // roster-InvalidOperationException, could not say which of eight refusals it was). Never the message, which can name accounts.
+    internal static readonly TimeSpan PendingRetry = TimeSpan.FromMilliseconds(250);
+
+    internal static string RosterCause(Exception e) => "roster-" + (e.Message switch
+    {
+        var m when m.StartsWith("refused: off:", StringComparison.Ordinal) => "off",
+        var m when m.StartsWith("refused: notConnected:", StringComparison.Ordinal) => "notConnected",
+        var m when m.StartsWith("refused: notSameAccount:", StringComparison.Ordinal) => "notSameAccount",
+        var m when m.Contains("isn't connected to the relay", StringComparison.Ordinal) => "disconnected",
+        var m when m.Contains("connection changed", StringComparison.Ordinal) => "connectionChanged",
+        var m when m.Contains("account changed", StringComparison.Ordinal) || m.Contains("no authenticated account scope", StringComparison.Ordinal) => "accountChanged",
+        var m when m.Contains("still being published", StringComparison.Ordinal) => "publicationPending",
+        var m when m.Contains("local fleet registry unavailable", StringComparison.Ordinal) => "registryUnavailable",
+        var m when m.Contains("membership changed", StringComparison.Ordinal) => "membershipChanged",
+        var m when m.Contains("retained fleet", StringComparison.Ordinal) => "retainedChanged",
+        _ => e.GetType().Name,
+    });
 }

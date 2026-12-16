@@ -68,6 +68,7 @@ public sealed class CiRunnerRoutingTests
 
     // Eng ruling (Dec 14): light-node, light-dotnet and light-pwa take ab-ci-linux only for a push to main with both
     // switches on, unadmitted; AB_CI_LINUX_PRODUCT off puts them back on hosted. Every pull request and fork stays hosted.
+    // A release dispatch on main with use_ab_ci takes the release pool, whatever AB_CI_LINUX_PRODUCT says, while AB_CI_SELF_HOSTED is on.
     [Theory]
     [InlineData("push", "refs/heads/main", "true", "true", false, "ab-ci-linux")]
     [InlineData("push", "refs/heads/main", "true", "false", false, "ubuntu-latest")]
@@ -77,22 +78,26 @@ public sealed class CiRunnerRoutingTests
     [InlineData("pull_request", "refs/pull/1/merge", "true", "true", false, "ubuntu-latest")]
     [InlineData("pull_request", "refs/pull/1/merge", "true", "true", true, "ubuntu-latest")]
     [InlineData("workflow_dispatch", "refs/heads/main", "true", "true", false, "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", "true", false, "ab-ci-release", "true")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", "", false, "ab-ci-release", "true")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "false", "true", false, "ubuntu-latest", "true")]
+    [InlineData("workflow_dispatch", "refs/heads/other", "true", "true", false, "ubuntu-latest", "true")]
+    [InlineData("schedule", "refs/heads/main", "true", "true", false, "ubuntu-latest", "true")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "true", false, "ubuntu-latest", "true")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "true", true, "ubuntu-latest", "true")]
     public void Light_jobs_take_ab_ci_linux_only_for_a_main_push_with_the_linux_switch_on(
-        string eventName, string gitRef, string enabled, string linuxEnabled, bool fork, string expected)
+        string eventName, string gitRef, string enabled, string linuxEnabled, bool fork, string expected, string? useAbCi = null)
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(RepositoryWorkflow()));
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
         foreach (var job in new[] { "light-node", "light-dotnet", "light-pwa" })
         {
-            var route = ((YamlMappingNode)jobs[job])["runs-on"].ToString()[3..^2]
-                .Replace("fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]')", "'ab-ci-linux'", StringComparison.Ordinal);
-            Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
-            Assert.Equal(expected, MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
+            Assert.Equal(expected, Route(jobs, job, new Dictionary<string, string?>
             {
                 ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["github.repository"] = "owner/repo",
                 ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? (fork ? "fork/repo" : "owner/repo") : null,
-                ["vars.AB_CI_SELF_HOSTED"] = enabled, ["vars.AB_CI_LINUX_PRODUCT"] = linuxEnabled,
+                ["vars.AB_CI_SELF_HOSTED"] = enabled, ["vars.AB_CI_LINUX_PRODUCT"] = linuxEnabled, ["inputs.use_ab_ci"] = useAbCi,
             }));
         }
         Assert.Equal("ubuntu-latest", ((YamlMappingNode)jobs["ha-integration"])["runs-on"].ToString());
@@ -154,15 +159,206 @@ public sealed class CiRunnerRoutingTests
         var stream = new YamlStream();
         stream.Load(new StringReader(RepositoryWorkflow()));
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
-        var route = ((YamlMappingNode)jobs["product-complete"])["runs-on"].ToString()[3..^2]
-            .Replace("fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]')", "'ab-ci-main'", StringComparison.Ordinal);
-        Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
-        Assert.Equal(expected, MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
+        Assert.Equal(expected, Route(jobs, "product-complete", new Dictionary<string, string?>
         {
             ["github.event_name"] = eventName, ["github.ref"] = eventName == "push" ? "refs/heads/main" : "refs/pull/1/merge",
             ["github.repository"] = "owner/repo", ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? "owner/repo" : null,
             ["vars.AB_CI_SELF_HOSTED"] = "true", ["needs.plan.outputs.main-spill"] = spill,
         }));
+    }
+
+    // A release dispatched on main with use_ab_ci (the guard's one alternative, on by default) queues every Windows shard for the
+    // release pool, admitted or not, whatever AB_CI_PR_SHARDS and AB_CI_RUNNER_POOLS say: never hosted, never ab-ci-main or
+    // ab-ci-pr. AB_CI_SELF_HOSTED off (the master switch), unticked or another ref stays hosted; Ubuntu and Windows on Arm stay hosted.
+    [Theory]
+    [InlineData("refs/heads/main", "true", "true", "windows-latest", "true", "true", "ab-ci-release")]
+    [InlineData("refs/heads/main", "true", "true", "windows-latest", "", "", "ab-ci-release")]
+    [InlineData("refs/heads/main", "true", "true", "windows-latest", "false", "true", "ab-ci-release")]
+    [InlineData("refs/heads/main", "true", "false", "windows-latest", "true", "true", "windows-latest")]
+    [InlineData("refs/heads/main", null, "true", "windows-latest", "true", "true", "windows-latest")]
+    [InlineData("refs/heads/other", "true", "true", "windows-latest", "true", "true", "windows-latest")]
+    [InlineData("refs/heads/main", "true", "true", "windows-11-arm", "true", "true", "windows-11-arm")]
+    [InlineData("refs/heads/main", "true", "true", "ubuntu-latest", "true", "true", "ubuntu-latest")]
+    public void A_release_dispatch_with_use_ab_ci_queues_every_windows_shard_for_the_release_pool(
+        string gitRef, string? useAbCi, string enabled, string os, string pools, string prShards, string expected)
+    {
+        foreach (var shard in os == "windows-latest" ? Enumerable.Range(1, 9) : new[] { 1, 2, 3, 4 })
+        {
+            foreach (var admitted in new[] { true, false })
+            {
+                Assert.Equal(expected, ProductRoute("workflow_dispatch", shard, enabled, prShards, false, os, pools, admitted, "[2,3,4]",
+                    extra: new() { ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi, ["needs.plan.outputs.main-spill"] = "" }));
+            }
+        }
+    }
+
+    // ... and its Ubuntu shards listed in AB_CI_RELEASE_LINUX_SHARDS queue for the release pool's Linux runners, admitted or not,
+    // whatever AB_CI_LINUX_PRODUCT says; shard 1 (the relay container) and unlisted shards stay hosted, as do AB_CI_SELF_HOSTED
+    // off, unticked and another ref.
+    [Theory]
+    [InlineData("refs/heads/main", "true", "true", "2,4", 4, "ab-ci-release-linux")]
+    [InlineData("refs/heads/main", "true", "true", "2,4", 2, "ab-ci-release-linux")]
+    [InlineData("refs/heads/main", "true", "true", "4", 2, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "true", "1,2,3,4", 1, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "true", "", 4, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "true", null, 4, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "true", "14", 4, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "false", "4", 4, "ubuntu-latest")]
+    [InlineData("refs/heads/main", null, "true", "4", 4, "ubuntu-latest")]
+    [InlineData("refs/heads/other", "true", "true", "4", 4, "ubuntu-latest")]
+    public void A_release_dispatch_queues_its_listed_ubuntu_shards_for_the_release_pool(
+        string gitRef, string? useAbCi, string enabled, string? listed, int shard, string expected)
+    {
+        foreach (var linuxEnabled in new[] { "true", "" })
+        {
+            foreach (var admitted in new[] { "[2,3,4]", "[]" })
+            {
+                Assert.Equal(expected, ProductRoute("workflow_dispatch", shard, enabled, "true", false, "ubuntu-latest", "true", true, admitted,
+                    linuxEnabled, new() { ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi, ["needs.plan.outputs.main-spill"] = "",
+                        ["vars.AB_CI_RELEASE_LINUX_SHARDS"] = listed }));
+            }
+        }
+    }
+
+    // ... and no push or pull request reaches the release pool: a PR, same repo or fork, with every switch on.
+    [Theory]
+    [InlineData("pull_request", false)]
+    [InlineData("pull_request", true)]
+    [InlineData("push", false)]
+    public void Only_a_release_dispatch_reaches_the_release_pool(string eventName, bool fork)
+    {
+        foreach (var os in new[] { "windows-latest", "ubuntu-latest" })
+        {
+            foreach (var shard in Enumerable.Range(1, 9))
+            {
+                Assert.DoesNotContain("ab-ci-release", $"{ProductRoute(eventName, shard, "true", "true", fork, os, "true", true, "[2,3,4]",
+                    extra: new() { ["github.ref"] = eventName == "push" ? "refs/heads/main" : "refs/pull/1/merge", ["inputs.use_ab_ci"] = "true",
+                        ["vars.AB_CI_RELEASE_LINUX_SHARDS"] = "2,3,4", ["vars.AB_CI_MAIN_PUSH_SHARDS"] = "7", ["vars.AB_CI_MAIN_PUSH_LINUX_SHARDS"] = "2,3,4" })}",
+                    StringComparison.Ordinal);
+            }
+        }
+    }
+
+    // ... and that dispatch reads neither main-spill (it takes ab-ci-release, not main's pool) nor the runner inventory: it skips
+    // the hosted runner-pool job. Unticked or another ref runs runner-pool, which reads no inventory for a dispatch.
+    [Theory]
+    [InlineData("workflow_dispatch", "true", "2", false)]
+    [InlineData("workflow_dispatch", null, "2", false)]
+    [InlineData("push", null, "2", true)]
+    [InlineData("pull_request", "true", "2", false)]
+    public void A_release_dispatch_never_reads_main_spill(string eventName, string? useAbCi, string ahead, bool expected)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        var step = ((YamlSequenceNode)((YamlMappingNode)jobs["plan"])["steps"]).Children.OfType<YamlMappingNode>()
+            .Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "main-spill");
+        Assert.Equal(expected, MergeRuleTests.IfExpression.Evaluate(step["if"].ToString(), new Dictionary<string, string?>
+        {
+            ["github.event_name"] = eventName, ["github.ref"] = "refs/heads/main", ["inputs.use_ab_ci"] = useAbCi,
+            ["vars.AB_CI_MAIN_SPILL_AHEAD"] = ahead,
+        }));
+    }
+
+    [Theory]
+    [InlineData("refs/heads/main", "true", false)]
+    [InlineData("refs/heads/main", null, true)]
+    [InlineData("refs/heads/other", "true", true)]
+    public void A_release_dispatch_with_use_ab_ci_skips_the_runner_inventory(string gitRef, string? useAbCi, bool runs)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        var pool = (YamlMappingNode)jobs["runner-pool"];
+        var step = ((YamlSequenceNode)pool["steps"]).Children.OfType<YamlMappingNode>()
+            .Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "pool-credentials");
+        Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(pool["if"].ToString(), new Dictionary<string, string?>
+        {
+            ["github.event_name"] = "workflow_dispatch", ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = "7",
+        }));
+        Assert.False(MergeRuleTests.IfExpression.Evaluate(step["if"].ToString(), new Dictionary<string, string?>
+        {
+            ["github.event_name"] = "workflow_dispatch", ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi,
+            ["vars.AB_CI_SELF_HOSTED"] = "true", ["github.repository"] = "owner/repo", ["github.event.pull_request.draft"] = null,
+        }));
+    }
+
+    // plan and product-complete: ab-ci-main for a main push (product-complete not spilled), ab-ci-release for a release dispatch
+    // on main with use_ab_ci while AB_CI_SELF_HOSTED is on; everything else, a pull request (same repo or fork) and the schedule
+    // included, hosted.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "true", null, false, "ab-ci-main")]
+    [InlineData("push", "refs/heads/main", "false", null, false, "ubuntu-latest")]
+    [InlineData("push", "refs/heads/other", "true", null, false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "true", false, "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "true", true, "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", "true", false, "ab-ci-release")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "false", "true", false, "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "refs/heads/main", "true", null, false, "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "refs/heads/other", "true", "true", false, "ubuntu-latest")]
+    [InlineData("schedule", "refs/heads/main", "true", "true", false, "ubuntu-latest")]
+    public void Plan_and_product_complete_take_main_s_pool_on_a_push_and_the_release_pool_on_a_release_dispatch(
+        string eventName, string gitRef, string enabled, string? useAbCi, bool fork, string expected)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        foreach (var job in new[] { "plan", "product-complete" })
+        {
+            Assert.Equal(expected, Route(jobs, job, new Dictionary<string, string?>
+            {
+                ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["github.repository"] = "owner/repo",
+                ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? (fork ? "fork/repo" : "owner/repo") : null,
+                ["vars.AB_CI_SELF_HOSTED"] = enabled, ["inputs.use_ab_ci"] = useAbCi, ["needs.plan.outputs.main-spill"] = "",
+            }));
+        }
+    }
+
+    // The release pool is reached only through the guard or its one dispatch alternative.
+    [Theory]
+    [InlineData("((" + Guard + ") || " + RunnerRouting.Dispatch + ") && github.ref == 'refs/heads/main' && fromJSON(" + Control + ") || 'ubuntu-latest'", true)]
+    [InlineData("((" + Guard + ") || " + RunnerRouting.Dispatch + ") && fromJSON(" + Linux + ") || 'ubuntu-latest'", true)]
+    [InlineData("vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON(" + Control + ") || 'ubuntu-latest'", false)]
+    [InlineData("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && fromJSON(" + Linux + ") || 'ubuntu-latest'", false)]
+    [InlineData("((" + Guard + ") || github.event_name == 'workflow_dispatch') && fromJSON(" + Control + ") || 'ubuntu-latest'", false)]
+    [InlineData(RunnerRouting.Dispatch + " && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]') || 'ubuntu-latest'", false)]
+    [InlineData("github.event_name == 'workflow_dispatch' && 'ab-ci-release' || 'ubuntu-latest'", false)]
+    public void The_release_pool_needs_the_guard_or_the_dispatch_alternative(string route, bool allowed)
+        => Assert.Equal(allowed, RunnerRouting.Violations(Workflow("${{ " + route + " }}", triggers: Dispatchable), "ci.yml").Count == 0);
+
+    [Theory]
+    [InlineData("plan")]
+    [InlineData("product-complete")]
+    [InlineData("light-dotnet")]
+    public void Routing_lint_rejects_a_control_or_light_job_that_drops_the_guard(string job)
+    {
+        var yaml = RepositoryWorkflow();
+        var guarded = "((" + Guard + ") || " + RunnerRouting.Dispatch + ") && ";
+        var lines = yaml.Split('\n');
+        var index = Array.FindIndex(lines, l => l.TrimEnd() == $"  {job}:");
+        var at = Array.FindIndex(lines, index, l => l.TrimStart().StartsWith("runs-on:", StringComparison.Ordinal));
+        Assert.Contains(guarded, lines[at], StringComparison.Ordinal);
+        lines[at] = lines[at].Replace(guarded, "", StringComparison.Ordinal);
+        Assert.Contains(RunnerRouting.Violations(string.Join('\n', lines), "ci.yml"), p => p.Contains($"job {job} ", StringComparison.Ordinal));
+    }
+
+    const string Control = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'";
+    const string Linux = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'";
+    const string Dispatchable = "on: { push: {}, pull_request: {}, workflow_dispatch: { inputs: { use_ab_ci: { type: boolean, default: true } } } }";
+
+    // A job's runs-on with each pool list named by its last label, evaluated.
+    static object? Route(YamlMappingNode jobs, string job, Dictionary<string, string?> context)
+    {
+        var route = ((YamlMappingNode)jobs[job])["runs-on"].ToString()[3..^2];
+        foreach (var pool in new[] { "ab-ci-main", "ab-ci-linux", "ab-ci-release" })
+        {
+            route = route.Replace($"'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"{pool}\"]'", $"'{pool}'", StringComparison.Ordinal)
+                .Replace($"'[\"self-hosted\",\"windows\",\"x64\",\"{pool}\"]'", $"'{pool}'", StringComparison.Ordinal)
+                .Replace($"'[\"self-hosted\",\"linux\",\"x64\",\"{pool}\"]'", $"'{pool}'", StringComparison.Ordinal);
+        }
+        route = route.Replace("fromJSON(", "(", StringComparison.Ordinal);
+        Assert.DoesNotContain("[", route, StringComparison.Ordinal);
+        return MergeRuleTests.IfExpression.Value(route, context);
     }
 
     static object? ProductRoute(string eventName, int shard, string enabled, string prShards, bool fork,
@@ -175,9 +371,11 @@ public sealed class CiRunnerRoutingTests
             .Replace("contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard)", "poolReady == 'true'", StringComparison.Ordinal)
             .Replace("contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard)", "linuxReady == 'true'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'", "'ab-ci-linux'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]'", "'ab-ci-release-linux'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]'", "'ab-ci'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'", "'ab-ci-main'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'", "'ab-ci-pr'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]'", "'ab-ci-release'", StringComparison.Ordinal)
             .Replace("fromJSON(", "(", StringComparison.Ordinal);
         Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
         var context = new Dictionary<string, string?>
@@ -209,7 +407,7 @@ public sealed class CiRunnerRoutingTests
 
     [Theory]
     // Back to sending every PR shard to the pool, PR shards there without the owner's switch, or every PR shard there without inventory admission.
-    [InlineData(" && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9')))", "")]
+    [InlineData(" && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9')))", "")]
     [InlineData("vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8'", "vars.AB_CI_RUNNER_POOLS != 'true' || matrix.shard == '8'")]
     [InlineData("vars.AB_CI_PR_SHARDS == 'true' && ", "")]
     public void Routing_lint_rejects_giving_PR_shards_the_self_hosted_pool_without_the_switch(string pinned, string edit)

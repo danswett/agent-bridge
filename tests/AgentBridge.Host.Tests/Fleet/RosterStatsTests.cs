@@ -25,13 +25,9 @@ public sealed class RosterStatsTests
             Snapshot = new([new("0123456789abcdef0123456789abcdef", "private machine", "host", Now)], []),
         };
         var reader = new RelayFleetRoster(time: clock, log: _ => { });
+        // A read before the host has a relay connection is a miss, by its cause.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadScopedAsync(default));
         reader.AttachRegistry(connection);
-        using (RegistryReads.Scope(true))
-        {
-            connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(at: Now.AddSeconds(-30))]);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadScopedAsync(default));
-        }
-        connection.Registry();
         await reader.ReadScopedAsync(default);
         await reader.ReadScopedAsync(default);
 
@@ -46,7 +42,7 @@ public sealed class RosterStatsTests
         var view = stats.Read(reader.ReadMetrics, reader.PublishedMachines);
 
         Assert.Equal((3L, 2L), (view.Reads.Total, view.Reads.Ok));
-        Assert.Equal(1, view.Reads.Misses["publication_pending"]);
+        Assert.Equal(1, view.Reads.Misses["disconnected"]);
         Assert.NotNull(view.Reads.P50Ms);
         Assert.Equal((2L, 1L, 1L, 400L), (view.FleetList.Total, view.FleetList.Ok, view.FleetList.Slow, view.FleetList.P95Ms!.Value));
         Assert.Equal((3L, 2L, 1L, 20L), (view.FleetFind.Total, view.FleetFind.Outcomes["found"], view.FleetFind.Outcomes["notFound"], view.FleetFind.P50Ms!.Value));
@@ -55,7 +51,7 @@ public sealed class RosterStatsTests
         Assert.Equal((1, 1, 1, 30L, 30L), (view.Records!.Machines, view.Records.Online, view.Records.WithRecord, view.Records.StaleP50S!.Value, view.Records.StaleMaxS!.Value));
 
         var line = RosterStats.Line(view);
-        Assert.StartsWith("roster stats: reads=3 read_ok=2 read_miss=1 miss_publication_pending=1 ", line);
+        Assert.StartsWith("roster stats: reads=3 read_ok=2 read_miss=1 miss_disconnected=1 ", line);
         Assert.Contains(" list=2 list_ok=1 list_slow=1 ", line);
         Assert.Contains(" find=3 find_found=2 find_notFound=1 ", line);
         Assert.Contains(" refused=1 refused_roster-publicationPending=1 published=1 publish_p50_ms=120 ", line);

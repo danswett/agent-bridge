@@ -238,9 +238,11 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    while, under the lock, the cutoff has not passed and the new pair that passed (host and launcher) still runs. A
    failed verdict, a damaged health file, an old pair still running at its cutoff, a new pair that ended or was
    replaced before its pass was committed, or the cutoff itself starts recovery, carried to completion under the lock.
-   It acts only on its own transaction: a newer generation is never recovered or cleared from it. No caller yet. Still
-   to come: recovery clears its transaction before any rollback health gate (U5), and a commit leaves the writer
-   intent and baseline handoff to the registry-writer handoff's cleanup.
+   It acts only on its own transaction: a newer generation is never recovered or cleared from it. No caller yet. A
+   commit or finished recovery closes the switch under the lock (#7824): the baseline handoff first (while its record
+   still stands as the takeover), then the record, then the writer intent once its helper provably exited (otherwise
+   no-handoff reconciliation clears it later). Still to come: recovery clears its transaction before any rollback
+   health gate (U5).
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
    The **root alias** serializes recovery and commit with the same OS package-writer mutex.
    **Hung-owner takeover:** the pre-armed writer intent applies even before baseline persistence/
@@ -296,6 +298,12 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    app pin, leases, original baseline and journaled queue (no empty recut). Startup follows the link;
    only successor strict health commits replay/write resumption, even for a late-healthy rollback pair.
    Until then, retain evidence/leases and owed message/launch IDs; never promote an unhealthy slot.
+   **Interruption and retry (#7824).** Sleep, power loss or a reboot can outlast the whole 60 s deadline mid-switch.
+   Recovery begun after that deadline records its own recovery deadline (now plus the rollback reserve), so its steps
+   still run. Without failure evidence the switch is marked interrupted: it was cut off, not judged, so nothing counts
+   against its release. `UpdateReconciler.RetryRecovery` (startup re-probe or owner retry) returns a failed recovery to
+   recovering at the step it reached, under a strictly later recovery deadline, and the record is cleared once every
+   step is done. The app stays pinned to the last-healthy slot meanwhile.
 
 **Custody:** app `UpdateCoordinator` or host stager (U7) requests the isolated committer;
 the acknowledged root observer outlives both hosts and owns health/recovery, never relying on exit 75.

@@ -97,6 +97,36 @@ public sealed class KeeperJournalTests : IDisposable
         await Assert.ThrowsAsync<IOException>(() => keeper.QueryOutcomeAsync(b.Fields.OperationId, default)); // nor reads as a lasting unknown
     }
 
+    // Headless ask_user Q2: a written answer is the runtime's admission and is journaled as one, so after a host crash before its receipt
+    // settled, the restarted host's reconcile still finds it admitted rather than a lasting unknown (and never answers it again).
+    [Fact]
+    public async Task An_answer_whose_receipt_never_settled_is_known_admitted_after_a_restart()
+    {
+        var q = Guid.NewGuid();
+        runtime.Open.Add(q);
+        var bytes = Encoding.UTF8.GetBytes("""{"choice":"yes"}""");
+        var answer = Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AddressMode.Exact, E1), Guid.NewGuid(), 1, 1, Verb.Answer, MessageClass.Normal,
+            Schedule.NextEligibleBoundary, "t1", 0, q, "application/json", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(OriginKind.Person, "pc", null));
+        var id = answer.Fields.OperationId;
+        var (host, _) = Start();
+        using (host)
+        {
+            await host.StartAsync();
+            host.Admit(answer);
+            host.Fault = p => { if (p == "after-call") { throw new IOException("crash"); } };
+            await Assert.ThrowsAsync<IOException>(() => host.DispatchAsync(id));
+        }
+        (host, _) = Start();
+        using (host)
+        {
+            await host.StartAsync();
+            var r = host.Query(id).Receipt!;
+            Assert.Equal((S.ProviderAdmitted, false, KeeperState.Admitted, 1),
+                (r.State, r.Reconciling, host.Store.Submission(id)!.State, runtime.Answers));
+        }
+    }
+
     [Fact]
     public async Task A_proven_no_effect_attempt_is_retried_on_the_same_row_and_ingested_once()
     {
@@ -251,8 +281,10 @@ public sealed class KeeperJournalTests : IDisposable
         public Func<AdapterResult> Next = () => new(Outcome.Admitted, "native");
         public TaskCompletionSource<AdapterResult>? Hold;
         public int Sends(Guid id) => sends.GetValueOrDefault(id);
+        public readonly HashSet<Guid> Open = [];
+        public int Answers;
         public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
-            .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
+            .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>(Open))));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
             sends[e.Fields.OperationId] = Sends(e.Fields.OperationId) + 1;
@@ -270,7 +302,11 @@ public sealed class KeeperJournalTests : IDisposable
             Hold?.TrySetResult(new(Outcome.Admitted, "native"));
             return Task.FromResult(new AdapterResult(Outcome.Cancelled));
         }
-        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct)
+        {
+            Answers++;
+            return Task.FromResult(new AdapterResult(Outcome.Answered, "accept", State: S.ProviderAdmitted));
+        }
         public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
         public Task QuiesceAsync(CancellationToken ct) => Task.CompletedTask;
         public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => Task.CompletedTask;

@@ -1500,7 +1500,7 @@ connector's Install button on a machine the dashboard drives.
   (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
   can delay that schedule by hours on a busy repository). On the release train (`AB_CI_RELEASE_TRAIN`, with
   `--release-train true`; Full finishing on main wakes it too) a push publishes nothing, so it instead dispatches `ci.yml`
-  with `release=train` at main's head once the newest release is 4 hours old, that head's R0 and R1 passed, the daily
+  with `release=train` and `use_ab_ci` (the release pool) at main's head once the newest release is 4 hours old, that head's R0 and R1 passed, the daily
   ring isn't red, the head isn't the latest release, no release run is going and no train for that head got past
   the plan guard (one the guard refused may go again after an hour). Otherwise
   it takes main's newest finished CI run whose
@@ -1515,7 +1515,9 @@ connector's Install button on a machine the dashboard drives.
   naming the override, who ran it and why; no reason, no publish. CI passes them from a `workflow_dispatch` on `main`, its
   `critical-release` box and `critical-reason` text, which only someone with write access can run (never a label or
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
-  Only Quality runs it, on an owner or Chief call. A `release=dev` or `release=train` dispatch on `main` also releases
+  Only Quality runs it, on an owner or Chief call; `use_ab_ci` (on by default) runs its plan, Windows product shards,
+  product-complete and light jobs on the release pool, `ab-ci-release`, instead of waiting for hosted runners (quality/README.md,
+  routing guard; docs/design/ci-runners.md). A `release=dev` or `release=train` dispatch on `main` also releases
   (only once main's R0 and R1 passed that commit, quality/README.md), but keeps the spacing. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)
 * **What:** `build/publish-prerelease.ps1` uploads `app-pack (win-x64)`'s folder with `vpk upload github

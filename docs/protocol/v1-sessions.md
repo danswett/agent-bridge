@@ -390,7 +390,8 @@ recovers eligible never-handed-off entries after a host restart; reads do not in
 Unavailable means the lane is disabled or not yet built; its zero count is not
 proof that no messages exist elsewhere. Reading never opens a journal or enables a lane.
 Messages carry `request`, `sender` (the envelope's display provenance, not verified
-identity), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
+identity), optional `owner: true` (set by the host only for an entry its lane accepted as the
+owner's own message, so a client may label that sender verified; absent for every other entry), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
 `sizeBytes` (the normalized delivery body's UTF-8 bytes), and `preview` (normalized
 first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
 at 192 UTF-8 bytes. After restart, original line boundaries are unavailable:
@@ -2226,7 +2227,7 @@ is for disposable evaluation, not production service enrollment.
 | `pr` | object? | `{"state":"unknown"}`, confirmed `{"state":"none"}`, or `{"state":"known","number":...}` |
 | `finished` | object? | `{"state":"unknown"}` until known; otherwise `{"state":"known","value":true\|false}`. Idle, merged PRs and closed-unmerged PRs do not establish this evidence |
 | `agent` | `"copilot"` \| `"claude"` \| `"codex"` | Hosts send only these. A client reads anything else as `unknown` |
-| `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name`; for Claude, the session's set name (the last non-blank `custom-title` read: a person's rename, but a hook or a branch can write it too; the host cannot tell who wrote it. Past the skim byte limit a name in unread bytes is not found, and an older one can show), else Claude's own title (the latest `ai-title`; before any, the first `summary` record), which never replaces a set name; sidechain records name nothing. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
+| `title` | string? | The session's name if it has one: Copilot's `workspace.yaml` `name` (a multi-line one, as an ACP session's whole first prompt, is a YAML block scalar read whole, never its `|-` header); for Claude, the session's set name (the last non-blank `custom-title` read: a person's rename, but a hook or a branch can write it too; the host cannot tell who wrote it. Past the skim byte limit a name in unread bytes is not found, and an older one can show), else Claude's own title (the latest `ai-title`; before any, the first `summary` record), which never replaces a set name; sidechain records name nothing. Otherwise the first user message. Cut to 240 bytes. Display text only: it is never the session's name in the fleet roster |
 | `displayTitle` | string? | Person-set host-held display text, 1 to 120 UTF-16 code units; spaces allowed, otherwise no `Invisible.Is` characters. Invalid/non-string reads as absent. Clients show `displayTitle ?? title`; `title` is unchanged. Clearing removes the override. No transfer/resume carry or notification-text change in this slice |
 | `cwd` | string? | Working directory |
 | `repository` | string? | `owner/name`, if known |

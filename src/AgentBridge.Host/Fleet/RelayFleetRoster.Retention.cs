@@ -25,7 +25,7 @@ public sealed partial class RelayFleetRoster
     static FleetMachine DisplayOnly(FleetMachine machine) => machine with
     {
         Online = false, Verified = false, HasRegistryRecord = false, MessagingTrust = null,
-        Launch = null, Health = null, HealthReader = null, ConnectionUnavailable = true,
+        Launch = null, Health = null, HealthReader = null, ConnectionUnavailable = true, InPresence = false,
     };
 
     void Retain(string account, RelayRegistrySnapshot registry, ImmutableArray<FleetMachine> machines, ImmutableDictionary<string, long> seen)

@@ -190,7 +190,8 @@ public sealed class SessionService
         string? Dispatch() => authorized() ?? (launcher.FleetConfig is not { } running ? "the launch settings are unavailable"
             : running.Agent(request.Agent ?? "").ExtraArgs.Count > 0 ? "extraArgs: this agent starts with extra arguments on this machine; agents may not launch it"
             // An ungranted fleet worker may also use an approved plain workspace (Phase 1, owner Dec 13 16:24).
-            : running.Workspaces.Any(w => (w.Isolate || grant == GateLaunchAudit.Ungranted) && w.Label == request.Workspace) ? null
+            // A resume (owner, Dec 15) names no workspace: the launch service holds its own folder to an approved one when it settles it.
+            : request.Resume is not null && grant == GateLaunchAudit.Ungranted || running.Workspaces.Any(w => (w.Isolate || grant == GateLaunchAudit.Ungranted) && w.Label == request.Workspace) ? null
             : "the workspace is not an isolated launch workspace on this machine");
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         // S3 row 3b: a remote launch's signed source revalidation, run once just before the process starts; on `live` the target's
