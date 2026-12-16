@@ -1,4 +1,5 @@
 import AgentBridgeAppleCore
+import CryptoKit
 import Foundation
 import Observation
 
@@ -43,12 +44,6 @@ struct MutationAttempt {
 
     var submittedFiles: Set<UUID> {
         Set(operation.data["attachments"]?.array?.compactMap { $0["id"]?.string.flatMap(UUID.init(uuidString:)) } ?? [])
-    }
-
-    func repeatsUnconfirmedReply(_ text: String) -> Bool {
-        guard consumesReplyDraft, operation.op == "session.reply", result?["outcome"]?.string == "unconfirmed",
-              let sent = operation.data["text"]?.string, !sent.isEmpty else { return false }
-        return text.utf8.starts(with: sent.utf8)
     }
 
     var uncertain: Bool {
@@ -110,6 +105,15 @@ final class HostStore: Identifiable {
     /// One receipt per session, like the retained mutation slot. A view reopening or a
     /// duplicate receipt must not erase a newly composed draft with the same text.
     @ObservationIgnored private var cleanedReplyRequests: [String: UUID] = [:]
+
+    /// Answers and notification presses replace the session receipt. Keep the repeat
+    /// warning with the composer without retaining a second copy of its text.
+    @ObservationIgnored private var unconfirmedPrefixes: [String: (count: Int, digest: SHA256.Digest)] = [:]
+
+    func repeatsUnconfirmedReply(_ text: String, sessionID: String) -> Bool {
+        guard let prefix = unconfirmedPrefixes[sessionID], text.utf8.count >= prefix.count else { return false }
+        return SHA256.hash(data: Data(text.utf8.prefix(prefix.count))) == prefix.digest
+    }
 
     init(id: String, name: String, isLocal: Bool, provider: @escaping @Sendable () async throws -> HostTransport) {
         self.id = id
@@ -230,7 +234,14 @@ final class HostStore: Identifiable {
               let sessionID = operation.data["id"]?.string else { return }
         let files = attempt.submittedFiles
         attachmentDrafts[sessionID]?.removeAll { files.contains($0.0) }
-        guard outcome != "unconfirmed", let sent = operation.data["text"]?.string, cleanedReplyRequests[sessionID] != request else { return }
+        guard let sent = operation.data["text"]?.string, cleanedReplyRequests[sessionID] != request else { return }
+        if outcome == "unconfirmed" {
+            if !sent.isEmpty {
+                unconfirmedPrefixes[sessionID] = (sent.utf8.count, SHA256.hash(data: Data(sent.utf8)))
+            }
+            return
+        }
+        if !sent.isEmpty { unconfirmedPrefixes[sessionID] = nil }
         cleanedReplyRequests[sessionID] = request
         // Keep everything appended while this request was pending. Compare the exact wire
         // prefix; Swift's canonically equivalent String comparison is too broad here.

@@ -75,7 +75,7 @@ struct SessionActions: View {
                         AttachmentComposer(store: store, host: host, attachments: $attachments,
                                            disabled: attempt?.isSending == true || stopAttempt?.isSending == true || deliveryBlocked) { uploading = $0 }
                         Button("Send Reply", systemImage: "paperplane") {
-                            if attempt?.repeatsUnconfirmedReply(replyText.wrappedValue) == true {
+                            if host.repeatsUnconfirmedReply(replyText.wrappedValue, sessionID: sessionID) {
                                 confirmResend = true
                             } else {
                                 sendReply()
