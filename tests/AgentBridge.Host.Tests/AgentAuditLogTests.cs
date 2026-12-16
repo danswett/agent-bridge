@@ -102,7 +102,7 @@ public sealed class AgentAuditLogTests : IDisposable
             Assert.True(Log().Append(Entry(launch ? "session.launch" : "send")));
             clock.Advance(TimeSpan.FromDays(1));
         }
-        var back = new AgentAuditLog(profile, new FakeTimeProvider(clock.GetUtcNow().AddDays(-2)), said.Add);
+        var back = new AgentAuditLog(profile, new FakeTimeProvider(clock.GetUtcNow().AddDays(-3)), said.Add);
         Assert.False(back.Append(Entry(launch ? "session.launch" : "send")));
         Assert.Equal((true, false), Log().Verify(launch));
         Assert.True(Log().Append(Entry(launch ? "send" : "session.launch")));
@@ -457,6 +457,22 @@ public sealed class AgentAuditLogTests : IDisposable
         using var doc = JsonDocument.Parse(lines[2]);
         Assert.Equal("send", doc.RootElement.GetProperty("action").GetString());
         Assert.Equal((true, false), Log().Verify());
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_clock_once_ahead_across_midnight_appends_to_the_newest_day_and_one_further_back_is_refused(bool launch)
+    {
+        var action = launch ? "session.launch" : "send";
+        var prefix = launch ? "launches" : "agents";
+        var real = new FakeTimeProvider(new DateTimeOffset(2026, 11, 8, 23, 50, 0, TimeSpan.Zero));
+        Assert.True(new AgentAuditLog(profile, real, said.Add).Append(Entry(action)));
+        Assert.True(new AgentAuditLog(profile, new FakeTimeProvider(real.GetUtcNow().AddMinutes(20)), said.Add).Append(Entry(action)));
+        var log = new AgentAuditLog(profile, real, said.Add);
+        Assert.True(log.Append(Entry(action)));
+        Assert.Equal(2, File.ReadLines(Path.Combine(Audit, $"{prefix}-2026-11-09.jsonl")).Count(l => l.Contains("\"action\"", StringComparison.Ordinal)));
+        Assert.Equal((true, false), log.Verify(launch));
+        Assert.False(new AgentAuditLog(profile, new FakeTimeProvider(real.GetUtcNow().AddDays(-1)), said.Add).Append(Entry(action)));
     }
 
     [Fact]

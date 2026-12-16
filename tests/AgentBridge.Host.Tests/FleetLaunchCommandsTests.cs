@@ -133,6 +133,54 @@ public sealed class FleetLaunchCommandsTests
             (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("registered").GetBoolean()));
     }
 
+    // #7799: a launch its target still calls starting is followed again by its id until it settles, up to StartingFollow; one still
+    // starting then says so, so the caller follows the same id instead of launching under a new one.
+    [Theory]
+    [InlineData(2)]
+    [InlineData(int.MaxValue)]
+    public async Task Without_wait_a_launch_still_starting_is_followed_until_it_settles_or_the_follow_ends(int startingRounds)
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        string[] flags = [.. Flags, "--permissions", "ask"];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var watches = 0;
+        var result = await Run(flags, (op, data) =>
+        {
+            if (op == FleetLaunchCommands.WatchOp) { watches++; time.Advance(FleetLaunchCommands.FollowWait); }
+            var started = op == FleetLaunchCommands.WatchOp && watches > startingRounds;
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0,
+                new(started ? LaunchOutcome.Started : LaunchOutcome.Unconfirmed) { Session = started ? Session.ToString("D") : null },
+                started ? "ask" : null, started, null, null, op == FleetLaunchCommands.WatchOp && !started ? "starting" : null);
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        }, time: time);
+        var settles = startingRounds == 2;
+        var rounds = (int)Math.Ceiling(FleetLaunchCommands.StartingFollow / FleetLaunchCommands.FollowWait);
+        Assert.Equal(settles ? (3, 0, "started", null) : (rounds, 7, "unconfirmed", "starting"),
+            (watches, result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.TryGetProperty("reason", out var reason) ? reason.GetString() : null));
+        Assert.Equal(!settles, result.Error.Contains("still starting", StringComparison.Ordinal));
+    }
+
+    // #7799: a target answering each watch at once (its clock ahead of this one) is not re-watched until the round's deadline passes.
+    [Fact]
+    public async Task A_starting_watch_answered_before_its_deadline_waits_it_out()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        string[] flags = [.. Flags, "--permissions", "ask"];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var watches = 0;
+        var running = Task.Run(() => Run(flags, (op, data) =>
+        {
+            if (op == FleetLaunchCommands.WatchOp) { Interlocked.Increment(ref watches); }
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0, new(LaunchOutcome.Unconfirmed), null, false, null, null,
+                op == FleetLaunchCommands.WatchOp ? "starting" : null);
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        }, time: time));
+        while (!running.IsCompleted) { await Task.Delay(20); time.Advance(FleetLaunchCommands.FollowWait); }
+        var rounds = (int)Math.Ceiling(FleetLaunchCommands.StartingFollow / FleetLaunchCommands.FollowWait);
+        Assert.InRange(Volatile.Read(ref watches), 1, rounds + 1);
+        Assert.Equal((7, "starting"), ((await running).Exit, (await running).Json.GetProperty("reason").GetString()));
+    }
+
     // The follow's pipe call outlasts its own deadline (now + FollowWait) by the reply budget, so a reply at the deadline is read.
     [Fact]
     public async Task Without_wait_the_follow_watch_pipe_call_is_held_past_its_deadline()
@@ -149,6 +197,25 @@ public sealed class FleetLaunchCommandsTests
             new(LaunchOutcome.Unconfirmed), null, false, null, null, null) }, ProtocolJson.Options));
         Assert.Equal(7, await running.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(FleetLaunchCommands.FollowWait + AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait, channel.Timeouts[FleetLaunchCommands.WatchOp]);
+    }
+
+    // Owner (Dec 15): --resume reopens a stored session in its own folder: no --workspace, and --name is optional (never a fleet name).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Resume_sends_the_session_with_no_workspace_and_refuses_one_given(bool withWorkspace)
+    {
+        var resumed = Guid.NewGuid().ToString("D");
+        string[] flags = ["fleet", "launch", "--request", Request.ToString(), "--agent", "claude", "--permissions", "ask", "--resume", resumed,
+            .. withWorkspace ? new[] { "--workspace", "repo" } : []];
+        FleetLaunchInput? sent = null;
+        var result = await Run(flags, (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty, Generation = 0, Caps = null, Usage = null }) : new { }, ProtocolJson.Options));
+        });
+        if (withWorkspace) { Assert.Equal((2, (FleetLaunchInput?)null), (result.Exit, sent)); return; }
+        Assert.Equal((resumed, "", "resume " + resumed), (sent!.Resume, sent.Workspace, sent.Name));
     }
 
     [Theory]

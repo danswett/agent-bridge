@@ -49,6 +49,18 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(session, """{"sessionId":"sess_1"}""");
         return await negotiate;
     }
+    // F25 #7807: a runtime that never answers initialize fails a bounded negotiation with a timeout, rather than leaving the keeper unnamed.
+    [Fact]
+    public async Task A_bounded_negotiation_the_agent_never_answers_fails_with_a_timeout()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { NegotiateWithin = TimeSpan.FromMilliseconds(100) };
+        var negotiate = adapter.NegotiateAsync(default);
+        Assert.Equal("initialize", (await agent.Next()).GetProperty("method").GetString());
+        var failed = await Assert.ThrowsAsync<TimeoutException>(() => negotiate.WaitAsync(HangGuard));
+        Assert.StartsWith("acp:negotiation-timeout", failed.Message, StringComparison.Ordinal);
+        Assert.Null(adapter.SessionId);
+    }
+
     // A keeper spawned again after an app update loads its session (session/load) rather than starting one. The history the load replays
     // is never a turn's content; prompts then go to the loaded session. An agent without loadSession, or a load that fails, leaves no session.
     [Theory]
@@ -191,6 +203,19 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(6));
     }
+    // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
+    [Theory]
+    [InlineData("copilot 1.0.125 starting"), InlineData(""), InlineData("[1,2]"), InlineData("{\"jsonrpc\":")]
+    public async Task A_line_that_is_not_a_message_is_passed_over_and_the_session_goes_on_taking_prompts(string noise)
+    {
+        await Ready();
+        agent.Say(noise);
+        var sent = await adapter.SendAsync(Env("after"), default).WaitAsync(HangGuard);
+        Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), (sent.Outcome, sent.State));
+        var prompt = await Prompted("after");
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+    }
     [Fact]
     public async Task Malformed_prompt_response_blocks_dispatch_then_transport_close_stays_reconciling_and_unknown()
     {
@@ -300,11 +325,16 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.Stale, true), await adapter.AnswerAsync(q, Answer(q, "reject_once"), default) is var again ? (again.Outcome, again.ProvenNoEffect) : default);
         Assert.Null(adapter.Question(q));
         Assert.True(await agent.Silent());
+        Assert.Equal((Outcome.Evidence, "allow_once", S.ProviderAdmitted), await adapter.QueryOutcomeAsync(answer.Fields.OperationId, default) is var admitted
+            ? (admitted.Outcome, admitted.NativeId, admitted.State) : default);
 
         // Resolution is the agent's own evidence: its tool call moving on after the response, never the write.
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","status":"in_progress"}}}""");
         var resolved = await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question-resolved").AsTask().WaitAsync(HangGuard);
         Assert.Equal((q, answer.Fields.OperationId, S.AnswerResolved), (resolved.QuestionId!.Value, resolved.OperationId!.Value, resolved.State!.Value));
+        // The keeper's query sees the same evidence, with the NativeId its journal recorded at admission (headless ask_user Q2).
+        Assert.Equal((Outcome.Evidence, "allow_once", S.AnswerResolved), await adapter.QueryOutcomeAsync(answer.Fields.OperationId, default) is var settled
+            ? (settled.Outcome, settled.NativeId, settled.State) : default);
     }
 
     [Fact]

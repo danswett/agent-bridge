@@ -239,8 +239,10 @@ and without the capability the old path is unchanged. With the widened stamps al
 Relays advertise `rosterExecutionIdentityV1` (#6122; design/roster-contract.md "Exact fields"). Only on that connection, and
 only once a host floor is confirmed (it is passed as off today, since hosts before it refuse shard rows with members their
 catalog lacks), does a host add optional session `agentKind` (`copilot`, `claude`, `codex` or `unknown`) and `hostVersion`
-(the host's version as machine health reads it). `cliVersion` (the agent CLI's version) is admitted too and comes in a later
-slice. A version is printable ASCII of at most 64 characters; anything else is left out, never guessed, and an unknown kind or
+(the host's version as machine health reads it), and for a Copilot execution `cliVersion`: its transcript's `session.start`
+`copilotVersion`, only when that start belongs to this execution (it began no earlier than two minutes before the process
+did; a resumed session's start is an earlier process's, so it publishes none), read once per session and process binding and
+again a minute after an unknown result. Other agents publish no `cliVersion` yet. A version is printable ASCII of at most 64 characters; anything else is left out, never guessed, and an unknown kind or
 a malformed version rejects the record.
 
 ### Draft-held lanes
@@ -504,6 +506,12 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   or extra fields reject the record. A reader from before them drops the whole health block, so hosts read them now and publish
   them only once `MachineHealth.PublishHostBuild` is turned on in a later release, after every host reads them. `fleet.list`
   carries them in `health`, and its text line appends `<channel>/<arch>` after `minimum=` when the roster has either.
+  Optional `viewOnly` (`{value, observedAt}`) says why the host takes no answers, replies or launches from other devices, as
+  one fixed code: `config` (`readOnly` in its config), `config-problem` (its config could not be read) or
+  `agent-ha-bridge` (agent-ha-bridge runs beside it), as its hello's `readOnly`; absent when it does. Optional
+  `discoveryHeld` (`{value: "held", since, observedAt}`) says its session discovery has been held since `since`, never why
+  (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published dark
+  (`MachineHealth.PublishHostState`) until every host reads them, like `hostChannel`.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

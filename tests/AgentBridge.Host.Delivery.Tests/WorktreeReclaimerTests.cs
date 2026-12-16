@@ -237,6 +237,63 @@ public sealed class WorktreeReclaimerTests : IDisposable
         Assert.EndsWith("it is locked (a launch still starting, or someone's lock)", Retained(locked));
     }
 
+    // #7790: a host restarted mid-follow left its launch lock for good, and about ten such trees refused every isolated launch.
+    static string LockOf(string worktree) => Path.Combine(Worktrees.AdminFolder(worktree)!, "locked");
+    // As an earlier host process left it: a launch lock this process holds no token for, written `minutesAgo`.
+    string LeftLocked(double minutesAgo, string? reason = null)
+    {
+        var tree = Tree();
+        Git(tree, "worktree", "lock", "--reason", reason ?? Worktrees.ReservationPrefix + new string('a', 32), tree);
+        File.SetLastWriteTimeUtc(LockOf(tree), DateTime.UtcNow.AddMinutes(-minutesAgo));
+        return tree;
+    }
+
+    [Fact]
+    public void A_launch_lock_an_earlier_host_left_is_let_go_and_its_finished_worktree_removed()
+    {
+        var left = LeftLocked(minutesAgo: 41);
+
+        Assert.Equal(1, Reclaim());
+        Assert.False(Directory.Exists(left));
+    }
+
+    [Fact]
+    public void A_launch_lock_an_earlier_host_left_is_let_go_but_a_worktree_still_holding_work_stays()
+    {
+        var left = LeftLocked(minutesAgo: 41);
+        File.WriteAllText(Path.Combine(left, "notes.txt"), "not committed\n");
+
+        Assert.Equal(0, Reclaim());
+        Assert.False(File.Exists(LockOf(left)));
+        Assert.EndsWith("it has uncommitted or untracked files", Retained(left));
+    }
+
+    [Theory]
+    [InlineData(39, null)] // another host may still be starting this launch
+    [InlineData(41, "kept by a person")] // not a launch lock at all
+    public void A_recent_launch_lock_or_a_persons_lock_is_left_alone(double minutesAgo, string? reason)
+    {
+        var locked = LeftLocked(minutesAgo, reason);
+
+        Assert.Equal(0, Reclaim());
+        Assert.True(File.Exists(LockOf(locked)));
+        Assert.EndsWith("it is locked (a launch still starting, or someone's lock)", Retained(locked));
+    }
+
+    [Fact]
+    public void A_launch_this_host_is_still_starting_keeps_its_lock_however_old()
+    {
+        var starting = Tree();
+        var (token, _) = Worktrees.Reserve(starting);
+        File.SetLastWriteTimeUtc(LockOf(starting), DateTime.UtcNow.AddHours(-2));
+
+        Assert.Equal(0, Reclaim());
+        Assert.Equal(token, File.ReadAllText(LockOf(starting)).Trim());
+
+        Assert.True(Worktrees.Release(starting, token!));
+        Assert.Equal(1, Reclaim());
+    }
+
     [Fact]
     public void A_live_session_at_or_below_a_worktree_keeps_it_but_one_in_a_sibling_with_a_longer_name_does_not()
     {

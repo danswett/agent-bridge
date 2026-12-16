@@ -49,6 +49,74 @@ public sealed partial class HostManagerTests
             .Descendants(ns + "Command").Single().Value.Trim('"'));
     }
 
+    // #7820 (S3): turning slots off removes the pointer (its generation kept), keeps the ledger and the aliases, and
+    // restarts the running host through the root launcher, which then resolves legacy current.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Turning_slots_off_removes_the_pointer_and_restarts_the_host_through_the_root_launcher()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var m = ActivatedInstall(root);
+        host.Start();
+        processes.OnStart = () => host.Start();
+
+        var (restarted, notRestarted) = await m.DeactivateSlotsAsync(() => null);
+
+        Assert.Equal(1, restarted);
+        Assert.Empty(notRestarted);
+        Assert.False(SlotActivation.IsOn(root));
+        Assert.False(File.Exists(Path.Combine(root, "active-slot.json")));
+        Assert.Equal(5, new SlotPointer(root).HighWater());
+        Assert.True(File.Exists(Path.Combine(root, "stable-entry.json")));
+        Assert.False(SlotLayout.RefusesNativeApply(root));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Equal(Path.Combine(root, "agent-bridge-hostw.exe"), Assert.Single(processes.Started).Path);
+    }
+
+    // Only a person turns slots off, and never during an update: refused, nothing changes and no host is touched.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task Turning_slots_off_is_refused_for_an_agent_and_during_an_update(bool updating)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var m = ActivatedInstall(root);
+        if (updating) { File.WriteAllText(Path.Combine(root, "update-txn.json"), "{}"); }
+        host.Start();
+
+        await Assert.ThrowsAsync<HostRefusedException>(() => m.DeactivateSlotsAsync(() => updating ? null : "agent session"));
+        // An install holding the lock (a slot being published, or a native install) refuses it as well.
+        if (updating)
+        {
+            File.Delete(Path.Combine(root, "update-txn.json"));
+            Directory.CreateDirectory(Path.Combine(root, "packages"));
+            using var install = new FileStream(Path.Combine(root, "packages", ".velopack_lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            await Assert.ThrowsAsync<HostRefusedException>(() => m.DeactivateSlotsAsync(() => null));
+        }
+
+        Assert.True(SlotActivation.IsOn(root));
+        Assert.True(File.Exists(Path.Combine(root, "active-slot.json")));
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Started);
+    }
+
+    HostManager ActivatedInstall(string root)
+    {
+        var m = RootInstall(root, rootLauncher: true, activated: false, []);
+        File.WriteAllText(Path.Combine(root, "current", "AgentBridge.exe"), "");
+        Assert.Null(SlotActivation.Set(root, true, () => null));
+        var slot = new SlotPointer.Target(new SlotPreparation.Prepared($"slots/0.2.0-{new string('a', 64)}", "0.2.0",
+            new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
+        File.WriteAllText(Path.Combine(root, "active-slot.json"),
+            $$"""{"Current":{{System.Text.Json.JsonSerializer.Serialize(slot)}},"Previous":null,"Generation":4}""");
+        File.WriteAllText(Path.Combine(root, "stable-entry.json"), "{}");
+        host.StopsWhenAsked();
+        return m;
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_stable_launcher_missing_after_activation_starts_and_registers_nothing()
