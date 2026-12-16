@@ -68,11 +68,23 @@ targets:
       APPLICATION_EXTENSION_API_ONLY: YES
       SKIP_INSTALL: YES
       TARGETED_DEVICE_FAMILY: '1,2'
+  AgentBridgeMacUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources: [MacUITests]
+    dependencies:
+      - target: AgentBridgeMac
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.agentbridge.mac.uitests
+      TEST_TARGET_NAME: AgentBridgeMac
 schemes:
   AgentBridgeMac:
     build:
       targets:
         AgentBridgeMac: all
+    test:
+      targets:
+        - AgentBridgeMacUITests
   AgentBridgeMobile:
     build:
       targets:

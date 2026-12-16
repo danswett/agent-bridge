@@ -43,3 +43,7 @@ When a filter hides every session, clear the filter or switch to the other machi
 ## The sidebar
 
 Search across machines with Command-K. The sidebar separates pinned, other active and ended sessions. On Mac, New Chat opens a local draft and local conversations stay in that window. The mobile widget opens either all sessions or waiting questions. Links never submit an action.
+
+## Mac fixture checks
+
+The Mac UI tests use a debug fixture with simulated dictation. They check a compact window with a multiline draft, the rename menu, and inserting words without sending. Fixture uploads and queued messages stay in memory. The fixture never opens a host connection or runs a local agent.
