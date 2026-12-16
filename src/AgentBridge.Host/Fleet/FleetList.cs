@@ -451,6 +451,24 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     // Unset: the legacy backoff waits on real time, as before; an opted-in wait (waitMs) waits on the lookup's own clock.
     internal Func<TimeSpan, CancellationToken, Task>? LookupRetryDelay { get; init; }
     internal Action<string> LogLookup { get; init; } = HostLog.Write;
+
+    // Battery B10 (#7704): one line per answer, none for the same lookup answered the same way again within LookupLogEvery.
+    static readonly TimeSpan LookupLogEvery = TimeSpan.FromMinutes(10);
+    const int LookupLogKeep = 256;
+    readonly Dictionary<(string Id, string? Machine), (string Outcome, long At)> lookupsLogged = [];
+
+    bool LookupChangedSince(string id, string? machine, string outcome)
+    {
+        var clock = time ?? TimeProvider.System;
+        var now = clock.GetTimestamp();
+        lock (lookupsLogged)
+        {
+            if (lookupsLogged.TryGetValue((id, machine), out var last) && last.Outcome == outcome && clock.GetElapsedTime(last.At, now) < LookupLogEvery) { return false; }
+            if (lookupsLogged.Count >= LookupLogKeep) { lookupsLogged.Clear(); }
+            lookupsLogged[(id, machine)] = (outcome, now);
+            return true;
+        }
+    }
     // Wakes an opted-in fleet.find wait when the routing registry publishes; null leaves only the fallback poll.
     internal Func<Task>? LookupChanged { get; init; }
     // fleet.find's optional waitMs cap (#6877): longer than a relay blip, inside a client's reply wait.
@@ -652,7 +670,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             }
         }
         catch (OperationCanceledException) when (gone.IsCancellationRequested) { outcome = "cancelled"; throw; }
-        finally { if (sessionId is not null) { LogLookup("fleet.find outcome=" + outcome); } }
+        finally { if (sessionId is not null && LookupChangedSince(sessionId, machine, outcome)) { LogLookup("fleet.find outcome=" + outcome); } }
     }
 
     const string PublicationPending = "refused: local fleet registry update is still being published";

@@ -295,6 +295,30 @@ same authenticated sender to the same session and to print `STALE: sent HH:mm PT
 never for authorization, expiry, dedupe or anything else. It is believed only within two minutes after and a day before the envelope's
 own `issuedAt`; otherwise it is ignored and the header says `send time not given`. Absent, `issuedAt` is used and nothing changes.
 
+### Attachments (additive, slice S1; no version change)
+
+An agent can send files with a message, as the person's own uploads go with a reply: pipe `agent.send` `attachments` (full paths;
+the CLI and MCP surfaces follow). The same limits apply: at most 10 files, each 1 byte to 100 MiB,
+a name of at most 255 UTF-8 bytes with no control characters.
+
+- **Where they go.** For now only to a headless (inbox-owned) session on this same machine. A send with files to another machine, from a
+  script credential, or from a host with no attachment store is refused `unsupported:attachments` before anything is read or sent;
+  a typed (console) session refuses them at the receiver with the same code, before anything is typed. Cross-machine files (relay blobs)
+  and typed sessions are later slices.
+- **How.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment store in 11 KiB
+  chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes while it is read
+  fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
+- **What is signed.** With no files the envelope binds the text's UTF-8 bytes, as before. With files it binds byte `0xFF` (never the
+  start of UTF-8 text), then `agent-bridge files v1\n<count>\n`, then per file `<sha256> <size> <name UTF-8 byte length> <name>\n`, then
+  the text. Ids are not bound. A changed file list is data the envelope did not sign, and is refused.
+- **Retries.** Each id is derived (HMAC-SHA256 under a key the host process keeps in memory) from the sender, the request, the file's
+  position, sha256, size and name, so a retry of the same request puts the same files under the same ids and is the same mail to the
+  inbox, not an identity conflict. The sender's credential is checked again after the files are read; if it was revoked meanwhile
+  nothing is signed and the copies are discarded.
+- **Custody.** The inbox claims, stages and names the files in the mail exactly as it does an owner reply's uploads (the keeper sends
+  each as an image or `resource_link`). The sender discards its copies when the outcome is not delivered, queued or unconfirmed;
+  unclaimed copies expire with the store's hold (15 minutes).
+
 <a id="receipt-lookup-for-an-unconfirmed-send-design-slices-1-to-3"></a>
 
 ## Receipt lookup for an unconfirmed send (slices 1 to 3)
