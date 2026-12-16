@@ -133,7 +133,7 @@ public class CiRunnerPoolTests
         Assert.EndsWith($"hosted fallback reason: {reason}", result.Summary);
     }
 
-    // Plan's release-in-flight step (product's PR max-parallel) applies the same test as the hold, with the run token: a failed or
+    // Plan's release-in-flight step (product's PR max-parallel, product-complete's pool on a main push) applies the same test as the hold, with the run token: a failed or
     // unparsable read writes nothing, so product's parallelism is unchanged.
     [Theory]
     [InlineData("Release dev a;in_progress;10;10", 0, "true")]
@@ -149,7 +149,7 @@ public class CiRunnerPoolTests
     public async Task Plan_reports_a_release_in_flight_for_a_pull_requests_parallelism(string runs, int fail, string? expected)
     {
         var plan = ((YamlSequenceNode)((YamlMappingNode)Jobs()["plan"])["steps"]).Children.Cast<YamlMappingNode>().Single(s => Text(s, "id") == "release-in-flight");
-        Assert.Equal("github.event_name == 'pull_request'", Text(plan, "if"));
+        Assert.Equal("github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main'", Text(plan, "if"));
         Assert.Equal("true", Text(plan, "continue-on-error"));
         Assert.Equal("${{ github.token }}", Text((YamlMappingNode)plan["env"], "GH_TOKEN"));
         Assert.Equal("${{ steps.release-in-flight.outputs.release }}", Text((YamlMappingNode)((YamlMappingNode)Jobs()["plan"])["outputs"], "release"));

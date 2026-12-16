@@ -152,7 +152,7 @@ while their `quality-gate` jobs drained, and spilled the next run's shards to a 
 more it outputs `main-spill=true`,
 and this run's Windows shards and `product-complete` go hosted, whether the static list, `runner-pool`'s admission or an unset `AB_CI_RUNNER_POOLS` would have
 placed them (`plan` itself,
-already running, stays). Unset or empty is
+already running, stays; `product-complete` takes the release pool instead while no release is in flight, below). Unset or empty is
 the kill switch. A failed or malformed runs-page read writes nothing, which keeps the run on the pool. The Linux list and pull
 requests are unchanged.
 
@@ -194,8 +194,13 @@ No machine is hardcoded; the inventory is GitHub's.
 Release dispatches (`release=dev|train` or `critical-release`) queued for hosted runners behind PR and main CI, so the
 Chief and owner approved a pool only they use. Windows runners `ab-ci-rel-vmN-*` carry `[self-hosted, windows, x64,
 ab-ci-release]` and Linux runners `ab-ci-rel-linux-vmN-*` carry `[self-hosted, linux, x64, ab-ci-release]`, with no
-`ab-ci`, `ab-ci-main`, `ab-ci-pr` or `ab-ci-linux` label: `ab-ci-smoke.yml` (bare `ab-ci`) and every push and pull
-request never select them, and `runner-pool` never admits them. A dispatch takes the pool only with the boolean input
+`ab-ci`, `ab-ci-main`, `ab-ci-pr` or `ab-ci-linux` label: `ab-ci-smoke.yml` (bare `ab-ci`) and every pull request
+never select them, and `runner-pool` never admits them. The one push job that does is `product-complete` on a main push
+while `plan`'s `release-in-flight` read found no release of main in flight (Chief interim, Dec 16: it queued 8-33 minutes
+behind `ab-ci-main`'s shards while this pool sat idle), spilled or not. A release in flight, or a failed read, keeps its
+`ab-ci-main` route (hosted once spilled). `plan` stays on `ab-ci-main`: it is the first job, so nothing it could route on
+knows about a release yet. A release dispatched after that read can find `product-complete` (about a minute and a half) on one
+of its runners. A dispatch takes the pool only with the boolean input
 `use_ab_ci` ticked (the routing guard's one alternative; on by default, and `publish-pending`'s train sets it) and
 `AB_CI_SELF_HOSTED` `true`; otherwise the run is all hosted. Then `plan`, `product-complete` and every Windows product
 shard run on the Windows runners, with no idle check (the run skips `runner-pool` and `main-spill`) or per-VM cap (a shard
