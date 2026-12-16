@@ -1161,7 +1161,7 @@ public sealed partial class ReplyService : ISessionReplier
                 return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true);
         }
 
-        if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence); }
+        if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence, before); }
         Seen? watched = null;
         return Typing(agent, () =>
             {
@@ -1223,8 +1223,11 @@ public sealed partial class ReplyService : ISessionReplier
     // still empty, or showing only the start of the reply, may not have taken all of it in yet
     // (Codex takes keys in slowly while it streams, seen live), so it is looked at again rather
     // than given up on.
-    async Task SubmitAsync(string sessionId, AgentKind agent, int pid, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Func<string?>? fence = null)
+    async Task SubmitAsync(string sessionId, AgentKind agent, int pid, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Func<string?>? fence = null, string? before = null)
     {
+        // A box that already held words shows them and the reply together, and Claude records both as one prompt.
+        var shows = before is null ? plan.Composed : before + plan.Composed;
+        bool Says(AgentPrompt p) => plan.Says(p) || before is not null && plan.SaysAfter(p, before);
         var pressed = 0;
         var began = options.Time.GetTimestamp();
         while (true)
@@ -1233,7 +1236,7 @@ public sealed partial class ReplyService : ISessionReplier
             while (options.Time.GetElapsedTime(started) < options.SubmitAfter)
             {
                 using var written = options.Writes?.Next(transcript);
-                if (Prompts(agent, transcript, from).Prompts.Any(plan.Says)) { return; }
+                if (Prompts(agent, transcript, from).Prompts.Any(Says)) { return; }
                 await TranscriptWrites.WaitAsync(written, options.PollInterval, options.Time);
             }
             if (pressed >= options.ExtraEnters) { return; }
@@ -1251,14 +1254,14 @@ public sealed partial class ReplyService : ISessionReplier
                 if (probe.Active() is not null) { return; }
                 // A fenced send (Lite) whose authority is gone presses nothing more: killed, revoked or another account.
                 if (fence?.Invoke() is { } lost) { log($"not pressing Enter again in {Short(sessionId)}: {lost}"); return; }
-                if (Prompts(agent, transcript, from).Prompts.Any(plan.Says)) { return; }
+                if (Prompts(agent, transcript, from).Prompts.Any(Says)) { return; }
                 if (!processes.GetAgentProcesses(agent).Any(p => p.Id == pid) || guard.Refuse(pid) is not null) { return; }
                 var screen = await injector.ReadScreenAsync(pid);
                 // Why not, for the log; never the words on screen.
                 var why = screen.Rows is not { } rows ? "its screen could not be read"
                     : Find(agent, rows) is not { } found ? "its input box is not on screen"
-                    : found.Empty || found.Begins(plan.Composed) ? null
-                    : !found.Holds(plan.Composed) ? $"its input box holds other words ({found.Content.Length} characters, not {plan.Composed.Length})"
+                    : found.Empty || found.Begins(shows) ? null
+                    : !found.Holds(shows) ? $"its input box holds other words ({found.Content.Length} characters, not {shows.Length})"
                     : "";
                 if (why is null) { continue; }
                 if (why.Length > 0)

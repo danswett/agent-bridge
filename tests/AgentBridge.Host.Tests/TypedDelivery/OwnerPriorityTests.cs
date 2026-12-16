@@ -74,6 +74,21 @@ public sealed class OwnerPriorityTests
     }
 
     [Fact]
+    public async Task A_swallowed_enter_after_words_left_in_the_box_is_pressed_again()
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = ClaudeSession(fixture);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var console = new ComposerConsole(AgentKind.Claude, transcript, ComposerFault.EnterSwallowed);
+        console.Draft("Chief S54: welcom");
+        var result = await Replier(new DeliveryGate(), source, fixture, console).ReplyAsync(Person(id, "Yes"), "person-device");
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal("Chief S54: welcomYes", Assert.Single(console.Recorded));
+        Assert.Equal(2, console.Submits.Count);
+    }
+
+    [Fact]
     public async Task A_claude_prompt_that_only_contains_the_reply_is_still_another_message()
     {
         using var fixture = new Fixture();
