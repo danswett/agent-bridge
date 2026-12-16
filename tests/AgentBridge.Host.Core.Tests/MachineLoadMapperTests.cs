@@ -55,6 +55,16 @@ public class MachineLoadMapperTests
         Assert.Equal(("not-measured", "unavailable"), LoadBand.Of(MachineLoadMapper.Map(null, Now, Limit)));
     }
 
+    // #7754 review: a fresh reading of the commit charge alone is a measurement, so over 95% it is Full, not unavailable.
+    [Fact]
+    public void A_fresh_commit_charge_alone_is_measured_and_sets_the_band()
+    {
+        var record = MachineLoadMapper.Map(Report(new(4, null, null, CommittedPercent: 96)), Now, Limit);
+        Assert.Equal(MachineLoadState.Partial, record.State);
+        Assert.Equal(96, record.Memory!.CommittedPercent);
+        Assert.Equal(("full", "partial"), LoadBand.Of(record));
+    }
+
     [Fact]
     public void The_mapper_preserves_measured_numbers_and_emits_only_approved_strings()
     {
