@@ -120,6 +120,61 @@ public static partial class CopilotFormScreen
         return text == "Type your answer..." ? PinnedOtherView.PlaceholderOrDraft : PinnedOtherView.TextOrDraft;
     }
 
+    // #7947: the box an open Other takes its words in, as Copilot CLI 1.0.103 and 1.0.128 draw it (both captured live, Dec 16):
+    // the session's own prompt row, between two full-width rules, straight under the form's bottom rule, the window ending there.
+    //
+    //     ❯ Other (type your answer below)
+    //
+    //     ↑/↓ select · enter accept · ctrl+d decline · esc cancel
+    //    ────────────────────────────────
+    //    ────────────────────────────────
+    //    ❯ Type your answer...
+    //    ────────────────────────────────
+    //
+    // The row's text cannot say whether the box is empty: the placeholder reads exactly as those words typed (#908's blocker).
+    // The cursor can. It is the box's caret: at the box's first cell while the box is empty, past the words when they are a
+    // draft, and one cell on after a single space (column 2, 21 and 3 in both versions). So Empty is the placeholder AND the
+    // cursor at that first cell, read together; a read with no cursor proves nothing, and is not empty.
+    // Held: the rows a send into the box is held to (the Other label, the three rules, the box row), as they read now.
+    // The 1.0.105 rail box (PinnedOther) is another layout, and is not this one: null.
+    public sealed record OtherBox(int Row, string Text, bool Empty, ScreenCell Start, int Width, IReadOnlyList<ScreenRow> Held)
+    {
+        // The cell the caret stands in after these words: a display cell, never an index (ScreenCell). Null when their width is not known.
+        public ScreenCell? After(string words) => AgentReplies.Composer.Cells(words) is >= 0 and var cells ? new(Start.Column + cells, Row) : null;
+        // The box row as it reads holding exactly these words.
+        public string Holding(string words) => Pointer + " " + words;
+    }
+
+    const string Pointer = "❯";
+
+    public static OtherBox? OpenOther(IReadOnlyList<string> rows, CopilotForm form, ScreenCell? cursor)
+    {
+        if (form.Fields is not [{ Kind: CopilotFieldKind.Choice }]) { return null; }
+        var headed = Enumerable.Range(0, rows.Count).Where(r => Heads(rows, r)).ToList();
+        if (headed.Count != 1 || headed[0] == 0) { return null; }
+        var rule = rows[headed[0] - 1].TrimEnd(' ');
+        // Full width from the left edge: the rail layout's rule is the same, its box is not.
+        if (!IsRule(rule) || rule.Length != rule.TrimStart(' ').Length) { return null; }
+        var bottom = headed[0] + 1;
+        while (bottom < rows.Count && rows[bottom].TrimEnd(' ') != rule) { bottom++; }
+        // The box's three rows are the window's last: anything under them is not this layout.
+        if (bottom + 3 >= rows.Count || rows.Skip(bottom + 4).Any(r => r.Trim(' ').Length != 0)) { return null; }
+        var frame = rows.Take(bottom + 1).ToList();
+        if (Locate(frame, form, 0, out var field, out var hints) is not null) { return null; }
+        var labels = Enumerable.Range(field + 1, hints - field - 1).Where(r => frame[r].Trim(' ') == Pointer + " Other (type your answer below)").ToList();
+        if (labels.Count != 1) { return null; }
+        if (rows[bottom + 1].TrimEnd(' ') != rule || rows[bottom + 3].TrimEnd(' ') != rule) { return null; }
+        var row = rows[bottom + 2].TrimEnd(' ');
+        // The pointer at the left edge, then nothing (the box holds only spaces) or one space and the text.
+        if (row != Pointer && !row.StartsWith(Pointer + " ", StringComparison.Ordinal)) { return null; }
+        var text = row.Length > 2 ? row[2..] : "";
+        // One row only: a box whose words wrapped, or that the CLI cut with an ellipsis, is not read.
+        if (text.Length > rule.Length - 3 || text.Any(char.IsControl) || text.EndsWith('…')) { return null; }
+        var start = new ScreenCell(2, bottom + 2);
+        return new(bottom + 2, text, text == OtherPlaceholder && cursor == start, start, rule.Length - 2,
+            [new(labels[0], rows[labels[0]].TrimEnd(' ')), new(bottom, rule), new(bottom + 1, rule), new(bottom + 2, row), new(bottom + 3, rule)]);
+    }
+
     // Null when the rows show this form at field `index`; otherwise why not, said as a reason
     // for stopping before the next key. The parts are looked for in the order the CLI draws
     // them, each below the last.
