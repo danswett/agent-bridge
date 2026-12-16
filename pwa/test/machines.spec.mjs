@@ -1571,6 +1571,18 @@ test('with every machine shown, a machine only the roster keeps offline is liste
   await expect(which).toHaveValue('demo');
 });
 
+test('with no machine able to launch, Launch still lists every machine with its reason, and has no form to send from (#7949)', async ({ page }) => {
+  await page.goto('?demo=1&static=1&offline=1&launch=0');
+  await page.waitForSelector('html[data-demo-ready]');
+  await go(page, 'launch');
+  const which = page.locator('#launch select[name="machine"]');
+  await expect(which).toBeVisible();
+  await expect(which.locator('option')).toHaveText(["Demo machine — Can't take launches", 'Travel laptop — Offline · last seen 3d ago']);
+  await expect(which.locator('option:not([disabled])')).toHaveCount(0);
+  await expect(page.locator('#launch .launch-note')).toHaveText('None of your machines can start a session now.');
+  await expect(page.locator('#launch .launch-form')).toBeHidden();
+});
+
 test('a session chosen is named by its machine and session, so a session of the same id elsewhere is not chosen with it', async ({ page }) => {
   await openDemo(page);
   await open(page, 'laptop-copilot-1', LAPTOP);

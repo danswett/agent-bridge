@@ -390,8 +390,9 @@ export class LaunchPanel {
     this.els.trust.hidden = true;
     // Another machine's choices: nothing picked on the last one carries over but the prompt.
     for (const s of this.els.form.querySelectorAll('select')) { delete s.dataset.scope; }
-    this.root.hidden = !target;
-    if (!target) { this.#asks.clear(); this.#probes.clear(); this.#stopProbes(); this.waiting(false); return; }
+    // With no machine able to launch, the machines listed stay in view, each with its reason (#7949).
+    this.root.hidden = !target && this.els.machineField.hidden;
+    if (!target) { this.#asks.clear(); this.#probes.clear(); this.#stopProbes(); this.#none(); return; }
     // Picked: its own list says from now on, and a probe of it still on its way is stale.
     this.#probes.delete(target.hostId);
     this.#others = this.#others.filter((o) => o.hostId !== target.hostId);
@@ -491,6 +492,17 @@ export class LaunchPanel {
     const target = this.#target;
     if (target?.hostId !== hostId || this.#loading) { return; }
     if (target.inspectOnly ? this.#trustQuestions().length === 0 : !this.#options && !!this.#error) { this.refresh(); }
+  }
+
+  // No machine picked: only the Machine field, and a note, never a form that could send.
+  #none() {
+    const e = this.els;
+    this.root.querySelector('.launch-title').textContent = 'Start a session';
+    for (const el of [e.form, e.reload, e.age, e.busy]) { el.hidden = true; }
+    e.note.hidden = false;
+    e.note.className = 'note launch-note warn';
+    e.note.textContent = 'None of your machines can start a session now.';
+    this.waiting(false);
   }
 
   #title() {

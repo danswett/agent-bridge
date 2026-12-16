@@ -374,9 +374,11 @@ test.describe('on a phone', () => {
     expect(await log(page)).toEqual([]);
   });
 
-  test('a machine that cannot launch shows no Launch at all', async ({ page }) => {
+  test('a machine that cannot launch is still named on Launch with why, with no form to send from (#7949)', async ({ page }) => {
     await openDemo(page, '&launch=0');
-    await expect(panel(page)).toHaveJSProperty('hidden', true);
+    await expect(panel(page)).toHaveJSProperty('hidden', false);
+    await expect(panel(page).locator('select[name="machine"] option')).toHaveText(["Demo machine — Can't take launches"]);
+    await expect(panel(page).locator('.launch-form')).toBeHidden();
     expect(await page.evaluate(() => window.agentBridgeDemo.calls)).not.toContain('launch.options');
   });
 });
