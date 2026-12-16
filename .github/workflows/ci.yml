@@ -1244,6 +1244,25 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.404'
+      # Pulled first, with retries: a Docker Hub token-auth blip (main run 49897297974, Dec 16) reddened main. Mosquitto comes
+      # from Google's Docker Hub mirror (mirror.gcr.io, as Trivy's database does), then Docker Hub itself, and is tagged with the
+      # name the job runs; Home Assistant from ghcr.io gets the same retries. The image is the same, wherever it came from.
+      - name: Pull the Home Assistant and Mosquitto images
+        run: |
+          pull() {
+            local delay=5
+            for attempt in 1 2 3; do
+              for source in "$@"; do
+                if timeout 300 docker pull --quiet "$source" >&2; then echo "$source"; return 0; fi
+                echo "::warning title=ha-integration::pulling $source failed (attempt $attempt of 3)" >&2
+              done
+              sleep "$delay"; delay=$((delay * 3))
+            done
+            echo "::error title=ha-integration::couldn't pull any of: $*" >&2; return 1
+          }
+          got=$(pull "mirror.gcr.io/library/$MOSQUITTO_IMAGE" "docker.io/library/$MOSQUITTO_IMAGE")
+          [ "$got" = "$MOSQUITTO_IMAGE" ] || docker tag "$got" "$MOSQUITTO_IMAGE"
+          pull "$HA_IMAGE" > /dev/null
       - name: Start a disposable Home Assistant and Mosquitto
         run: |
           docker network create ha
