@@ -148,23 +148,25 @@ public sealed partial class InboxStore
         var u = Measure();
         if (u.Wal + AdmissionWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
         var (answer, progress) = (f.Verb == Verb.Answer, f.Verb is Verb.Answer or Verb.CancelTurn);
-        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged) = Rows("SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3)), 0), coalesce(sum(r.acked = 0" +
+        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged, liveProgressMeta) = Rows("SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3)), 0), coalesce(sum(r.acked = 0" +
             " AND o.verb = $1), 0), coalesce(sum(CASE WHEN r.acked = 0 THEN o.payload_bytes + o.meta_bytes END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
             " coalesce(sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0), coalesce(sum(CASE WHEN o.verb IN (2, 3)" +
-            " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0) FROM operations o JOIN receipts r" +
+            " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb IN (2, 3) THEN o.meta_bytes END), 0) FROM operations o JOIN receipts r" +
             " ON r.op = o.id WHERE o.session = $0", r => (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5),
-            r.GetInt64(6)), f.Destination.LogicalSessionId, (int)f.Verb, OpDb)[0];
+            r.GetInt64(6), r.GetInt64(7)), f.Destination.LogicalSessionId, (int)f.Verb, OpDb)[0];
         var (beforeP, beforeM) = live == 0 ? (0L, 0L) : (Math.Max(0, ReservePayload - answerPayload), Math.Max(0, ReserveMetadata - progressMeta));
         var (afterP, afterM) = (Math.Max(0, ReservePayload - answerPayload - (answer ? payload : 0)), Math.Max(0, ReserveMetadata - progressMeta - (progress ? MetaPerOp : 0)));
         var (beforeD, afterD) = (live == 0 ? 0 : Math.Max(0, ReserveDb - paged), Math.Max(0, ReserveDb - paged - (progress ? Paged(payload) + OpDb : 0)));
         var reserve = (MaxRevisions - 1) * Future + afterD - beforeD + afterM - beforeM;
+        // The session's own 2 MiB holds only unacknowledged work, so only unacknowledged progress draws down its protected metadata credit;
+        // the host deltas keep retained progress, as the host reservation does.
         var (needP, needM) = (u.Payload + payload + u.ReservedPayload + afterP - beforeP, u.Metadata + MetaPerOp + u.ReservedMetadata + afterM - beforeM);
         return needP > limits.Payload ? "backpressure: payload" : needM > limits.Metadata ? "backpressure: metadata"
             : u.Db - Charge(own.Used, own.Model, own.Free, own.Reserved) + Charge(own.Used, own.Model + Paged(payload) + OpModel + Future, own.Free,
                 own.Reserved + reserve) > limits.Db ? "backpressure: db"
             : progress && sameVerb >= (answer ? Answers : Cancels) ? "backpressure: protected"
             : !progress && ordinary >= limits.SessionOps - Answers - Cancels - Gaps ? "backpressure: session"
-            : bytes + payload + MetaPerOp + (progress ? 0 : afterP + afterM) > limits.SessionBytes ? "backpressure: session" : null;
+            : bytes + payload + MetaPerOp + (progress ? 0 : afterP + Math.Max(0, ReserveMetadata - liveProgressMeta)) > limits.SessionBytes ? "backpressure: session" : null;
     }
 
     // Transitions and acks: wait, without writing, until the WAL plus this writer's worst case fits the cap; the checkpoint is retried each round.
