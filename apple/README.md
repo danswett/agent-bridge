@@ -74,6 +74,9 @@ trigger recovery. Each new session in a snapshot renews its 15-second inactivity
 deadline. Partial snapshots never replace the last synchronized list.
 Loading shows progress when a machine reports a consistent total. A local
 connection failure stays visible on the Mac while the socket reconnects.
+Sessions become usable before optional usage and update reports finish.
+A gap in session events pauses new sends. A pending reply can still settle
+on its original connection and host process without being sent again.
 
 ## Verify
 

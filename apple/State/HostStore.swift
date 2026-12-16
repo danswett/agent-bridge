@@ -71,6 +71,8 @@ final class HostStore: Identifiable {
     @ObservationIgnored private var provider: @Sendable () async throws -> HostTransport
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var reportsTask: Task<Void, Never>?
+    @ObservationIgnored private var needsReports = false
     @ObservationIgnored var now: @MainActor () -> ContinuousClock.Instant = { .now }
     @ObservationIgnored var sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     @ObservationIgnored private var snapshotProgress: SnapshotProgress?
@@ -205,6 +207,9 @@ final class HostStore: Identifiable {
         task?.cancel()
         task = nil
         refreshTask?.cancel()
+        reportsTask?.cancel()
+        reportsTask = nil
+        needsReports = false
         snapshotTimer?.cancel()
         snapshotProgress = nil
         let old = transport
@@ -226,7 +231,10 @@ final class HostStore: Identifiable {
               hostInstance == nil || hostInstance == instance else { throw RelayError.disconnected }
         let token = connectionID
         let result = try await send(op, data: data, transport: transport, timeout: timeout)
-        guard token == connectionID, isLive else {
+        // A missing session event pauses new sends. The exact channel and host
+        // process can still confirm a reply that was already in flight.
+        let matchingReply = op == "session.reply" && hostInstance == instance
+        guard token == connectionID, hostInstance == nil || hostInstance == instance, isLive || matchingReply else {
             throw RelayError.refused("The connection changed before the result was confirmed. Check the session before trying again.")
         }
         return result
@@ -393,6 +401,7 @@ final class HostStore: Identifiable {
                         }
                         isConnecting = false
                         isLive = true
+                        if !wasSynchronized { subscribeToReports(on: current, attempt: attempt) }
                         delay = 1
                         let previous = sessions
                         let latest = state.orderedSessions
@@ -420,6 +429,9 @@ final class HostStore: Identifiable {
                 transport = nil
                 reportRequests.removeAll()
                 refreshTask?.cancel()
+                reportsTask?.cancel()
+                reportsTask = nil
+                needsReports = false
                 snapshotTimer?.cancel()
                 snapshotProgress = nil
                 isLive = false
@@ -440,6 +452,29 @@ final class HostStore: Identifiable {
         return error as? RelayError == .timeout
     }
 
+    /// A host can deliver the entire snapshot before it answers usage.subscribe.
+    /// Keep draining the stream, including the report replies, in wire order.
+    private func subscribeToReports(on current: HostTransport, attempt: UUID) {
+        needsReports = true
+        // Cancelling a request would close the channel. Coalesce any new
+        // snapshots that complete while a previous report is in flight.
+        guard reportsTask == nil else { return }
+        reportsTask = Task {
+            defer { if attempt == connectionID { reportsTask = nil } }
+            while attempt == connectionID, isLive, needsReports {
+                needsReports = false
+                if capabilities.contains("usage") {
+                    _ = try? await send("usage.subscribe", data: ["shared": .bool(capabilities.contains("usage.shared"))], transport: current)
+                }
+                guard attempt == connectionID, isLive else { return }
+                if needsReports { continue }
+                if capabilities.contains("update") {
+                    _ = try? await send("update.subscribe", transport: current)
+                }
+            }
+        }
+    }
+
     private func subscribe(_ state: inout SessionStore, transport: HostTransport, generation token: UUID) async throws {
         snapshotTimer?.cancel()
         snapshotProgress = nil
@@ -450,19 +485,10 @@ final class HostStore: Identifiable {
         guard response.ok == true else { throw RelayError.hostRefused }
         try Task.checkCancellation()
         guard token == generation else { throw CancellationError() }
-        status = "Synchronizing…"
-        for report in ["usage", "update"] where capabilities.contains(report) {
-            let data = report == "usage" ? ["shared": JSONValue.bool(capabilities.contains("usage.shared"))] : [:]
-            do {
-                _ = try await send("\(report).subscribe", data: data, transport: transport)
-            } catch where Self.isRequestTimeout(error) {
-                guard token == generation else { throw CancellationError() }
-                if report == "usage" { usage = nil } else { update = nil }
-            }
-            guard token == generation else { throw CancellationError() }
-        }
-
-        // The reader can only consume buffered snapshot rows after report setup.
+        // Prior report subscriptions can fail to restart. Clear old values
+        // before consuming this subscription's ordered events and responses.
+        usage = nil
+        update = nil
         // Move one deadline as rows arrive instead of spawning a task per row.
         let progress = SnapshotProgress(start: now(), expected: response.result?["count"]?.number.flatMap { Int(exactly: $0) })
         snapshotProgress = progress
