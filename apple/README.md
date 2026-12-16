@@ -64,6 +64,15 @@ interactive, simulated answer/reply/stop/launch receipts. That fixture opens no
 socket, starts no process and types no keys into agents. Never use it as evidence
 of a live host connection.
 
+## Request and snapshot timeouts
+
+A timed-out request leaves other work on the channel intact. The client drops
+one late response per timed-out request (up to 256 outstanding late responses)
+and never replays the request. Setup still requires a valid greeting and session
+subscription. Two consecutive missed background greetings on a live connection
+trigger recovery. Each new session in a snapshot renews its 15-second inactivity
+deadline. Partial snapshots never replace the last synchronized list.
+
 ## Verify
 
 ```sh

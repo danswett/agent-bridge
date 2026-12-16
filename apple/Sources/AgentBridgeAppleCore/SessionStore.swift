@@ -85,6 +85,11 @@ public struct SessionStore: Sendable {
         return true
     }
 
+    /// Only distinct, accepted rows count as progress on the current snapshot.
+    public var snapshotSessionCount: Int {
+        snapshot?.count ?? 0
+    }
+
     public var orderedSessions: [BridgeSession] {
         order.compactMap { sessions[$0] }
     }
