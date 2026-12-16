@@ -6,7 +6,7 @@ import Testing
 private func noticeSession(id: String = "s", status: String = "waiting", question: String? = "q", message: String = "Secret prompt", background: Int = 0, version: String = "v1") throws -> BridgeSession {
     var json: [String: JSONValue] = ["id": .string(id), "title": .string("/private/workspace"), "agent": .string("codex"), "status": .string(status), "updatedAt": .string(version), "activity": .object(["response": .string("A completed turn."), "background": .object(["agents": .number(Double(background))])])]
     if let question {
-        json["question"] = .object(["id": .string(question), "message": .string(message)])
+        json["question"] = .object(["id": .string(question), "kind": .string("form"), "message": .string(message)])
     }
     return try #require(BridgeSession(json: .object(json)))
 }

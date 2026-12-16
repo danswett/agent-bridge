@@ -165,7 +165,7 @@ func idleBackgroundDelegatesShowTheirLastOutcomeWithoutBecomingEnded(outcome: St
 }
 
 @Test func delegateQuestionAttributionCannotPoseAsMainAgent() throws {
-    let session = try #require(BridgeSession(json: .object(["id": .string("session"), "question": .object(["id": .string("q"), "agent": .string("delegate")]), "subagents": .array([.object(["id": .string("delegate"), "name": .string("Main agent"), "status": .string("waiting")])])])))
+    let session = try #require(BridgeSession(json: .object(["id": .string("session"), "question": .object(["id": .string("q"), "kind": .string("form"), "message": .string("Continue?"), "agent": .string("delegate")]), "subagents": .array([.object(["id": .string("delegate"), "name": .string("Main agent"), "status": .string("waiting")])])])))
     #expect(session.statusText == "Delegate “Main agent” asks")
 }
 

@@ -24,9 +24,9 @@ private func session(_ source: String) throws -> BridgeSession {
 
 @Test func needsYouUsesQuestionAgeWithoutMovingTheSessionList() throws {
     let sessions = try [
-        session(#"{"id":"new","question":{"askedAt":"2026-11-02T19:00:00.000Z"}}"#),
+        session(#"{"id":"new","question":{"id":"q","kind":"form","message":"Continue?","askedAt":"2026-11-02T19:00:00.000Z"}}"#),
         session(#"{"id":"idle","status":"idle"}"#),
-        session(#"{"id":"old","question":{"askedAt":"2026-11-02T18:00:00.000Z"}}"#),
+        session(#"{"id":"old","question":{"id":"q","kind":"form","message":"Continue?","askedAt":"2026-11-02T18:00:00.000Z"}}"#),
     ]
     #expect(SessionPresentation.needsYou(sessions: sessions).map(\.id) == ["old", "new"])
     #expect(sessions.map(\.id) == ["new", "idle", "old"])

@@ -12,7 +12,7 @@ public struct BridgeQuestionOption: Identifiable, Sendable, Equatable {
     }
 
     public init?(json: JSONValue) {
-        guard let value = json["value"]?.string else { return nil }
+        guard let value = json["value"]?.string, json.validIfPresent("label", { $0.string != nil }) else { return nil }
         self.value = value
         label = json["label"]?.string ?? value
     }
@@ -34,12 +34,16 @@ public struct BridgeQuestionField: Identifiable, Sendable, Equatable {
     public let defaultValue: JSONValue?
 
     public init?(json: JSONValue) {
-        guard let name = json["name"]?.string, !name.isEmpty else { return nil }
+        guard let name = json["name"]?.string, !name.isEmpty, let type = json["type"]?.string,
+              json.validIfPresent("title", { $0.string != nil }),
+              json.validIfPresent("description", { $0.string != nil }),
+              json.validIfPresent("allowOther", { $0.bool != nil }),
+              let options = json.strictList("options", parse: BridgeQuestionOption.init) else { return nil }
         self.name = name
         title = json["title"]?.string ?? name
         description = json["description"]?.string
-        kind = Kind(rawValue: json["type"]?.string ?? "") ?? .text
-        options = (json["options"]?.array ?? []).compactMap(BridgeQuestionOption.init)
+        kind = Kind(rawValue: type) ?? .text
+        self.options = options
         allowOther = json["allowOther"]?.bool == true
         required = json["required"]?.bool == true
         defaultValue = json["default"]
@@ -105,17 +109,29 @@ public struct BridgeQuestion: Identifiable, Sendable, Equatable {
     public let agent: String?
 
     public init?(json: JSONValue) {
-        guard let id = json["id"]?.string, !id.isEmpty else { return nil }
-        let rawFields = json["fields"]?.array ?? []
-        let fields = rawFields.compactMap(BridgeQuestionField.init)
-        guard rawFields.count == fields.count, Set(fields.map(\.name)).count == fields.count else { return nil }
+        guard let id = json["id"]?.string, !id.isEmpty,
+              let kind = json["kind"]?.string, let message = json["message"]?.string,
+              json.validIfPresent("truncated", { $0.bool != nil }),
+              json.validIfPresent("answerAtMachine", { $0.bool != nil }),
+              json.validIfPresent("agent", { $0.string != nil }),
+              json.validIfPresent("escaped", Self.validEscapes),
+              let fields = json.strictList("fields", parse: BridgeQuestionField.init),
+              Set(fields.map(\.name)).count == fields.count else { return nil }
         self.id = id
-        isApproval = json["kind"]?.string == "approval"
-        message = json["message"]?.string ?? ""
+        isApproval = kind == "approval"
+        self.message = message
         self.fields = fields
         truncated = json["truncated"]?.bool == true
         answerAtMachine = json["answerAtMachine"]?.bool == true
         agent = json["agent"]?.string
+    }
+
+    private static func validEscapes(_ value: JSONValue) -> Bool {
+        guard value["shown"]?.string != nil, value["approve"]?.string != nil,
+              let marks = value["marks"]?.array else { return false }
+        return marks.allSatisfy { mark in
+            mark.array?.allSatisfy { $0.protocolInteger != nil } == true
+        }
     }
 
     public func readOnlyReason(capabilities: Set<String>, sessionAgent: String) -> String? {

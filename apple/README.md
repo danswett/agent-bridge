@@ -37,6 +37,9 @@ the connected host offers them, such as a capable remote Windows host.
   state, recently ended sessions, Markdown, reasoning and recent tools. Delegate
   details show task/latest text, reasoning, tool durations, nesting and finished
   groups; a stop request prepares an ID-only reply without sending it.
+- A malformed question, including any unreadable choice, is discarded as a
+  whole. Invalid source attribution discards the activity. The rest of the
+  session remains available.
 - Both approval views show the literal message, including Markdown fences.
   Hidden characters and right-to-left text appear as escapes. A CRLF still
   triggers the hidden-character warning. PowerShell look-alikes stay visible.
