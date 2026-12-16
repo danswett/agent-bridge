@@ -784,6 +784,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // approved resuming every session in every repository under it, which agent-ha-bridge
     // never offered (found by the shadow comparison, #40). A workspace's start folder is the
     // workspace's own: a session launched into a folder of repositories ran there.
+    // An agent's resume names no workspace, so Unsettled cannot hold it: its folder must still be in an approved workspace, one not excluded for agents.
+    string? AgentResumeUnsettled(Plan plan) => plan.Resume is null ? null
+        : Approved(plan.Directory) is not { } workspace ? "workspace"
+        : options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true ? "scope" : null;
+
     WorkspaceConfig? Approved(string folder, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -1087,9 +1092,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             var (plan, problem) = Settle(request, resolved);
             if (plan is null) { return Refused(problem!); }
-            // An agent's resume (owner, Dec 15) still honours the person's exclusions: the workspace its folder is in, now and at dispatch.
-            string? Excluded() => plan.Resume is not null && (fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal))
-                && Approved(plan.Directory)?.Label is { } label && options.AgentExcludedWorkspace?.Invoke(label) == true ? "scope" : null;
+            // An agent's resume (owner, Dec 15) is still held to an approved workspace the person has not excluded, now and at dispatch.
+            string? Excluded() => fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal) ? AgentResumeUnsettled(plan) : null;
             if (Excluded() is { } excluded) { return Refused(excluded); }
             // Workspaces are read live (CurrentWorkspaces), so a checked launch is held to the one it was settled on: the dispatch checks
             // compare config.json with the launcher's list now, and a workspace moved or made isolated meanwhile must not start as planned.
@@ -1999,7 +2003,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // The reservation and any staged attachments are released below.
             if (HeldFor(plan) is { } heldNow) { return new LaunchResult(LaunchOutcome.Busy, HeldReason(heldNow)); }
             // A checked launch's workspace once more after the waits above (account, worktree, slot proof): workspaces are read live.
-            if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
+            if (dispatch is not null && (Unsettled(plan) ?? (agentPrincipal is not null ? AgentResumeUnsettled(plan) : null)) is { } unsettled) { return Refused(unsettled); }
             var codexBefore = source.Snapshot().Where(s => s.Agent == AgentKind.Codex).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var tuning = string.Join(" / ", new[] { plan.Model, plan.Effort, plan.Context, plan.AllowAll ? "allow all" : "" }.Where(x => x.Length > 0));
             log($"launch {Short(key)}: {(plan.Resume is null ? "new" : "resuming")} {plan.Launcher.Label} session in '{plan.Where}' ({directory}){(plan.Profile.Length > 0 ? $" profile '{plan.Profile}'" : "")}{(tuning.Length > 0 ? $" [{tuning}]" : "")}");
@@ -2008,7 +2012,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
             var launchId = Guid.NewGuid().ToString("N");
             Action<string>? auditRegistered = null;
-            if (prepare is not null && plan.Resume is null && plan.Transfer is null)
+            // An ungranted worker's resume (Dec 15) is audited and admitted again here like its new launch; a person's resume has no prepare.
+            if (prepare is not null && (plan.Resume is null || workerResume) && plan.Transfer is null)
             {
                 auditRegistered = prepare(Guid.Parse(launchId));
                 if (auditRegistered is null) { return Refused("the launch audit could not be written durably"); }

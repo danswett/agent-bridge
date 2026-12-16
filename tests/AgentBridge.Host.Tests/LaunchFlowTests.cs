@@ -1560,6 +1560,37 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // Self-review (Dec 15): a resume names no workspace, so its folder's approval is asked again at dispatch; one removed while it waited starts nothing.
+    [Fact]
+    public async Task An_agents_resume_whose_workspace_is_removed_before_dispatch_is_refused()
+    {
+        const string Id = "59595959-5959-4595-8595-595959595959";
+        Resumable(Id, app, "Ship the release");
+        var workspaces = Config().Workspaces;
+        var removed = false;
+        var launcher = Launcher(Config(), currentWorkspaces: () => removed ? [] : workspaces);
+        var refused = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => { removed = true; return null; });
+        Assert.Equal((LaunchOutcome.Refused, "workspace"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Self-review (Dec 15): an agent's resume is audited (intent before start, terminal on registration) and fails closed as its new launch does.
+    [Fact]
+    public async Task An_agents_resume_is_audited_and_an_unwritable_audit_starts_nothing()
+    {
+        const string Id = "60606060-6060-4606-8606-606060606060";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config());
+        LaunchRequest Resume() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" };
+        var refused = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => null, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "the launch audit could not be written durably"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+        var intents = 0;
+        var started = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => { intents++; return _ => { }; }, () => null);
+        Assert.Equal((LaunchOutcome.Started, 1), (started.Outcome, intents));
+    }
+
     [Fact]
     public async Task An_inbox_owned_session_is_not_resumed_into_a_console()
     {
