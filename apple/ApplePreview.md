@@ -35,3 +35,7 @@ Right-click or touch and hold a session to rename it. Save asks the connected ho
 ## Count summaries
 
 In Connection Settings, start or end a Live Activity. Only counts and their update time go to the widget container. The feed waits for all expected online hosts. The last reading expires after five minutes, and account removal clears the client snapshot. Real device acceptance is pending.
+
+## Finding a connection
+
+When a filter hides every session, clear the filter or switch to the other machines with pending questions. The footer opens connection settings and shows action receipts and discovery notices. The Live Activity control is available when there are synchronized counts to share.
