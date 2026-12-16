@@ -43,6 +43,8 @@ internal sealed partial class DeliveryLaneScheduler
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
     public Func<IDisposable>? BeginFence { private get; init; }
     public Func<string, string?>? TargetFailure { private get; init; }
+    // Re-reads the screen the `screen` snapshot answers from; awaited by the dispatcher once its typing turn has come.
+    public Func<string, Task>? RefreshScreen { private get; init; }
     internal DeliveryQueueStore? QueueStore { private get; init; }
     internal Func<string, AgentKind> Adapter { private get; init; } = _ => AgentKind.Copilot;
     // #5865: null, or messageDelivery.mailbox off, leaves every offer on the typed route exactly as before.
@@ -523,7 +525,7 @@ internal sealed partial class DeliveryLaneScheduler
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
                 RequireEmptyBox = true, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
-                StillCurrent = Current, OwnerWaiting = OwnerWaiting, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
+                StillCurrent = Current, RefreshStillCurrent = RefreshScreen is { } refresh ? () => refresh(session) : null, OwnerWaiting = OwnerWaiting, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
                 LimitHandoff = fits => { lock (sync) { geometry = fits; batch = BatchFor(session, item, batch, fits, checkAuthority: false);
                     // #6158: trimmed members may be superseded again; Claude's and Codex's fit is advisory, never too large.
                     inFlight.ExceptWith(admitted.Where(a => !batch.Any(member => member.Header.Id == a.Item2)));
