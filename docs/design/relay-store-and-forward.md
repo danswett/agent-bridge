@@ -253,8 +253,9 @@ put was refused `queue-bound` for good. `RequestBindingLifetime` ends that: an
 next queue operation, freeing its entry and bytes; lookup then answers unknown, and
 a retry under that id is a new message. So it must outlast every sender's retry
 horizon (above: the tombstone lifetime must cover the relay retry and
-receipt-retention horizons). Production values remain a policy approval before
-activation; no defaults are set.
+receipt-retention horizons). No defaults are set; the production values the owner
+approved (Dec 16), 7 days TTL, 7 days receipt retention and a 30-day binding
+lifetime, are in [relay-deploy.md](../relay-deploy.md).
 Ingress checks capsule framing, commits before returning a receipt, and refuses
 subscribe/ack. It does not authenticate encrypted sender evidence or advertise
 `agentStoreForwardV1`. Production admission/evidence/key policy, forward-until-durable-host-ack,
