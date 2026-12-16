@@ -158,12 +158,15 @@ public sealed partial class StopService : ISessionStopper
     public Task<StopResult> StopAuditedAsync(StopRequest request, Func<int, DateTimeOffset, bool>? beforeDispatch,
         CancellationToken cancellationToken = default, string? principal = null, Action? onConflict = null,
         Action? onReplay = null, bool personConfirmation = true, bool fleetRecovery = false,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Action? voidDispatch = null)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Action? voidDispatch = null, bool force = false, bool agentEnd = false)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
         if (!personConfirmation && request.Confirm is not null) { return Task.FromResult(Refused("person-required")); }
         if (fleetRecovery && (personConfirmation || beforeDispatch is null)) { return Task.FromResult(Refused("person-required")); }
-        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch), result =>
+        // force (an agent's fleet end that its rule allowed, owner Dec 15): a session that is not idle is ended without confirmation and
+        // without typing into it, as one asking is. Never with a person's confirmation or a recovery.
+        if (force && (personConfirmation || fleetRecovery)) { return Task.FromResult(Refused("person-required")); }
+        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, force, agentEnd), result =>
             log($"end {key.ToString()[..8]} for {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Forced == true ? " (terminated)" : "")}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
             owner: (principal, request.Id), foreign: () =>
             {
@@ -173,7 +176,7 @@ public sealed partial class StopService : ISessionStopper
     }
 
     async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool force = false, bool agentEnd = false)
     {
         Session session;
         int processId;
@@ -215,7 +218,7 @@ public sealed partial class StopService : ISessionStopper
                 { return new(StopOutcome.Confirm, "person-required"); }
                 session = recovery;
             }
-            if (ConfirmationHint(session, unaged: !personConfirmation, recovery: fleetRecovery) is { } doing)
+            if (Hold(session, force, agentEnd, () => ConfirmationHint(session, unaged: !personConfirmation, recovery: fleetRecovery)) is { } doing)
             {
                 if (!personConfirmation) { return new(StopOutcome.Confirm, "person-required"); }
                 if (!Confirms(session.Id, request.Confirm, processId, startedAt, out var why))
@@ -237,7 +240,7 @@ public sealed partial class StopService : ISessionStopper
         StopResult result;
         try
         {
-            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch); }
+            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, force, agentEnd); }
             catch (Exception e)
             {
                 log($"end of {Short(session.Id)} (pid {processId}) failed part way: {e.Message}");
@@ -275,7 +278,7 @@ public sealed partial class StopService : ISessionStopper
     // be a while if another session is being typed into: a session that has started working
     // or asking meanwhile needs a second press like any other.
     async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool force = false, bool agentEnd = false)
     {
         StopResult? CheckAgent(bool rootExited = false, bool authorizeDispatch = true)
         {
@@ -287,9 +290,9 @@ public sealed partial class StopService : ISessionStopper
             // A saved session's lane error is a cached copy: once the row has left discovery,
             // only Error or NotResponding attention can still back recovery of its tree.
             if (source.Held is not null || current is null
-                || (fleetRecovery ? !Recoverable(current, lane: row is not null) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
+                || !force && !agentEnd && (fleetRecovery ? !Recoverable(current, lane: row is not null) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
             { return new(StopOutcome.Confirm, "person-required"); }
-            if (ConfirmationHint(current, unaged: true, recovery: fleetRecovery) is not null) { return new(StopOutcome.Confirm, "person-required"); }
+            if (Hold(current, force, agentEnd, () => ConfirmationHint(current, unaged: true, recovery: fleetRecovery)) is not null) { return new(StopOutcome.Confirm, "person-required"); }
             var instance = source.ProcessOf(session.Id);
             var live = processes.GetAgentProcesses(current.Agent).FirstOrDefault(p => p.Id == pid);
             if (instance is null ? !rootExited : instance.Id != pid || instance.StartedAt is not { } bound || !Same(bound, startedAt))
@@ -336,7 +339,7 @@ public sealed partial class StopService : ISessionStopper
                 // asking anything, or whose launch here has not seen its window ready, is
                 // terminated without them.
                 var asking = MayBeAsking(now, out var notReady);
-                if (!confirmed && ConfirmationHint(now, asking, unaged: !personConfirmation, recovery: fleetRecovery) is { } doing)
+                if (!confirmed && Hold(now, force, agentEnd, () => ConfirmationHint(now, asking, unaged: !personConfirmation, recovery: fleetRecovery)) is { } doing)
                 {
                     if (!personConfirmation) { return new(StopOutcome.Confirm, "person-required"); }
                     if (beforeDispatch?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
@@ -356,7 +359,7 @@ public sealed partial class StopService : ISessionStopper
                     catch (Exception e) when (e is not OutOfMemoryException) { log($"end of {Short(session.Id)} could not ask its keeper: {e.GetType().Name}"); }
                     log($"{Short(session.Id)} (pid {pid}) is inbox-owned: {(typed ? "asked its keeper to end it" : "no keeper end, so it is terminated")}");
                 }
-                else if (ownsTyping && !asking && !parked)
+                else if (ownsTyping && !asking && !parked && !((force || agentEnd) && now.Status != SessionStatus.Idle))
                 {
                     InjectionResult typing;
                     StopResult? fenceRefusal = null;
@@ -364,12 +367,14 @@ public sealed partial class StopService : ISessionStopper
                     StopResult Void() { voidDispatch?.Invoke(); return Refused(ComposerRefusal); }
                     // Owner Dec 12 (B): an agent-launched session whose box is occupied or unreadable is ended untyped, as one asking is,
                     // rather than refused: no key reaches the box, so no draft is submitted, and a parked lane cannot pin it.
+                    // agentEnd (an agent's fleet end its rule allowed, owner Dec 15): any session is ended so, not only one an agent launched.
                     StopResult? Occupied()
                     {
-                        if (AgentLaunched?.Invoke(session.Id) != true) { return Void(); }
+                        if (!agentEnd && AgentLaunched?.Invoke(session.Id) != true) { return Void(); }
                         log($"{Short(session.Id)} (pid {pid}) has an occupied or unverified input box and was started by an agent, so /exit is not typed");
                         return null;
                     }
+                    var untyped = false;
                     ConsoleScreen? screen = null;
                     try { screen = await injector.ReadScreenAsync(pid, deadline.Token); }
                     catch (Exception e) { log($"end of {Short(session.Id)} could not verify its input box: {e.GetType().Name}"); }
@@ -382,6 +387,9 @@ public sealed partial class StopService : ISessionStopper
                         string? Proceed()
                         {
                             fenceRefusal = CheckAgent();
+                            // An agent's end types /exit only into a box still idle; one no longer idle (and not working) is ended untyped.
+                            if (fenceRefusal is null && agentEnd && source.GetForStop(session.Id) is not { Status: SessionStatus.Idle })
+                            { untyped = true; return "agent-stop-untyped"; }
                             // CheckAgent refuses an ordinary end's lane error; recovery accepts one, but must never type into it.
                             if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
                             { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
@@ -400,7 +408,9 @@ public sealed partial class StopService : ISessionStopper
                             typing = new InjectionResult(InjectionStatus.Interrupted, e.Message);
                         }
                         if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
-                        if (typing is { Status: InjectionStatus.NothingTyped, Detail: Windows.WorkerInjector.ScreenChanged } && pendingWorker is null)
+                        if (untyped && typing.Status == InjectionStatus.NothingTyped)
+                        { log($"{Short(session.Id)} (pid {pid}) stopped being idle before /exit, so it is not typed"); }
+                        else if (typing is { Status: InjectionStatus.NothingTyped, Detail: Windows.WorkerInjector.ScreenChanged } && pendingWorker is null)
                         {
                             if (Occupied() is { } occupied) { return occupied; }
                         }
@@ -413,7 +423,9 @@ public sealed partial class StopService : ISessionStopper
                 }
                 else if (ownsTyping)
                 {
-                    log(parked
+                    log((force || agentEnd) && now.Status != SessionStatus.Idle
+                        ? $"{Short(session.Id)} (pid {pid}) is {now.Status.ToString().ToLowerInvariant()} and an agent's end took it, so /exit is not typed"
+                        : parked
                         ? $"{Short(session.Id)} (pid {pid}) has a parked lane, so /exit is not typed"
                         : notReady is not null
                         ? $"{Short(session.Id)} (pid {pid}) has not been seen ready since it was started here, so /exit is not typed"
@@ -509,6 +521,12 @@ public sealed partial class StopService : ISessionStopper
     internal static bool Recoverable(Session session, bool lane = true) => session.Status is SessionStatus.Idle or SessionStatus.Working or SessionStatus.Errored
         && (session.Attention?.Kind is AttentionKind.Error or AttentionKind.NotResponding
             || lane && session.Attention is null && session.Question is null && session.QueueDeferral?.LaneError is not null);
+
+    // What holds an end for a second press. An agent's fleet end its rule allowed (agentEnd, owner Dec 15) is held only by a working session,
+    // and not even that when forced; any other end by the usual hints, none when forced.
+    static string? Hold(Session session, bool force, bool agentEnd, Func<string?> hint) =>
+        agentEnd ? !force && session.Status == SessionStatus.Working && !Recoverable(session) ? "this session is still working" : null
+        : force ? null : hint();
 
     string? ConfirmationHint(Session session, bool? asking = null, bool unaged = false, bool recovery = false) =>
         Doing(session, unaged, recovery && Recoverable(session)) ?? ((asking ?? MayBeAsking(session, out _)) ? "this session may be asking a question" : null);
