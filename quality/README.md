@@ -1875,7 +1875,7 @@ sets review depth by risk, effective 2026-11-05 12:27 PT:
 
 | What the PR touches | Required review |
 |---|---|
-| A `sensitive_paths` match in [`merge-rule.yml`](merge-rule.yml), a security title or label, or production auth, delivery or lifecycle code | **ENTIRE:** every resulting file, read to EOF after CI is green |
+| A `sensitive_paths` match in [`merge-rule.yml`](merge-rule.yml), a security title or label, or production auth, delivery or lifecycle code | **ENTIRE:** every resulting file, read to EOF |
 | Other production code, at first review | **FULL:** the diff plus every changed file in full |
 | A re-push after a CLEAN review | **Delta:** the diff since the last CLEAN head, plus a whole read of only the files touched since |
 | A test-only or docs-only re-push | Delta only |
@@ -1889,6 +1889,9 @@ Reduced depth alone carries neither CI nor a commit status. Copilot and Codex
 are optional everywhere; never request, wait for or depend on them.
 Every head needs the required CI/checks, finding dispositions, resolved threads and
 its own posted independent receipts. Retained evidence belongs in those receipts.
+A reader may post an exact-head receipt while that head's CI is still pending (Chief
+override, 2026-12-15 20:49 PT); merge still needs every required check green, and the
+receipt stays bound to that exact head.
 Quality classifies sensitivity with the evaluator: one ordinary family, two sensitive
 families; both read security-subject docs in full and verdicts name the exact head.
 
