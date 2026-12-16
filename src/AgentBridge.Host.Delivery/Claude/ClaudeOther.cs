@@ -97,7 +97,7 @@ public static partial class ClaudeOther
             new(words, false, 0, WordsMs, [new(screen.OtherRow, row + Label)], submits),
             new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [new(screen.OtherRow, row + words)], submits),
         ];
-        return (new(new KeyPlan(sends), [(field.Name, words)]), null);
+        return (new(new KeyPlan(sends), [(field.Name, words)]) { SubmitsDirectly = true }, null);
     }
 
     // Whether the answer is words of the person's own for a question asked by itself: what AnswerService sends this
@@ -109,7 +109,7 @@ public static partial class ClaudeOther
     // What Claude should record for the words, with no keys: for an answer already typed that is read again later
     // (a resend, a restart), when there is no screen to plan from and nothing more to type.
     public static ClaudePlan? Expected(ClaudeForm form, AnswerRequest answer) =>
-        Words(form, answer) is ({ } field, { } words, _) ? new(new KeyPlan([]), [(field.Name, words)]) : null;
+        Words(form, answer) is ({ } field, { } words, _) ? new(new KeyPlan([]), [(field.Name, words)]) { SubmitsDirectly = true } : null;
 
     static (ClaudeField? Field, string? Words, string? Problem) Words(ClaudeForm form, AnswerRequest answer)
     {
@@ -120,9 +120,13 @@ public static partial class ClaudeOther
         var words = InjectableText.Flatten(InjectableText.Collapse(other.GetString()!));
         if (words.Length == 0) { return (null, null, $"\"{field.Name}\": the other answer is empty"); }
         if (words.Length > MaxWords) { return (null, null, $"\"{field.Name}\": an answer of your own longer than {MaxWords} characters cannot be checked on Claude's screen; shorten it, or answer at the machine"); }
-        // Shown on a row and read back from it: a character with no cell of its own, or one that is not a character, cannot be.
-        if (words.Any(c => char.IsSurrogate(c) || c == '�' || char.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.PrivateUse
-            or UnicodeCategory.OtherNotAssigned or UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark))
+        // Shown on a row and read back from it, so every character must be exactly one cell: then the row after typing is as
+        // long as the words, and "reads as the words" means what it says. Composer.Cells is -1 for anything of no known width (a
+        // combining or enclosing mark, a format or control character, an unassigned one) and counts two for a wide one (CJK,
+        // fullwidth, most symbols), so only cells == length passes; a surrogate (a pair is one character of two units, or half of
+        // one is none) and a private-use character are refused by name. By category alone, as this first was, a two-cell word was
+        // typed and only the read-back stopped it, which is not "refused before any key" (#7986 review, P1).
+        if (words.Any(c => char.IsSurrogate(c) || char.GetUnicodeCategory(c) == UnicodeCategory.PrivateUse) || AgentReplies.Composer.Cells(words) != words.Length)
         { return (null, null, $"\"{field.Name}\": this answer holds characters that cannot be checked on Claude's screen; answer at the machine"); }
         return (field, words, null);
     }

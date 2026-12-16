@@ -102,6 +102,38 @@ public sealed partial class AgentAnswerFlowTests
         Assert.Equal(AnswerOutcome.Delivered, (await Answerer().AnswerAsync(Request(ClaudeId, "toolu_2", new Dictionary<string, object> { [Colour] = "Blue" }))).Outcome);
     }
 
+    // #7986 review, P1 (gpt): the review-screen Enter is pressed 1.5 s after an answer Claude has not recorded, bound to no
+    // screen. Words of your own submit directly (the captured prompt has no review screen), so that Enter had nothing of this
+    // answer to finish and went wherever the session's input was by then. It is never sent on this path: an answer not
+    // recorded in time is unconfirmed, with exactly the three held sends typed and nothing after them.
+    [Fact]
+    public async Task Words_of_your_own_never_get_the_unbound_review_Enter_when_Claude_is_slow_to_record_them()
+    {
+        await AskColourAsync();
+        injector.Screen = ColourPrompt();
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_2", Violet));
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains("did not record an answer", result.Reason);
+        var (_, plan) = Assert.Single(injector.Plans);
+        Assert.Equal(3, plan.Sends.Count);
+        Assert.DoesNotContain(logged, l => l.Contains("review screen", StringComparison.Ordinal));
+    }
+
+    // An option still gets it: several questions end on a review screen, and that walk was verified with it.
+    [Fact]
+    public async Task An_option_answer_Claude_is_slow_to_record_still_gets_its_one_review_Enter()
+    {
+        await AskColourAsync();
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_2", new Dictionary<string, object> { [Colour] = "Blue" }));
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(2, injector.Plans.Count);
+        Assert.Equal([("", true)], injector.Plans[1].Plan.Sends.Select(s => (s.Text, s.Enter)));
+    }
+
     [Fact]
     public async Task Words_typed_and_not_yet_recorded_are_read_again_after_a_restart_and_never_typed_again()
     {

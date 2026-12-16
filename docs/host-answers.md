@@ -117,7 +117,7 @@ This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4
 | Copilot CLI | Permission prompts: a shell command, path access, a file edit or read, a URL, an MCP tool, a custom tool | Yes, beyond agent-ha-bridge (below): approve once or deny. Refused, `answerAtMachine`, when `permissions.remoteApproval` is off. A character not drawn where it runs and a right-to-left letter are shown escaped (#220); such an approval carries `escaped`, and Approve on it takes the two-step confirmation from a person's device this machine approved, through the relay only, or is held at the machine by `permissions.escapedApproval` (#803, [v1-sessions.md](protocol/v1-sessions.md#escaped-approvals)). Deny goes as for any approval. While other permission requests wait, such a character in the text Copilot was given for any of them, the listed one's own included, makes the listed one `answerAtMachine`, Deny included, unless it is only in a path request's access kind (#690, below) |
 | Copilot CLI | Other permission prompts (hooks, memory, workflows, extensions), a request to run outside the sandbox, one whose details cannot be read | Refused, `answerAtMachine` |
 | Claude Code | `AskUserQuestion`, one to four questions, each one option (`choice`) or several (`multi`, at least one, the first nine rows) | Yes |
-| Claude Code | Free text in `AskUserQuestion` ("Type something else"), one question of one option (`choice`) | Yes, `allowOther`: up to 64 characters, each a cell wide, typed only into the prompt as it is read on screen (#7947, below) |
+| Claude Code | Free text in `AskUserQuestion` ("Type something else"), one question of one option (`choice`) | Yes, `allowOther`: up to 64 characters, each exactly one display cell wide (others are refused before any key), typed only into the prompt as it is read on screen (#7947, below) |
 | Claude Code | Free text in any other `AskUserQuestion` (several questions, or `multi`) | Refused: no field offers `allowOther` (below) |
 | Claude Code | More than four questions, a question without options, two questions with the same text | Refused, `answerAtMachine` |
 | Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort |
@@ -782,8 +782,14 @@ order, committed with its own Enter:
   footer offers to submit; Enter, once the row reads as exactly the words. A send whose
   rows do not hold types nothing more: the answer is refused if no key had gone, and
   unconfirmed otherwise, with the prompt left for the person at the machine. Refused before any key: more than 64 characters (whether
-  a long answer wraps or scrolls has not been captured), and a character that is not one
-  cell wide (an emoji, a combining mark, a format character).
+  a long answer wraps or scrolls has not been captured), and any character that is not
+  exactly one display cell wide. That is checked as a width, not by kind: the words' width
+  in cells must equal their length, so a two-cell character (CJK, fullwidth, an emoji or
+  wide symbol), a combining or enclosing mark, a format or control character, an unassigned
+  or private-use one, and any surrogate are all refused, and precomposed accented letters
+  pass. The Enter that finishes a review screen (next) is never sent for words of your own:
+  this prompt submits directly, so that Enter, bound to no screen, would have nothing of the
+  answer to finish; words not recorded in time are unconfirmed.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
   is recorded for the call 1.5 s after the keys, and the transcript still shows it
   unanswered, the host presses Enter once, with the same last checks as the answer. Never

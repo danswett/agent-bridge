@@ -1903,7 +1903,8 @@ public sealed class AnswerService : ISessionAnswerer
             {
                 return Unconfirmed(NotRecorded);
             }
-            if (!reviewed && elapsed >= options.ClaudeReviewAfter)
+            // Never for a plan that submits directly (words of your own, #7947): this Enter is bound to no screen (#7986 review, P1).
+            if (!reviewed && !plan.SubmitsDirectly && elapsed >= options.ClaudeReviewAfter)
             {
                 reviewed = true;
                 await SubmitReviewAsync(sessionId, pid, transcript, toolUseId, from, timeline);

@@ -130,6 +130,16 @@ public class ClaudeOtherTests
         Assert.Contains("no answer of your own", ClaudeOther.Plan(new([Colour]), Own("violet", "Another question?"), screen!).Problem);
         Assert.Contains("longer than 64", ClaudeOther.Plan(new([Colour]), Own(new string('x', ClaudeOther.MaxWords + 1)), screen!).Problem);
         Assert.Null(ClaudeOther.Plan(new([Colour]), Own(new string('x', ClaudeOther.MaxWords)), screen!).Problem);
+        // #7986 review, P1 (both families): the doc promised every character one cell wide, refused before any key, and the
+        // check was by category only, so a word two cells wide to a character was typed and left for the read-back to stop.
+        // CJK, a fullwidth letter and a wide symbol are each two cells; all are refused here, before a key.
+        // The last is one character of two cells and two UTF-16 units, so its cells equal its length: refused as a surrogate pair.
+        foreach (var wide in new[] { "日本", "ＡBC", "ok ✅", "😀" })
+        {
+            Assert.Contains("cannot be checked", ClaudeOther.Plan(new([Colour]), Own(wide), screen!).Problem);
+        }
+        // What is accepted is exactly one cell to a character, so the row's text after typing is as long as the words.
+        Assert.Null(ClaudeOther.Plan(new([Colour]), Own("café über naïve"), screen!).Problem);
         // A zero-width space, a direction override, half a pair, a combining accent, and a whole emoji (two cells wide).
         foreach (var hidden in new[] { "vio​let", "vio‮let", "violet\uD83D", "é", "violet 🎨" })
         {
