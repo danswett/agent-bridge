@@ -42,6 +42,7 @@ public sealed class RemoteDiagnostics
     readonly Dictionary<string, DateTimeOffset> asked = new(StringComparer.Ordinal);
     long givenUp;
     Sources? sources;
+    Func<DiagnosticsRoster>? roster;
 
     public RemoteDiagnostics(Func<SecureChannel, bool> person, IDiagnosticsJournalReader? journal, string version, bool dev,
         Func<DiscoveryHeld?> held, Func<(DiagnosticsReadOnly? Code, DiagnosticsMissing? Missing)> readOnly, TimeProvider? time = null, Action<string>? log = null,
@@ -61,6 +62,9 @@ public sealed class RemoteDiagnostics
     // The host's status sources come up after the sessions service that serves this.
     public void Bind(Func<RelayStatus> relay, Func<AgentReadinessReport?> readiness, DateTimeOffset startedAt, DiagnosticsRestartCause? restartCause = null) =>
         Volatile.Write(ref sources, new Sources(relay, readiness, startedAt, restartCause));
+
+    // The roster's figures come up after this too; until bound, and on a read that throws, the part is left out.
+    public void BindRoster(Func<DiagnosticsRoster> figures) => Volatile.Write(ref roster, figures);
 
     public bool Offered(IProtocolChannel channel) => channel is SecureChannel secure && person(secure);
 
@@ -149,7 +153,7 @@ public sealed class RemoteDiagnostics
         var (part, failure) = await JournalAsync(Math.Clamp(maxEntries, 1, DiagnosticsProtocol.MaxEntries), cancellationToken).ConfigureAwait(false);
         var snapshot = new DiagnosticsSnapshot(DiagnosticsProtocol.Schema, now, Host(bound, now),
             new DiagnosticsRestart(bound?.StartedAt, bound?.RestartCause is null ? DiagnosticsMissing.NotRecorded : null, bound?.RestartCause),
-            Relay(bound), Holds(), Readiness(bound), part);
+            Relay(bound), Holds(), Readiness(bound), part, Roster());
         return (Fit(snapshot), failure);
     }
 
@@ -251,6 +255,15 @@ public sealed class RemoteDiagnostics
             read.EvictedByBytes, read.RejectedOversized, read.RejectedMalformed, read.DroppedOnLoad, read.LoadFailed, read.PersistFailures), null);
     }
 
+    DiagnosticsRoster? Roster()
+    {
+        try { return Volatile.Read(ref roster)?.Invoke(); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            log($"diagnostics: roster figures unavailable ({e.GetType().Name})");
+            return null;
+        }
+    }
     static DiagnosticsJournalPart Empty(DiagnosticsMissing why) => new([], 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, why);
 
     // The whole reply stays within MaxResponseBytes: the oldest journal entries go first.

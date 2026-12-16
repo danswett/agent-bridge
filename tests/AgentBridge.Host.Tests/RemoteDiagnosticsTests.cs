@@ -95,6 +95,29 @@ public sealed class RemoteDiagnosticsTests
         Assert.Equal((started, cause, cause is null ? DiagnosticsMissing.NotRecorded : (DiagnosticsMissing?)null), (restart.At, restart.Cause, restart.CauseMissing));
     }
 
+    // The roster's figures go only here, end to end (owner, Dec 15): left out until bound, and when reading them throws.
+    [Fact]
+    public async Task Roster_figures_ride_the_snapshot_once_bound_and_a_failed_read_leaves_them_out()
+    {
+        var lines = new List<string>();
+        var diagnostics = Diagnostics(log: lines.Add);
+        var before = await diagnostics.SnapshotAsync(10, time.GetUtcNow());
+        Assert.Null(before.Roster);
+        Assert.DoesNotContain("\"roster\"", JsonSerializer.Serialize(before, ProtocolJson.Options), StringComparison.Ordinal);
+
+        var figures = new DiagnosticsRoster(time.GetUtcNow(), 5, 1, 90, 2, 0, 0, null, 0, null, 0, 1, 40, null, null, null);
+        diagnostics.BindRoster(() => figures);
+        var bound = await diagnostics.SnapshotAsync(10, time.GetUtcNow());
+        Assert.Equal(figures, bound.Roster);
+        Assert.Contains("\"listP95Ms\":null", JsonSerializer.Serialize(bound, ProtocolJson.Options), StringComparison.Ordinal);
+
+        diagnostics.BindRoster(() => throw new InvalidOperationException($"{Canary} {Token}"));
+        var failed = await diagnostics.SnapshotAsync(10, time.GetUtcNow());
+        Assert.Null(failed.Roster);
+        Assert.Contains("diagnostics: roster figures unavailable (InvalidOperationException)", lines);
+        Assert.DoesNotContain(lines, l => l.Contains(Canary, StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task What_is_not_known_is_said_as_a_code_never_as_a_healthy_default()
     {
