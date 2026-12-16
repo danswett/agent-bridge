@@ -4,7 +4,8 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:AgentBridge.App"
-    xmlns:core="using:AgentBridge.App.Core">
+    xmlns:core="using:AgentBridge.App.Core"
+    xmlns:fleet="using:AgentBridge.App.Core.FleetView">
     <!-- Its title, here and in the TitleBar, is the product's name, set from Product.Name in the
          constructor (#537). -->
     <!-- The Windows shell (docs/design/ui.md §7): Mica behind a 48 px title bar with the mark, the
@@ -198,18 +199,18 @@
                 <!-- Sessions (ui.md §5.2, §6): the list, the session and its inspector, by the window's width. -->
                 <local:SessionsPage x:Name="SessionsView" Grid.Row="1" />
 
-                <!-- Machines (#180, #213): one row per machine on the account, this one first, then the others,
-                     then those offline. A row is ui.md §6.1's: the icon and the status trailing the name both on
-                     line 1, at most two facts on line 2, the machine's update inside its own row, and its buttons,
-                     all one style, in one column under the text. -->
-                <ScrollViewer x:Name="MachinesPage" Grid.Row="1" Visibility="Collapsed" AutomationProperties.AutomationId="MachinesPane">
+                <!-- Fleet (ui.md §6.6, §6.6.1; #7651): one summary line, then a card per machine in an equal-width wrapping
+                     grid, online first. Every word on a card is the roster's (fleet.list, owner rule Dec 15); its buttons are its
+                     machine's actions, which may call the host. Sections in fixed order in the card's text column: Header,
+                     Health, Can run (hidden until the roster reports it, rule 4), Running, Actions. -->
+                <ScrollViewer x:Name="MachinesPage" Grid.Row="1" Visibility="Collapsed" AutomationProperties.AutomationId="MachinesPane" SizeChanged="OnFleetSized">
                     <ScrollViewer.Resources>
                         <Style TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
                             <Setter Property="MinHeight" Value="44" />
                         </Style>
                     </ScrollViewer.Resources>
                     <Grid>
-                        <StackPanel MaxWidth="920" Padding="24,20,24,24" Spacing="12">
+                        <StackPanel Padding="24,20,24,24" Spacing="12">
                             <Grid ColumnSpacing="12">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -232,7 +233,7 @@
                                 Style="{StaticResource AbTypeMeta}"
                                 Foreground="{ThemeResource AbText2}"
                                 AutomationProperties.AutomationId="MachinesFleetSummary"
-                                Text="{x:Bind ViewModel.FleetSummary, Mode=OneWay}" />
+                                Text="{x:Bind ViewModel.FleetPageSummary, Mode=OneWay}" />
                             <InfoBar
                                 AutomationProperties.AutomationId="MachinesFleetNote"
                                 local:ReceiptMarkView.Announcement="{x:Bind ViewModel.UpdateAnnouncement, Mode=OneWay}"
@@ -240,10 +241,15 @@
                                 Severity="Informational"
                                 IsOpen="{x:Bind ViewModel.HasFleetNote, Mode=OneWay}"
                                 Message="{x:Bind ViewModel.FleetNote, Mode=OneWay}" />
-                            <ItemsControl ItemsSource="{x:Bind ViewModel.MachineRows}" IsTabStop="False" AutomationProperties.AutomationId="MachineList">
+                            <ItemsControl ItemsSource="{x:Bind ViewModel.FleetCards}" IsTabStop="False" AutomationProperties.AutomationId="MachineList">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <local:CardGrid Spacing="12" Inset="48" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
                                 <ItemsControl.ItemTemplate>
-                                    <DataTemplate x:DataType="core:MachineRowViewModel">
-                                        <Border BorderBrush="{ThemeResource AbStroke}" BorderThickness="0,0,0,1" Padding="0,12">
+                                    <DataTemplate x:DataType="fleet:FleetCardViewModel">
+                                        <Border Padding="16" Background="{ThemeResource AbCard}" BorderBrush="{ThemeResource AbStroke}" BorderThickness="1" CornerRadius="{StaticResource AbRadiusCard}">
                                             <Grid ColumnSpacing="12" AutomationProperties.AutomationId="MachineRow" AutomationProperties.Name="{x:Bind Name, Mode=OneWay}">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="20" />
@@ -266,94 +272,93 @@
                                                             <ColumnDefinition Width="Auto" />
                                                         </Grid.ColumnDefinitions>
                                                         <TextBlock Style="{StaticResource AbTypeRow}" TextTrimming="CharacterEllipsis" AutomationProperties.AutomationId="MachineName" Text="{x:Bind Name, Mode=OneWay}" />
-                                                        <TextBlock Grid.Column="1" Style="{StaticResource AbTypeRow}" Foreground="{ThemeResource AbText2}" AutomationProperties.AutomationId="MachineStatus" Text="{x:Bind Status, Mode=OneWay}" />
+                                                        <TextBlock Grid.Column="1" Style="{StaticResource AbTypeRow}" Foreground="{ThemeResource AbText2}" AutomationProperties.AutomationId="MachineStatus" Text="{x:Bind State, Mode=OneWay}" />
                                                     </Grid>
-                                                    <!-- At most two facts. A read-only or held host's reason is a sentence: its tooltip and
-                                                         accessible description, not the row (ui.md §6.6). Its name is the words shown (§9.1 A1). -->
+                                                    <!-- At most two facts, the roster's. Its name is the words shown (§9.1 A1). -->
                                                     <TextBlock
                                                         Style="{StaticResource AbTypeMeta}"
                                                         Foreground="{ThemeResource AbText2}"
                                                         TextTrimming="CharacterEllipsis"
                                                         AutomationProperties.AutomationId="MachineFacts"
-                                                        AutomationProperties.HelpText="{x:Bind FactsWhy, Mode=OneWay}"
-                                                        ToolTipService.ToolTip="{x:Bind FactsWhy, Mode=OneWay}"
-                                                        Text="{x:Bind Facts, Mode=OneWay}"
-                                                        Visibility="{x:Bind local:Ui.Some(Facts), Mode=OneWay}" />
-                                                    <!-- The tile's sections, in order (#1147, ui.md §6.6.1): Health, then Running; Can run
-                                                         waits for #1142. Words, never a bare 0 or colour alone. -->
+                                                        Text="{x:Bind Line2, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Some(Line2), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <!-- Health: one word and a shape icon, never colour alone; its not-reported form until the
+                                                         roster reports health (F3). Its place is kept, so a refresh moves nothing. -->
                                                     <StackPanel
                                                         Orientation="Horizontal"
                                                         Spacing="6"
+                                                        MinHeight="20"
+                                                        Margin="0,8,0,0"
                                                         AutomationProperties.AutomationId="MachineHealth"
-                                                        AutomationProperties.Name="{x:Bind HealthText, Mode=OneWay}"
-                                                        Visibility="{x:Bind local:Ui.Show(ShowHealth), Mode=OneWay}">
+                                                        AutomationProperties.Name="{x:Bind HealthText, Mode=OneWay}">
                                                         <FontIcon Glyph="{x:Bind HealthIcon, Mode=OneWay}" FontSize="14" Foreground="{ThemeResource AbText2}" AutomationProperties.AccessibilityView="Raw" />
                                                         <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind HealthText, Mode=OneWay}" />
                                                     </StackPanel>
-                                                    <TextBlock
-                                                        Style="{StaticResource AbTypeMeta}"
-                                                        Foreground="{ThemeResource AbText2}"
-                                                        AutomationProperties.AutomationId="MachineRunning"
-                                                        Text="{x:Bind RunningText, Mode=OneWay}"
-                                                        Visibility="{x:Bind local:Ui.Show(ShowTile), Mode=OneWay}" />
-                                                    <TextBlock
-                                                        Style="{StaticResource AbTypeMeta}"
-                                                        Foreground="{ThemeResource AbText2}"
-                                                        TextWrapping="Wrap"
-                                                        AutomationProperties.AutomationId="MachineLaunchWhy"
-                                                        Text="{x:Bind LaunchWhy, Mode=OneWay}"
-                                                        Visibility="{x:Bind local:Ui.Show(HasLaunchWhy), Mode=OneWay}" />
-                                                    <TextBlock
-                                                        Style="{StaticResource AbTypeMeta}"
-                                                        Foreground="{ThemeResource AbText2}"
-                                                        Text="{x:Bind Offline.SeenText, Mode=OneWay}"
-                                                        Visibility="{x:Bind local:Ui.Show(IsOffline)}" />
+                                                    <!-- Running: a disclosure (closed by default under 760 px), the first five rows, then Show all N in place. -->
+                                                    <StackPanel Spacing="2" Margin="0,4,0,0" AutomationProperties.AutomationId="MachineRunning" Visibility="{x:Bind local:Ui.Show(HasRunning), Mode=OneWay}">
+                                                        <local:DisclosureButton
+                                                            HorizontalAlignment="Stretch"
+                                                            HorizontalContentAlignment="Left"
+                                                            MinHeight="44"
+                                                            Margin="-4,0,0,0"
+                                                            Padding="4,4"
+                                                            BorderThickness="0"
+                                                            Background="{ThemeResource SubtleFillColorTransparentBrush}"
+                                                            Foreground="{ThemeResource AbText}"
+                                                            CornerRadius="{StaticResource AbRadiusControl}"
+                                                            AutomationProperties.AutomationId="RunningDisclosure"
+                                                            AutomationProperties.Name="{x:Bind RunningName, Mode=OneWay}"
+                                                            IsExpanded="{x:Bind RunningOpen, Mode=TwoWay}">
+                                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                                <ContentControl Style="{StaticResource AbIconChevron}" Width="16" Height="16" VerticalAlignment="Center" Foreground="{ThemeResource AbText2}" RenderTransformOrigin="0.5,0.5" AutomationProperties.AccessibilityView="Raw">
+                                                                    <ContentControl.RenderTransform>
+                                                                        <RotateTransform Angle="{x:Bind local:Ui.Turn(RunningOpen), Mode=OneWay}" />
+                                                                    </ContentControl.RenderTransform>
+                                                                </ContentControl>
+                                                                <TextBlock VerticalAlignment="Center" Style="{StaticResource AbTypeRow}" Text="Running" />
+                                                                <TextBlock VerticalAlignment="Center" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" AutomationProperties.AutomationId="RunningLine" Text="{x:Bind RunningLine, Mode=OneWay}" />
+                                                            </StackPanel>
+                                                        </local:DisclosureButton>
+                                                        <ItemsControl ItemsSource="{x:Bind RunningRows, Mode=OneWay}" IsTabStop="False" AutomationProperties.AutomationId="RunningRows">
+                                                            <ItemsControl.ItemTemplate>
+                                                                <DataTemplate x:DataType="fleet:FleetSessionRow">
+                                                                    <StackPanel Padding="22,4,0,4" Spacing="2" AutomationProperties.AutomationId="RunningRow">
+                                                                        <Grid ColumnSpacing="12">
+                                                                            <Grid.ColumnDefinitions>
+                                                                                <ColumnDefinition Width="*" />
+                                                                                <ColumnDefinition Width="Auto" />
+                                                                            </Grid.ColumnDefinitions>
+                                                                            <TextBlock Style="{StaticResource AbTypeRow}" TextTrimming="CharacterEllipsis" Text="{x:Bind Title}" />
+                                                                            <TextBlock Grid.Column="1" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind State}" />
+                                                                        </Grid>
+                                                                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextTrimming="CharacterEllipsis" Text="{x:Bind Line2}" Visibility="{x:Bind local:Ui.Some(Line2), FallbackValue=Collapsed}" />
+                                                                    </StackPanel>
+                                                                </DataTemplate>
+                                                            </ItemsControl.ItemTemplate>
+                                                        </ItemsControl>
+                                                        <Button
+                                                            Margin="22,0,0,0"
+                                                            Tag="{x:Bind}"
+                                                            AutomationProperties.AutomationId="RunningShowAll"
+                                                            Content="{x:Bind ShowAllText, Mode=OneWay}"
+                                                            Visibility="{x:Bind local:Ui.Some(ShowAllText), Mode=OneWay, FallbackValue=Collapsed}"
+                                                            Click="OnShowAllRunning" />
+                                                    </StackPanel>
                                                     <TextBlock
                                                         Style="{StaticResource AbTypeMeta}"
                                                         Foreground="{ThemeResource AbDangerText}"
                                                         TextWrapping="Wrap"
-                                                        Text="{x:Bind Offline.Error, Mode=OneWay}"
-                                                        Visibility="{x:Bind local:Ui.Some(Offline.Error), Mode=OneWay, FallbackValue=Collapsed}" />
-                                                    <TextBlock
-                                                        Style="{StaticResource AbTypeMeta}"
-                                                        Foreground="{ThemeResource AbText2}"
-                                                        TextWrapping="Wrap"
-                                                        AutomationProperties.AutomationId="MachineHostVersion"
-                                                        Text="{x:Bind HostVersionText, Mode=OneWay}" />
-                                                    <!-- The machine's update (#51), inside its row. -->
-                                                    <StackPanel Spacing="2" AutomationProperties.AutomationId="MachineUpdate" Visibility="{x:Bind local:Ui.Show(HasUpdate), Mode=OneWay}">
-                                                        <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextWrapping="Wrap" Text="{x:Bind Update.StatusText, Mode=OneWay}" local:ReceiptMarkView.Announcement="{x:Bind Update.StatusAnnouncement, Mode=OneWay}" />
-                                                        <TextBlock
-                                                            Style="{StaticResource AbTypeMeta}"
-                                                            Foreground="{ThemeResource AbText2}"
-                                                            TextWrapping="Wrap"
-                                                            Text="{x:Bind Update.LastText, Mode=OneWay}"
-                                                            local:ReceiptMarkView.Announcement="{x:Bind Update.LastAnnouncement, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Some(Update.LastText), Mode=OneWay, FallbackValue=Collapsed}" />
-                                                        <TextBlock
-                                                            Style="{StaticResource AbTypeMeta}"
-                                                            Foreground="{ThemeResource AbText2}"
-                                                            TextWrapping="Wrap"
-                                                            Text="{x:Bind Update.Note, Mode=OneWay}"
-                                                            local:ReceiptMarkView.Announcement="{x:Bind Update.Note, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Some(Update.Note), Mode=OneWay, FallbackValue=Collapsed}" />
-                                                    </StackPanel>
+                                                        Text="{x:Bind Actions.Offline.Error, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Some(Actions.Offline.Error), Mode=OneWay, FallbackValue=Collapsed}" />
                                                     <!-- Diagnose (#802): read here, copied only once the person says they reviewed it. -->
-                                                    <StackPanel Spacing="8" Margin="0,8,0,0" Tag="{x:Bind}" AutomationProperties.AutomationId="MachineDiagnosis" Visibility="{x:Bind local:Ui.Show(HasDiagnosis), Mode=OneWay}" KeyDown="OnMachineDiagnosisKeyDown">
-                                                        <TextBlock
-                                                            Style="{StaticResource AbTypeMeta}"
-                                                            Foreground="{ThemeResource AbText2}"
-                                                            TextWrapping="Wrap"
-                                                            AutomationProperties.AutomationId="MachineDiagnoseHint"
-                                                            Text="{x:Bind Diagnosis.UpdateHint, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(Diagnosis.NotOffered), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <StackPanel Spacing="8" Margin="0,8,0,0" Tag="{x:Bind Actions, Mode=OneWay}" AutomationProperties.AutomationId="MachineDiagnosis" Visibility="{x:Bind local:Ui.Show(Actions.HasDiagnosis), Mode=OneWay, FallbackValue=Collapsed}" KeyDown="OnMachineDiagnosisKeyDown">
                                                         <TextBlock
                                                             Style="{StaticResource AbTypeMeta}"
                                                             Foreground="{ThemeResource AbText2}"
                                                             TextWrapping="Wrap"
                                                             AutomationProperties.AutomationId="MachineDiagnosisNote"
-                                                            Text="{x:Bind Diagnosis.Note, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Some(Diagnosis.Note), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                            Text="{x:Bind Actions.Diagnosis.Note, Mode=OneWay}"
+                                                            Visibility="{x:Bind local:Ui.Some(Actions.Diagnosis.Note), Mode=OneWay, FallbackValue=Collapsed}" />
                                                         <TextBox
                                                             IsReadOnly="True"
                                                             AcceptsReturn="True"
@@ -363,82 +368,82 @@
                                                             ScrollViewer.HorizontalScrollBarVisibility="Auto"
                                                             ScrollViewer.VerticalScrollBarVisibility="Auto"
                                                             AutomationProperties.AutomationId="MachineDiagnosisText"
-                                                            AutomationProperties.Name="{x:Bind Diagnosis.DiagnoseName, Mode=OneWay}"
-                                                            Text="{x:Bind Diagnosis.Text, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(Diagnosis.HasText), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                            AutomationProperties.Name="{x:Bind Actions.Diagnosis.DiagnoseName, Mode=OneWay}"
+                                                            Text="{x:Bind Actions.Diagnosis.Text, Mode=OneWay}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.Diagnosis.HasText), Mode=OneWay, FallbackValue=Collapsed}" />
                                                         <CheckBox
                                                             Content="I have read this and it is fine to share"
                                                             AutomationProperties.AutomationId="MachineDiagnosisReviewed"
-                                                            IsChecked="{x:Bind Diagnosis.Reviewed, Mode=TwoWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(Diagnosis.HasText), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                            IsChecked="{x:Bind Actions.Diagnosis.Reviewed, Mode=TwoWay}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.Diagnosis.HasText), Mode=OneWay, FallbackValue=Collapsed}" />
                                                     </StackPanel>
-                                                    <local:WrapRow Spacing="8" Margin="0,8,0,0" Tag="{x:Bind}" AutomationProperties.AutomationId="MachineButtons" KeyDown="OnMachineDiagnosisKeyDown">
+                                                    <local:WrapRow Spacing="8" Margin="0,8,0,0" Tag="{x:Bind Actions, Mode=OneWay}" AutomationProperties.AutomationId="MachineButtons" KeyDown="OnMachineDiagnosisKeyDown">
                                                         <Button
                                                             Content="Launch here"
-                                                            Tag="{x:Bind}"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
                                                             AutomationProperties.AutomationId="LaunchHere"
-                                                            AutomationProperties.Name="{x:Bind LaunchHereName, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(CanLaunchHere), Mode=OneWay}"
+                                                            AutomationProperties.Name="{x:Bind Actions.LaunchHereName, Mode=OneWay}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.CanLaunchHere), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnLaunchHere" />
                                                         <Button
                                                             Content="Show sessions"
-                                                            Tag="{x:Bind}"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
                                                             AutomationProperties.AutomationId="ShowMachineSessions"
-                                                            AutomationProperties.Name="{x:Bind ShowSessionsName, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(CanShowSessions), Mode=OneWay}"
+                                                            AutomationProperties.Name="{x:Bind Actions.ShowSessionsName, Mode=OneWay}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.CanShowSessions), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnShowMachineSessions" />
                                                         <Button
                                                             Content="Check"
-                                                            Tag="{x:Bind}"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
                                                             AutomationProperties.AutomationId="CheckHere"
-                                                            AutomationProperties.Name="{x:Bind CheckHereName, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(CanCheckHere), Mode=OneWay}"
+                                                            AutomationProperties.Name="{x:Bind Actions.CheckHereName, Mode=OneWay}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.CanCheckHere), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnCheckHere" />
                                                         <Button
                                                             Content="Check"
-                                                            Tag="{x:Bind}"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
                                                             AutomationProperties.AutomationId="CheckMachineUpdate"
-                                                            AutomationProperties.Name="{x:Bind Update.CheckName, Mode=OneWay}"
-                                                            IsEnabled="{x:Bind Update.CanCheck, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(HasUpdate), Mode=OneWay}"
+                                                            AutomationProperties.Name="{x:Bind Actions.Update.CheckName, Mode=OneWay}"
+                                                            IsEnabled="{x:Bind Actions.Update.CanCheck, Mode=OneWay, FallbackValue=False}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.HasUpdate), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnCheckMachine" />
                                                         <Button
                                                             Content="Update now"
-                                                            Tag="{x:Bind}"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
                                                             AutomationProperties.AutomationId="InstallMachineUpdate"
-                                                            AutomationProperties.Name="{x:Bind Update.UpdateNowName, Mode=OneWay}"
-                                                            IsEnabled="{x:Bind Update.CanUpdateNow, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(HasUpdate), Mode=OneWay}"
+                                                            AutomationProperties.Name="{x:Bind Actions.Update.UpdateNowName, Mode=OneWay}"
+                                                            IsEnabled="{x:Bind Actions.Update.CanUpdateNow, Mode=OneWay, FallbackValue=False}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.HasUpdate), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnInstallMachine" />
                                                         <Button
                                                             Content="Diagnose"
-                                                            Tag="{x:Bind}"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
                                                             AutomationProperties.AutomationId="DiagnoseMachine"
-                                                            AutomationProperties.Name="{x:Bind Diagnosis.DiagnoseName, Mode=OneWay}"
-                                                            IsEnabled="{x:Bind Diagnosis.CanDiagnose, Mode=OneWay, FallbackValue=False}"
-                                                            Visibility="{x:Bind local:Ui.Show(Diagnosis.Offered), Mode=OneWay, FallbackValue=Collapsed}"
+                                                            AutomationProperties.Name="{x:Bind Actions.Diagnosis.DiagnoseName, Mode=OneWay}"
+                                                            IsEnabled="{x:Bind Actions.Diagnosis.CanDiagnose, Mode=OneWay, FallbackValue=False}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.Diagnosis.Offered), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnDiagnoseMachine" />
                                                         <Button
-                                                            Tag="{x:Bind}"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
                                                             AutomationProperties.AutomationId="CopyMachineDiagnosis"
-                                                            AutomationProperties.Name="{x:Bind Diagnosis.CopyName, Mode=OneWay}"
-                                                            Content="{x:Bind Diagnosis.CopyText, Mode=OneWay}"
-                                                            IsEnabled="{x:Bind Diagnosis.CanCopy, Mode=OneWay, FallbackValue=False}"
-                                                            Visibility="{x:Bind local:Ui.Show(Diagnosis.HasText), Mode=OneWay, FallbackValue=Collapsed}"
+                                                            AutomationProperties.Name="{x:Bind Actions.Diagnosis.CopyName, Mode=OneWay}"
+                                                            Content="{x:Bind Actions.Diagnosis.CopyText, Mode=OneWay}"
+                                                            IsEnabled="{x:Bind Actions.Diagnosis.CanCopy, Mode=OneWay, FallbackValue=False}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.Diagnosis.HasText), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnCopyMachineDiagnosis" />
                                                         <Button
                                                             Content="Close"
-                                                            Tag="{x:Bind}"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
                                                             AutomationProperties.AutomationId="CloseMachineDiagnosis"
-                                                            Visibility="{x:Bind local:Ui.Show(Diagnosis.HasText), Mode=OneWay, FallbackValue=Collapsed}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.Diagnosis.HasText), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnCloseMachineDiagnosis" />
                                                         <Button
-                                                            Tag="{x:Bind}"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
                                                             AutomationProperties.AutomationId="ForgetMachine"
-                                                            AutomationProperties.Name="{x:Bind Offline.ForgetName, Mode=OneWay}"
-                                                            Content="{x:Bind Offline.ForgetText, Mode=OneWay}"
-                                                            IsEnabled="{x:Bind Offline.CanForget, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(IsOffline)}"
+                                                            AutomationProperties.Name="{x:Bind Actions.Offline.ForgetName, Mode=OneWay}"
+                                                            Content="{x:Bind Actions.Offline.ForgetText, Mode=OneWay}"
+                                                            IsEnabled="{x:Bind Actions.Offline.CanForget, Mode=OneWay, FallbackValue=False}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.IsOffline), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnForgetMachine" />
                                                     </local:WrapRow>
                                                 </StackPanel>

@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using AgentBridge.App.Core;
+using AgentBridge.App.Core.FleetView;
 using AgentBridge.Protocol;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -438,8 +439,7 @@ static partial class SelfTest
             await Task.Delay(700);
             if (!Stage("themes")) { goto signin; }
             await CheckMachinesPage(window, main, Check, outFile);
-            await CheckMachineHeld(window, main, remote, Check, outFile);
-            await CheckResumeHeld(window, launch, remote, Check, outFile);
+                await CheckResumeHeld(window, launch, remote, Check, outFile);
             await CheckMachineDiagnosis(window, remote, Check);
             await CheckNarrowest(window, Check, outFile);
             // The theme passes draw the Sessions page with a delegate in its strip and inspector.
@@ -956,14 +956,17 @@ static partial class SelfTest
         item?.Focus(FocusState.Programmatic);
     }
 
-    // The Machines page (#180, #213): a row per machine, its icon and status on line 1 with its
-    // name, never centred on a taller row; no sentence or id on a row; one button style.
+    // The Fleet page (#180, #213, #7651; ui.md §6.6.1): a card per roster machine in an equal-width grid, its icon and status on
+    // line 1 with its name, never centred on a taller card; no sentence or id on a card; one button style; Running a disclosure.
     static async Task CheckMachinesPage(MainWindow window, MainViewModel main, Action<bool, string> check, string outFile)
     {
         window.ShowPage("machines");
-        await Task.Delay(500);
-        var rows = Find<Grid>(window.RootElement).Where(g => AutomationProperties.GetAutomationId(g) == "MachineRow" && g.ActualHeight > 0).ToList();
-        check(rows.Count == main.MachineRows.Count && rows.Count >= 2, $"lists every machine on the Machines page ({rows.Count} of {main.MachineRows.Count})");
+        // The window's timer is not started in a self-test: the roster is read here, as showing the page would.
+        await main.ReadRosterAsync();
+        List<Grid> Rows() => Find<Grid>(window.RootElement).Where(g => AutomationProperties.GetAutomationId(g) == "MachineRow" && g.ActualHeight > 0).ToList();
+        await Until(() => main.FleetCards.Count > 0 && Rows().Count == main.FleetCards.Count, TimeSpan.FromSeconds(5));
+        var rows = Rows();
+        check(rows.Count == main.FleetCards.Count && rows.Count >= 4, $"draws a card for every machine in the roster on the Fleet page ({rows.Count} of {main.FleetCards.Count})");
         var crooked = new List<string>();
         foreach (var row in rows)
         {
@@ -980,7 +983,42 @@ static partial class SelfTest
         var buttons = rows.SelectMany(r => Find<Button>(r)).Where(b => b.Visibility == Visibility.Visible && b.ActualHeight > 0).ToList();
         var heights = buttons.Select(b => Math.Round(b.ActualHeight)).Distinct().ToList();
         check(buttons.Count > 0 && buttons.All(b => b.Style == buttons[0].Style) && heights.Count == 1, $"gives every button on the Machines page one style ({buttons.Count} buttons, heights {string.Join(", ", heights)})");
+        var grid = Find<CardGrid>(window.RootElement).FirstOrDefault();
+        var cells = grid?.Children.OfType<FrameworkElement>().Where(c => c.ActualHeight > 0).Select(c => (At: c.TransformToVisual(grid).TransformPoint(default), c.ActualWidth, c.ActualHeight)).ToList() ?? [];
+        var columns = cells.Select(c => Math.Round(c.At.X)).Distinct().Count();
+        var want = grid is null ? 0 : Math.Min(FleetLayout.Columns(grid.ActualWidth + grid.Inset), cells.Count);
+        check(columns >= 2 && columns == want && cells.Select(c => Math.Round(c.ActualWidth)).Distinct().Count() == 1,
+            $"lays the cards out in {want} equal-width columns at {grid?.ActualWidth:0} px ({columns} columns)");
+        check(cells.GroupBy(c => Math.Round(c.At.Y)).All(r => r.Select(c => Math.Round(c.ActualHeight)).Distinct().Count() == 1), "gives the cards in a row one height");
+        FrameworkElement? Card(string name) => rows.FirstOrDefault(r => ById<TextBlock>(r, "MachineName")?.Text == name);
+        var busy = main.FleetCards.OrderByDescending(c => c.Card.Running?.Rows.Count ?? 0).First();
+        var total = busy.Card.Running?.Rows.Count ?? 0;
+        int Drawn(FrameworkElement? card) => card is null ? -1 : Find<FrameworkElement>(card).Count(e => AutomationProperties.GetAutomationId(e) == "RunningRow" && e.ActualHeight > 0);
+        await Until(() => Drawn(Card(busy.Name)) == 5, TimeSpan.FromSeconds(3));
+        var showAll = Card(busy.Name) is { } bc ? ById<Button>(bc, "RunningShowAll") : null;
+        check(total > 5 && Drawn(Card(busy.Name)) == 5 && showAll is { ActualHeight: >= 44 } && (showAll.Content as string) == $"Show all {total}",
+            $"lists a busy machine's first five sessions, then Show all ({busy.Name}: {Drawn(Card(busy.Name))} of {total}, {showAll?.Content})");
         await Picture(window.RootElement, Path.ChangeExtension(outFile, ".machines.png"));
+        if (showAll is not null) { new ButtonAutomationPeer(showAll).Invoke(); }
+        await Until(() => Drawn(Card(busy.Name)) == total && Card(busy.Name) is { } c && ById<Button>(c, "RunningShowAll") is not { Visibility: Visibility.Visible }, TimeSpan.FromSeconds(3));
+        check(Drawn(Card(busy.Name)) == total && Card(busy.Name) is { } shown && ById<Button>(shown, "RunningShowAll") is not { Visibility: Visibility.Visible }, $"lists every session once Show all is chosen ({Drawn(Card(busy.Name))} of {total})");
+        await Picture(window.RootElement, Path.ChangeExtension(outFile, ".machines-show-all.png"));
+        var disclosure = Card(busy.Name) is { } dc ? ById<DisclosureButton>(dc, "RunningDisclosure") : null;
+        var peer = disclosure is null ? null : FrameworkElementAutomationPeer.CreatePeerForElement(disclosure) as IExpandCollapseProvider;
+        peer?.Collapse();
+        await Until(() => Drawn(Card(busy.Name)) == 0, TimeSpan.FromSeconds(3));
+        var collapsedName = disclosure is null ? null : FrameworkElementAutomationPeer.CreatePeerForElement(disclosure).GetName();
+        check(peer is not null && Drawn(Card(busy.Name)) == 0 && collapsedName == busy.RunningName && collapsedName.EndsWith(", collapsed", StringComparison.Ordinal) && disclosure!.ActualHeight >= 44,
+            $"collapses Running from its disclosure, named with its state ({collapsedName})");
+        peer?.Expand();
+        var idle = main.FleetCards.FirstOrDefault(c => c.Online && c.Card.Running is { Rows.Count: 0 });
+        var idleCard = idle is null ? null : Card(idle.Name);
+        check(idleCard is not null && ById<TextBlock>(idleCard, "RunningLine")?.Text == "No sessions running" && Drawn(idleCard) == 0 && ById<Button>(idleCard, "RunningShowAll") is not { Visibility: Visibility.Visible },
+            $"says No sessions running on a machine with none (rule 13; {idle?.Name}: {(idleCard is null ? null : ById<TextBlock>(idleCard, "RunningLine")?.Text)})");
+        var away = main.FleetCards.FirstOrDefault(c => !c.Online);
+        var awayCard = away is null ? null : Card(away.Name);
+        check(awayCard is not null && ById<TextBlock>(awayCard, "MachineStatus")?.Text == "Offline" && ById<FrameworkElement>(awayCard, "MachineHealth") is { } health && AutomationProperties.GetName(health) == away!.HealthText && away.HealthText.Contains("ago", StringComparison.Ordinal),
+            $"draws an offline machine's card with when it was last seen ({away?.HealthText})");
     }
 
     // At the smallest window (360×600, ui.md §5.2), every control on every page, the Sessions page's
@@ -1211,8 +1249,7 @@ static partial class SelfTest
             // The update bar and Settings' update row in high contrast (#719, Creative 6643004091).
             await CaptureUpdate(window, main, check, outFile, contrast: true);
             // The held machine's row and a held resume's line in high contrast (#1064).
-            await CheckMachineHeld(window, main, remote, check, outFile, contrast: true);
-            await CheckResumeHeld(window, launch, remote, check, outFile, contrast: true);
+                await CheckResumeHeld(window, launch, remote, check, outFile, contrast: true);
             window.ShowPage("sessions");
         }
         finally

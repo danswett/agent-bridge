@@ -26,6 +26,7 @@ namespace AgentBridge.App.Core.FleetView
         public bool Online => card.Online;
         // Health is not in the roster yet (#4974, F3): its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
         public string HealthText => card.Online ? "Not measured yet" : card.OfflineLine ?? "Offline";
+        public string HealthIcon => MachineTile.Health(!card.Online, null).Icon;
         public bool HasRunning => card.Running is not null;
         public string RunningLine => card.Running?.Line ?? "";
 
@@ -49,6 +50,17 @@ namespace AgentBridge.App.Core.FleetView
         }
 
         public MachineRowViewModel? Actions { get => actions; internal set => Set(ref actions, value); }
+    }
+
+    // The page's equal-width grid by the page's width (ui.md §6.6.1 rules 10 and 11): one column under 760 px, at most 640 px wide,
+    // two from 760, three from 1100 and four from 1500.
+    public static class FleetLayout
+    {
+        public const double NarrowUnder = 760, SingleMax = 640;
+
+        public static bool Narrow(double width) => width < NarrowUnder;
+
+        public static int Columns(double width) => width < NarrowUnder ? 1 : width < 1100 ? 2 : width < 1500 ? 3 : 4;
     }
 }
 

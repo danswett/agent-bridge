@@ -92,4 +92,16 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Same(lab, main.FleetCards.Single(c => c.Name == "Lab"));
         Assert.Equal((true, 7), (lab.RunningOpen, lab.RunningRows.Count));
     }
+
+    // Rules 10 and 11: one column under 760 px, where Running starts closed; two from 760, three from 1100, four from 1500.
+    [Theory]
+    [InlineData(360, 1, true)]
+    [InlineData(759, 1, true)]
+    [InlineData(760, 2, false)]
+    [InlineData(1099, 2, false)]
+    [InlineData(1100, 3, false)]
+    [InlineData(1499, 3, false)]
+    [InlineData(1500, 4, false)]
+    public void The_grid_takes_its_columns_from_the_page_width(double width, int columns, bool narrow) =>
+        Assert.Equal((columns, narrow), (FleetLayout.Columns(width), FleetLayout.Narrow(width)));
 }

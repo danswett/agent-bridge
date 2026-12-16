@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
+using AgentBridge.App.Core.FleetView;
 using AgentBridge.Protocol;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
@@ -98,7 +99,7 @@ public sealed partial class MainWindow : Window
         UsagePane.ViewModel = viewModel.Usage;
         LaunchPane.ViewModel = launch;
         GrantsPane.ViewModel = new GrantListViewModel();
-        GrantsPane.BackRequested += () => { GrantsPane.Visibility = Visibility.Collapsed; MachinesPage.Visibility = Visibility.Visible; FleetGrantsButton.Focus(FocusState.Programmatic); };
+        GrantsPane.BackRequested += () => { GrantsPane.Visibility = Visibility.Collapsed; MachinesPage.Visibility = Visibility.Visible; SyncSessionsOnScreen(); FleetGrantsButton.Focus(FocusState.Programmatic); };
         if (viewModel.Settings is { } s)
         {
             SettingsPane.ViewModel = s;
@@ -331,6 +332,7 @@ public sealed partial class MainWindow : Window
     void OnGrants(object sender, RoutedEventArgs e)
     {
         MachinesPage.Visibility = Visibility.Collapsed;
+        SyncSessionsOnScreen();
         GrantsPane.Visibility = Visibility.Visible;
         GrantsPane.Opened();
     }
@@ -348,8 +350,8 @@ public sealed partial class MainWindow : Window
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
         page = tag;
         SessionsView.Visibility = Ui.Show(tag == "sessions");
-        SyncSessionsOnScreen();
         MachinesPage.Visibility = Ui.Show(tag == "machines");
+        SyncSessionsOnScreen();
         UsagePane.Visibility = Ui.Show(tag == "usage");
         LaunchPane.Visibility = Ui.Show(tag == "launch");
         if (tag == "launch") { Launch.Opened(); } else { Launch.Closed(); }
@@ -357,7 +359,12 @@ public sealed partial class MainWindow : Window
         if (tag == "settings") { SettingsPane.Opened(); }
     }
 
-    // A machine's row on the Machines page: its sessions, on the Sessions page.
+    // The Fleet page's width: under 760 px a new card's Running starts closed (ui.md §6.6.1 rule 10); CardGrid sets the columns.
+    void OnFleetSized(object sender, SizeChangedEventArgs e) => ViewModel.FleetNarrow = FleetLayout.Narrow(e.NewSize.Width);
+
+    void OnShowAllRunning(object sender, RoutedEventArgs e) => ((sender as FrameworkElement)?.Tag as FleetCardViewModel)?.ShowAll();
+
+    // A machine's card on the Fleet page: its sessions, on the Sessions page.
     void OnShowMachineSessions(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.Tag is not MachineRowViewModel row || ViewModel.Machines.FirstOrDefault(c => c.Key == row.Key) is not { } choice) { return; }
@@ -425,14 +432,13 @@ public sealed partial class MainWindow : Window
         FocusDiagnose(sender);
         diagnosis.Close();
     }
-    // Focus goes back to the row's Diagnose, as the Close button or report that had it goes away:
-    // looked for only within the row (the elements whose item is the same row).
+    // Focus goes back to the card's Diagnose, as the Close button or report that had it goes away:
+    // looked for only within the card that holds them.
     static void FocusDiagnose(object sender)
     {
-        var row = RowOf(sender);
-        DependencyObject? top = null;
-        for (var at = sender as DependencyObject; at is FrameworkElement f && ReferenceEquals(f.DataContext ?? f.Tag, row); at = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(at)) { top = at; }
-        if (row is not null && top is not null && FindDiagnose(top) is { } diagnose) { diagnose.Focus(FocusState.Programmatic); }
+        DependencyObject? at = sender as DependencyObject;
+        while (at is not null && !(at is FrameworkElement f && Microsoft.UI.Xaml.Automation.AutomationProperties.GetAutomationId(f) == "MachineRow")) { at = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(at); }
+        if (RowOf(sender) is not null && at is not null && FindDiagnose(at) is { } diagnose) { diagnose.Focus(FocusState.Programmatic); }
     }
     static Button? FindDiagnose(DependencyObject at)
     {
@@ -459,12 +465,13 @@ public sealed partial class MainWindow : Window
     // question and Needs you under a pointer aimed at what covered it: they wait (AnswerGuard).
     internal void Reactivated() { if (SessionsView.Visibility == Visibility.Visible) { SessionsView.Reactivated(); } }
 
-    // The Sessions page's tool history is asked for only while it is on screen: its page shown, in
-    // a window that is neither hidden in the tray nor minimised.
+    // The Sessions page's tool history, and the Fleet page's roster, are asked for only while on screen: the page
+    // shown, in a window that is neither hidden in the tray nor minimised.
     void SyncSessionsOnScreen()
     {
         var shown = AppWindow.IsVisible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
         open = shown;
+        ViewModel.FleetShown = MachinesPage.Visibility == Visibility.Visible && shown;
         if (SessionsView.Layout is { } layout)
         {
             layout.OnScreen = SessionsView.Visibility == Visibility.Visible && shown;

@@ -16,6 +16,8 @@ public static class Ui
     public static double Opaque(bool on) => on ? 1.0 : 0.55;
     // A glyph that cross-fades with another in the same place (Send's arrow, ring and check, ui.md §6.5).
     public static double Fade(bool on) => on ? 1.0 : 0.0;
+    // A disclosure's chevron: right while shut, down while open.
+    public static double Turn(bool open) => open ? 90 : 0;
 
     public static Brush Brush(string key) => (Brush)Application.Current.Resources[key];
 
