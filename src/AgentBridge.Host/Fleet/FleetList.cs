@@ -519,6 +519,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             object? result;
             if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("launchOptions", out var target))
             { mode = "launchOptions"; result = await LaunchOptionsAsync(data, target, caller, ct); }
+            else if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("canRun", out _))
+            { mode = "canRun"; result = await CanRunAsync(data, caller, ct); }
             else if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("page", out var page))
             { mode = "page"; result = await PageAsync(channel, page, withNames, caller, laps, ct); }
             else { result = await ListAsync(withNames, caller, laps, ct); }

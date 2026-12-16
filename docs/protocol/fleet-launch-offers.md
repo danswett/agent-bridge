@@ -65,3 +65,15 @@ after the registry read. Unknown readiness refuses; no busy/trust text is publis
 Success is `{"result":"found","machine":"<id>","launch":{...}}`.
 Usage errors exit 2, refusals 5, transport/invalid-response errors 6. JSON failures
 carry closed `result`, `stage`, `reason` fields and never error text or paths.
+## Can run (the Fleet page)
+
+`fleet.list` with exactly `{"canRun":true}` (optionally with `fresh`) answers what each online machine's host
+lists it can run, for the Fleet card's Can run section ([ui.md](../design/ui.md) §6.6.1 rule 4, #7654), from
+the signed offers in the roster only:
+`{"machines":[{"machine":"<id>","agents":[{"id","models","efforts","contexts"}],"observedAt":"<record at>","stale"?:true}]}`.
+Agents and their lists are exactly the offer's, in its order; workspaces are never included. A host whose launch
+requests are off is still listed (this is what it can run, not a launch). `stale` is present when the record is
+older than the roster's 60-second live window. A machine that is offline, has no record of its own, or has no or
+an invalid offer is absent: its Can run is not reported. Nothing here grants a launch; a launch still reads
+`launchOptions` for its host. Any other member, or `canRun` not `true`, is refused before the registry is read
+(`refused: fleet.list canRun takes only canRun: true`).
