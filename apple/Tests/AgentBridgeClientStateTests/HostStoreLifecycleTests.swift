@@ -5,6 +5,8 @@ import Testing
 
 private actor LifecycleHost {
     enum ReplyMode { case deliver, lose, hold }
+    enum UsageMode { case normal, slow, refused }
+    let usageMode: UsageMode
     let instance: String
     let replyMode: ReplyMode
     let reportEvents: Bool
@@ -18,7 +20,11 @@ private actor LifecycleHost {
     private var heldReply: CheckedContinuation<Void, Never>?
     private var heldUsage: CheckedContinuation<Void, Never>?
 
-    init(instance: String, replyMode: ReplyMode = .deliver, reportEvents: Bool = false) {
+    private var heldResubscribe: CheckedContinuation<Void, Never>?
+    private var holdNextSnapshot = false
+
+    init(instance: String, replyMode: ReplyMode = .deliver, reportEvents: Bool = false, usageMode: UsageMode = .normal) {
+        self.usageMode = usageMode
         self.instance = instance
         self.replyMode = replyMode
         self.reportEvents = reportEvents
@@ -45,7 +51,13 @@ private actor LifecycleHost {
         requests.filter { $0.op == op }.count
     }
 
-    func skipEvent() throws {
+    func releaseSnapshot() {
+        heldResubscribe?.resume()
+        heldResubscribe = nil
+    }
+
+    func skipEvent(holdSnapshot: Bool = false) throws {
+        holdNextSnapshot = holdSnapshot
         revision += 1
         sequence += 2
         try messages.continuation.yield(envelope(["ev": .string("future.event"), "seq": .number(Double(sequence)), "data": .object([:])]))
@@ -82,7 +94,15 @@ private actor LifecycleHost {
         case "hello":
             result = .object(["protocol": .number(1), "capabilities": .array(["sessions.read", "sessions.reply", "usage", "update"].map(JSONValue.string)),
                               "machine": .object(["name": .string(instance), "id": .string("fixture"), "instance": .string(instance)])])
-        case "usage.get", "usage.subscribe", "update.subscribe": result = .object(["revision": .number(Double(revision))])
+        case "usage.subscribe" where usageMode == .refused:
+            let refusal = try envelope(["re": .number(Double(request.id)), "ok": .bool(false)])
+            messages.continuation.yield(refusal)
+            return refusal
+        case "usage.get", "usage.subscribe", "update.subscribe":
+            result = .object(["revision": .number(Double(revision))])
+            if request.op == "usage.subscribe", usageMode == .slow, count(request.op) == 1 {
+                await withCheckedContinuation { heldUsage = $0 }
+            }
         case "session.reply":
             if replyMode == .lose {
                 close(); throw RelayError.disconnected
@@ -102,6 +122,10 @@ private actor LifecycleHost {
             await withCheckedContinuation { heldUsage = $0 }
         }
         if request.op == "sessions.subscribe", !paused {
+            if holdNextSnapshot {
+                holdNextSnapshot = false
+                await withCheckedContinuation { heldResubscribe = $0 }
+            }
             sequence += 1
             try messages.continuation.yield(envelope(["ev": .string("session.upsert"), "seq": .number(Double(sequence)), "data": .object([
                 "id": .string("s1"), "title": .string("Revision \(revision)"), "agent": .string("codex"), "status": .string("idle"),
@@ -391,5 +415,74 @@ func sequenceGapDoesNotRestoreStaleReportsAfterATimeout(report: String) async th
         return host.isLive && host.sessions.first?.title == "Revision 2" && other?["revision"] == .number(2)
     }
     #expect((report == "usage" ? host.usage : host.update) == nil)
+    #expect(await fixture.closeCount == 0)
+}
+
+@MainActor @Test func sessionsAreUsableWhileAnOptionalUsageReportIsStillLoading() async throws {
+    let fixture = LifecycleHost(instance: "slow", usageMode: .slow)
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    defer { host.stop() }
+    host.start()
+    try await awaitLifecycle { await fixture.count("usage.subscribe") == 1 }
+    #expect(host.isLive)
+    #expect(host.sessions.first?.title == "Revision 1")
+    #expect(host.usage == nil)
+    await fixture.releaseUsage()
+    try await awaitReportBarrier(host, revision: 1)
+    #expect(host.usage?["revision"] == .number(1))
+}
+
+@MainActor @Test func aRefusedUsageReportDoesNotDiscardSessionsOrBlockUpdates() async throws {
+    let fixture = LifecycleHost(instance: "refused", usageMode: .refused)
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    defer { host.stop() }
+    host.start()
+    try await awaitLifecycle { host.update != nil || !host.isConnecting }
+    #expect(host.isLive)
+    #expect(host.sessions.first?.title == "Revision 1")
+    if host.isLive { try await awaitReportBarrier(host, revision: 1) }
+    #expect(host.update?["revision"] == .number(1))
+    #expect(await fixture.closeCount == 0)
+}
+
+@MainActor @Test func aReplyReceiptRemainsValidDuringResyncOnTheSameChannel() async throws {
+    let fixture = LifecycleHost(instance: "run", replyMode: .hold)
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    defer { host.stop() }
+    host.start()
+    try await awaitReportBarrier(host, revision: 1)
+    let original = host.connectionID
+    host.replyDrafts["s1"] = "Continue"
+    let operation = try BridgeSessionOperations.reply(sessionID: "s1", text: "Continue", hasQuestion: false, capabilities: host.capabilities)
+    let sending = Task { await host.perform(operation, slot: "session:s1", consumesReplyDraft: true) }
+    try await awaitLifecycle { await fixture.count("session.reply") == 1 }
+    try await fixture.skipEvent(holdSnapshot: true)
+    try await awaitLifecycle { await fixture.count("sessions.subscribe") == 2 }
+    #expect(!host.isLive)
+    await fixture.releaseReply()
+    await sending.value
+    #expect(host.attempts["session:s1"]?.result?["outcome"]?.string == "delivered")
+    #expect(host.replyDrafts["s1"] == "")
+    await fixture.releaseSnapshot()
+    try await awaitReportBarrier(host, revision: 2)
+    #expect(host.connectionID == original)
+    #expect(await fixture.count("session.reply") == 1)
+}
+
+@MainActor @Test func inFlightReportBeforeAGapCannotReplaceAMissingNewReport() async throws {
+    let fixture = LifecycleHost(instance: "slow", usageMode: .slow)
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    defer { host.stop() }
+    host.start()
+    try await awaitLifecycle { await fixture.count("usage.subscribe") == 1 }
+    await fixture.missNext("usage.subscribe")
+    try await fixture.skipEvent()
+    try await awaitLifecycle { host.isLive && host.sessions.first?.title == "Revision 2" }
+    await fixture.releaseUsage()
+    try await awaitReportBarrier(host, revision: 2)
+    #expect(host.usage == nil)
+    #expect(host.update?["revision"] == .number(2))
+    #expect(await fixture.count("usage.subscribe") == 2)
+    #expect(await fixture.count("update.subscribe") == 1)
     #expect(await fixture.closeCount == 0)
 }
