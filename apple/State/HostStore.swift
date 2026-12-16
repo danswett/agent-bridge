@@ -257,7 +257,8 @@ final class HostStore: Identifiable {
             attempts[slot]?.result = result
             if attempt.operation.op == "session.reply", result["outcome"]?.string == "queued",
                let id = attempt.operation.requestID, let session = attempt.operation.data["id"]?.string,
-               let text = attempt.operation.data["text"]?.string
+               let text = attempt.operation.data["text"]?.string,
+               sessions.contains(where: { $0.id == session }) || endedSessions.contains(where: { $0.id == session })
             {
                 queueReads[session] = nil
                 replyQueues[session, default: ReplyQueue()].accept(id: id, text: text,
@@ -288,9 +289,14 @@ final class HostStore: Identifiable {
     }
 
     func reconcileQueue(_ id: String, history: [ConversationHistory.Turn] = []) {
+        guard replyQueues[id]?.messages.isEmpty == false else { return }
+        reconcileQueue(id, against: sessions.first { $0.id == id }, history: history)
+    }
+
+    private func reconcileQueue(_ id: String, against session: BridgeSession?, history: [ConversationHistory.Turn] = []) {
         guard var queue = replyQueues[id], !queue.messages.isEmpty else { return }
         let before = queue.messages.count
-        if let session = sessions.first(where: { $0.id == id }),
+        if let session,
            ConversationHistory.sender(from: session.activity?["userMessageFrom"]) == nil,
            let prompt = session.activity?["userMessage"]?.string
         {
@@ -300,6 +306,19 @@ final class HostStore: Identifiable {
             if let prompt = turn.prompt { queue.matchPrompt(prompt) }
         }
         if queue.messages.count != before { replyQueues[id] = queue }
+    }
+
+    private func updateQueues(currentIDs: Set<String>) {
+        guard !replyQueues.isEmpty else { return }
+        // Offscreen transcripts receive the same feed. Keep their copies only
+        // while the conversation remains available in the active or ended list.
+        let retained = currentIDs.union(endedSessions.map(\.id))
+        for id in replyQueues.keys.filter({ !retained.contains($0) }) {
+            replyQueues[id] = nil
+        }
+        for session in sessions {
+            reconcileQueue(session.id, against: session)
+        }
     }
 
     func refreshQueue(session id: String) async {
@@ -547,6 +566,7 @@ final class HostStore: Identifiable {
                             let removed = previous.filter { !currentIDs.contains($0.id) }
                             endedSessions = Array((removed + endedSessions).filter { !currentIDs.contains($0.id) }.prefix(20))
                             sessions = latest
+                            updateQueues(currentIDs: currentIDs)
                         }
                         if previous != latest || initialSnapshot {
                             onSessionsChanged?(previous, latest, initialSnapshot)

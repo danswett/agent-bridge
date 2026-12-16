@@ -42,6 +42,26 @@ private actor ReplyDraftHost {
         pending = nil
     }
 
+    func acceptInInbox() {
+        pending?.resume(returning: .object(["outcome": .string("queued"), "reason": .string("inbox:accepted")]))
+        pending = nil
+    }
+
+    func publishPrompt(_ text: String, sender: String) throws {
+        try event("session.upsert", data: .object([
+            "id": .string("s1"), "agent": .string("codex"), "status": .string("working"),
+            "activity": .object(["userMessageFrom": .string(sender), "userMessage": .string(text)]),
+        ]))
+    }
+
+    func endSessions(_ range: ClosedRange<Int>) throws {
+        for number in range {
+            let row = JSONValue.object(["id": .string("s\(number)"), "agent": .string("codex"), "status": .string("idle")])
+            if number != 1 { try event("session.upsert", data: row) }
+            try event("session.remove", data: row)
+        }
+    }
+
     func askQuestion() throws {
         try event("session.upsert", data: .object([
             "id": .string("s1"), "agent": .string("codex"), "status": .string("waiting"),
@@ -254,6 +274,54 @@ func sendingReservesTheSlotImmediatelyAndCleansOnlyConsumedDraftContent(outcome:
     #expect(host.replyQueues["s1"]?.messages.first?.preview == false)
     #expect(host.replyQueues["other"] == nil)
     #expect(await fixture.replyRequests.count == 2)
+}
+
+@MainActor @Test func anOffscreenQueueCopyClearsOnlyWhenItsOwnerPromptArrives() async throws {
+    let fixture = ReplyDraftHost(.held)
+    let host = try await connectedDraftHost(fixture)
+    defer { host.stop() }
+    host.replyDrafts["s1"] = "Status?"
+    try host.sendDraft(sessionID: "s1", connection: host.connectionID)
+    try await awaitDraftState { await fixture.isPending }
+    await fixture.acceptInInbox()
+    try await awaitDraftState { host.attempts["session:s1"]?.isSending == false }
+    let id = try #require(host.replyQueues["s1"]?.messages.first?.id)
+    let prompt = "[ab:from=owner:test|id=\(id.uuidString)|seq=u1|at=2026-12-15T16:01:00-08:00|pri=normal|n=7] Status?"
+    try await fixture.publishPrompt(prompt, sender: "agent")
+    try await awaitDraftState { host.sessions.first?.activity?["userMessageFrom"]?.string == "agent" }
+    #expect(host.replyQueues["s1"]?.messages.count == 1)
+    try await fixture.publishPrompt(prompt, sender: "person")
+    try await awaitDraftState { host.sessions.first?.activity?["userMessageFrom"]?.string == "person" }
+    #expect(host.replyQueues["s1"]?.messages.isEmpty == true)
+    #expect(await fixture.queueReads.isEmpty)
+    #expect(await fixture.replyRequests.count == 1)
+}
+
+@MainActor @Test(arguments: [false, true])
+func queuedCopiesExpireWithTheLastRetainedSessionEvenWhenAReceiptArrivesLate(late: Bool) async throws {
+    let fixture = ReplyDraftHost(.held)
+    let host = try await connectedDraftHost(fixture)
+    defer { host.stop() }
+    host.replyDrafts["s1"] = "Status?"
+    try host.sendDraft(sessionID: "s1", connection: host.connectionID)
+    try await awaitDraftState { await fixture.isPending }
+    if !late {
+        await fixture.finish("queued")
+        try await awaitDraftState { host.attempts["session:s1"]?.isSending == false }
+    }
+    try await fixture.endSessions(1 ... 20)
+    try await awaitDraftState { host.endedSessions.count == 20 }
+    #expect(host.endedSessions.last?.id == "s1")
+    if !late { #expect(host.replyQueues["s1"]?.messages.count == 1) }
+    try await fixture.endSessions(21 ... 21)
+    try await awaitDraftState { host.endedSessions.first?.id == "s21" }
+    if late {
+        await fixture.finish("queued")
+        try await awaitDraftState { host.attempts["session:s1"]?.isSending == false }
+    }
+    #expect(host.replyQueues["s1"] == nil)
+    #expect(host.attempts["session:s1"]?.result?["outcome"]?.string == "queued")
+    #expect(await fixture.replyRequests.count == 1)
 }
 
 @MainActor @Test func deliveredReplyRemovesOnlyItsPrefixWithoutAnOpenEditor() async throws {
