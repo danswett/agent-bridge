@@ -57,3 +57,9 @@ The queue fixture declines usage reports. The session must stay connected when t
 ## Privacy notice
 
 In Connection Settings, scroll to About and choose Slipgates Privacy Notice. You can read it before signing in.
+
+## Appearance and Settings
+
+On Mac, press **Command-,** or use **Settings** in the menu bar. General contains Appearance and Reading. Notifications uses the same controls as Connection Settings. On iPhone and iPad, choose **Connection Settings → Appearance**.
+
+**System** follows the device. **Light** and **Dark** apply to all windows in this installation. Changing the appearance keeps the current session and draft in place.

@@ -3,6 +3,49 @@
 
     @MainActor
     final class SessionGlanceTests: XCTestCase {
+        func testAppearanceChangesPersistWhenReopeningConnectionSettings() {
+            continueAfterFailure = false
+            let app = XCUIApplication()
+            app.launchArguments = ["--ui-fixture"]
+            app.launch()
+            XCTAssertTrue(app.buttons["Start Live Activity"].waitForExistence(timeout: 15))
+            let settings = app.descendants(matching: .any)["connection.open"].firstMatch
+            if !settings.exists || !settings.isHittable { app.navigationBars.buttons["Sessions"].tap() }
+
+            func openAppearance() {
+                XCTAssertTrue(settings.waitForExistence(timeout: 8))
+                settings.tap()
+                XCTAssertTrue(app.navigationBars["Connection"].waitForExistence(timeout: 8))
+                let dark = app.buttons["appearance.dark"]
+                for _ in 0 ..< 4 {
+                    if dark.exists, dark.isHittable { break }
+                    app.swipeUp()
+                }
+                XCTAssertTrue(dark.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            }
+
+            openAppearance()
+            let original = ["system", "light", "dark"].first { app.buttons["appearance." + $0].isSelected }
+            XCTAssertNotNil(original)
+            defer {
+                if let original { app.buttons["appearance." + original].tap() }
+            }
+            for option in ["light", "dark"] {
+                let button = app.buttons["appearance." + option]
+                button.tap()
+                XCTAssertTrue(button.wait(for: \.isSelected, toEqual: true, timeout: 5))
+                let shot = XCTAttachment(screenshot: app.screenshot())
+                shot.name = "Appearance-" + option
+                shot.lifetime = .keepAlways
+                add(shot)
+            }
+            app.buttons["Done"].tap()
+            openAppearance()
+            XCTAssertTrue(app.buttons["appearance.dark"].isSelected)
+            app.buttons["appearance.system"].tap()
+            XCTAssertTrue(app.buttons["appearance.system"].isSelected)
+        }
+
         func testConnectionSettingsShowThePrivacyNoticeWithoutSigningIn() {
             continueAfterFailure = false
             let app = XCUIApplication()
