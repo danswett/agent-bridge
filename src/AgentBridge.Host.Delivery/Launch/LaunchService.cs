@@ -1042,15 +1042,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (probe.Active() is { } active) { return Refused(active); }
             if (!Config.Enabled) { return Refused("launching is turned off on this machine (launch.enabled in the host's config)", KillSwitchCode); }
             if (starter.Unavailable() is { } unavailable) { return Refused(unavailable); }
-            if (options.HomeAssistantEnabled && options.HomeAssistantBaseUrl is null)
-            {
-                return Refused("Home Assistant reply path is not ready: homeAssistant.baseUrl is not configured on this host");
-            }
-            if (options.HomeAssistantEnabled && options.HomeAssistantBaseUrl is { } baseUrl &&
-                (!baseUrl.IsAbsoluteUri || baseUrl.Query.Length > 0 || baseUrl.Fragment.Length > 0 || baseUrl.UserInfo.Length > 0))
-            {
-                return Refused("Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo");
-            }
+            if (ReplyPathNotReady() is { } replyPath) { return Refused(replyPath); }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
             if (request.Headless == true && options.Headless is not { Composed: true }) { return Refused("headless launch is not available on this host"); }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
@@ -1353,6 +1345,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // The HA reply address a launched agent is given, when that path is on.
     Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
 
+    // Why Home Assistant's reply path is not ready, as a launch and a conversion to headless both refuse it.
+    string? ReplyPathNotReady() => !options.HomeAssistantEnabled ? null
+        : options.HomeAssistantBaseUrl is not { } baseUrl ? "Home Assistant reply path is not ready: homeAssistant.baseUrl is not configured on this host"
+        : !baseUrl.IsAbsoluteUri || baseUrl.Query.Length > 0 || baseUrl.Fragment.Length > 0 || baseUrl.UserInfo.Length > 0
+            ? "Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo"
+        : null;
+
     // Null once the keeper loaded the session; otherwise why not, and the launch was given up.
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct)
     {
@@ -1391,6 +1390,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct)
     {
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
+        // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
+        if (!Config.Enabled) { return KillSwitchCode; }
+        if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
         if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();

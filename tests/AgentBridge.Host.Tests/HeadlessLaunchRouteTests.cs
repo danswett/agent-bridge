@@ -104,11 +104,12 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // Convert to headless: a typed session is resumed by a keeper in its own folder, with its model, Allow all only as asked, at the depth
-    // it keeps (unknown, so 1). Nothing reaches its console unless headless is on and the account passes; the exit adopts it; a console that stays is not resumed.
+    // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on and the account passes; the exit adopts it; a console that stays is not resumed.
     [Theory]
     [InlineData("resumed", null)]
     [InlineData("account", "no premium interactions left")]
     [InlineData("off", "headless-unavailable")]
+    [InlineData("disabled", "kill-switch")]
     [InlineData("stays", "console-did-not-exit")]
     [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine")]
     [InlineData("resume-fails", "its keeper ended without loading the session")]
@@ -122,7 +123,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         await source.RefreshAsync();
         Assert.Equal(app, source.Get(Typed)?.Cwd);
         var converting = new Converting { AdoptAnswer = how == "not-adopted" ? "backpressure: launches" : null, ResumeAnswer = how == "resume-fails" ? expected : null };
-        var launcher = Launcher(Config(), headless: converting, headlessOn: () => how != "off",
+        var launcher = Launcher(how == "disabled" ? Config(c => c with { Enabled = false }) : Config(), headless: converting, headlessOn: () => how != "off",
             account: new Account(how == "account" ? LaunchAccount.Refuse("no premium interactions left") : LaunchAccount.Allowed("fake-pat-headless")));
         var exits = new List<Guid>();
 
@@ -133,8 +134,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }, CancellationToken.None);
 
         Assert.Equal(expected, result);
-        Assert.Equal(how is "account" or "off" ? 0 : 1, exits.Count);
-        Assert.Equal(how is "account" or "off" or "stays" ? 0 : 1, converting.Adopted.Count);
+        Assert.Equal(how is "account" or "off" or "disabled" ? 0 : 1, exits.Count);
+        Assert.Equal(how is "account" or "off" or "disabled" or "stays" ? 0 : 1, converting.Adopted.Count);
         if (converting.Adopted is [var adopted]) { Assert.Equal(new HeadlessSuspended(exits[0], Typed, app, "gpt-6.1-sol", false, 1), adopted); }
         var resumes = how is "resumed" or "resume-fails" ? 1 : 0;
         Assert.Equal(resumes, converting.Resumed.Count);
