@@ -149,7 +149,7 @@ public class CiRunnerPoolTests
     public async Task Plan_reports_a_release_in_flight_for_a_pull_requests_parallelism(string runs, int fail, string? expected)
     {
         var plan = ((YamlSequenceNode)((YamlMappingNode)Jobs()["plan"])["steps"]).Children.Cast<YamlMappingNode>().Single(s => Text(s, "id") == "release-in-flight");
-        Assert.Equal("github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main'", Text(plan, "if"));
+        Assert.Equal("github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_COMPLETE_ON_RELEASE == 'true'", Text(plan, "if"));
         Assert.Equal("true", Text(plan, "continue-on-error"));
         Assert.Equal("${{ github.token }}", Text((YamlMappingNode)plan["env"], "GH_TOKEN"));
         Assert.Equal("${{ steps.release-in-flight.outputs.release }}", Text((YamlMappingNode)((YamlMappingNode)Jobs()["plan"])["outputs"], "release"));

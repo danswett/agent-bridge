@@ -123,8 +123,8 @@ jobs:
       main-spill: ${{ steps.main-spill.outputs.main-spill }}
       # Earlier main-push run ids the coalesce job cancels (main-coalesce step); empty elsewhere.
       coalesce: ${{ steps.main-coalesce.outputs.coalesce }}
-      # 'true' on a pull request or main push while a release of main is in flight, 'false' while none is (release-in-flight step);
-      # empty elsewhere or when the read failed.
+      # 'true' on a pull request, or a main push with AB_CI_COMPLETE_ON_RELEASE true, while a release of main is in flight, 'false'
+      # while none is (release-in-flight step); empty elsewhere or when the read failed.
       release: ${{ steps.release-in-flight.outputs.release }}
     steps:
       # On the release pool's Windows runners, bash must be Git's, not WSL's launcher in System32 (as in product-complete).
@@ -451,13 +451,14 @@ jobs:
         run: echo "main-spill=true"
       # While a release of main is in flight, a pull request runs fewer product shards at once (AB_CI_PR_RELEASE_MAX_PARALLEL), so
       # the release's hosted jobs aren't queued behind it (Dec 16: release 49731133829's hosted shards waited 35+ minutes behind a
-      # PR burst). On a main push, product-complete takes the release pool while none is (Dec 16: ab-ci-main's shards held
-      # product-complete 8-33 min while ab-ci-release sat idle). The same test as runner-pool's release hold: a Release dev, train or
+      # PR burst). On a main push with AB_CI_COMPLETE_ON_RELEASE true, product-complete takes the release pool while none is (Dec 16:
+      # ab-ci-main's shards held product-complete 8-33 min while ab-ci-release sat idle); nothing checks that pool is online, so
+      # clearing the variable is the remedy while it isn't. The same test as runner-pool's release hold: a Release dev, train or
       # critical dispatch of main, not completed, started or re-run in the last 3 hours. Run data only (actions: read); a failed
       # read writes nothing, so nothing changes.
       - name: Release of main in flight
         id: release-in-flight
-        if: github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_COMPLETE_ON_RELEASE == 'true'
         continue-on-error: true
         timeout-minutes: 1
         shell: pwsh
@@ -473,6 +474,11 @@ jobs:
               [DateTimeOffset]$(if ($_.run_started_at) { $_.run_started_at } else { $_.created_at }) -gt $since
           })
           "release=$(if ($releases.Count) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
+      # Records it where a later run's main-spill reads it, like the spill marker: this run's product-complete doesn't use ab-ci-main.
+      - name: Product-complete on the release pool
+        if: github.event_name == 'push' && steps.release-in-flight.outputs.release == 'false'
+        timeout-minutes: 1
+        run: echo "release=false"
       # Merge-burst coalescing (docs/design/ci-runners.md, "Burst coalescing"): with AB_CI_COALESCE true, list the earlier main-push
       # runs this run's diff covers whose product shards haven't started and that no run left running relied on. Plan's token stays
       # read-only; the coalesce job cancels them. A failed read lists none.
@@ -1136,8 +1142,8 @@ jobs:
     needs: [plan, product]
     if: always()
     # main_green waits on this job, a minute of work that queued 8-14 min for a hosted runner behind the shards and app jobs
-    # (Dec 14). A push to main runs it on the release pool (ab-ci-release) while plan read no release of main in flight, spilled or
-    # not (Dec 16: it queued 8-33 min behind ab-ci-main's shards while the release pool sat idle); otherwise on main's own pool, as
+    # (Dec 14). A push to main runs it on the release pool (ab-ci-release) while plan read no release of main in flight
+    # (AB_CI_COMPLETE_ON_RELEASE true), spilled or not (Dec 16: it queued 8-33 min behind ab-ci-main's shards while the release pool sat idle); otherwise on main's own pool, as
     # plan does, unless plan spilled the run (main-spill). A release dispatch of main with use_ab_ci takes the release pool while
     # AB_CI_SELF_HOSTED is on; everything else stays hosted.
     runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && (needs.plan.outputs.main-spill != 'true' || needs.plan.outputs.release == 'false') && fromJSON((github.event_name == 'workflow_dispatch' || needs.plan.outputs.release == 'false') && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
