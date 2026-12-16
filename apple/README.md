@@ -56,7 +56,11 @@ the connected host offers them, such as a capable remote Windows host.
   usage retention, opt-in notifications, quiet/private previews, a Mac menu,
   local host diagnostics and an explicit Open at Login preference. Notification
   answer/reply actions revalidate the current question, account and live connection,
-  then show a delivery receipt; stale actions never queue a later send.
+  then show a delivery receipt. Stale actions never queue a later send.
+  Reconnecting skips questions already announced in this account. If a connection
+  drops during the check before sending, expand **Review unsent response** to
+  read or copy your input. Nothing is resent automatically. Tapping a notification
+  for an unavailable session shows a message and leaves the selection alone.
 
 **Explore Sample Sessions** is offline and clearly labelled. `--sample-sessions`
 is the equivalent launch argument. Debug builds also support `--ui-fixture` for

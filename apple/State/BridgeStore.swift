@@ -133,13 +133,25 @@ final class BridgeStore {
         "bridge.\(activeOrigin ?? "local").\(activeAccountID ?? "local")"
     }
 
+    static func notificationTarget(machineID: String, sessionID: String, hosts: [HostStore]) -> SessionEntry? {
+        guard let host = hosts.first(where: { $0.isLive && ($0.hello?["machine"]?["id"]?.string ?? $0.id) == machineID }),
+              let session = host.sessions.first(where: { $0.id == sessionID }) else { return nil }
+        return SessionEntry(session: session, host: host)
+    }
+
     func startOnce() {
         guard !hasStarted else { return }
         hasStarted = true
         notifications.onSelectSession = { [weak self] machineID, sessionID in
             guard let self else { return }
-            pendingSelection = (machineID, sessionID)
-            resolvePendingSelection()
+            // A launch may precede its first upsert. A tapped notice refers to a
+            // session we already saw and must never navigate on an unrelated update.
+            pendingSelection = nil
+            if let entry = Self.notificationTarget(machineID: machineID, sessionID: sessionID, hosts: canonicalHosts) {
+                selectedSessionID = entry.id
+            } else {
+                notifications.feedback.report("This session is no longer available or its machine is offline.")
+            }
             onOpenSession?()
         }
         notifications.onAction = { [weak self] request in
@@ -149,7 +161,11 @@ final class BridgeStore {
                 return "Not sent. This account or machine is no longer connected. Review the session."
             }
             let token = generation
-            return await BridgeNotificationDelivery.perform(request, host: host, scope: preferenceScope) { [self] in
+            return await BridgeNotificationDelivery.perform(request, host: host, scope: preferenceScope, onInterruptedRead: {
+                if request.scope == self.preferenceScope {
+                    self.notifications.feedback.interrupted(request)
+                }
+            }) { [self] in
                 token == generation && request.scope == preferenceScope && hosts.contains(where: { $0 === host })
             }
         }
@@ -187,6 +203,7 @@ final class BridgeStore {
             let localID = "local:\(profile)"
             hosts.filter { $0.isLocal && $0.id != localID }.forEach { $0.stop() }
             hosts.removeAll { $0.isLocal && $0.id != localID }
+            notifications.retainMachines(knownMachineIDs)
             let local = hosts.first { $0.id == localID } ?? HostStore(id: localID, name: "This Mac", isLocal: true) {
                 let transport = LocalBridge()
                 let stream = try await transport.connect(path: LocalEndpoint.socketPath(profile: chosenProfile))
@@ -399,6 +416,7 @@ final class BridgeStore {
 
     private func applyPresence(_ machines: [RelayMachine], connection: RelayBridge) {
         roster = machines
+        notifications.retainMachines(knownMachineIDs)
         hasRosterSnapshot = true
         pruneCachedRoster()
         for host in hosts {
@@ -539,7 +557,7 @@ final class BridgeStore {
             guard let self, let host, !isFixture, !isSample else { return }
             let machineID = host.hello?["machine"]?["id"]?.string ?? host.id
             if !hosts.contains(where: { $0.isLive && $0.hello?["machine"]?["id"]?.string == machineID }) {
-                notifications.clear(machineID: machineID)
+                notifications.disconnect(machineID: machineID)
             }
         }
         host.onSessionsChanged = { [weak self, weak host] before, after, initial in
@@ -606,12 +624,12 @@ final class BridgeStore {
         }
     }
 
-    private var allowedUsageMachines: Set<String> {
+    private var knownMachineIDs: Set<String> {
         Set(roster.map(\.id) + hosts.filter(\.isLocal).compactMap { $0.hello?["machine"]?["id"]?.string })
     }
 
     private func usageMembership() -> (Set<String>, Int) {
-        let allowed = allowedUsageMachines
+        let allowed = knownMachineIDs
         if allowed != usageRoster {
             usageRosterRevision += 1; usageRoster = allowed
         }
