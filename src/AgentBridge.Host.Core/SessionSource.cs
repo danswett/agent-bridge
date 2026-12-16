@@ -79,6 +79,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     public Func<IReadOnlyList<PendingCopilotLaunch>>? PendingCopilotLaunches { get; set; }
     public Func<string, QueueDeferral?>? QueueDeferral { get; set; }
     public Func<string, (string? Text, DateTimeOffset At)?>? DisplayTitle { get; set; }
+    // A question seen on the session's screen and nowhere in its transcript (#7947): Codex asking through its code-mode
+    // tool writes only JavaScript source until the answer, so the session read as working while a person was being waited
+    // on. Shown only while the transcript itself says working and asks nothing; always to be answered at the machine.
+    public Func<string, Question?>? ScreenQuestion { get; set; }
+    public Task ScreenQuestionChangedAsync(string id) => RecommitDriverAsync(id);
     // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
     // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
     public Func<string, string?>? FleetTitle { get; set; }
@@ -133,6 +138,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session? CommittedFull;
         public QueueDeferral? CommittedDeferral;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
+        public Question? CommittedScreenQuestion;
         public string? CommittedFleetTitle;
         public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
@@ -1456,6 +1462,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var deferral = QueueDeferral?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
+        var seen = full is { Question: null, Status: SessionStatus.Working } ? ScreenQuestion?.Invoke(full.Id) : null;
         var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
         // The tracker hands back the very session it built last when nothing it reads changed.
         // Fitting and serialising it again (about 37 MB/min, #608) found the same JSON every time.
@@ -1463,7 +1470,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle
+            && ReferenceEquals(seen, entry.CommittedScreenQuestion))
         {
             lock (_gate)
             {
@@ -1476,6 +1484,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         entry.CommittedFleetTitle = fleetTitle;
         if (title is { } display) { shown = shown with { DisplayTitle = display.Text, UpdatedAt = display.At > shown.UpdatedAt ? display.At : shown.UpdatedAt }; }
         entry.CommittedTitle = title;
+        if (seen is not null) { shown = shown with { Question = seen with { AnswerAtMachine = true }, Status = SessionStatus.Waiting }; }
+        entry.CommittedScreenQuestion = seen;
         lock (_gate)
         {
             if (_recovery.TryGetValue(full.Id, out var recovery))
