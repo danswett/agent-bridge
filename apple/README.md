@@ -54,6 +54,9 @@ the connected host offers them, such as a capable remote Windows host.
 - On iPhone and iPad, swipe from the leading edge of a live row to reveal
   **Pin** or **Unpin**, then tap it to confirm. Swiping alone does nothing.
   The context menu offers the same action.
+- Drag an active row or use **Move Up** and **Move Down** to switch to
+  **Your order**. Hidden machines keep their positions. Move pinned rows
+  among other pins. Clear search before reordering.
 - Unread dots track the main agent’s reply turn. The end of the reply must be
   visible in a focused window for a second, or you can choose Mark Read.
   On upgrade, existing replies start as read.

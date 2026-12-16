@@ -710,12 +710,28 @@ final class BridgeStore {
         readState.register(sessions, machine: machineID, keeping: Set(manualOrder))
     }
 
-    func move(_ id: String, by distance: Int) {
-        var order = sorted(entries).map(\.id)
-        guard let index = order.firstIndex(of: id) else { return }
-        let target = min(max(0, index + distance), order.count - 1)
-        order.remove(at: index)
-        order.insert(id, at: target)
+    func move(_ id: String, by distance: Int, visible: [String]? = nil) {
+        let rows = visible ?? sorted(entries).map(\.id)
+        guard let index = rows.firstIndex(of: id), distance == -1 || distance == 1 else { return }
+        // Explicit steps have always captured the current order at either end
+        // of the list. A cancelled drag, in contrast, never changes sort mode.
+        if !rows.indices.contains(index + distance) {
+            let order = sorted(entries).map(\.id)
+            let visibleIDs = Set(rows)
+            guard order.filter(visibleIDs.contains) == rows else { return }
+            saveManualOrder(order)
+            return
+        }
+        move(IndexSet(integer: index), to: distance < 0 ? index - 1 : index + 2, visible: rows)
+    }
+
+    func move(_ offsets: IndexSet, to destination: Int, visible: [String]) {
+        guard let order = SessionOrdering.moving(offsets, to: destination, visible: visible,
+                                                 in: sorted(entries).map(\.id), pinned: pinned) else { return }
+        saveManualOrder(order)
+    }
+
+    private func saveManualOrder(_ order: [String]) {
         manualOrder = order
         sortOrder = "manual"
         savedList?.set(order, forKey: preferenceScope + ".order")

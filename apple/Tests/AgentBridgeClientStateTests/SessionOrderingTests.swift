@@ -58,3 +58,36 @@ import Testing
     #expect(store.sorted([a, b]).map(\.id) == [a.id, b.id])
     #expect(defaults.stringArray(forKey: "bridge.local.local.pins") == [])
 }
+
+@MainActor @Test func visibleMovesKeepHiddenMachinesInTheirSlots() {
+    let all = ["a", "hidden", "b", "c", "away"]
+    let visible = ["a", "b", "c"]
+    #expect(SessionOrdering.moving([0], to: 2, visible: visible, in: all, pinned: []) == ["b", "hidden", "a", "c", "away"])
+    #expect(SessionOrdering.moving([0, 2], to: 3, visible: visible, in: all, pinned: []) == ["b", "hidden", "a", "c", "away"])
+    #expect(SessionOrdering.moving([2], to: 0, visible: visible, in: all, pinned: []) == ["c", "hidden", "a", "b", "away"])
+}
+
+@MainActor @Test func visibleMovesRejectStaleRowsBadOffsetsAndPinCrossings() {
+    let rows = ["a", "b", "c"]
+    for changed in [["a", "b"], ["c", "b", "a"], ["a", "b", "b", "c"]] {
+        #expect(SessionOrdering.moving([0], to: 3, visible: rows, in: changed, pinned: []) == nil)
+    }
+    for (offsets, target) in [(IndexSet([0]), 1), ([], 1), ([3], 0), ([0], -1), ([0], 4)] {
+        #expect(SessionOrdering.moving(offsets, to: target, visible: rows, in: rows, pinned: []) == nil)
+    }
+    #expect(SessionOrdering.moving([0], to: 3, visible: rows, in: rows, pinned: ["a"]) == nil)
+    #expect(SessionOrdering.moving([1], to: 3, visible: rows, in: rows, pinned: ["a"]) == ["a", "c", "b"])
+}
+
+@MainActor @Test func visibleMoveActionsCaptureBoundaryStepsButCancelledDragsKeepAutomaticSorting() throws {
+    let store = BridgeStore()
+    store.setListMode(.samples)
+    store.sortOrder = "recent"
+    let ids = store.sorted(store.entries).map(\.id)
+    let first = try #require(ids.first)
+    store.move([0], to: 1, visible: ids)
+    #expect(store.sortOrder == "recent")
+    store.move(first, by: -1, visible: ids)
+    #expect(store.manualOrder == ids)
+    #expect(store.sortOrder == "manual")
+}

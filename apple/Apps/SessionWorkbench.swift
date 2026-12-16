@@ -48,14 +48,24 @@ struct SessionWorkbench: View {
         return store.sorted(matched)
     }
 
+    private var permitsMove: Bool {
+        search.isEmpty && !showingConnection && !showingActions && !showingMachines && !showingLaunch
+    }
+
     var body: some View {
+        let rows = filtered
+        let ids = rows.map(\.id)
         NavigationSplitView {
             List(selection: $store.selectedSessionID) {
                 if search.isEmpty, !needsOnly, !needsYou.isEmpty {
                     Section("Needs you · \(needsYou.count)") { ForEach(needsYou) { entry in row(entry) } }
                 }
                 Section(needsOnly ? "Needs you" : search.isEmpty ? "Sessions" : "Search results") {
-                    ForEach(filtered) { entry in row(entry) }
+                    ForEach(rows) { entry in row(entry) }
+                        .onMove(perform: permitsMove ? { offsets, destination in
+                            guard permitsMove, ids == filtered.map(\.id) else { return }
+                            store.move(offsets, to: destination, visible: ids)
+                        } : nil)
                 }
                 if search.isEmpty, !needsOnly, !store.endedEntries.isEmpty {
                     Section("Recently ended") {
@@ -164,8 +174,10 @@ struct SessionWorkbench: View {
         #endif
         .contextMenu {
             Button(store.pinned.contains(entry.id) ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(entry.id) }
-            Button("Move Up", systemImage: "arrow.up") { store.move(entry.id, by: -1) }
-            Button("Move Down", systemImage: "arrow.down") { store.move(entry.id, by: 1) }
+            if permitsMove, !entry.ended {
+                Button("Move Up", systemImage: "arrow.up") { store.move(entry.id, by: -1, visible: filtered.map(\.id)) }
+                Button("Move Down", systemImage: "arrow.down") { store.move(entry.id, by: 1, visible: filtered.map(\.id)) }
+            }
             Button("Mark Read") { store.markRead(entry) }
         }
     }
