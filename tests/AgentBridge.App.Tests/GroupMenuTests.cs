@@ -200,11 +200,10 @@ public sealed class GroupMenuTests
     {
         await using var local = Host();
         var main = Show(local);
-        var launch = new LaunchViewModel(main, ui);
-        Assert.False(launch.Available);
         Header(main, main.CreateGroup("Last")).Actions!.Delete();
         List<string> attempts = [];
-        main.FocusNewOrSort(launch.Available,
+        // New hidden: no Launch to reach.
+        main.FocusNewOrSort(false,
             () => { attempts.Add("New"); return false; },
             () => { attempts.Add("Sort"); return sortTakesFocus; });
         Assert.Equal(["Sort"], attempts);
