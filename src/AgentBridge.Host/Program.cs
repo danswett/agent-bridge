@@ -973,6 +973,8 @@ async Task<int> ServeAsync(HostHandover handover)
         errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, TimeProvider.System, Log));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetNames.Committed += fleetPublication.MetadataCommitted;
+    // lastActivityAt and a person's title move with no upsert; the roster is woken for them, not left to its 20 s heartbeat (#5728).
+    source.RosterOnlyChanged += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
     var recentFleetActivity = new AgentBridge.Host.Fleet.RecentFleetActivity(() => identity.Account?.AccountId, samePcPin.AccountGate);

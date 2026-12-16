@@ -260,6 +260,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     }
 
     public event EventHandler<string>? UnbudgetedChanged;
+    // A member only the fleet roster publishes moved with nothing a client sees (lastActivityAt, a person's NamedTitle): no upsert
+    // and no revision, so the roster's publisher is told here, or it waits for its heartbeat.
+    public event Action? RosterOnlyChanged;
 
     // Tests: how many times a session was fitted and serialised (Commit), and built (its tracker).
     internal int Commits { get; private set; }
@@ -1541,6 +1544,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var json = JsonSerializer.Serialize(getForm, ProtocolJson.Options);
         // Only a session Fit trimmed has another form to tell apart.
         var unbudgetedJson = ReferenceEquals(getForm, shown) ? null : JsonSerializer.Serialize(shown, ProtocolJson.Options);
+        bool rosterMoved = false, unbudgetedMoved = false;
         lock (_gate)
         {
             entry.GuardForm = guardForm;
@@ -1554,16 +1558,20 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle
                     || entry.ListForm?.LastActivityAt != shown.LastActivityAt)
                 {
+                    rosterMoved = entry.ListForm?.NamedTitle != shown.NamedTitle || entry.ListForm?.LastActivityAt != shown.LastActivityAt;
                     entry.GetForm = getForm;
                     entry.ListForm = listForm;
                     entry.Unbudgeted = shown;
                 }
-                if (unbudgetedJson == entry.UnbudgetedJson) { return; }
                 // Only what Fit trimmed changed: no client is sent anything new, so no revision and
                 // no upsert (each up to 40 KiB, a byte-identical repeat; found in review). Kept for
                 // GetUnbudgeted, and said to its readers below.
-                entry.Unbudgeted = shown;
-                entry.UnbudgetedJson = unbudgetedJson;
+                if (unbudgetedJson != entry.UnbudgetedJson)
+                {
+                    entry.Unbudgeted = shown;
+                    entry.UnbudgetedJson = unbudgetedJson;
+                    unbudgetedMoved = true;
+                }
             }
             else
             {
@@ -1581,7 +1589,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 return;
             }
         }
-        if (UnbudgetedChanged is not { } handlers) { return; }
+        if (rosterMoved) { try { RosterOnlyChanged?.Invoke(); } catch (Exception) { } }
+        if (!unbudgetedMoved || UnbudgetedChanged is not { } handlers) { return; }
         // Each on its own, as Changed's are: one that throws must not keep the rest from hearing.
         foreach (var handler in handlers.GetInvocationList().Cast<EventHandler<string>>())
         {
