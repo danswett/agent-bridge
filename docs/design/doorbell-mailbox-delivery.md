@@ -52,6 +52,10 @@ UUID, so a retry of mail filed earlier is never typed, even with the mailbox sin
 if it cannot load the journal, every reply is refused and nothing is typed.
 With lane delivery off the journal is still loaded, so that retry is refused and nothing is typed.
 The host does not file person replies yet: the mailbox reader still checks owner mail against a Lite grant, so #5865 wires it.
+One exception (#6215): a queued owner reply (the app's typed lane path) that the visible composer cannot show is filed as
+`owner` mail when the mailbox covers its session, and after a restart it is judged on the owner reply queue's own fence,
+never a Lite grant. Where the mailbox does not cover the session it is refused at offer (`tooLargeToVerify`, naming about
+how many characters fit now), so the person sees the refusal instead of a queued reply that is refused at handoff.
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.
@@ -64,15 +68,16 @@ Exact format, one line, printable ASCII, no trailing space:
 [ab:inbox r=<ring> n=<count> seq=m<first>-m<last> run: agent-bridge-host inbox read --session-id <id> --through m<last>]
 ```
 
-Example (131 characters):
-`[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id 0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b --through m122]`.
+Example (111 characters):
+`[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f --through m122]`.
 `r` is the ring tag, 0-99 (below). `n` is 1-999 (999 means "999 or more"). `n` and the `seq`
 range count only unread messages a read would show under their own authority; held ones are left
 out (#6813). `m` is a new
 per-session mailbox sequence (section 2), at most 8 digits, separate from the typed lanes' `q`
-and `u`. `<id>` is the session's own full
-session id (8-4-4-4-12 lowercase hex), never a node id, so no lookup is needed. The worst case
-is 149 characters; the hard maximum is 150, and a formatter that would exceed it refuses and
+and `u`. `<id>` is the session's 16-hex short id (its full id's first 16 hex digits, which `inbox read` takes, #7078),
+never a node id, so no lookup is needed; a full 8-4-4-4-12 id still parses, for a ring an earlier host typed. The short id
+keeps the line inside a ~120-column composer row, which the full-id line (125 characters at the smallest) never fit, so a narrow
+window's mail never rang (Dec 13). The worst case is 129 characters; the hard maximum is 150, and a formatter that would exceed it refuses and
 types nothing. The doorbell carries no sender, sender class, body, path or token. The session
 id is not a secret (the roster already shows it) and grants nothing alone: the read also checks
 the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.
@@ -85,8 +90,9 @@ pointer text; the mail stays readable. A wider console or the next pointer rings
 **Ring tag.** The tag makes each ring's text distinct, so a consumed sighting settles only its own
 ring, even when a replacement covers the same range. The host takes the next value, mod 100, that
 no ring of this session retired without a sighting in the last 24 hours holds; a late sighting of
-a retired ring counts only inside that 24 hours. If no value is free it types nothing and the
-roster names `doorbell-tags-exhausted`.
+a retired ring counts only inside that 24 hours. If no value is free (the 150 s park bound can
+retire a ring unsighted that often), the value whose latest such retirement is oldest is reused,
+and a sighting settles the pending ring before any retired one.
 
 Typed bodies cannot form a doorbell: the existing envelope escape turns any `[` before `ab:`
 in body text into `(`.
@@ -128,7 +134,8 @@ pump re-arms a pending proof-window or re-ring look.
 **Own-prefix rule (#4791, PR #5527).** After an interrupted doorbell the host may press Enter only
 under PR #5527's proof: the same request's recorded typed text, its native write evidence and an
 exact composer prefix match. Matching the `[ab:inbox` shape is never proof of ownership: a person
-or agent can type it. Anything unproven parks the lane with its named reason, as #5527 shows it.
+or agent can type it. Anything unproven parks the lane with its named reason, as #5527 shows it. The
+bounded re-entry (Retirement, below) is the one other Enter: only for the pending ring's own whole pointer.
 
 **Ring rules and uncertainty.** Each doorbell has one durable ring state, journaled under the
 per-session lock (section 2):
@@ -150,7 +157,8 @@ Rules:
 - An uncertain doorbell paste or Enter is handled like any uncertain handoff today: the composer
   may hold text, so the lane parks and nothing more is typed into that session until the #5527
   rules resolve it. There is no time-based retry: a pending ring is never re-typed, its keys are
-  never replayed, and no Enter is pressed for it except under #5527's own-prefix proof.
+  never replayed, and no Enter is pressed for it except under #5527's own-prefix proof (or, for a pointer
+  whose Enter went but stayed in an idle box, or a recovered ring's exact pointer, the bounded re-entry below).
 - **Retirement** (the exit that stops a pending ring latching notifications off). A pending ring
   is retired only on positive evidence, re-checked at every safe point. After a restart a pending
   ring is recovered as pending, never re-typed, and retires only by these rules:
@@ -163,16 +171,45 @@ Rules:
     all three have held for 120 s since the ring record or its last key (the existing unconfirmed
     window, covering a delayed transcript append). This covers a crash after the flush but before
     any key, a paste that never landed, and an interrupted prefix later cleared at the machine.
-  - Bounded park (owner P0, Dec 12, 2026): at a positively idle prompt with a positively empty
-    composer, a ring still pending 3 minutes after its record or last key retires even when the
-    transcript cannot say whether it was taken, and the doorbell rings afresh. The bound backs off
-    to 10 and then 30 minutes with each such retirement since the last committed read. It is
+  - Bounded park (owner P0, Dec 12 and 14, 2026): at a positively idle prompt whose composer is
+    empty or cannot be read, a ring still pending 150 s after its record or last key retires even
+    when the transcript cannot say whether it was taken, and the doorbell rings afresh. The bound
+    is flat (it once backed off to 10 and 30 minutes, and an idle lead sat 38 minutes behind it).
+    A pending ring whose session has no known binding retires at the same bound. A clear window
+    already running in an empty box may finish first, at most 120 s more. Retiring presses
+    no key; the next ring still needs a positively empty composer and a bound incarnation. It is
     recorded as `lane-clear`, so an older host still replays the journal. A repeated pointer is
-    harmless; a mailbox stranded behind an unknown ring is not. The first bound stays above the
-    120 s window, so unknown evidence never retires a ring inside it.
+    harmless; a mailbox stranded behind an unknown ring is not. The bound stays above the 120 s
+    window, so unknown evidence never retires a ring inside it.
+  - Re-entered pointer (owner P0, Dec 14, 2026): a ring whose Enter went (typed, or an own-prefix
+    recovery Enter) but whose words still sit in the box of a positively idle session never settles,
+    and the bounded park skips a box holding words. Past the same bound from its last key the host tries
+    one more Enter, at most twice per ring (a refused try counts). The composer presses it only for
+    words it wrote whole into that incarnation's box and entered, on a fresh exact one-row read of
+    them under the same fences as the recovery Enter; any other box spends that evidence, so a
+    person's words, a longer line or a partial prefix get no Enter. After a host restart that
+    evidence is gone (Chief S54, Dec 15, 2026: an idle lead sat 5 hours behind a recovered ring across
+    three updates). A recovered ring's bound then counts from its record (or its last refused try), and
+    the journal's ring record stands in for the evidence only while that same incarnation (pid and start)
+    is live. The host cannot know after a restart whether the Enter went, or even whether the paste
+    landed: the exact one-row read of the ring's whole pointer gates the Enter, and the final-effect
+    fence, whose paste anchor the restart also lost, takes the paste's fresh proof for it; at most twice
+    per host process.
+  - Cleared own words (Chief S54 P0, Dec 16, 2026: leads sat idle for hours behind
+    `submit deferred reason=composerNotEmpty idle=true`): a ring cut short in the paste owns no words to
+    enter, and a ring past its re-entries keeps its words; either held the box, and so every typed
+    delivery behind it, for good. Past the bound, at a positively idle prompt, with no key this check,
+    the host clears the box with Ctrl+End then Ctrl+U (no Enter, no Esc), at most twice per ring, only
+    when a fresh read of the ring's own incarnation shows on one exact row a start of that ring's
+    pointer. Read empty afterward, the ring retires as `lane-clear` and the doorbell rings afresh; a
+    person's words, a longer line or more than one row get no key. A probe (section 5) is recovered the
+    same way: one cut short is cleared instead of submitted, and one whose Enter went but that still
+    sits in an idle box after its two-minute window gets at most two recoveries; a cleared probe ends
+    probing for that incarnation, so its held mail is typed.
   - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
     changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
-    as `doorbell-parked` with the #5527 reason (an unknown transcript alone only until the bounded park above). A person clears the draft at the machine or runs
+    as `doorbell-parked` with the #5527 reason (an unknown transcript or composer, or no known binding, only until the bounded
+    park above; an uncertain or damaged journal until the host reopens it or a person repairs it). A person clears the draft at the machine or runs
     `inbox ring` (section 6), whose fresh ring is still refused until `lane-clear` holds.
   - `ring-retired` is flushed before the next `ring` record. Retirement changes no message state:
     nothing becomes read, settled or delivered.
@@ -283,7 +320,12 @@ bodies can be collected without removed legacy bodies; terminal successors never
 Missing history holds queue scratch (`*.held.tmp`, collection off until every rename lands) and
 pending markers. Startup flushes a per-UUID `*.held` for every recognized body, even if unreadable.
 These holds exempt renewed UUIDs and survive journal recreation; only a gone body or authenticated
-matching route releases a hold. Uncertain history keeps payloads.
+matching route releases a hold. Uncertain history keeps payloads. A restart also collects a routed
+body the journal is done with: at once after an authenticated terminal of any outcome (Query and a
+re-offer answer from it), and once its last record is 7 days old and authenticates the body for an
+unsigned (pre-#6428) terminal state or a possible send with replay identity. A UUID with a possible
+send that is replay evidence keeps its body, the only thing that reconciles it at each restart;
+held, pending and mailbox-owned bodies stay too.
 Held scratch, including prior-build holds, lives in private `.transactions/held`, outside staging
 but charged to mailbox admission: 64 MiB including overhead, 1024 files. Exhaustion keeps staging
 charged and refuses a required upgrade boundary, not existing-history typed fallback. Pre-boundary
@@ -356,7 +398,9 @@ status. Agent mail and queued owner replies require no pending question; a filed
 retained authority does not, but every doorbell key still requires a transcript with nothing asking.
 For mail with retained live authority, remote messaging off holds agent and system mail, not owner
 words or filed person replies; a ring for those words never makes held mail readable. After a
-restart, recovered mail of every class uses the remote-gated recovery authority. A revoked message
+restart, recovered mail of every class uses the remote-gated recovery authority, except owner mail
+filed from a queued owner reply (#6215), which recovers on the owner queue's fence behind the lane's
+switch and is held while no owner queue is wired. A revoked message
 a page still holds keeps the whole ring until dropped.
 
 **Output.** Plain text in three fixed sections, each with a host
@@ -629,7 +673,7 @@ writes its own audit line, as on the pipe.
 | Threat | Defense |
 |---|---|
 | Spoofed or foreign doorbell | Carries no content or authority. The id it names is not a secret and opens nothing alone: a read needs the named id and the caller's ancestry to resolve to the same session. A doorbell pasted into session A naming B is refused `session-mismatch`; a forged one naming A only makes A read its own mailbox. Body escape stops typed text forming `[ab:`. |
-| Doorbell used to steal Enter | Own-prefix Enter needs #5527's recorded-text and write evidence; a look-alike in a draft is never submitted. |
+| Doorbell used to steal Enter | Own-prefix Enter needs #5527's recorded-text and write evidence; a look-alike in a draft is never submitted. After a restart, a recovered ring's re-entry (bounded, twice, 150 s apart) instead needs the journal's same live incarnation, an idle box holding exactly that ring's whole pointer on one row, and the final-effect fence's fresh proof: a person's other words, a longer line or a prefix get no key. A draft identical to the host's own pending pointer may be entered; it carries no content, and a repeated pointer is harmless. |
 | Notifications latched off | A pending ring that can never settle (crash before a key, cleared partial) retires on positive `lane-clear` or `target-ended` evidence, then a fresh pointer may ring. Retirement claims no delivery and replays no keys; unknown evidence keeps the lane parked and named. |
 | Undrainable page | Pages are sized by the whole serialized reply against `ProtocolJson.MaxMessageBytes`, escaping included; an oversized message is served in parts, so every read makes progress. |
 | Cross-session read | Two bindings must agree (named session id and ancestry cross-check), refusal on ambiguity, and per-message incarnation and MAC fences. Knowing another session's id is not enough. Honest limit: same-user code can read the profile; this is a rail. |

@@ -87,9 +87,21 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
 - **C2** with the setting on, the app applies through the coordinator and slots, not `InPlaceHandoff`.
 - **C3** with the setting on, D3c preserves the hosts (no stop) and bypasses the legacy file-replacement and departure gates.
 - **C4** with the setting on, a running slot reports its own version, so app and host may differ until the host restarts onto the installed files.
-- **C5** host-side native install refuses (`RefuseAtomicNativeApply`) when the setting is on or a
-  slot layout exists; keyed to those, never to the marker alone.
+- **C5** host-side native install refuses when the setting is on or a slot is active (`active-slot.json`);
+  keyed to those, never to the marker alone, and not to the bootstrap ledger (`stable-entry.json`)
+  alone, because with no pointer the root aliases resolve `current\`, which is then what runs
+  (#7820). Implemented by `SlotLayout.RefusesNativeApply` (AgentBridge.Local, which also
+  holds the setting's one reader) in both of `HostUpdates`' apply paths.
 - **C6** the activation setting itself.
+- **Turning it off** (#7820) is `HostManager.DeactivateSlotsAsync`, behind the same person-only
+  guard as turning it on, and refused while an update transaction is recorded or unreadable. It
+  turns the setting off first, so no slot install begins; removes the pointer as the recovery's
+  legacy rollback does (`SlotPointer.RestoreLegacy`, its generation kept as the high-water mark);
+  and restarts each profile's running host through the root alias, which now resolves `current\`.
+  The logon tasks and the Run entry already go through the root aliases, so nothing is
+  re-registered. The ledger and the aliases stay, so turning it on again needs no new bootstrap.
+  A host that cannot be restarted is reported and moves at its next restart. The app itself moves
+  at its next restart; the person-facing switch calls this and then restarts the app.
 
 Convergence of a running host onto newer installed files is `VersionSkewHeal`, not section E (E
 is the retry only): detection #2888, the pure decision #3981, the banner #4078 (merged Nov 23),
@@ -98,6 +110,10 @@ an install.
 
 ## Binding rules (every slice, unchanged)
 
+- **The slot path keeps the host's own checks** (Engineering, Dec 13): an Update now press for a slot install calls
+  `host.update.depart` with `KeepRunning`, which runs a departure's halt-policy, consent, eligibility, quiet-lease and
+  restart-allowance checks with the same refusal codes, then answers `Cleared` and departs nothing. The one exception is
+  another profile's host: it refuses a departure so as not to stop a host that profile uses, and a slot install stops none.
 - **Halt policy still binds `slot-apply-v1`.** It is checked at acceptance and again at
   departure. D3c does not go through `UpdateService.DepartAsync`, so the slot path must call the
   same `PolicyCode` check wherever it bypasses it: known halts always refuse; automatic, batch
@@ -112,7 +128,7 @@ an install.
 | Situation | Behaviour |
 |---|---|
 | App on a newer slot than the running host | Expected with the setting on (C4). Banner only; `VersionSkewHeal` restarts the host once quiet; never an install. |
-| Pointer damaged or missing a slot | Stable entry fails closed, logs `stable-entry failed`, exits 1, no fallback to legacy once active. Recovery reads strict metadata without resolving the damaged payload. |
+| Pointer damaged or missing a slot | Stable entry repairs, then falls back (#7822): a slot that fails validation is moved aside and extracted again from its digest-checked cached package (never while any of its files is held); if that fails, the previous slot, then legacy `current\`, starts, each logged `stable-entry repair` or `stable-entry fallback`. With none usable it fails closed, logs `stable-entry failed`, exits 1. The coordinator's own pointer reads stay strict. The root aliases come from the immutable first bootstrap (D3a), so an install activated with an older bootstrap keeps failing closed. |
 | Relay offers a release the host has halted | Refused at acceptance and at departure (Binding rules). |
 | `slot-apply-v1` fails before publication | Prior pointer and legacy payloads stay authoritative; the result keeps its step; held and visible; no automatic retry of the whole update. |
 | Apply fails | E only: at most three attempts, 1 s then 2 s backoff, only a known nonzero exit at `apply-completion` or a sharing or lock violation before publication; a repeated step, code or exit stops it. |
@@ -275,7 +291,8 @@ before enabling activation. Existing ancestry/power-loss limitations remain.
 The adapter accepts an explicit managed-apply operation, records the pointer
 rather than a fictional native process, and retains one fresh verified snapshot
 through version confirmation and respawn. The default production factory still
-uses native apply. `SlotVelopackLocator` is also not wired yet: it preserves the
+uses native apply. `SlotVelopackLocator` is wired only in the host, and only for a host running from a slot
+(`HostUpdates.RunsFromSlot`); the app does not use it yet. It preserves the
 legacy installation's package/channel identity but reports the running immutable
 slot's own version/content, never the latest pointer's version. D3c must wire both
 with non-stopping caller behavior and the single publication point.

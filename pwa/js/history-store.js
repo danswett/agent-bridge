@@ -59,6 +59,13 @@ function keepReplies(parts) {
   const kept = new Set(parts.filter((p) => p.kind === 'response').slice(-50));
   return parts.filter((p) => p.kind !== 'response' || kept.has(p));
 }
+// #7178: whether turns finished that no snapshot since `counted` (the last turnCount seen) named:
+// one seen idle was counted then; one seen running, and a new one seen idle, count once each.
+function skipped(counted, session) {
+  const n = session.activity.turnCount;
+  if (!counted || !Number.isSafeInteger(n)) { return false; }
+  return n - (session.status === 'idle' ? 1 : 0) > counted.turnCount + (counted.idle ? 0 : 1);
+}
 const adopt = (page, held) => ({
   ...page, ...(held.live ? { live: held.live } : {}),
   // An id-less live part (#3649) has no id to be replaced by: it goes once a stored reply says the same words.
@@ -126,6 +133,8 @@ export class HistoryStore {
     const before = e.turns;
     const previousId = e.last;
     const latest = session.activity.turn ?? null;
+    const counted = e.counted;
+    if (Number.isSafeInteger(session.activity.turnCount)) { e.counted = { turnCount: session.activity.turnCount, idle: session.status === 'idle' }; }
     let changed = latest !== e.latest;
     let turns = e.turns.slice();
     // The turn that was latest keeps what it was drawn with, but runs no tool now, whether the next
@@ -146,13 +155,19 @@ export class HistoryStore {
     const previous = turns.find((t) => t.id === previousId);
     const missedReply = latest && latest !== previousId && previous && !previous.live?.response
       && !previous.parts.some((p) => p.kind === 'response' && p.text);
+    const missedTurns = e.atLatest && latest && latest !== previousId && !before.some((t) => t.id === latest) && skipped(counted, session);
     e.latest = latest;
     e.turns = turns;
     if (turns.length > before.length) { this.#trim(e, 'old'); }
     this.#emit(e, 'live', before);
-    // A backgrounded phone can miss every snapshot carrying the previous turn's reply.
+    // A backgrounded phone can miss every snapshot carrying the previous turn's reply, or whole turns
+    // (#7178). Those are fetched only while the newest are still held when the fetch runs: an earlier
+    // page landing first lets them go, and the newest page would replace the turns being read.
+    const fail = (err) => this.#fail(e, 'newest', err.message, false);
     if (missedReply || missingNotice) {
-      this.open(hostId, session.id).catch((err) => this.#fail(e, 'newest', err.message, false));
+      this.open(hostId, session.id).catch(fail);
+    } else if (missedTurns) {
+      this.#run(e, 'catch-up', (gen) => (e.atLatest ? this.#newest(e, gen) : undefined)).catch(fail);
     }
   }
 
@@ -162,7 +177,7 @@ export class HistoryStore {
     return {
       hostId, sessionId, turns: [], cursors: new Map(), before: null, start: null, endPartial: false, phase: 'idle', why: null,
       unsupported: false, loading: null, error: null, atLatest: true, latest: null, last: null, recovering: null, seen: false,
-      generation: 0, tail: Promise.resolve(), queued: {}, running: {}, revision: 0, noticeRecovery: null, revisions: new Map(),
+      generation: 0, tail: Promise.resolve(), queued: {}, running: {}, revision: 0, noticeRecovery: null, revisions: new Map(), counted: null,
     };
   }
 

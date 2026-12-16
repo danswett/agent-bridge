@@ -123,6 +123,14 @@ public sealed partial class SessionDriver
     bool openingResumed;
     string? openingSeen;
     long generation;
+    // Inbox mail the host took custody of for an inbox-owned (headless) session, by its exact framed words, each with its sender's label:
+    // the keeper delivers it later, in order, and nothing is typed for an arm to watch. A new prompt that is one of these words is the agent's;
+    // each is spent once. Keyed by the mail's request id: the same words mailed twice are expected twice, and a retry of one request is one
+    // expectation (a spent one is not expected again). Bounded, oldest out, and forgotten after ExpectedFor.
+    readonly List<(string Words, string? Label, DateTimeOffset At, string Key)> expectedMail = [];
+    readonly List<(string Key, DateTimeOffset At)> spentMail = [];
+    internal const int MaxExpectedMail = 64;
+    internal static readonly TimeSpan ExpectedFor = TimeSpan.FromHours(6);
 
     internal SessionDriver(SessionDrivers owner, string id)
     {
@@ -178,6 +186,31 @@ public sealed partial class SessionDriver
     public void ArmLaunch(DateTimeOffset at, string? prompt, bool resumed, string? agentPrincipal = null) =>
         Apply(SessionDrivers.Agent, at, agentPrincipal, prompt is { Length: > 0 } ? Collapse(prompt) : null, resumed, prompt, false, null);
 
+    // An agent's mail the inbox took custody of (LiteDeliver's inbox path): its prompt, when the keeper delivers it, is the agent's. The driver
+    // shown is not changed: no keys go, and the person may type at the machine meanwhile.
+    // True when this call added the expectation (not a retry of a request already expected or spent): only then may WithdrawAgentPrompt
+    // take it back.
+    public bool ExpectAgentPrompt(DateTimeOffset now, string request, string words, string? agentPrincipal, string? label)
+    {
+        if (string.IsNullOrEmpty(request) || Collapse(words) is not { Length: > 0 } said) { return false; }
+        lock (gate)
+        {
+            expectedMail.RemoveAll(e => now - e.At >= ExpectedFor);
+            spentMail.RemoveAll(e => now - e.At >= ExpectedFor);
+            if (expectedMail.Exists(e => e.Key == request) || spentMail.Exists(e => e.Key == request)) { return false; }
+            expectedMail.Add((said, Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel), now, request));
+            if (expectedMail.Count > MaxExpectedMail) { expectedMail.RemoveAt(0); }
+            return true;
+        }
+    }
+
+    // Mail expected before the inbox answered that the inbox then took no custody of: it will never be delivered, so it is not expected.
+    // Only that request: other mail in the same words stays expected.
+    public void WithdrawAgentPrompt(string request)
+    {
+        lock (gate) { expectedMail.RemoveAll(e => e.Key == request); }
+    }
+
     // An answer continues the turn it was asked in: that turn is the answerer's from now on, and
     // nothing is left armed, so the next prompt is whoever's it is. An arm left for the next prompt
     // would wear the agent's edge onto the person's own prompt typed at the machine.
@@ -200,10 +233,12 @@ public sealed partial class SessionDriver
 
     // What the arm replaced and the generation it made, taken in the same step as the arm itself, so
     // Restore(saved, generation) puts back only while nothing armed or took the driver since.
-    public (Saved Before, long Generation) ArmAgent(DateTimeOffset now, string? agentPrincipal, string words, string? label) =>
-        Swap(SessionDrivers.Agent, now, agentPrincipal, null, false, words, false, null, label);
+    // notify: false arms without raising Changed, for a caller inside a typing fence that a synchronous recommit could wait on; the source
+    // still attributes the prompt when it observes the turn (the mailbox doorbell, AttributedDoorbellComposer).
+    public (Saved Before, long Generation) ArmAgent(DateTimeOffset now, string? agentPrincipal, string words, string? label, bool notify = true) =>
+        Swap(SessionDrivers.Agent, now, agentPrincipal, null, false, words, false, null, label, notify);
 
-    (Saved Before, long Generation) Swap(string by, DateTimeOffset? pending, string? agentPrincipal, string? opening, bool resumed, string? words, bool toCome, long? onlyAt, string? label = null)
+    (Saved Before, long Generation) Swap(string by, DateTimeOffset? pending, string? agentPrincipal, string? opening, bool resumed, string? words, bool toCome, long? onlyAt, string? label = null, bool notify = true)
     {
         bool changed;
         Saved was;
@@ -226,7 +261,7 @@ public sealed partial class SessionDriver
             made = generation;
             changed = before != ShownLocked();
         }
-        if (changed) { owner.Raise(id); }
+        if (changed && notify) { owner.Raise(id); }
         return (was, made);
     }
 
@@ -249,7 +284,7 @@ public sealed partial class SessionDriver
 
     // onlyAt: put back only while the arm of that generation is still waiting for its prompt; one that was
     // spent, or replaced by a later arm, is left as it is.
-    public void Restore(Saved saved, long? onlyAt = null)
+    public void Restore(Saved saved, long? onlyAt = null, bool notify = true)
     {
         bool changed;
         lock (gate)
@@ -261,7 +296,7 @@ public sealed partial class SessionDriver
             generation++;
             changed = before != ShownLocked();
         }
-        if (changed) { owner.Raise(id); }
+        if (changed && notify) { owner.Raise(id); }
     }
 
     // The session as it is now. A new turn (a new message from the person or an agent) decides who
@@ -334,6 +369,19 @@ public sealed partial class SessionDriver
             {
                 (agentPrompt, agentPromptLabel, awaitingAgentPrompt) = (said, awaitingLabel, false);
             }
+            // A new prompt that is expected inbox mail, word for word: the agent's, with its sender; spent.
+            else if (said is not null && said != lastMessage && expectedMail.Count > 0 && full.Activity.UserMessage is { } shown)
+            {
+                expectedMail.RemoveAll(e => now - e.At >= ExpectedFor);
+                var i = expectedMail.FindIndex(e => MailMatches(e.Words, shown));
+                if (i >= 0)
+                {
+                    (agentPrompt, agentPromptLabel) = (said, expectedMail[i].Label);
+                    spentMail.Add((expectedMail[i].Key, now));
+                    if (spentMail.Count > MaxExpectedMail) { spentMail.RemoveAt(0); }
+                    expectedMail.RemoveAt(i);
+                }
+            }
             if (prompts is not null) { lastPrompts = prompts; }
             lastMessage = said;
             turnKey = turn;
@@ -385,6 +433,14 @@ public sealed partial class SessionDriver
         return (cut ?? Cut(shown))
             && (words.StartsWith(said, StringComparison.Ordinal)
                 || Enumerable.Range(1, said.Length - 1).Any(i => said[i - 1] == ' ' && Attachments().IsMatch(said[..(i - 1)]) && words.StartsWith(said[i..], StringComparison.Ordinal)));
+    }
+
+    // Inbox mail is delivered as its own words, one text block, nothing put before them: exactly those words, or (a long message's prompt cut
+    // to its limit) their start. Never Matches' attachment branch: a person's "@file <the words>" is the person's.
+    static bool MailMatches(string words, string shown)
+    {
+        var said = Collapse(shown);
+        return said == words || Cut(shown) && said.Length > 0 && words.StartsWith(said, StringComparison.Ordinal);
     }
 
     [GeneratedRegex(@"^(?:@\S+|(?:\[Image #\d+\])+)(?: (?:@\S+|(?:\[Image #\d+\])+))*$")]

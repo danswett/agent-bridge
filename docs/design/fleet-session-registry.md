@@ -218,7 +218,8 @@ All members are required unless noted.
   starts at 1 in each epoch and rises by one per snapshot. Neither needs to be stored across a
   restart (see "Freshness and replay").
 * **truncated and total.** `truncated: true` when the host has more usable live session IDs than it may
-  publish, or discovery is held for an agent kind. Held rows are omitted; `total` is absent during
+  publish, or discovery is held for an agent kind. Held kinds' rows stay published (their sessions are still read each pass),
+  so they remain findable, and the record says absence is unknown; `total` is absent during
   a hold because the usable count is unknown. Otherwise `total` is the usable count for count/byte
   truncation. Invalid IDs are skipped and counted in host status.
   See "Size and paging".
@@ -308,7 +309,7 @@ wired to `fleet.list`. Signature checks are still to come (#1776).
 * Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
   discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,
   fixed 75 ms window that never slides. Observers drain during put I/O; in-flight changes recheck the newest
-  view; agents held before or after the snapshot are omitted and the record is marked truncated. Unchanged content heartbeats every 20 s; backoff survives reconnects
+  view; agents held before or after the snapshot keep their rows and the record is marked truncated. Unchanged content heartbeats every 20 s; backoff survives reconnects
   and retries quiet sources. State is host-process memory; observers dispose on disconnect/cancel, with existing
   node-offline semantics. Timing starts at source observation, not filesystem discovery or live network latency.
 * The relay marks a machine's held session record offline when its host socket closes, and sets `online: false`
@@ -502,7 +503,11 @@ different account cannot read it. Completed baselines, including empty ones, rep
 An offline machine appears in the list (name, `online: false`, last seen) so a reader can say
 "machine is off". Its sessions are not served as live: the relay drops them from memory when the
 host goes offline. A reconnecting host can appear online before its full snapshot arrives;
-no sessions are invented in that interval.
+no sessions are invented in that interval, and `fleet.list` marks a machine in the relay's presence `connecting: true` until its current signed
+record is in (its `state` is as before: `online`, or `offline` while only cached history is shown). A machine not in presence that said how it
+starts carries `start` (`boot` or `logon`) from the relay's roster. Both are for the Fleet page,
+which reads the roster only (owner, Dec 15); a machine's launch offers stay on `fleet.list`
+`launchOptions`.
 
 A reader may keep its last copy of a machine's record as a **cache**, with a maximum age of 24 h
 measured on a monotonic clock (then deleted; a wall-clock correction does not change it, #3262). Cached records are always marked `stale: true` and `online: false` in `fleet.list`

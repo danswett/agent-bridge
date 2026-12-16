@@ -31,10 +31,14 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan WarmUpRetryEvery = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan WarmUpRetryBudget = TimeSpan.FromSeconds(180);
-    // How long a local caller without --wait holds a remote launch: in the worst case four attempts of 70 s each (roster read 30 s, relay open 10 s,
-    // relay request 30 s), each retry 60 s after the previous refusal (460 s), plus margin. Without it the 15-second pipe default would report a
+    // How long the relay request of a launch without a watch waits for the target's answer: its start plus the 20 s ready wait, with margin.
+    public static readonly TimeSpan RequestWait = TimeSpan.FromSeconds(90);
+    // How long a local caller without --wait holds a remote launch: in the worst case four attempts of 130 s each (roster read 30 s, relay open 10 s,
+    // relay request 90 s), each retry 60 s after the previous refusal (700 s), plus margin. Without it the 15-second pipe default would report a
     // warm-up retry as unconfirmed.
-    public static readonly TimeSpan CallerWait = TimeSpan.FromMinutes(8);
+    public static readonly TimeSpan CallerWait = TimeSpan.FromMinutes(12);
+    // Fixed-code lines for each remote launch attempt (request, target, outcome, reason code or failure type); never free text from the peer.
+    public Action<string>? Log { get; init; }
     public IScopedFleetRoster? AvailabilityRoster { get; init; }
     public LaunchSlotResponder? SlotResponder { get; init; }
     readonly TimeProvider time = clock ?? TimeProvider.System;
@@ -63,7 +67,11 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         Pin? pin = null;
         for (var k = 1; ; k++)
         {
-            var (receipt, sent) = await AttemptAsync(caller, input, pin, ct);
+            var cause = new System.Runtime.CompilerServices.StrongBox<string?>();
+            var attempted = time.GetTimestamp();
+            var (receipt, sent) = await AttemptAsync(caller, input, pin, ct, cause);
+            Log?.Invoke(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"fleet remote launch: request={input.Request:D} target={Short(input.Target)} attempt={k} outcome={receipt.Result.Outcome.ToString().ToLowerInvariant()} {(cause.Value is { } why ? "cause=" + why : "reason=" + (receipt.Reason ?? "none"))} ms={(long)time.GetElapsedTime(attempted).TotalMilliseconds}"));
             var refused = time.GetUtcNow();
             pin ??= sent;
             var slot = start + k * WarmUpRetryEvery;
@@ -75,7 +83,11 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         }
     }
 
-    async Task<(FleetLaunchReceipt Receipt, Pin? Sent)> AttemptAsync(AgentCredential caller, FleetLaunchInput input, Pin? pin, CancellationToken ct)
+    // A device or node id shortened to its first eight hex digits, for logs.
+    static string Short(string? target) => target is null ? "none" : (target.StartsWith("agent_bridge_", StringComparison.Ordinal) ? target[13..] : target) is { Length: >= 8 } id ? id[..8] : "other";
+
+    async Task<(FleetLaunchReceipt Receipt, Pin? Sent)> AttemptAsync(AgentCredential caller, FleetLaunchInput input, Pin? pin, CancellationToken ct,
+        System.Runtime.CompilerServices.StrongBox<string?> cause)
     {
         // A refusal before anything is sent is the source host's own refused use: it is audited here with the same row and the same hourly limiter every other
         // refused launch uses (LocalApi.AuditRefusal, the function the receiver audit of #4170 also writes through). If the row cannot be written, that is the refusal.
@@ -105,23 +117,44 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, FleetGrantLaunch.Ungranted(input)); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         HashSet<string>? available = null;
+        string? unread = null;
         var source = link.Self;
         if (AvailabilityRoster is { } roster)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
             using var fresh = RegistryReads.Scope(true);
-            try
+            // Eng (#7524 follow-up): a failed roster read is read once more within the same 30 s. Owner (Dec 14): a launch is never refused for the
+            // host's own bookkeeping, so a roster that still can't be read only skips this precheck. The target must still be a present host, and an
+            // offline one answers target-offline from the send itself.
+            for (var read = 1; available is null && unread is null; read++)
             {
-                var snapshot = await roster.ReadScopedAsync(deadline.Token);
-                deadline.Token.ThrowIfCancellationRequested();
-                if (snapshot.FleetScope != account) { return Refuse("policy"); }
-                available = (HashSet<string>)snapshot.CompleteRead(() => snapshot.Machines.Where(m => m.Online)
-                    .Select(m => m.Id).ToHashSet(StringComparer.Ordinal));
+                try
+                {
+                    var snapshot = await roster.ReadScopedAsync(deadline.Token);
+                    deadline.Token.ThrowIfCancellationRequested();
+                    if (snapshot.FleetScope != account) { return Refuse("policy"); }
+                    available = (HashSet<string>)snapshot.CompleteRead(() => snapshot.Machines.Where(m => m.Online)
+                        .Select(m => m.Id).ToHashSet(StringComparer.Ordinal));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
+                    or InvalidOperationException or TimeoutException or OperationCanceledException)
+                {
+                    if (ct.IsCancellationRequested) { return Refuse("unavailable"); }
+                    var why = RosterCause(e);
+                    // Dec 15: a sending host that has just restarted or updated is briefly still publishing its own registry update.
+                    // That is waited out, a read every PendingRetry until the same 30 s deadline, not counted as one of the two failures.
+                    if (why is "roster-publicationPending" or "roster-registryUnavailable" && !deadline.IsCancellationRequested)
+                    {
+                        try { await Task.Delay(PendingRetry, time, deadline.Token); read--; continue; }
+                        catch (OperationCanceledException) { }
+                    }
+                    if (ct.IsCancellationRequested) { return Refuse("unavailable"); }
+                    if (read >= 2 || deadline.IsCancellationRequested) { unread = why; RosterRefused?.Invoke(why); }
+                }
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
-                or InvalidOperationException or TimeoutException or OperationCanceledException)
-            { return Refuse("unavailable"); }
+            if (unread is not null)
+            { Log?.Invoke($"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
             if (!On()) { return Refuse("kill-switch"); }
             if (link.Account != account || link.Self != source) { return Refuse("policy"); }
@@ -178,14 +211,18 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             var receipt = FleetLaunchCommands.ReadReceipt(reply);
             // The peer's receipt is rebuilt from fixed fields only (outcome, canonical session id, permissions, counters, a fixed reason code): no free-text
             // reason, no peer cwd or trust question is passed through. Anything that does not fit is not a result this host can show.
-            return Normalize(receipt, input) is { } peer ? (peer, (account, source, device)) : Unconfirmed();
+            return Normalize(receipt, input) is { } peer ? (peer, (account, source, device)) : Unconfirmed("invalid-receipt");
         }
         catch (LitePeerNotTrustedException) { return Refuse("peer-not-trusted"); }
         catch (LitePeerOfflineException) { return Refuse("target-offline"); }
-        catch (Exception) { return Unconfirmed(); }
+        catch (Exception e) { return Unconfirmed(e.GetType().Name); }
         finally { watching.Cancel(); await watcher; }
 
-        (FleetLaunchReceipt, Pin?) Unconfirmed() => (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input, null), null);
+        (FleetLaunchReceipt, Pin?) Unconfirmed(string why)
+        {
+            cause.Value = why;
+            return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input, null), null);
+        }
     }
 
     static FleetLaunchReceipt? Normalize(FleetLaunchReceipt? r, FleetLaunchInput input)
@@ -201,12 +238,17 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         if (r.Registered && (r.Result.Outcome != LaunchOutcome.Started || session is null || r.Permissions is null)) { return null; }
         var caps = r.Caps is { } c && c.Hourly is > 0 and <= 1000 && c.Daily is > 0 and <= 5000 && c.Live is > 0 and <= 100 ? c : null;
         var usage = r.Usage is { } u && u.Hourly >= 0 && u.Daily >= 0 && u.Live >= 0 ? u : null;
-        // A reason outside the fixed refusal codes is never shown: any unknown one becomes the one generic code, "policy".
-        var code = r.Reason is null ? null : FleetLaunchCommands.Reasons.Contains(r.Reason, StringComparer.Ordinal) ? r.Reason : "policy";
+        // A reason outside the fixed codes is never shown: an unknown one becomes the generic code, "unconfirmed" for an
+        // unconfirmed result and "policy" for any other.
+        var code = r.Reason is null ? null : FleetLaunchCommands.Reasons.Contains(r.Reason, StringComparer.Ordinal) ? r.Reason
+            : r.Result.Outcome == LaunchOutcome.Unconfirmed ? "unconfirmed" : "policy";
         return new(input.Request, input.Grant, r.Generation, new(r.Result.Outcome) { Session = session }, r.Permissions, r.Registered, usage, caps, code);
     }
 
     // A 32-hex device id, or the 29-character node id (agent_bridge_ + first 16 hex) resolved against present hosts only.
+    // RosterStats: each launch whose roster read failed (its availability precheck skipped), by its cause.
+    internal Action<string>? RosterRefused { get; init; }
+
     string? Resolve(string? target)
     {
         if (target is null) { return null; }
@@ -216,4 +258,23 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var matches = hosts.Where(id => id.StartsWith(target[13..], StringComparison.Ordinal)).Distinct().ToList();
         return matches.Count == 1 ? matches[0] : null;
     }
+
+    // Which roster refusal stopped a launch, as a fixed word for the sending host's log line (Dec 15: the type alone,
+    // roster-InvalidOperationException, could not say which of eight refusals it was). Never the message, which can name accounts.
+    internal static readonly TimeSpan PendingRetry = TimeSpan.FromMilliseconds(250);
+
+    internal static string RosterCause(Exception e) => "roster-" + (e.Message switch
+    {
+        var m when m.StartsWith("refused: off:", StringComparison.Ordinal) => "off",
+        var m when m.StartsWith("refused: notConnected:", StringComparison.Ordinal) => "notConnected",
+        var m when m.StartsWith("refused: notSameAccount:", StringComparison.Ordinal) => "notSameAccount",
+        var m when m.Contains("isn't connected to the relay", StringComparison.Ordinal) => "disconnected",
+        var m when m.Contains("connection changed", StringComparison.Ordinal) => "connectionChanged",
+        var m when m.Contains("account changed", StringComparison.Ordinal) || m.Contains("no authenticated account scope", StringComparison.Ordinal) => "accountChanged",
+        var m when m.Contains("still being published", StringComparison.Ordinal) => "publicationPending",
+        var m when m.Contains("local fleet registry unavailable", StringComparison.Ordinal) => "registryUnavailable",
+        var m when m.Contains("membership changed", StringComparison.Ordinal) => "membershipChanged",
+        var m when m.Contains("retained fleet", StringComparison.Ordinal) => "retainedChanged",
+        _ => e.GetType().Name,
+    });
 }

@@ -1082,6 +1082,33 @@ public sealed partial class ReplyFlowTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_lane_retry_to_a_session_with_no_transcript_yet_is_typed_once_after_a_stale_run_logged_only_at_its_marks()
+    {
+        var (transcript, _) = await FreshAsync(pid => pid == 101 ? CopilotIdle : null);
+        injector.OnInject = plan => Fixture.Append(transcript, Prompt(plan.Sends[0].Text));
+        var logs = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var replier = new ReplyService(source, f.Processes, probe, new NoGuard(), injector, new ReplyOptions
+        {
+            CopilotHome = f.CopilotHome,
+            PlatformSupported = true,
+        }, logs.Enqueue);
+        ReplyRequest Attempt(bool current) => new() { Id = FreshSession, Request = Guid.NewGuid().ToString(), Text = "hello there", StillCurrent = () => current };
+
+        for (var i = 0; i < 35; i++) { Assert.Equal(AnswerOutcome.Stale, (await replier.ReplyAsync(Attempt(false))).Outcome); }
+        // The tester's loop: a current lane retry to a session launched with no prompt was judged stale at its last look, every time.
+        var delivered = await replier.ReplyAsync(Attempt(true));
+
+        Assert.Equal(AnswerOutcome.Delivered, delivered.Outcome);
+        Assert.Single(injector.Plans);
+        var stale = logs.Where(l => l.Contains(": stale (", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(4, stale.Length);
+        Assert.Contains("3 in a row", stale[2]);
+        Assert.Contains("30 stale attempts in a row", stale[3]);
+        Assert.Single(logs, l => l.Contains(": delivered; after 35 stale attempts in a row", StringComparison.Ordinal));
+        Assert.Equal(5, logs.Count(l => l.Contains(" timings (", StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public async Task A_first_reply_is_held_with_words_for_the_phone_while_the_window_asks_whether_to_trust_its_folder()
     {
         var (transcript, ch) = await FreshAsync(pid => pid == 101 ? CopilotTrustQuestion : null);

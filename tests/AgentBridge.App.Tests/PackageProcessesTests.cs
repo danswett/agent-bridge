@@ -1,4 +1,5 @@
 using AgentBridge.App.Core;
+using AgentBridge.Host.Core.Processes;
 using Xunit;
 
 public sealed class PackageProcessesTests
@@ -182,14 +183,78 @@ public sealed class PackageProcessesTests
     [Theory]
     [InlineData("agent-bridge-host", "mcp", false, true)]
     [InlineData("agent-bridge-host", "mcp", true, false)]
-    [InlineData("agent-bridge-host", "mcp --profile work", true, true)]
+    [InlineData("agent-bridge-host", "keeper --profile work", true, true)]
+    [InlineData("agent-bridge-host", "migrate", true, true)]
+    [InlineData("agent-bridge-host", "rollback", true, true)]
+    [InlineData("agent-bridge-host", "migration status", true, true)]
+    [InlineData("agent-bridge-host", "--session-console pipe", true, true)]
+    [InlineData("agent-bridge-host", "--probe-custodian lease.json 1000 codex", true, true)]
+    [InlineData("agent-bridge-host", "hooks install --agent codex", true, true)]
+    [InlineData("agent-bridge-host", "hooks remove --agent claude", true, true)]
+    [InlineData("agent-bridge-host", "hooks cleanup", true, true)]
+    [InlineData("agent-bridge-host", "sign-in --relay https://relay.example", true, true)]
+    [InlineData("agent-bridge-host", "config set messageDelivery.mailbox off", true, true)]
+    [InlineData("agent-bridge-host", "workspace add \"C:\\Agent Data\"", true, true)]
+    [InlineData("agent-bridge-host", "peers pin 0123456789abcdef", true, true)]
+    [InlineData("agent-bridge-host", "roster-pin accept", true, true)]
+    [InlineData("agent-bridge-host", "host-sign init", true, true)]
+    [InlineData("agent-bridge-host", "grants issue --session-id 0123456789abcdef", true, true)]
+    [InlineData("agent-bridge-host", "shadow run", true, true)]
+    [InlineData("agent-bridge-host", "setup-unattended", true, true)]
+    [InlineData("agent-bridge-host", "disable-unattended", true, true)]
+    [InlineData("agent-bridge-host", "audit archive", true, true)]
+    [InlineData("agent-bridge-host", "whoami --profile work", true, true)]
+    [InlineData("agent-bridge-host", "agents lite kill", true, true)]
+    [InlineData("agent-bridge-host", "agents adopt 0123456789abcdef", true, true)]
+    [InlineData("agent-bridge-host", "audit \"archive\"", true, true)]
+    [InlineData("agent-bridge-host", "send --session-id 0123456789abcdef --text-file m.txt", false, true)]
     [InlineData("agent-bridge-host", "\"mcp\"", true, true)]
+    [InlineData("agent-bridge-host", "\"send\" --text-file m.txt", true, true)]
+    [InlineData("agent-bridge-host", "se\"nd\" --text-file m.txt", true, true)]
+    [InlineData("agent-bridge-host", "Send --text-file m.txt", true, true)]
+    [InlineData("agent-bridge-host", "", true, true)]
+    [InlineData("agent-bridge-host", null, true, true)]
     [InlineData("agent-bridge-hostw", "mcp", true, true)]
-    public void An_unreadable_or_noncanonical_mcp_process_still_blocks(string name, string args, bool image, bool started)
+    public void An_unreadable_or_noncanonical_mcp_process_still_blocks(string name, string? args, bool image, bool started)
     {
         var observed = Process(20, name, args);
         observed = observed with { Image = image ? observed.Image : null, StartedAt = started ? observed.StartedAt : null };
         Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [observed]));
+    }
+
+    // Seen Dec 13 to 15: a busy machine always runs one of these, and each refused the update as an unknown host.
+    [Theory]
+    [InlineData("send --session-id 0123456789abcdef --text-file m.txt")]
+    [InlineData("inbox read --session-id 0123456789abcdef --through m7")]
+    [InlineData("fleet list")]
+    [InlineData("fleet end 0123456789abcdef")]
+    [InlineData("mcp --profile work")]
+    // Dec 16: a quoted path or text after the verb, or any other verb, made the run an unknown host.
+    [InlineData("send --session-id 0123456789abcdef --text-file \"C:\\Agent Data\\m.txt\"")]
+    [InlineData("send --session-id 0123456789abcdef --text \"hello there\"")]
+    [InlineData("inbox read --session-id 0123456789abcdef --profile \"work\"")]
+    [InlineData("inbox purge --session-id 0123456789abcdef")]
+    [InlineData("fleet launch --role coder --prompt-file \"C:\\Agent Data\\p.md\"")]
+    [InlineData("fleet options set x")]
+    [InlineData("status")]
+    [InlineData("watch --json")]
+    [InlineData("audit")]
+    [InlineData("audit gate --since 2026-12-16T00:00:00Z")]
+    [InlineData("devbox status")]
+    public void A_cli_client_run_is_not_a_serving_profile(string args)
+    {
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [Process(20, "agent-bridge-host", args)]));
+        Assert.Empty(HostManager.HostsFromApp(Root, [new(20, Path.Combine(Root, "agent-bridge-host.exe"), $"\"agent-bridge-host.exe\" {args}", DateTimeOffset.UnixEpoch)]));
+    }
+
+    [Fact]
+    public void Only_cli_clients_that_end_on_their_own_are_waited_for()
+    {
+        NativeHostProcesses.Observed Run(int pid, string args, string? folder = null) =>
+            new(pid, Path.Combine(folder ?? Root, "agent-bridge-host.exe"), $"\"agent-bridge-host.exe\" {args}", DateTimeOffset.UnixEpoch);
+        Assert.Equal([1, 2], PackageProcesses.Clients(Root, 9, [Run(1, "send --session-id 0123456789abcdef --text-file \"C:\\Agent Data\\m.txt\""), Run(2, "fleet launch"),
+            Run(3, "mcp"), Run(4, "mcp --profile work"), Run(5, "keeper --profile work"), Run(6, "serve"), Run(7, "fleet list", Root + "-other"),
+            Run(9, "fleet list"), Run(8, "send") with { StartedAt = null }]));
     }
 
     [Fact]

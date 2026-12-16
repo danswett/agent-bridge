@@ -32,6 +32,10 @@ param production = {
   customDomain: 'relay.bad-duck.com'
   extraCustomDomains: ['relay.slipgates.com']
   blobStorageName: 'abblobprodwus2'
+  // Production's 30-day feedback retention is locked: the deploy leaves it alone (#7446).
+  feedbackRetentionLocked: true
+  // The relay's create-only feedback role was assigned before the template named it: adopt that assignment (#7446).
+  feedbackAccessName: 'cef7828f-1393-4b80-a198-0b0e3e26ab50'
   rosterStorageName: 'abrosterprodwus2'
 }
 
@@ -44,6 +48,13 @@ param staging = {
   customDomain: 'relay-staging.slipgates.com'
   blobStorageName: 'abblobstgwus2'
   rosterStorageName: 'abrosterstgwus2'
+  // Role seats (roleSeatsV1, docs/relay-deploy.md): staging first; production after staging's what-if, deploy and smoke.
+  roleSeats: true
+  // Review records (reviewRecordsV1, docs/design/review-records.md; needs roleSeats): the reviewrecords table, its table-scoped
+  // data role and Relay__ReviewRecords__*. Staging first; production after #7306. Provisioning only: the relay on main does not read
+  // these settings until S2b-1 (#7288) ships, and hosts send no review messages until their review settings are on. The GitHub
+  // webhook (githubWebhook) is a later step, once its Key Vault secret exists.
+  reviewRecords: true
   feedbackReaderIdentityName: 'id-agent-bridge-feedback-reader-staging'
   minReplicas: 0
   maxReplicas: 1

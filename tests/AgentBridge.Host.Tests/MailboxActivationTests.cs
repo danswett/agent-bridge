@@ -59,7 +59,7 @@ public sealed partial class MailboxActivationTests : IDisposable
             if (plan.Final?.Invoke() is not null) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "stopped")); }
             Sent.Add(send);
             if (send.Enter && Next.Enter is { } status) { return Task.FromResult(new InjectionResult(status, "lost")); }
-            Rows = send.Enter ? Box() : Box(send.Text, Next.Width, Next.Width + 3);
+            Rows = send.Enter || send.Text.EndsWith('\u0015') ? Box() : Box(send.Text, Next.Width, Next.Width + 3); // Ctrl+U: a clear
             if (!send.Enter) { AfterPaste?.Invoke(); }
             if (!send.Enter && PasteResult is { } pasted) { return Task.FromResult(pasted); }
             return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "ok") { TextWritten = send.Text.Length, TextFingerprint = InjectionResult.Fingerprint(send.Text) });
@@ -148,12 +148,105 @@ public sealed partial class MailboxActivationTests : IDisposable
         console.Rows = Box(Ring); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
+    // Owner P0 (Dec 14): an Enter the CLI absorbed leaves the pointer in the box; only text this composer wrote whole and entered, read
+    // back exactly in the same incarnation, is entered again. Other words spend the evidence; a recovered or never-entered ring has none.
+    [Fact]
+    public void Only_its_own_entered_pointer_still_in_the_box_is_entered_again()
+    {
+        var composer = Composer();
+        Assert.False(composer.ReenterOwn(S, Ring, () => true)); // nothing entered yet
+        Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        console.Rows = Box(Ring); // absorbed: still there
+        Assert.False(composer.ReenterOwn(S, "other", () => true));
+        Assert.False(composer.ReenterOwn(S, Ring, () => false));
+        Assert.True(composer.ReenterOwn(S, Ring, () => true));
+        Assert.Equal([false, true, true], console.Sent.Select(s => s.Enter));
+        console.Rows = Box(Ring + " and more"); Assert.False(composer.ReenterOwn(S, Ring, () => true));
+        console.Rows = Box(Ring); Assert.False(composer.ReenterOwn(S, Ring, () => true)); // spent on the other box
+        console.Rows = Box(); Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        console.Rows = Box(Ring); source.Process = new(42, Started.AddSeconds(1)); Assert.False(composer.ReenterOwn(S, Ring, () => true)); // another incarnation
+        source.Process = new(42, Started); console.Rows = Box(); Assert.False(Interrupted().ReenterOwn(S, Ring, () => true)); // never entered
+        Assert.Equal(3, console.Sent.Count(s => s.Enter));
+    }
+
+    // Chief S54 (Dec 15): after a host restart the composer has no write evidence; a recovered ring's journal incarnation stands in for it
+    // only when it is the live one, and the exact one-row read still gates the Enter.
+    [Fact]
+    public void A_recovered_ring_is_entered_again_only_for_its_own_live_incarnation_on_an_exact_read()
+    {
+        var composer = Composer();
+        var mine = (42, Started.UtcTicks);
+        console.Rows = Box(Ring);
+        Assert.False(composer.ReenterOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ReenterOwn(S, Ring, () => true, (43, Started.UtcTicks)));
+        console.Rows = Box(Ring + " and more"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
+        console.Rows = Box("a person's words"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
+        console.Rows = Box(Ring); Assert.False(composer.ReenterOwn(S, Ring, () => false, mine));
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+        Assert.True(composer.ReenterOwn(S, Ring, () => true, mine));
+        console.Rows = Box(Ring); Assert.True(composer.ReenterOwn(S, Ring, () => true)); // its own Enter is now this process's evidence
+        Assert.Equal(2, console.Sent.Count(s => s.Enter));
+    }
+
+    // The restart also lost the real final-effect fence's paste anchor: a recovered Enter takes the paste's fresh proof (guard, running
+    // incarnation, launch not held, a readable transcript asking nothing and ending at a complete event) and anchors later keys on it.
+    [Theory, InlineData("ok"), InlineData("held"), InlineData("asking"), InlineData("partial"), InlineData("no-transcript")]
+    public void A_recovered_rings_Enter_takes_the_real_fences_fresh_proof(string why)
+    {
+        var transcript = Path.Combine(folder, "session-state", S, "events.jsonl"); Directory.CreateDirectory(Path.GetDirectoryName(transcript)!);
+        if (why != "no-transcript")
+        {
+            File.WriteAllText(transcript, (why == "asking" ? "{\"type\":\"tool.execution_start\",\"data\":{\"toolName\":\"ask_user\",\"toolCallId\":\"q\"}}\n" : "")
+                + "{\"type\":\"user.message\",\"data\":{\"content\":\"before\"}}\n" + (why == "partial" ? "{\"type\":\"user.message\",\"data\":{\"content\":\"mi" : ""));
+        }
+        var composer = new CopilotDoorbellComposer(source.GetForDelivery, source.ProcessOf, console, null,
+            LiteComposition.KeyFence(folder, new Guard(), new Running(), _ => why == "held" ? "launch-held" : null));
+        console.Rows = Box(Ring); Assert.Equal(why == "ok", composer.ReenterOwn(S, Ring, () => true, (42, Started.UtcTicks)));
+        if (why == "ok") { console.Rows = Box(Ring); Assert.True(composer.ReenterOwn(S, Ring, () => true)); } // anchored: a later key holds on it
+        Assert.Equal(why == "ok" ? 2 : 0, console.Sent.Count(s => s.Enter));
+    }
+
     [Fact]
     public void Recovery_keeps_its_ownership_through_a_box_still_drawing_its_text()
     {
         var composer = Interrupted();
         console.Rows = Box(Ring[..Ring.IndexOf(' ', 30)]); Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
         console.Rows = Box(Ring); Assert.True(composer.SubmitOwnPrefix(S, Ring, () => true));
+    }
+
+    // Chief S54 P0 (Dec 16): a doorbell cut short in the paste, or left whole once its Enters are spent, is cleared with Ctrl+End then
+    // Ctrl+U and no Enter, only when this incarnation's idle box holds on one exact row a start of the caller's own line.
+    [Fact]
+    public void Only_a_start_of_its_own_line_on_one_exact_row_of_this_incarnations_idle_box_is_cleared()
+    {
+        var composer = Composer(); var mine = (42, Started.UtcTicks); var start = Ring[..Ring.IndexOf(' ', 30)];
+        Assert.False(composer.ClearOwn(S, Ring, () => true)); // an empty box
+        console.Rows = Box("a person's words"); Assert.False(composer.ClearOwn(S, Ring, () => true));
+        console.Rows = Box(Ring + " and more"); Assert.False(composer.ClearOwn(S, Ring, () => true));
+        console.Rows = Box(Ring, 60); Assert.False(composer.ClearOwn(S, Ring, () => true)); // two rows: Ctrl+U takes only one
+        console.Rows = Box(start);
+        Assert.False(composer.ClearOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ClearOwn(S, Ring, () => false, mine));
+        source.DeliveryStatus = SessionStatus.Working; Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); source.DeliveryStatus = null;
+        Assert.Empty(console.Sent);
+        Assert.True(composer.ClearOwn(S, Ring, () => true, mine));
+        console.Rows = Box(Ring); Assert.True(composer.ClearOwn(S, Ring, () => true));
+        Assert.Equal(["\u001b[1;5F\u0015", "\u001b[1;5F\u0015"], console.Sent.Select(s => s.Text));
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+    }
+
+    // No paste anchor survives a restart or a refused key, so a clear of its own words takes the real fence's fresh proof.
+    [Theory, InlineData("ok"), InlineData("held"), InlineData("asking")]
+    public void A_clear_with_no_paste_anchor_takes_the_real_fences_fresh_proof(string why)
+    {
+        var transcript = Path.Combine(folder, "session-state", S, "events.jsonl"); Directory.CreateDirectory(Path.GetDirectoryName(transcript)!);
+        File.WriteAllText(transcript, (why == "asking" ? "{\"type\":\"tool.execution_start\",\"data\":{\"toolName\":\"ask_user\",\"toolCallId\":\"q\"}}\n" : "")
+            + "{\"type\":\"user.message\",\"data\":{\"content\":\"before\"}}\n");
+        var composer = new CopilotDoorbellComposer(source.GetForDelivery, source.ProcessOf, console, null,
+            LiteComposition.KeyFence(folder, new Guard(), new Running(), _ => why == "held" ? "launch-held" : null));
+        console.Rows = Box(Ring[..Ring.IndexOf(' ', 30)]);
+        Assert.Equal(why == "ok", composer.ClearOwn(S, Ring, () => true, (42, Started.UtcTicks)));
+        Assert.Equal(why == "ok" ? 1 : 0, console.Sent.Count);
     }
 
     [Fact]
@@ -399,7 +492,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     public async Task The_lane_opens_the_host_mailbox_and_a_proven_reader_gets_mail_and_one_doorbell(string reader, string setting, string then)
     {
         if (!OperatingSystem.IsWindows()) { return; } // the queue store keeps items under DPAPI
-        if (then == "narrow") { console.Rows = Box(cells: 120); console.Next = (117, null); }
+        if (then == "narrow") { console.Rows = Box(cells: 100); console.Next = (97, null); }
         if (then == "notice-only") { source.Activity = new() { Turn = "before", UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)) }; }
         mode = setting; var (lane, pump) = Open(reader == "proven", then == "read-only"); using var owned = lane; await using var pumping = pump;
         Task Send(string words) => this.Send(lane, pump, words); await Send("private words");
@@ -426,7 +519,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(then is "unsettled" or "unreadable" or "clear-broken" or "notice-only" ? [] : [S], typed.Sent);
     }
 
-    [Theory, InlineData(120), InlineData(180)]
+    [Theory, InlineData(100), InlineData(180)]
     public async Task Repeated_doorbell_passes_journal_nothing_unless_the_pointer_fits_one_console_row(int columns)
     {
         if (!OperatingSystem.IsWindows()) { return; }

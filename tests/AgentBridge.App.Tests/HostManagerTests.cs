@@ -514,6 +514,8 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     public async Task Failed_update_recovers_after_an_old_hosts_probe_drain_outlasts_stop_and_start_budgets(bool logonTask, bool markerDisappears)
     {
         var clock = new FakeTimeProvider(Make.T0);
+        // Real-time bounds for a slow shared runner (#6926, #7246); the update's own timeouts run on the fake clock.
+        var slow = FakeHost.Patience * 3;
         var probe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var sessions = new SessionSource(new SessionSourceOptions { CopilotHome = app, ClaudeHome = app, CodexHome = app });
         var monitor = new UsageMonitor([new PendingUsage(probe.Task)], sessions,
@@ -538,11 +540,11 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         var applied = false;
         try
         {
-            var error = await Record.ExceptionAsync(() => m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true)).WaitAsync(TimeSpan.FromSeconds(15));
+            var error = await Record.ExceptionAsync(() => m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true)).WaitAsync(slow);
             var returnedAt = clock.GetUtcNow();
             clock.Advance(TimeSpan.FromSeconds(90));
             Assert.NotNull(drain);
-            await drain.WaitAsync(TimeSpan.FromSeconds(5));
+            await drain.WaitAsync(slow);
 
             Assert.True(await m.IsRunningAsync(), "an answering replacement must follow the old host's delayed clean exit");
             Assert.Equal(4343, host.Status.ProcessId);
@@ -573,6 +575,8 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     public async Task Update_recovery_tracks_the_original_process_and_yields_to_a_later_Stop(bool startKnown, bool reusePid, bool stuck = false, bool retryQuit = false)
     {
         var clock = new FakeTimeProvider(Make.T0);
+        // Real-time bounds for a slow shared runner (#6793, #7086-#7089); the update's own timeouts run on the fake clock.
+        var slow = FakeHost.Patience * 3;
         TaskCompletionSource waiting = Signal(), recovered = Signal(), retryQueued = Signal(), retryRelease = Signal();
         int pipeDown = 0, reused = 0, departed = 0, replacements = 0;
         Task? exiting = null;
@@ -590,12 +594,12 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         var update = m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true);
         try
         {
-            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await waiting.Task.WaitAsync(slow);
             Assert.False(update.IsCompleted);
             if (reusePid) { Volatile.Write(ref reused, 1); }
-            else if (!stuck) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            else if (!stuck) { await m.StopAsync().WaitAsync(slow); }
             else { clock.Advance(m.RecoveryReportTimeout); }
-            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(slow));
 
             if (stuck)
             {
@@ -607,19 +611,19 @@ public sealed partial class HostManagerTests : IAsyncLifetime
                 {
                     m.StopQueued = () => { retryQueued.TrySetResult(); retryRelease.Task.GetAwaiter().GetResult(); };
                     var retry = m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false, abandonUsageProbes: true);
-                    await retryQueued.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    await retryQueued.Task.WaitAsync(slow);
                     var quitLog = new List<string>();
-                    exiting = Task.Run(() => m.Quit(TimeSpan.FromSeconds(5), quitLog.Add));
+                    exiting = Task.Run(() => m.Quit(slow, quitLog.Add));
                     await Wait.UntilAsync(() => !m.UpdateUnderWay && m.CheckInstallationFilesAsync(null, new(clock)).IsCanceled, "Quit to cancel the retry's waits");
                     retryRelease.TrySetResult();
-                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retry.WaitAsync(TimeSpan.FromSeconds(5)));
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retry.WaitAsync(slow));
                     Volatile.Write(ref departed, 1);
                     await exiting;
                     Assert.True(await m.IsRunningAsync(), "Quit must recover this retry, not await an older canceled restart");
                     Assert.Empty(quitLog);
                 }
                 Volatile.Write(ref departed, 1);
-                await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await recovered.Task.WaitAsync(slow);
             }
             if (reusePid) { Assert.IsType<HostBusyException>(error); }
             if (!stuck && !reusePid)
@@ -637,8 +641,8 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         {
             m.StopQueued = null;
             retryRelease.TrySetResult();
-            await (exiting ?? m.StopAsync()).WaitAsync(TimeSpan.FromSeconds(5));
-            await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            await (exiting ?? m.StopAsync()).WaitAsync(slow);
+            await Record.ExceptionAsync(() => update.WaitAsync(slow));
         }
     }
 
@@ -1352,12 +1356,12 @@ public sealed partial class HostManagerTests : IAsyncLifetime
 
         if (pidReused)
         {
-            await Within(update, TimeSpan.FromSeconds(10));
+            await Within(update, FakeHost.Patience * 3);
             Assert.True(applied);
         }
         else
         {
-            var e = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => Within(update, TimeSpan.FromSeconds(10)));
+            var e = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => Within(update, FakeHost.Patience * 3));
             Assert.Contains("could not be reached to stop it and is still running", e.Message, StringComparison.Ordinal);
             Assert.False(applied);
             Assert.False(File.Exists(StopMarker));
@@ -1698,15 +1702,16 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(scheduler.Exists(m.TaskName));
     }
 
-    public sealed class ObservedTaskFolder(int? lookupError = null, int state = 4, int? stateError = null)
+    public sealed class ObservedTaskFolder(int? lookupError = null, int state = 4, int? stateError = null, bool enabled = true)
     {
         public ObservedTask GetTask(string name) => lookupError is { } error
             ? throw new System.Runtime.InteropServices.COMException("private scheduler lookup detail", error)
-            : new ObservedTask(state, stateError);
+            : new ObservedTask(state, stateError) { Enabled = enabled };
     }
 
     public sealed class ObservedTask(int state, int? error)
     {
+        public bool Enabled { get; init; } = true;
         public int State => error is { } failure
             ? throw new System.Runtime.InteropServices.COMException("private scheduler state detail", failure)
             : state;
@@ -1725,6 +1730,19 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.Equal(running, scheduler.ObserveRunning("test"));
         Assert.Equal(running, scheduler.IsRunning("test"));
         Assert.Equal(error is null, scheduler.Exists("test"));
+    }
+
+    [Theory]
+    [InlineData(unchecked((int)0x80070002), true, false)]
+    [InlineData(null, false, false)]
+    [InlineData(null, true, true)]
+    public void A_task_a_person_disabled_or_that_is_gone_is_not_enabled(int? error, bool enabled, bool expected)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        ILogonTasks scheduler = new WindowsLogonTasks(new ObservedTaskFolder(error, enabled: enabled));
+
+        Assert.Equal(expected, scheduler.IsEnabled("test"));
     }
 
     [Fact]

@@ -28,6 +28,9 @@ public interface IUpdater
     PackageDigest? PendingDigest => null;
     Task DownloadAsync(Action<int> progress);
     bool ReportsDownloadFacts => false;
+    // D3c (update-coordinator.md C3): the install goes through the slots and leaves the hosts running. False unless the
+    // activation setting is on (C2); every legacy gate then applies as before.
+    bool KeepsHostRunning => false;
     Task DownloadAsync(Action<int> progress, Action<long, long?> bytes) => DownloadAsync(progress);
     // The release downloaded and ready to apply: the one the last check found, once downloaded.
     // Null when a later check (or a change of feed) has found another since, or none.
@@ -38,6 +41,13 @@ public interface IUpdater
     // handedOver: called once the installer has started, just before the app exits, so the next
     // start knows an install was attempted (#1167); never when anything threw first.
     void ApplyAndRestart(string version, Action? handedOver = null);
+    // The install mode the gates were passed in (D3c): refused when it has changed since, so a slot install never falls back to
+    // the legacy hand-over with its host left running, nor a legacy one, its host stopped, goes through the slots.
+    void ApplyAndRestart(string version, Action? handedOver, bool keepsHostRunning)
+    {
+        if (keepsHostRunning != KeepsHostRunning) { throw new InvalidOperationException("the install's mode changed while it was prepared; nothing was installed"); }
+        ApplyAndRestart(version, handedOver);
+    }
     // Where releases come from now (the feed, and Include pre-releases): what a check found, or a
     // download fetched, belongs to it.
     string Source => "";
@@ -112,13 +122,9 @@ public sealed partial class SettingsViewModel : Observable
         AppVersion = appVersion;
         this.defaultRelay = defaultRelay;
         RelayEditable = relayEditable;
-        // A release build signs in to its own build's relay. A saved production name (bad-duck, before the move to slipgates)
-        // gives way to it; any other saved relay (staging, self-hosted) is kept and shown, never swapped for production.
-        // The host's relay.txt is the relay this profile last signed in to, so it counts as saved too (the app's own preference wins).
-        var saved = prefs().Relay;
-        var kept = relayEditable ? null : KeptRelay(saved) ?? KeptRelay(HostRelay(manager.Layout.ProfileFolder));
-        relayUrl = relayEditable ? saved ?? defaultRelay : kept ?? defaultRelay;
-        RelayKept = kept is not null;
+        // There is one relay (owner, Dec 15): an installed release build signs in to its own build's relay, whatever was saved before
+        // (a staging or self-hosted relay, the host's relay.txt). Only a development copy, whose relay can be typed, keeps its own.
+        relayUrl = relayEditable ? prefs().Relay ?? defaultRelay : defaultRelay;
         trust = TrustEditor.For(host);
         trust.Changed += Refresh;
         host.Changed += Refresh;
@@ -169,16 +175,6 @@ public sealed partial class SettingsViewModel : Observable
     public string Profile => manager.Layout.Profile;
     public string? AgentHaBridge => Status?.AgentHaBridge;
     public bool HasAgentHaBridge => !string.IsNullOrEmpty(Status?.AgentHaBridge);
-    public string? HomeAssistantRefused
-    {
-        get
-        {
-            const string command = """& "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" ha token set""";
-            return Status?.HomeAssistant?.Replace("`agent-bridge-host ha token set`",
-                $"`{command}` (or pipe it: `Get-Clipboard | {command}`)", StringComparison.Ordinal);
-        }
-    }
-    public bool HasHomeAssistantRefused => !string.IsNullOrEmpty(Status?.HomeAssistant);
     public bool RestartRequired => Status?.RestartRequired == true;
     public bool ElevatedWarning => Status?.Elevated == true;
 
@@ -321,33 +317,7 @@ public sealed partial class SettingsViewModel : Observable
     // False in an installed release build, where the relay is the build's and shown as text; a development copy can still type one.
     public bool RelayEditable { get; }
     public bool RelayFixed => !RelayEditable;
-    public bool RelayKept { get; }
-    public string RelayNote => RelayKept ? $"This install uses {RelayName(relayUrl)}" : "";
 
-    // Host and port, so a relay on another port is not shown as the production one; text that is not an address is shown as typed.
-    static string RelayName(string url) => Uri.TryCreate(url.Trim(), UriKind.Absolute, out var u) ? u.Authority : url.Trim();
-
-    static string? HostRelay(string profileFolder)
-    {
-        try { var file = Path.Combine(profileFolder, "relay.txt"); return File.Exists(file) ? File.ReadAllText(file) : null; }
-        catch (IOException) { return null; }
-        catch (UnauthorizedAccessException) { return null; }
-    }
-
-    static readonly string[] ProductionRelayHosts = ["relay.bad-duck.com", "relay.slipgates.com"];
-
-    // The saved relay unless it is one of the two production names (compared by parsed host, never by prefix). Text that
-    // is not an address is kept too: sign-in then fails visibly instead of quietly going to production.
-    static string? KeptRelay(string? saved)
-    {
-        var text = saved?.Trim();
-        if (string.IsNullOrEmpty(text)) { return null; }
-        if (Uri.TryCreate(text, UriKind.Absolute, out var u) && u.Scheme is "https" or "http")
-        {
-            return ProductionRelayHosts.Contains(u.Host, StringComparer.OrdinalIgnoreCase) ? null : text;
-        }
-        return text;
-    }
     public string RelayUrl { get => relayUrl; set { if (RelayEditable && Set(ref relayUrl, value)) { relayEdited = true; Raise(nameof(SignInLabel)); } } }
     // Whether a quit would lose an edit here not yet saved (#7004): the machine's name, the relay or the role catalog.
     public bool HasDraft => nameEdited || relayEdited || RoleCatalog.HasDraft;
@@ -731,6 +701,7 @@ public sealed partial class SettingsViewModel : Observable
         }
     }
     public bool AutoUpdate { get => prefs().AutoUpdate; set { if (value != AutoUpdate) { Save(prefs() with { AutoUpdate = value }); } } }
+    public bool AutoSendCrashReports { get => prefs().AutoSendCrashReports; set { if (value != AutoSendCrashReports) { Save(prefs() with { AutoSendCrashReports = value }); } } }
     // When an update is ready (#689, 6674007815; Product's names, 6674016765): the options in the
     // order Settings lists them, Restart to update first. Kept for this machine and profile; the
     // AutoUpdater reads it at its next look (the app asks for one at once).

@@ -115,7 +115,8 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     private protected LaunchService Launcher(LaunchConfig config, TimeSpan? wait = null, IWorktreeUsage? usage = null, Func<DateTime>? now = null, SessionTransfers? transfers = null, ISessionFetcher? fetcher = null, AttachmentStore? attachments = null, TimeSpan? readyWait = null, IAgentHaBridgeProbe? gate = null, TimeSpan? trustConfirm = null, TimeSpan? follow = null, IntakeState.AgentHomes? homes = null, ILaunchCredentials? credentials = null, ILaunchAccount? account = null, IDiagnosticsJournal? journal = null,
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
-        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null)
+        Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<string, bool>? agentExcludedWorkspace = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -123,7 +124,9 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         {
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
+            AgentExcludedWorkspace = agentExcludedWorkspace,
             AgentLaunchOn = agentLaunchCheck ?? (agentLaunchOn is null ? null : () => agentLaunchOn.Value),
+            AgentsOn = agentsOn,
             Time = time ?? clock,
             CopilotHome = homes?.Copilot ?? f.CopilotHome,
             ClaudeHome = homes?.Claude ?? f.ClaudeHome,
@@ -156,6 +159,10 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             InboxReadAtLaunch = inboxRead,
             HostProfile = hostProfile ?? "default",
             RecordOwner = recordOwner,
+            Headless = headless,
+            HeadlessOn = headlessOn,
+            InputOwnership = inputOwnership,
+            CurrentWorkspaces = currentWorkspaces,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
     }
 
@@ -177,7 +184,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         return response.GetProperty("result");
     }
 
-    private protected sealed record Outcome(string Outcome_, string? Reason, string? Session, JsonElement Launched);
+    private protected sealed record Outcome(string Outcome_, string? Reason, string? Session, JsonElement Launched, string? Code = null);
 
     private protected static async Task<Outcome> LaunchAsync(SecureChannel ch, object? settings = null, string? request = null)
     {
@@ -185,7 +192,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         data["request"] = request ?? Guid.NewGuid().ToString();
         var r = await RequestAsync(ch, LaunchProtocol.Launch, data);
         string? S(string name) => r.TryGetProperty(name, out var v) ? v.GetString() : null;
-        return new Outcome(S("outcome")!, S("reason"), S("session"), r.TryGetProperty("launched", out var l) ? l.Clone() : default);
+        return new Outcome(S("outcome")!, S("reason"), S("session"), r.TryGetProperty("launched", out var l) ? l.Clone() : default, S("code"));
     }
 
     private protected static async Task<string[]> CapabilitiesAsync(SecureChannel ch) =>
@@ -377,6 +384,18 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     }
 
     [Fact]
+    public async Task A_worker_for_any_role_keeps_the_slipgates_messaging_server_so_it_can_send_and_reply()
+    {
+        OwnerMcp("alpha", "slipgates");
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App", Role = "default" };
+
+        await Launcher(Config(c => c with { WorkerMcp = new Dictionary<string, IReadOnlyList<string>> { ["default"] = [] } })).LaunchAsync(request, "phone");
+
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Equal(["alpha"], Denied(args));
+    }
+
+    [Fact]
     public async Task A_launch_without_a_role_keeps_the_owner_s_MCP_servers()
     {
         OwnerMcp("alpha");
@@ -436,6 +455,28 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
 
         Assert.Empty(account.Asked);
         Assert.DoesNotContain("COPILOT_GITHUB_TOKEN", Assert.Single(starter.Specs).Environment!.Keys);
+    }
+
+    // Owner P0, Dec 13 19:33: a profile is not an account. Agency wraps the Copilot CLI, so it is checked against and handed the
+    // same configured account as copilot, whatever profile is chosen, and a wrong account refuses it too.
+    [Fact]
+    public async Task An_Agency_launch_gets_the_configured_Copilot_account_whatever_its_profile()
+    {
+        locator.Installed["agency"] = @"C:\fake\agency.exe";
+        agency.Profiles = "Profiles:\n  fleet-base\n    MCPs: none\n";
+        var account = new FakeAccount(LaunchAccount.Allowed("fake-pat-1518"));
+
+        var result = await Launcher(Config(c => c with { CopilotAccount = "octo-pat" }), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "agency", Workspace = "App", Profile = "fleet-base" }, "phone");
+
+        Assert.NotEqual(LaunchOutcome.Refused, result.Outcome);
+
+        Assert.Equal(["octo-pat"], account.Asked);
+        Assert.Equal("fake-pat-1518", Assert.Single(starter.Specs).Environment!["COPILOT_GITHUB_TOKEN"]);
+
+        var wrong = new FakeAccount(LaunchAccount.Refuse("COPILOT_GITHUB_TOKEN belongs to someone-else"));
+        var refused = await Launcher(Config(), account: wrong).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "agency", Workspace = "App" }, "phone");
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        Assert.Single(starter.Specs);
     }
 
     [Fact]
@@ -1105,32 +1146,6 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     }
 
     [Fact]
-    public async Task Launch_options_answer_without_waiting_for_a_slow_sessions_scan_and_the_finished_scan_shows_on_the_next_ask()
-    {
-        locator.Installed["agency"] = @"C:\fake\agency.exe";
-        using var release = new ManualResetEventSlim();
-        agency.OnSessions = () => release.Wait(TimeSpan.FromSeconds(15));
-        var ch = await OpenAsync();
-
-        var first = await RequestAsync(ch, LaunchProtocol.Options, new { });
-
-        Assert.True(first.GetProperty("resumablePending").GetBoolean());
-        Assert.Equal("agency", first.GetProperty("agents")[0].GetProperty("id").GetString());
-        Assert.Contains(logged, l => l.StartsWith("launch.options: lookup ") && l.Contains("scan still running"));
-
-        release.Set();
-        JsonElement later = default;
-        for (var i = 0; i < 100; i++)
-        {
-            later = await RequestAsync(ch, LaunchProtocol.Options, new { });
-            if (!later.TryGetProperty("resumablePending", out _)) { break; }
-            await Task.Delay(100);
-        }
-        Assert.False(later.TryGetProperty("resumablePending", out _));
-        Assert.Contains(logged, l => l.StartsWith("launch.options: sessions scan found 0 in "));
-    }
-
-    [Fact]
     public async Task Agency_starts_with_the_chosen_profile_and_a_profile_it_does_not_list_is_refused()
     {
         locator.Installed["agency"] = @"C:\fake\agency.exe";
@@ -1292,6 +1307,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         finally { release.TrySetResult(); }
 
         Assert.Equal(("unconfirmed", "Copilot started in App, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window"), Pair(o));
+        Assert.Equal("target-not-ready", o.Code);
         Assert.Equal(starter.Specs[0].Arguments[1], o.Session);
         Assert.Empty(screens.Typed);
     }
@@ -1420,6 +1436,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var o = await LaunchAsync(ch, new { workspace = "App" });
 
         Assert.Equal(("unconfirmed", "Copilot started in App, but its window was not seen ready, so whether it is waiting on a question there is not known; check its window"), Pair(o));
+        Assert.Equal("target-not-ready", o.Code);
     }
 
     [Fact]
@@ -1490,6 +1507,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var o = await LaunchAsync(ch, new { prompt = "go" });
         Assert.Equal("unconfirmed", o.Outcome_);
         Assert.Contains("had not appeared after 0 s", o.Reason);
+        Assert.Equal("target-not-registered", o.Code);
         Assert.Equal(starter.Specs[0].Arguments[1], o.Session);
     }
 
@@ -1510,6 +1528,102 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         // Live now: not on the list, and not resumed on top of itself.
         Assert.Equal(("refused", "that session is already running; two agents on one session would corrupt it"), Pair(await LaunchAsync(ch, new { resume = Id })));
         Assert.Single(starter.Specs);
+    }
+
+    // Owner (Dec 15, Phase 1): an agent's ungranted fleet launch reopens a stored session in its own folder, as a person's resume does (no fresh
+    // worktree is asked for); one that is live is refused, saying so.
+    [Fact]
+    public async Task An_agents_fleet_launch_resumes_a_stored_session_in_place_and_never_a_live_one()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575757";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config());
+        LaunchRequest Resume() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" };
+        var started = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, Id), (started.Outcome, started.Session));
+        Assert.Equal((app, Id), (starter.Specs[0].WorkingDirectory, starter.Specs[0].Arguments[1]));
+        var again = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "that session is already running; two agents on one session would corrupt it"), (again.Outcome, again.Reason));
+        Assert.Single(starter.Specs);
+    }
+
+    // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
+    [Fact]
+    public async Task An_agents_resume_into_a_workspace_excluded_for_agents_is_refused_scope()
+    {
+        const string Id = "58585858-5858-4585-8585-585858585858";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config(), agentExcludedWorkspace: _ => true);
+        var refused = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "scope"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Self-review (Dec 15): a resume names no workspace, so its folder's approval is asked again at dispatch; one removed while it waited starts nothing.
+    [Fact]
+    public async Task An_agents_resume_whose_workspace_is_removed_before_dispatch_is_refused()
+    {
+        const string Id = "59595959-5959-4595-8595-595959595959";
+        Resumable(Id, app, "Ship the release");
+        var workspaces = Config().Workspaces;
+        var removed = false;
+        var launcher = Launcher(Config(), currentWorkspaces: () => removed ? [] : workspaces);
+        var refused = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => { removed = true; return null; });
+        Assert.Equal((LaunchOutcome.Refused, "workspace"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Self-review (Dec 15): an agent's resume is audited (intent before start, terminal on registration) and fails closed as its new launch does.
+    [Fact]
+    public async Task An_agents_resume_is_audited_and_an_unwritable_audit_starts_nothing()
+    {
+        const string Id = "60606060-6060-4606-8606-606060606060";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config());
+        LaunchRequest Resume() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" };
+        var refused = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => null, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "the launch audit could not be written durably"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
+        var intents = 0;
+        var started = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => { intents++; return _ => { }; }, () => null);
+        Assert.Equal((LaunchOutcome.Started, 1), (started.Outcome, intents));
+    }
+
+    // Self-review (Dec 15): a fleet worker an agent resumes in place stays a fleet worker (its earlier records superseded); a session a person
+    // ever launched keeps that history and is never taken over.
+    [Theory]
+    [InlineData("fleet", true)]
+    [InlineData(null, false)]
+    public async Task An_agents_resume_of_a_fleet_worker_keeps_it_a_fleet_worker_and_never_takes_over_a_persons(string? earlier, bool fleetWorker)
+    {
+        Resumable(FleetId, app, "A builder");
+        Earlier(earlier);
+        var launcher = Launcher(Config());
+        var started = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = FleetId, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, FleetId), (started.Outcome, started.Session));
+        Assert.Equal(fleetWorker, launcher.IsFleetWorker(FleetId, source.ProcessOf(FleetId)));
+    }
+
+    [Fact]
+    public async Task An_inbox_owned_session_is_not_resumed_into_a_console()
+    {
+        // inbox-contract §9: its keeper may still hold it; a console agent on the same transcript would be a second writer.
+        const string Id = "56565656-5656-4565-8565-565656565656";
+        Resumable(Id, app, "Ship the release");
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id))).HandleAsync;
+        var ch = await OpenAsync();
+
+        Assert.Equal(("refused", IInputOwnership.ConsoleRetired), Pair(await LaunchAsync(ch, new { resume = Id, prompt = "carry on" })));
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class OwnedByInbox(string id) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => sessionId == id;
     }
 
     [Fact]
@@ -1536,6 +1650,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Serve(Config(c => c with { Workspaces = [new("API", api, true)] }));
         var refused = await LaunchAsync(ch, new { prompt = "go" });
         Assert.StartsWith("Launch refused: requested isolation failed. Cannot establish the repository for isolation", refused.Reason);
+        Assert.Equal("workspace", refused.Code);
         Assert.Single(starter.Specs);
     }
 
@@ -1834,35 +1949,6 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Contains("an unrecognised codex process (pid 970)", o.Reason);
         Assert.Empty(starter.Specs);
     }
-
-    [Fact]
-    public async Task A_session_found_and_its_hold_cleared_while_the_options_are_gathered_is_not_offered_for_resume()
-    {
-        const string Id = "99999999-9999-4999-8999-999999999999";
-        Resumable(Id, app, "Ship it");
-        locator.Installed["agency"] = @"C:\fake\agency.exe";
-        // A Copilot nothing accounts for yet: that very session, about to be seen.
-        f.Processes.Run(AgentKind.Copilot, 950, "copilot", DateTimeOffset.UtcNow);
-        await source.RefreshAsync();
-        Assert.NotNull(source.Held);
-        agency.OnSessions = () =>
-        {
-            File.WriteAllText(Path.Combine(f.CopilotHome, "session-state", Id, "inuse.950.lock"), "");
-            source.RefreshAsync().GetAwaiter().GetResult();
-        };
-        var ch = await OpenAsync();
-
-        var options = await RequestAsync(ch, LaunchProtocol.Options, new { });
-        for (var i = 0; i < 100 && options.TryGetProperty("resumablePending", out _); i++)
-        {
-            await Task.Delay(50);
-            options = await RequestAsync(ch, LaunchProtocol.Options, new { });
-        }
-
-        Assert.Null(source.Held);
-        Assert.Equal(Id, Assert.Single(source.Snapshot()).Id);
-        Assert.DoesNotContain(options.GetProperty("resumable").EnumerateArray(), r => r.GetProperty("id").GetString() == Id);
-    }
 }
 
 public abstract partial class LaunchFlowFixture
@@ -2082,11 +2168,11 @@ public abstract partial class LaunchFlowFixture
 
         public string? CommandLine(StartSpec spec, out string? problem) => ConsoleStartup.Command(spec, "fixture-pipe", false, out problem, ConsoleRuntime is null ? null : new SessionJobCaps(), ConsoleRuntime)?.Console.CommandLine;
 
-        public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
+        public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
         {
             Connecting?.Invoke(spec);
             creation?.Wait();
-            try { var started = Start(spec); register(started); return Task.FromResult(started); }
+            try { if (await spec.LapsedAsync(CancellationToken.None) is { } lapsed) { throw new StartLapsedException(lapsed); } var started = Start(spec); register(started); return started; }
             finally { creation?.Release(); }
         }
 

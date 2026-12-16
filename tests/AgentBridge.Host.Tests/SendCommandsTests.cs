@@ -92,6 +92,8 @@ public sealed class SendCommandsTests
             {
                 Assert.Equal("0123456789abcdef", json.GetProperty("sessionId").GetString());
                 Assert.Equal(++finds == 2, json.TryGetProperty("fresh", out var fresh) && fresh.GetBoolean());
+                // Only the first look waits out a target host's restart; the fresh re-check reads once.
+                Assert.Equal(finds == 1 ? (int?)FleetList.ClientFindWaitMs : null, json.TryGetProperty("waitMs", out var wait) ? wait.GetInt32() : null);
                 return Task.FromResult(Found());
             }
             if (op == LiteAgentSend.Op)
@@ -320,6 +322,53 @@ public sealed class SendCommandsTests
         Assert.Equal("targetChanged", reply.GetProperty("code").GetString());
         Assert.Equal("", reply.GetProperty("request").GetString());
         Assert.StartsWith("send: refused; targetChanged", error.ToString());
+    }
+
+    // A registry read that misses during publication falls back to the remembered activity of a session that messaged this host:
+    // an "unknown" row with an authenticated-message hint and no startedAt. The next read finds the published row of that same
+    // session. A hint names no execution, so the published row is not a change; the send pins it and still refuses a later move.
+    static JsonElement Hinted(JsonElement found)
+    {
+        var row = With(found, "state", "unknown");
+        return With(row, "activity", new { source = "authenticated-message", at = "2026-12-07T10:00:03Z" });
+    }
+
+    [Theory]
+    [InlineData("hint-then-published", 0, 2, 1)]
+    [InlineData("published-then-hint", 0, 3, 1)]
+    [InlineData("published-then-hints", 1, 4, 0)]
+    [InlineData("hint-then-moved", 1, 2, 0)]
+    [InlineData("hint-then-replaced", 1, 2, 0)]
+    public async Task A_remembered_activity_hint_and_the_published_row_of_the_same_session_are_not_a_changed_target(
+        string race, int exit, int finds, int sends)
+    {
+        var published = With(Found(sessionId: FullId), "startedAt", "2026-12-07T10:00:00Z");
+        var hint = Hinted(Found(sessionId: FullId));
+        JsonElement[] looks = race switch
+        {
+            "hint-then-published" => [hint, published, published],
+            "published-then-hint" => [published, hint, published],
+            "published-then-hints" => [published, hint, hint, hint],
+            "hint-then-moved" => [hint, With(published, "machine", new string('4', 32))],
+            _ => [hint, With(Found("agent_bridge_0123456789abcdee", "01234567-89ab-cdee-0123-456789abcdef"), "startedAt", "2026-12-07T10:00:00Z")],
+        };
+        var seen = 0;
+        var sent = 0;
+        var delays = new List<TimeSpan>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--session-id", FullId, "--text", "hello"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op == "fleet.find") { return Task.FromResult(looks[Math.Min(seen++, looks.Length - 1)]); }
+            if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            sent++;
+            Assert.Equal("agent_bridge_0123456789abcdef", JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("session").GetString());
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }, lookupRetryDelay: d => { delays.Add(d); return Task.CompletedTask; }));
+        Assert.Equal(finds, seen);
+        Assert.Equal(sends, sent);
+        Assert.Equal(race.StartsWith("published-then-hint", StringComparison.Ordinal) ? seen - 2 : 0, delays.Count);
+        if (exit != 0) { Assert.Equal("targetChanged", SingleReply(output).GetProperty("code").GetString()); }
     }
 
     // R2 (#6866): --role sends to the catalog role's seat holder. Every look names the role, so the fresh re-check asks the seat
@@ -582,7 +631,6 @@ public sealed class SendCommandsTests
     [Theory]
     [InlineData(null, 5)]
     [InlineData("fixture-only", 0)]
-    [InlineData("fixture-only", 4097)]
     public async Task Missing_credentials_or_invalid_stdin_refuse_before_connecting(string? token, int length)
     {
         using var output = new StringWriter();
@@ -1059,6 +1107,17 @@ public sealed class SendCommandsTests
             "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
     }
 
+    [Fact]
+    public async Task Urgent_without_a_reason_names_the_missing_reason()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(Normal.Concat(["--urgent"]).ToArray(), "unused", output, error,
+            "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
+        Assert.Contains("send: refused: badPriority: urgent needs a nonblank reason", error.ToString());
+        Assert.Contains("--reason <text>", error.ToString());
+    }
+
     [Theory]
     [InlineData("--force is the flag to use", null)]
     [InlineData("--urgent=a=b", "--reason=why")]
@@ -1195,42 +1254,136 @@ public sealed class SendCommandsTests
         Assert.Equal(expected == 2 ? "unconfirmed" : "refused", SingleReply(output).GetProperty("outcome").GetString());
     }
 
+    // u69: over 4096 characters, the text is saved whole and a note naming the file is sent, only to a session on this host;
+    // to another machine, or a host that names no device id, it is refused with nothing sent and no file left.
     [Theory]
-    [InlineData("inline", true)]
-    [InlineData("inline", false)]
-    [InlineData("stdin", true)]
-    [InlineData("stdin", false)]
-    [InlineData("file", true)]
-    [InlineData("file", false)]
-    public async Task Oversized_text_names_the_limit_without_connecting_or_echoing_content(string source, bool byId)
+    [InlineData("inline", true, true)]
+    [InlineData("stdin", true, true)]
+    [InlineData("file", false, true)]
+    [InlineData("inline", true, false)]
+    [InlineData("stdin", false, false)]
+    [InlineData("file", true, false)]
+    public async Task Long_text_goes_whole_as_a_saved_file_to_this_host_and_is_refused_for_another(string source, bool byId, bool local)
     {
-        var text = new string('x', 4097);
-        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".txt");
+        var text = string.Concat(Enumerable.Repeat("line of a long message\n", 400)) + "the end";
+        var self = new string('3', 32);
+        var root = Path.Combine(Path.GetTempPath(), "lm-" + Guid.NewGuid().ToString("N"));
+        var path = Path.Combine(root, "input.txt");
+        Directory.CreateDirectory(root);
         try
         {
             if (source == "file") { await File.WriteAllTextAsync(path, text); }
             var selector = byId ? new[] { "send", "--session-id", "0123456789abcdef" } : Normal[..^2];
             var args = selector.Concat(source == "inline" ? ["--text=" + text] : new[] { "--text-file", source == "stdin" ? "-" : path }).ToArray();
+            string? sentText = null;
             using var input = new StringReader(text);
             using var output = new StringWriter();
             using var error = new StringWriter();
-            Assert.Equal(1, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only",
-                (_, _) => throw new Xunit.Sdk.XunitException("must not connect"), input));
-            var reply = SingleReply(output);
-            Assert.Equal("refused", reply.GetProperty("outcome").GetString());
-            Assert.Equal("textTooLong", reply.GetProperty("code").GetString());
-            Assert.Equal("", reply.GetProperty("request").GetString());
-            Assert.Equal($"send: refused; textTooLong: text is over 4096 characters{Environment.NewLine}", error.ToString());
+            var exit = await SendCommands.RunAsync(args, root, output, error, "fixture-only", (op, data) =>
+            {
+                if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { protocol = 1, machine = new { id = local ? self : new string('4', 32) } })); }
+                if (op == FleetList.FindOp) { return Task.FromResult(Found()); }
+                if (op == LiteAgentSend.Op)
+                {
+                    sentText = JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("text").GetString();
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+                }
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            }, input);
+            var saved = Path.Combine(root, LongMessages.Folder);
+            if (local)
+            {
+                Assert.Equal(0, exit);
+                var file = Assert.Single(Directory.GetFiles(saved));
+                Assert.Equal(LongMessages.Header(self + "/agent_bridge_0123456789abcdef") + text, await File.ReadAllTextAsync(file));
+                Assert.True(sentText!.Length <= LiteAgentSend.MaxText);
+                Assert.Equal(LongMessages.Note(file, text.Length), sentText);
+            }
+            else
+            {
+                Assert.Equal(1, exit);
+                Assert.Null(sentText);
+                Assert.False(Directory.Exists(saved));
+                var reply = SingleReply(output);
+                Assert.Equal("textTooLong", reply.GetProperty("code").GetString());
+                Assert.True(reply.GetProperty("nothingSent").GetBoolean());
+                Assert.StartsWith("send: refused; textTooLong: text over 4096 characters goes only to a session on this machine", error.ToString());
+            }
             Assert.DoesNotContain(text, output + error.ToString());
-            Assert.DoesNotContain(path, output + error.ToString());
         }
-        finally { if (File.Exists(path)) { File.Delete(path); } }
+        finally { Directory.Delete(root, true); }
     }
 
+    [Fact]
+    public async Task Saving_a_long_send_sweeps_week_old_files_and_keeps_its_own_even_when_nothing_was_sent()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "lm-" + Guid.NewGuid().ToString("N"));
+        var saved = Path.Combine(root, LongMessages.Folder);
+        Directory.CreateDirectory(saved);
+        var old = Path.Combine(saved, "old.md");
+        await File.WriteAllTextAsync(old, "old");
+        File.SetLastWriteTimeUtc(old, DateTime.UtcNow - LongMessages.Keep - TimeSpan.FromHours(1));
+        try
+        {
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Assert.Equal(1, await SendCommands.RunAsync(Normal[..^2].Concat(["--text=" + new string('x', 5000)]).ToArray(), root, output, error, "fixture-only", (op, _) =>
+                Task.FromResult(op == Ops.Hello ? JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) } })
+                    : op == LiteAgentSend.Op ? JsonSerializer.SerializeToElement(new LiteSendReply("undeliverable", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options)
+                    : JsonSerializer.SerializeToElement(new { }))));
+            Assert.False(File.Exists(old));
+            Assert.Single(Directory.GetFiles(saved));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task A_repeated_long_send_carries_the_same_note_and_one_file()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "lm-" + Guid.NewGuid().ToString("N"));
+        var request = Guid.NewGuid().ToString("D");
+        var notes = new List<string>();
+        try
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                using var output = new StringWriter();
+                using var error = new StringWriter();
+                Assert.Equal(0, await SendCommands.RunAsync(Normal[..^2].Concat(["--request-id", request, "--text=" + new string('x', 5000)]).ToArray(), root, output, error, "fixture-only", (op, data) =>
+                {
+                    if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) } })); }
+                    if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+                    notes.Add(JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("text").GetString()!);
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, request), ProtocolJson.Options));
+                }));
+            }
+            Assert.Equal(notes[0], notes[1]);
+            Assert.Single(Directory.GetFiles(Path.Combine(root, LongMessages.Folder)));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void A_path_delivery_would_normalize_goes_as_its_file_uri()
+    {
+        var plain = Path.Combine(Path.GetTempPath(), "a.md");
+        Assert.Contains(plain, LongMessages.Note(plain, 5000));
+        var spaced = Path.Combine(Path.GetTempPath(), "two  spaces", "a.md");
+        var note = LongMessages.Note(spaced, 5000);
+        Assert.DoesNotContain(spaced, note);
+        Assert.Contains(new Uri(spaced).AbsoluteUri, note);
+        Assert.Equal(note, DeliveryEnvelope.NormalizeBody(note));
+    }
+    [Fact]
+    public async Task Reading_long_input_stops_one_character_past_the_cap()
+    {
+        Assert.Equal(11, (await LongMessages.ReadAsync(new StringReader(new string('x', 50)), 10)).Length);
+        Assert.Equal("short", await LongMessages.ReadAsync(new StringReader("short"), 10));
+    }
     [Theory]
-    [InlineData('x', 4097, null, "textTooLong")]
-    [InlineData(' ', 4097, "fixture-only", "textTooLong")]
-    [InlineData('\0', 4097, "fixture-only", "textTooLong")]
+    [InlineData('x', 4097, null, "credentialMissing")]
+    [InlineData(' ', 4097, "fixture-only", "invalidArgument")]
+    [InlineData('\0', 4097, "fixture-only", "invalidArgument")]
     [InlineData(' ', 4096, "fixture-only", "invalidArgument")]
     [InlineData('\0', 4096, "fixture-only", "invalidArgument")]
     [InlineData('x', 4096, null, "credentialMissing")]
@@ -1302,6 +1455,8 @@ public sealed class SendCommandsTests
                 {
                     Assert.Equal(machine, json.GetProperty("machine").GetString());
                     Assert.Equal("agent_bridge_0123456789abcdef", json.GetProperty("session").GetString());
+                    // #7151: the checked full id travels beside the node, so a held agent's session still resolves at the receiver.
+                    Assert.Equal(FleetSessionId.IsCanonical(id) ? id : null, json.TryGetProperty("sessionId", out var full) && full.ValueKind == JsonValueKind.String ? full.GetString() : null);
                     Assert.Equal("hello", json.GetProperty("text").GetString());
                     if (outcome == "lost") { throw new IOException("private transport detail"); }
                 }

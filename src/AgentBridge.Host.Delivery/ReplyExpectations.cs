@@ -91,7 +91,7 @@ internal sealed class ReplyExpectations : IDisposable
             if (!entries.TryGetValue(correlation, out var entry)) { return "replyMarkerUnknown"; }
             var marker = entry.Marker;
             if (marker.Account != account || marker.AddresseeMachine != fromMachine || marker.Addressee != fromSession ||
-                FleetSessionId.ForNode(marker.Sender, target) is null || process(marker.Sender) != marker.Incarnation)
+                (target != marker.Sender && FleetSessionId.ForNode(marker.Sender, target) is null) || process(marker.Sender) != marker.Incarnation)
             { return "replyMarkerBinding"; }
             if (time.GetUtcNow() - marker.At >= ttl) { return "replyMarkerExpired"; }
             if (entry.Claim is { } held) { return held == request && replay ? null : "replyMarkerUsed"; }

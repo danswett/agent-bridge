@@ -6,6 +6,8 @@ public sealed record PendingMessage(
     DateTimeOffset QueuedAt, long AgeSeconds, string Priority, int SizeBytes, string Preview)
 {
     public string? Text { get; init; }
+    // Host-verified, unlike `Sender`: true only for an entry the lane accepted as the owner's own message; absent otherwise.
+    public bool? Owner { get; init; }
 }
 
 public sealed record SessionQueue(bool Available, int Count, IReadOnlyList<PendingMessage> Messages, bool Truncated = false)
