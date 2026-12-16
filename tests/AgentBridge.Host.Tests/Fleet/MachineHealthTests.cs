@@ -51,6 +51,25 @@ public sealed class MachineHealthTests
         Assert.Null(health.Fresh(Start.AddSeconds(61)));
     }
 
+    // The Fleet page (owner, Dec 15): view only as a fixed code, and a discovery hold as "held" with since, never its reasons.
+    [Theory]
+    [InlineData("""{"viewOnly":{"value":"config","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"viewOnly":{"value":"agent-ha-bridge","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"viewOnly":{"value":"launch-off","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"discoveryHeld":{"value":"held","since":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"discoveryHeld":{"value":"an unrecognised copilot process (pid 4)","since":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"discoveryHeld":{"value":"held","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    public void View_only_and_a_discovery_hold_ride_health_in_fixed_words(string json, bool accepted)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.True(health!.ViewOnly is not null || health.DiscoveryHeld is { Value: "held" });
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
     public MachineHealthTests()
     {
         world.Genesis("P");

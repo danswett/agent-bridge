@@ -103,6 +103,13 @@ summary's fallback reason is then `per-VM cap (N)`. A runner whose name names no
 run's own `plan` runner is not counted busy: plan runs beside the check and frees its runner before any shard starts
 (Dec 14: a main plan on a VM cut that VM's admission by one). If that read fails, the runner counts as before.
 
+**Release hold.** While a release of main (a `ci.yml` dispatch of `main`, started in the last 3 hours) is queued or running,
+a pull request's Windows shards all wait for `ab-ci-pr` instead of taking hosted runners the release needs (Pro's cap is 40
+hosted jobs). The check holds only with at least 3 `ab-ci-pr` runners online and only when the per-VM cap admitted every idle
+`ab-ci-pr` runner (one it held back would take a waiting shard at once and overload its VM), reads the release with the run
+token, and holds nothing when that read fails. The summary's fallback reason is then `none (a release is in flight: every Windows shard waits
+for ab-ci-pr)`. Pushes are unchanged.
+
 **Pull-request product parallelism (`AB_CI_PR_MAX_PARALLEL`).** A pull request runs at most 7 product shards at once, self-hosted
 and hosted together; a push runs all 13. The repository variable `AB_CI_PR_MAX_PARALLEL` (a whole number, 1-13) replaces the 7
 for pull requests; unset, 7 holds, and every selected shard still runs. It sheds hosted load in a burst: on Dec 15, 41
@@ -142,6 +149,22 @@ placed them (`plan` itself,
 already running, stays). Unset or empty is
 the kill switch. A failed or malformed runs-page read writes nothing, which keeps the run on the pool. The Linux list and pull
 requests are unchanged.
+
+**Burst coalescing (`AB_CI_COALESCE`, Dec 15).** Spilling still runs every burst commit's shards, though the newest
+run's diff covers them all. With the repository variable `AB_CI_COALESCE` set to `true`, two things change on a main
+push. First, `plan`'s whole-ring step relies on the first parent's run only once one of that run's product shards has
+left the queue (a jobs read; unreadable means not relied on), so a run whose parent hasn't started diffs from the
+passed base and tests the parent's change itself. Second, once the base is known, `plan`'s `main-coalesce` step lists
+the earlier runs this run covers: first-attempt main-push `ci.yml` runs, unfinished, with no product shard out of the
+queue, on a commit after this run's base (`git rev-list --parents base..HEAD`). A run relies on nothing or on its first
+parent's run, so a run stays off the list while any run on its child commit, finished or not, relied on it, even one
+that is listed too (it may start, or its cancel fail, first). A `plan-base` record that is missing, malformed or not yet
+written counts as relying on it, as does a child commit with no run on the page. Any failed read lists
+nothing. The separate `coalesce` job (`needs: plan`, hosted, `actions: write` only, so `plan`'s token stays read-only)
+reads each listed run again and cancels it only if it is still a first-attempt main push with no product shard
+started. It is outside `quality-gate`'s needs and only warns on failure. A cancelled run is ignored by the merge rule,
+and `main-red`, `full-red` and `revert-culprit` act only on failures. Unset is the kill switch. Pull requests,
+releases and re-runs are unchanged.
 
 GitHub lists at most 100 runners per page, so the check reads every page
 ([#5532](https://github.com/danswett/agent-bridge/issues/5532)). It counts the inventory only

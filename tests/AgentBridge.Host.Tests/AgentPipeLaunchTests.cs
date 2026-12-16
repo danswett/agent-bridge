@@ -658,6 +658,56 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(reason is null ? 1 : 0, launcher.Launches);
     }
 
+    // Owner (Dec 15): an ungranted fleet launch reopens a stored session by its id: the launch is given the session, never a workspace or a
+    // fleet name, and the launch service reopens it in its own folder (refusing it only while it is live).
+    [Fact]
+    public async Task A_launch_with_no_grant_resumes_a_stored_session_by_its_id()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        LaunchRequest? seen = null;
+        var evidence = launcher.BeforeTerminal!;
+        launcher.BeforeTerminal = (r, p, s) => { seen = r; evidence(r, p, s); };
+        var resumed = Guid.NewGuid().ToString("D");
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "resume " + resumed, "", "claude", Permissions: "ask", Resume: resumed), ProtocolJson.Options));
+        Assert.Equal((true, (string?)null, 1), (receipt.Registered, receipt.Reason, launcher.Launches));
+        Assert.Equal((resumed, (string?)null, (string?)null), (seen!.Resume, seen.Workspace, seen.FleetName));
+    }
+
+    [Fact]
+    public async Task A_resume_of_a_session_excluded_for_agents_is_refused_scope()
+    {
+        var resumed = Guid.NewGuid().ToString("D");
+        var config = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(config, File.ReadAllText(config).Replace("\"inbound\":{\"local\":", $"\"inbound\":{{\"exclude\":{{\"sessions\":[\"{resumed}\"]}},\"local\":"));
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "resume", "", "claude", Permissions: "ask", Resume: resumed), ProtocolJson.Options));
+        Assert.Equal(("scope", 0), (receipt.Reason, launcher.Launches));
+    }
+
+    [Theory]
+    [InlineData("workspace")]
+    [InlineData("grant")]
+    [InlineData("displayRole")]
+    [InlineData("endWhenIdle")]
+    [InlineData("headless")]
+    [InlineData("id")]
+    public void A_resume_is_a_stored_session_alone_with_no_grant_workspace_role_or_new_session_setting(string with)
+    {
+        var resumed = with == "id" ? "not a session id!" : Guid.NewGuid().ToString("D");
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), with == "grant" ? Guid.NewGuid() : Guid.Empty, "resume", with == "workspace" ? "App" : "",
+            with == "headless" ? "copilot" : "claude", Permissions: "ask", DisplayRole: with == "displayRole" ? "reviewer" : null,
+            EndWhenIdle: with == "endWhenIdle" ? true : null, Headless: with == "headless" ? true : null, Resume: resumed);
+        Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(JsonSerializer.SerializeToElement(input, ProtocolJson.Options)));
+    }
+
     // Phase 1 friction (Chief m111): with no grant, a workspace this machine has not approved is refused "workspace", the code the
     // sender shows, never the bare "policy"; a refusal that is still "policy" says its check in the host log.
     [Fact]

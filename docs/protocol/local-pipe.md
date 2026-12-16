@@ -166,6 +166,15 @@ script-credential restrictions are unchanged. Result: one row or at most 128 row
 A UUID retained for multiple principals reads unknown, never another principal's first match.
 See [host CLI status](../host-launch.md#host-cli-read-launch-status).
 
+`host.meter` (B1, [#7696](https://github.com/danswett/agent-bridge/issues/7696)): exactly `{}`. A pipe-only read, agents included,
+never offered over the relay. The result is counts since this host run started, never content:
+`{ "schema": 1, "since", "at" (UTC ISO), "allocatedBytes", "collections": [gen0, gen1, gen2],
+"calls": [{ "verb", "count" }], "timers": [{ "owner", "created", "fired" }] }`. `calls` counts every op on the local pipe and
+the relay by its name; a name that is not an op's shape, or past 256 distinct names, counts as `other`. `timers` counts the timers
+made on the clocks the host composition hands out (more components are moved onto it as efficiency slices land), by the owner
+name the composition gives. `agent-bridge-host meter [--profile <name>]` prints it as one JSON line (exit 6 when the host does not
+answer), for quality's `efficiency-baseline` and by-hand before and after numbers.
+
 `host.workspace.fleetWorkers` reads or changes the stored fleet-worker tick for one
 approved workspace. Its data is `{ "workspace": "<approved absolute path>" }`, with
 optional `"fleetWorkers": true` or `false` to set it. No other keys are accepted.
