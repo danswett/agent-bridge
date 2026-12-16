@@ -1,0 +1,3 @@
+// The app and embedded extension must have the same signing team.
+CODE_SIGN_STYLE = Automatic
+#include? "Mobile.local.xcconfig"

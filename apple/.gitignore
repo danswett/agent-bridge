@@ -2,3 +2,5 @@
 .swiftpm/
 *.xcodeproj/
 .DS_Store
+Configuration/Mac.local.xcconfig
+Configuration/Mobile.local.xcconfig
