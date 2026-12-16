@@ -33,10 +33,16 @@ internal sealed class LaunchProvenance
     public static readonly TimeSpan FleetReservationLifetime = TimeSpan.FromMinutes(40);
 
     readonly Action<TimeSpan>? wait;
+    // Whether this session's bound process is proven ended (Prune); none never prunes.
+    readonly Func<string, SessionProcess, bool>? ended;
 
-    public LaunchProvenance(string? path, Action<string> log, Action? committed = null, TimeProvider? time = null, Action<TimeSpan>? wait = null)
+    // Past this size a save first prunes ended sessions (Prune), the oldest first, to half of it (#7813).
+    internal int PruneAbove { get; init; } = MaxBytes / 2;
+
+    public LaunchProvenance(string? path, Action<string> log, Action? committed = null, TimeProvider? time = null, Action<TimeSpan>? wait = null, Func<string, SessionProcess, bool>? ended = null)
     {
         this.wait = wait;
+        this.ended = ended;
         this.path = path;
         this.log = log;
         this.committed = committed;
@@ -418,6 +424,35 @@ internal sealed class LaunchProvenance
         { throw new InvalidOperationException("refused: an unfinished launch has no durable process binding"); }
     }
 
+    // #7813: rows were removed only when a fleet resume superseded them, so the record grew with every launch until a save passed
+    // MaxBytes and latched every launch off. Only a whole session goes, and only when every row of it is bound to a process proven
+    // ended, none holds a recovery: a session with a row left keeps all of them, so dropping one can never make the rest read as
+    // all-fleet (IsFleetWorker) or all-agent. A pruned session reads as one no launch here recorded, as a session started elsewhere
+    // does: a fleet resume in place of it is refused, and it keeps no role, scope or agent origin (depth unknown, so 1).
+    bool Prune(int size)
+    {
+        if (ended is null || origins.Count == 0) { return false; }
+        var drop = origins.Count - (int)(PruneAbove / 2 / ((double)size / origins.Count));
+        var removed = 0;
+        var sessions = origins.Where(e => e.Value.Session.Length > 0).GroupBy(e => e.Value.Session, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(g => g.Max(e => e.Value.Process?.StartedAt ?? DateTimeOffset.MaxValue)).Select(g => g.ToArray()).ToList();
+        foreach (var rows in sessions)
+        {
+            if (removed >= drop) { break; }
+            if (!rows.All(e => e.Value.Process is { } process && !e.Value.RecoveryPending && Ended(e.Value.Session, process))) { continue; }
+            foreach (var row in rows) { origins.Remove(row.Key); }
+            removed += rows.Length;
+        }
+        if (removed > 0) { log($"launch provenance: pruned {removed} record(s) of sessions whose processes have ended"); }
+        return removed > 0;
+    }
+
+    bool Ended(string session, SessionProcess process)
+    {
+        try { return ended!(session, process); }
+        catch (Exception) { return false; }
+    }
+
     void Check()
     {
         if (unavailable) { throw new InvalidOperationException("refused: launch provenance is unavailable"); }
@@ -429,6 +464,7 @@ internal sealed class LaunchProvenance
         try
         {
             var bytes = JsonSerializer.SerializeToUtf8Bytes(origins, Json);
+            if (bytes.Length > PruneAbove && Prune(bytes.Length)) { bytes = JsonSerializer.SerializeToUtf8Bytes(origins, Json); }
             if (bytes.Length > MaxBytes) { throw new IOException("launch provenance exceeds its size limit"); }
             // #7801: a scanner or indexer briefly holding the file failed this one write, and the latch below then refused every
             // launch until the host restarted. The write is a fresh temporary file and one rename, so it is tried again for the
