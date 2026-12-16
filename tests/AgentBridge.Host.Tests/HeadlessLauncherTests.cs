@@ -178,6 +178,61 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(1, Volatile.Read(ref ended));
     }
 
+    // F25 #7807: a keeper that dies before naming a session fails its launch now, told once, rather than waiting out CommitWait as unconfirmed.
+    [Fact]
+    public async Task A_keeper_that_dies_within_the_wait_fails_the_launch_at_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var ended = 0;
+        var headless = Open(TimeSpan.FromMinutes(5), alive: _ => Volatile.Read(ref running));
+        var launching = headless.LaunchAsync(Start(Guid.NewGuid(), ended: () => Interlocked.Increment(ref ended)), CancellationToken.None);
+        await Task.Delay(50);
+        Assert.False(launching.IsCompleted);
+
+        Volatile.Write(ref running, false);
+        var result = await launching.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((LaunchOutcome.Failed, HeadlessLauncher.KeeperEnded), (result.Outcome, result.Reason));
+        Assert.Equal(1, Volatile.Read(ref ended));
+    }
+
+    // F25 #7807: a keeper still unnamed past KeeperGiveUp (a hung ACP negotiation) is ended, by its own identity, and its launch given up once.
+    [Fact]
+    public async Task A_keeper_unnamed_past_the_give_up_is_ended_and_its_launch_given_up()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var ended = 0;
+        var terminated = new System.Collections.Concurrent.ConcurrentQueue<KeeperProcess>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: _ => Volatile.Read(ref running),
+            terminate: k => { terminated.Enqueue(k); Volatile.Write(ref running, false); return true; })
+        { CommitWait = TimeSpan.FromMilliseconds(50), KeeperCheck = TimeSpan.FromMilliseconds(10), KeeperGiveUp = TimeSpan.FromMilliseconds(200) });
+        var launching = headless.LaunchAsync(Start(Guid.NewGuid(), ended: () => Interlocked.Increment(ref ended)), CancellationToken.None);
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await launching).Outcome);
+        Assert.Empty(terminated);
+
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref ended) == 1, TimeSpan.FromSeconds(10)));
+        Assert.Equal(Keeper, Assert.Single(terminated));
+    }
+
+    // A resume still not loaded past ResumeWait ends its keeper, so a late load never names the session it gave up.
+    [Fact]
+    public async Task A_resume_not_loaded_in_time_ends_its_keeper()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var terminated = new System.Collections.Concurrent.ConcurrentQueue<KeeperProcess>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: _ => true, terminate: k => { terminated.Enqueue(k); return true; })
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), ResumeWait = TimeSpan.FromMilliseconds(100) });
+
+        var why = await headless.ResumeAsync(Start(key), session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.StartsWith("it was not loaded within", why, StringComparison.Ordinal);
+        Assert.Equal(Keeper, Assert.Single(terminated));
+        Assert.True(Store()!.Launch(key)!.ResumeFailed);
+    }
+
     // The session's registered process is this launch's only when it runs under the keeper started for it (pid and start), read from the
     // process tree now; after a host restart, under the keeper its launch row holds. Another tree, a reused pid or an unread tree is no.
     [Fact]

@@ -211,7 +211,12 @@ public sealed partial class RelayFleetRoster
             Refresh();
             view = Volatile.Read(ref published);
         }
-        try { return await ReadViewAsync(current, view, attempt, ct, id, machine); }
+        try
+        {
+            var snapshot = await ReadViewAsync(current, view, attempt, ct, id, machine);
+            attempt.Succeed();
+            return snapshot;
+        }
         catch (OperationCanceledException) { attempt.Fail(RosterReadMiss.Canceled); throw; }
         catch (TimeoutException) { attempt.Fail(RosterReadMiss.Timeout); throw; }
         catch (Exception e) when (e is JsonException or FormatException or KeyNotFoundException or InvalidDataException)
