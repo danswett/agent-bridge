@@ -164,6 +164,47 @@ public sealed class FleetAutoLaunchTests
         Assert.Equal("target-offline", receipt.Reason);
     }
 
+    // #7834: every presence message is a new snapshot, so a phone coming or going mid-placement refused the launch.
+    [Theory]
+    [InlineData("phone-arrived", true)]
+    [InlineData("same-again", true)]
+    [InlineData("host-left", false)]
+    [InlineData("host-arrived", false)]
+    public async Task A_presence_message_during_placement_refuses_only_when_the_hosts_present_have_changed(string change, bool launches)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var link = new Link();
+        PresenceEntry host = new(Peer, "fixture", "host", now), phone = new(new('c', 32), "fixture", "client", now);
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        var sends = 0;
+        var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, (_, _) =>
+            {
+                link.Replaced = new(change switch
+                {
+                    "phone-arrived" => [host, phone],
+                    "same-again" => [host],
+                    "host-left" => [phone],
+                    _ => [host, phone with { Kind = "host" }],
+                }, null);
+                return Task.FromResult(Candidate(Self));
+            }, (_, _) =>
+            {
+                sends++;
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
+            });
+
+        var receipt = await adapter.RunAsync(caller, input);
+
+        Assert.Equal(launches ? 1 : 0, sends);
+        Assert.Equal(launches ? null : "target-offline", receipt.Reason);
+        Assert.Equal(launches ? LaunchOutcome.Unconfirmed : LaunchOutcome.Refused, receipt.Result.Outcome);
+    }
+
     [Theory]
     [InlineData("known", "peer")]
     [InlineData("incomplete", null)]
@@ -537,7 +578,8 @@ public sealed class FleetAutoLaunchTests
         public string Account => "fixture-account";
         public bool Connected { get; set; } = true;
         readonly PresenceSnapshot snapshot = new([new(Peer, "fixture", "host", DateTimeOffset.UtcNow)], null);
-        public PresenceSnapshot? AuthenticatedPresence => Connected ? snapshot : null;
+        public PresenceSnapshot? Replaced { get; set; }
+        public PresenceSnapshot? AuthenticatedPresence => Connected ? Replaced ?? snapshot : null;
         public IReadOnlyList<PresenceEntry> Presence => [new(Peer, "fixture", "host", DateTimeOffset.UtcNow)];
         public string? Failure { get; init; }
         public Func<int, FleetPlacementCandidate, FleetPlacementCandidate>? Placement { get; init; }
