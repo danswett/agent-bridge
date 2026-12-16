@@ -30,8 +30,10 @@ final class BridgeStore {
     private(set) var signInCode: RelayDeviceCode?
     private(set) var signInStatus: String?
     private(set) var isSigningIn = false
-    private(set) var isSample = false
-    private(set) var isFixture = false
+    enum ListMode { case live, samples, fixture }
+    private var listMode = ListMode.live
+    var isSample: Bool { listMode == .samples }
+    var isFixture: Bool { listMode == .fixture }
     private(set) var cachedUsage: JSONValue?
     private(set) var cacheStatus: String?
     var onOpenSession: (() -> Void)?
@@ -53,13 +55,27 @@ final class BridgeStore {
     var launchDrafts: [String: BridgeLaunchDraft] = [:]
     private var hasStarted = false
     @ObservationIgnored private var mobileLifecycle = MobileConnectionLifecycle()
-    var sortOrder = UserDefaults.standard.string(forKey: "bridgeSort") ?? "manual" {
-        didSet { UserDefaults.standard.set(sortOrder, forKey: "bridgeSort") }
+    @ObservationIgnored private let listDefaults: UserDefaults
+    private var savedList: UserDefaults? { listMode == .live ? listDefaults : nil }
+    private var currentSort = "manual"
+    var sortOrder: String {
+        get { currentSort }
+        set {
+            currentSort = newValue
+            savedList?.set(newValue, forKey: "bridgeSort")
+        }
+    }
+
+    init(listDefaults: UserDefaults = .standard) {
+        self.listDefaults = listDefaults
+        currentSort = listDefaults.string(forKey: "bridgeSort") ?? "manual"
     }
 
     private(set) var pinned: Set<String> = []
     private(set) var manualOrder: [String] = []
-    private(set) var readVersions: [String: String] = [:]
+    private var readState = SessionReadState()
+    private var readScope = UUID()
+    var readVersions: [String: String] { readState.versions }
 
     @ObservationIgnored private var relay: RelayBridge?
     @ObservationIgnored private var relayTask: Task<Void, Never>?
@@ -158,7 +174,7 @@ final class BridgeStore {
         Task { await notifications.refreshAuthorization() }
         #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--ui-fixture") {
-                isFixture = true
+                setListMode(.fixture)
                 let fixture = PreviewHost()
                 let host = HostStore(id: "preview", name: "Demo machine", isLocal: false) { await fixture.connect() }
                 hosts = [host]
@@ -179,10 +195,8 @@ final class BridgeStore {
         guard !isFixture else { return }
         let previousScope = preferenceScope
         disconnect()
-        isSample = false
-        isFixture = false
+        setListMode(.live)
         hasRosterSnapshot = false
-        loadPreferences()
         #if os(macOS)
             let chosenProfile = profile
             UserDefaults.standard.set(profile, forKey: "bridgeProfile")
@@ -341,7 +355,7 @@ final class BridgeStore {
             usageLifecycle.deactivate()
         }
         hosts = []
-        readVersions = [:]
+        readState = SessionReadState()
         launchDrafts = [:]
         pinned = []
         manualOrder = []
@@ -438,11 +452,14 @@ final class BridgeStore {
         cachedUsage = nil
         cacheSession = nil
         pendingSelection = nil
-        disconnect(); hosts = []; isSample = true; selectedMachine = nil
+        disconnect()
+        hosts = []
+        setListMode(.samples)
+        selectedMachine = nil
     }
 
     func closeSamples() {
-        isSample = false; connect()
+        connect()
     }
 
     func remoteHost(for host: HostStore) -> HostStore? {
@@ -644,16 +661,26 @@ final class BridgeStore {
         } else {
             pinned.insert(id)
         }
-        UserDefaults.standard.set(Array(pinned), forKey: preferenceScope + ".pins")
+        savedList?.set(Array(pinned), forKey: preferenceScope + ".pins")
     }
 
     func markRead(_ entry: SessionEntry) {
-        readVersions[entry.id] = entry.session.updatedAt ?? ""
-        UserDefaults.standard.set(readVersions, forKey: preferenceScope + ".read")
+        guard !entry.ended else { return }
+        readState.markRead(entry.session, id: entry.id)
     }
 
     func isUnread(_ entry: SessionEntry) -> Bool {
-        !entry.ended && readVersions[entry.id] != nil && readVersions[entry.id] != entry.session.updatedAt && entry.session.updatedAt != nil
+        !entry.ended && readState.isUnread(entry.session, id: entry.id)
+    }
+
+    func readTarget(for entry: SessionEntry) -> VisibleReply? {
+        guard entry.id == selectedSessionID, isUnread(entry), let turn = SessionReadState.turn(entry.session) else { return nil }
+        return VisibleReply(scope: readScope, connection: entry.host?.connectionID, id: entry.id, turn: turn)
+    }
+
+    func readIfCurrent(_ target: VisibleReply) {
+        guard let current = entries.first(where: { $0.id == target.id }), readTarget(for: current) == target else { return }
+        markRead(current)
     }
 
     private func resolvePendingSelection() {
@@ -669,24 +696,18 @@ final class BridgeStore {
         onOpenSession?()
     }
 
-    private func registerSessions(_ sessions: [BridgeSession], host: HostStore) {
+    func registerSessions(_ sessions: [BridgeSession], host: HostStore) {
         let machineID = host.hello?["machine"]?["id"]?.string ?? host.id
-        let newSessions = sessions.filter { !manualOrder.contains(machineID + ":" + $0.id) }.sorted { ($0.updatedAt ?? "") > ($1.updatedAt ?? "") }
-        guard !newSessions.isEmpty else { return }
-        let newIDs = newSessions.map { machineID + ":" + $0.id }
-        manualOrder = Array((newIDs + manualOrder).prefix(300))
-        for session in newSessions {
-            let id = machineID + ":" + session.id
-            if readVersions[id] == nil {
-                readVersions[id] = session.updatedAt ?? ""
-            }
+        let known = Set(manualOrder)
+        let newSessions = sessions.filter { !known.contains(machineID + ":" + $0.id) }.sorted { ($0.updatedAt ?? "") > ($1.updatedAt ?? "") }
+        if !newSessions.isEmpty {
+            let newIDs = newSessions.map { machineID + ":" + $0.id }
+            manualOrder = Array((newIDs + manualOrder).prefix(300))
+            pinned.formIntersection(manualOrder)
+            savedList?.set(manualOrder, forKey: preferenceScope + ".order")
+            savedList?.set(Array(pinned), forKey: preferenceScope + ".pins")
         }
-        let kept = Set(manualOrder)
-        readVersions = readVersions.filter { kept.contains($0.key) }
-        pinned.formIntersection(kept)
-        UserDefaults.standard.set(manualOrder, forKey: preferenceScope + ".order")
-        UserDefaults.standard.set(readVersions, forKey: preferenceScope + ".read")
-        UserDefaults.standard.set(Array(pinned), forKey: preferenceScope + ".pins")
+        readState.register(sessions, machine: machineID, keeping: Set(manualOrder))
     }
 
     func move(_ id: String, by distance: Int) {
@@ -697,16 +718,24 @@ final class BridgeStore {
         order.insert(id, at: target)
         manualOrder = order
         sortOrder = "manual"
-        UserDefaults.standard.set(order, forKey: preferenceScope + ".order")
+        savedList?.set(order, forKey: preferenceScope + ".order")
     }
 
     func sorted(_ entries: [SessionEntry]) -> [SessionEntry] {
         SessionOrdering.sorted(entries, pinned: pinned, manualOrder: manualOrder, sortOrder: sortOrder)
     }
 
+    /// Both ways out of samples go through connect(). Restore even if sign-in fails.
+    func setListMode(_ mode: ListMode) {
+        listMode = mode
+        loadPreferences()
+    }
+
     private func loadPreferences() {
-        pinned = Set(UserDefaults.standard.stringArray(forKey: preferenceScope + ".pins") ?? [])
-        manualOrder = UserDefaults.standard.stringArray(forKey: preferenceScope + ".order") ?? []
-        readVersions = UserDefaults.standard.dictionary(forKey: preferenceScope + ".read") as? [String: String] ?? [:]
+        currentSort = savedList?.string(forKey: "bridgeSort") ?? "manual"
+        pinned = Set(savedList?.stringArray(forKey: preferenceScope + ".pins") ?? [])
+        manualOrder = savedList?.stringArray(forKey: preferenceScope + ".order") ?? []
+        readScope = UUID()
+        readState = SessionReadState(defaults: savedList, scope: preferenceScope)
     }
 }

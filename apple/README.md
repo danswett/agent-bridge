@@ -51,11 +51,20 @@ the connected host offers them, such as a capable remote Windows host.
 - Host-provided launch/resume choices, signed full-disclosure folder-trust answers,
   and signed copy-and-resume between remote machines. Local targets use an
   authenticated relay connection for signed operations.
+- On iPhone and iPad, swipe from the leading edge of a live row to reveal
+  **Pin** or **Unpin**, then tap it to confirm. Swiping alone does nothing.
+  The context menu offers the same action.
+- Unread dots track the main agent’s reply turn. The end of the reply must be
+  visible in a focused window for a second, or you can choose Mark Read.
+  On upgrade, existing replies start as read.
 - Usage and machine updates, confirmed offline-machine Forget, account-scoped
   usage retention, opt-in notifications, quiet/private previews, a Mac menu,
   local host diagnostics and an explicit Open at Login preference. Notification
   answer/reply actions revalidate the current question, account and live connection,
   then show a delivery receipt; stale actions never queue a later send.
+
+Samples and the debug fixture keep their pins, sort order, manual order and
+read markers in memory. Reconnecting restores the live list preferences.
 
 **Explore Sample Sessions** is offline and clearly labelled. `--sample-sessions`
 is the equivalent launch argument. Debug builds also support `--ui-fixture` for

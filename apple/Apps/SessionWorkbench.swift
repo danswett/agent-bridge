@@ -126,14 +126,6 @@ struct SessionWorkbench: View {
         }
         .onChange(of: store.selectedSessionID) {
             store.notifications.focus(machineID: selected?.host?.hello?["machine"]?["id"]?.string, sessionID: selected?.session.id)
-            if let selected {
-                store.markRead(selected)
-            }
-        }
-        .onChange(of: selected?.session.updatedAt) {
-            if let selected {
-                store.markRead(selected)
-            }
         }
         .onChange(of: store.account?.accountId) { store.selectedSessionID = nil }
     }
@@ -158,6 +150,18 @@ struct SessionWorkbench: View {
                 }.font(.caption2).foregroundStyle(.secondary)
             }
         }
+        #if os(iOS)
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            // SwiftUI also exposes this labeled button as a VoiceOver action.
+            if !entry.ended, entry.host?.isLive ?? store.isSample {
+                let pinned = store.pinned.contains(entry.id)
+                Button(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin") {
+                    store.togglePin(entry.id)
+                }
+                .tint(.indigo)
+            }
+        }
+        #endif
         .contextMenu {
             Button(store.pinned.contains(entry.id) ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(entry.id) }
             Button("Move Up", systemImage: "arrow.up") { store.move(entry.id, by: -1) }
@@ -168,7 +172,9 @@ struct SessionWorkbench: View {
 
     private func detail(_ entry: SessionEntry) -> some View {
         let answerAvailable = canAnswer(entry)
-        return SessionDetail(session: entry.session, readOnlyReason: entry.host?.readOnlyReason,
+        let covered = showingConnection || showingLaunch || showingMachines || showingActions
+        return SessionDetail(session: entry.session, readTarget: covered ? nil : store.readTarget(for: entry),
+                             onRead: store.readIfCurrent, readOnlyReason: entry.host?.readOnlyReason,
                              machineName: entry.machineName, canAnswer: answerAvailable,
                              onLoadHistory: entry.host.map { host in
                                  { @MainActor @Sendable id in
