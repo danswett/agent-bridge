@@ -92,6 +92,8 @@ public sealed class SendCommandsTests
             {
                 Assert.Equal("0123456789abcdef", json.GetProperty("sessionId").GetString());
                 Assert.Equal(++finds == 2, json.TryGetProperty("fresh", out var fresh) && fresh.GetBoolean());
+                // Only the first look waits out a target host's restart; the fresh re-check reads once.
+                Assert.Equal(finds == 1 ? (int?)FleetList.ClientFindWaitMs : null, json.TryGetProperty("waitMs", out var wait) ? wait.GetInt32() : null);
                 return Task.FromResult(Found());
             }
             if (op == LiteAgentSend.Op)

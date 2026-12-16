@@ -1,0 +1,8 @@
+{"Order":12,"Args":[],"Code":null,"Text":"review-shadow needs --repo.","Usage":[
+  "  review-shadow --repo owner/name --verdicts DIR [--families gpt,sonnet] [--since-hours H] [--claim-minutes M]",
+  "      Compares each reader the watcher's loop launched (a claim in DIR/claims) with whether review-need would have",
+  "      launched that family just before, from DIR's verdicts and claims as they stood then. Appends every comparison to",
+  "      DIR/shadow/YYYY-MM-DD.txt, remembers it in DIR/shadow/compared.tsv, and prints the counts and the streak of",
+  "      agreeing heads. Read-only on verdicts and claims; never launches, claims, posts or arms.",
+  ""
+]}

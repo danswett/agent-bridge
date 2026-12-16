@@ -416,7 +416,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     continue;
                 }
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var messageType)
-                    && messageType.ValueKind == JsonValueKind.String && messageType.GetString() is "message-put" or "message-subscribe" or "message-ack")
+                    && messageType.ValueKind == JsonValueKind.String && messageType.GetString() is "message-put" or "message-subscribe" or "message-ack" or "message-outcome")
                 {
                     await messageSocket.HandleAsync(data, aborted);
                     continue;
