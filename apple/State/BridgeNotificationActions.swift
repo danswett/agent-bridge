@@ -97,21 +97,31 @@ struct BridgeNoticeActionRegistry {
     }
 
     private(set) var bindings: [String: Binding] = [:]
+    private var categoriesChanged = false
+
+    /// A burst registers all its questions before asynchronous delivery starts.
+    /// Rebuild the category set once, but never keep a consumed action installed.
+    mutating func takeCategoryUpdate() -> [String: Binding]? {
+        guard categoriesChanged else { return nil }
+        categoriesChanged = false
+        return bindings
+    }
 
     mutating func register(_ notice: BridgeSessionNotice, scope: String) {
         guard !notice.actions.isEmpty, bindings.count < 64 else { return }
+        categoriesChanged = true
         bindings[notice.id] = Binding(token: UUID(), scope: scope, requestID: UUID(), notice: notice)
     }
 
     mutating func remove(_ id: String) {
-        bindings.removeValue(forKey: id)
+        if bindings.removeValue(forKey: id) != nil { categoriesChanged = true }
     }
 
     mutating func consume(identifier: String, token: String?, machine: String?, session: String?, action: String, text: String?) -> BridgeNoticeActionRequest? {
         guard let binding = bindings[identifier], token == binding.token.uuidString,
               machine == binding.notice.machineID, session == binding.notice.sessionID,
               let selected = binding.notice.actions.first(where: { $0.id == action }) else { return nil }
-        bindings.removeValue(forKey: identifier)
+        remove(identifier)
         return BridgeNoticeActionRequest(notice: binding.notice, action: selected, scope: binding.scope, text: text, requestID: binding.requestID)
     }
 }
