@@ -84,6 +84,9 @@ public struct BridgeTrustQuestion: Identifiable, Sendable, Equatable {
     public enum Choice: String, Sendable { case trust, quit }
     public let id: String
     public let agent: String
+    // FolderTrustView compares the refreshed question to the one shown. A
+    // change of agent kind must invalidate that comparison as well.
+    private let kind: String
     public let label: String
     public let workspace: String?
     public let folder: String
@@ -94,16 +97,25 @@ public struct BridgeTrustQuestion: Identifiable, Sendable, Equatable {
     public let atMachine: String?
 
     public init?(json: JSONValue) {
-        guard let id = json["id"]?.string, !id.isEmpty, let folder = json["folder"]?.string, !folder.isEmpty else { return nil }
+        // An unreadable repository disclosure cannot become a folder-only prompt.
+        guard let id = json["id"]?.string, !id.isEmpty,
+              let agent = json["agent"]?.string, !agent.isEmpty,
+              let kind = json["kind"]?.string, !kind.isEmpty,
+              let folder = json["folder"]?.string, !folder.isEmpty,
+              let answerable = json["answerable"]?.bool,
+              json.validIfPresent("root", { $0.string != nil }),
+              json.validIfPresent("rootNote", { $0.string != nil }),
+              json.validIfPresent("warning", { $0.string != nil }) else { return nil }
         self.id = id
         self.folder = folder
-        agent = json["agent"]?.string ?? "unknown"
+        self.agent = agent
+        self.kind = kind
         label = json["label"]?.string ?? agent
         workspace = json["workspace"]?.string
         root = json["root"]?.string
         rootNote = json["rootNote"]?.string
         warning = json["warning"]?.string
-        answerable = json["answerable"]?.bool == true
+        self.answerable = answerable
         atMachine = json["atMachine"]?.string
     }
 
