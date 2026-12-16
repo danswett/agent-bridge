@@ -42,7 +42,8 @@ internal sealed partial class CopilotDoorbellComposer
     // in the paste, or whose Enter the CLI never took, sat in an idle box with no key left to try, and every later delivery waited on it.
     // Its own words are cleared, with the person's clear keys and never Esc or Enter, only when a fresh read of the bound incarnation
     // (`incarnation`, a journal ring's, when given) shows an idle box holding on one exact row a start of `text`, the caller's own line.
-    // More, other or longer words get no key. True: cleared and read empty; false: no key; null: unknown.
+    // More, other or longer words get no key. True: cleared and read empty; false: no key; null: unknown. Its keys take the final-effect
+    // fence's fresh proof, as a recovered Enter does: a restart or one refused key loses the paste's anchor, and a clear must still end it.
     public bool? ClearOwn(string session, string text, Func<bool> fence, (int Pid, long StartedAt)? incarnation = null)
     {
         if (AgentBound(session) is not null || Bound(session) is not ({ } now, { } p)) { return false; }
@@ -50,15 +51,15 @@ internal sealed partial class CopilotDoorbellComposer
         if (Read(p.Id) is not { State: { Main: true, Complete: true, Shell: false, Vim: CopilotVimMode.None or CopilotVimMode.Insert } state }
             || !SubmitGuard.Ready(now, state) || state.Content.Length == 0 || !Exact(state, state.Content) || !text.StartsWith(state.Content, StringComparison.Ordinal))
         { return false; }
-        return Wipe(session, p, state, fence, out _);
+        return Wipe(session, p, state, fence, out _, fresh: true);
     }
 
     // Ctrl+End then Ctrl+U on the exact box as read (one row: Ctrl+U takes only the cursor's line). False: no key; `sent`: the keys went.
-    bool? Wipe(string session, SessionProcess p, CopilotInputBoxState state, Func<bool> fence, out bool sent)
+    bool? Wipe(string session, SessionProcess p, CopilotInputBoxState state, Func<bool> fence, out bool sent, bool fresh = false)
     {
         sent = false;
         var footer = state.Rows[^1].Row + 1;
-        var typed = Inject(p.Id, new KeySend("\u001b[1;5F\u0015", SubmitKey.None, 0, 0, state.Rows, [.. Mode(footer, state, held: true)]), Held(session, p, state, fence));
+        var typed = Inject(p.Id, new KeySend("\u001b[1;5F\u0015", SubmitKey.None, 0, 0, state.Rows, [.. Mode(footer, state, held: true)]), Held(session, p, state, fence, paste: fresh));
         if (typed?.Status == InjectionStatus.NothingTyped) { return false; }
         owned.TryRemove(session, out _); entered.TryRemove(session, out _);
         if (typed?.Status != InjectionStatus.Typed) { return null; }

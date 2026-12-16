@@ -79,6 +79,8 @@ internal sealed partial class DeliveryLaneScheduler
                 dispatching.Remove(session);
                 leftover.RemoveWhere(k => k.Session == session && (k != target || keys is MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Unfit or MailboxDelivery.ProbeKeys.Cleared));
                 if (keys == MailboxDelivery.ProbeKeys.Left) { leftover.Add(target); }
+                // A leftover whose words have left an idle box (the person cleared it) is no longer one: an owed probe goes fresh next pass.
+                else if (!fresh && !landed && keys == MailboxDelivery.ProbeKeys.None && screen(session) is { Idle: true, Empty: true }) { leftover.Remove(target); }
                 foreach (var old in swept.Keys.Where(k => k.Session == session && k != target).ToArray()) { swept.Remove(old); }
                 if (landed && keys != MailboxDelivery.ProbeKeys.None) { swept[target] = swept.GetValueOrDefault(target) + 1; }
                 // A cleared probe failed: probing ends for the incarnation, as an unfit one does, so its mail is typed and no probe loops.

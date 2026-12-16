@@ -235,6 +235,20 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
+    // No paste anchor survives a restart or a refused key, so a clear of its own words takes the real fence's fresh proof.
+    [Theory, InlineData("ok"), InlineData("held"), InlineData("asking")]
+    public void A_clear_with_no_paste_anchor_takes_the_real_fences_fresh_proof(string why)
+    {
+        var transcript = Path.Combine(folder, "session-state", S, "events.jsonl"); Directory.CreateDirectory(Path.GetDirectoryName(transcript)!);
+        File.WriteAllText(transcript, (why == "asking" ? "{\"type\":\"tool.execution_start\",\"data\":{\"toolName\":\"ask_user\",\"toolCallId\":\"q\"}}\n" : "")
+            + "{\"type\":\"user.message\",\"data\":{\"content\":\"before\"}}\n");
+        var composer = new CopilotDoorbellComposer(source.GetForDelivery, source.ProcessOf, console, null,
+            LiteComposition.KeyFence(folder, new Guard(), new Running(), _ => why == "held" ? "launch-held" : null));
+        console.Rows = Box(Ring[..Ring.IndexOf(' ', 30)]);
+        Assert.Equal(why == "ok", composer.ClearOwn(S, Ring, () => true, (42, Started.UtcTicks)));
+        Assert.Equal(why == "ok" ? 1 : 0, console.Sent.Count);
+    }
+
     [Fact]
     public void A_host_turning_read_only_after_the_paste_presses_no_Enter()
     {

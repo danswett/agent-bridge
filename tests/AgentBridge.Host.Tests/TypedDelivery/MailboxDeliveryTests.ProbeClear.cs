@@ -43,4 +43,19 @@ public sealed partial class MailboxDeliveryTests
         Assert.Equal(clears == true ? 1 : 0, typed.Count);
         Assert.Single(composer.Typed); Assert.Equal(0, composer.Entered);
     }
+
+    [Fact]
+    public async Task A_probe_cut_short_whose_words_the_person_cleared_is_probed_fresh_and_never_strands_the_lane()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        (composer.RefuseEnter, composer.Holding) = (false, false); // the person emptied the box: nothing of ours to enter or clear
+        await rig.Lane.DeliverNextAsync(S);
+        Assert.Single(composer.Typed);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(2, composer.Typed.Count); Assert.False(composer.Holding);
+    }
 }
