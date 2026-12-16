@@ -232,6 +232,21 @@ public sealed partial class InboxStore
         });
     }
 
+    // A loading keeper (registered on a suspended row) found gone before naming its session: marked failed only while the row still holds
+    // exactly that loading keeper, so a keeper that named its session meanwhile is never taken for one that could not load it.
+    public bool FailLoading(Guid requestId, string identity)
+    {
+        if (string.IsNullOrEmpty(identity) || identity.Contains(' ')) { return false; }
+        return Progress(() =>
+        {
+            using var t = Begin();
+            if (Launch(requestId) is not { Loading: true, Session: { } session } row || row.Identity != identity) { return false; }
+            if (Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper = $2", requestId, $"{LaunchRow.FailedMark} {session}", $"{row.Keeper} {session}") != 1) { return false; }
+            Commit();
+            return true;
+        });
+    }
+
     // The resumed keeper could not load its session (or never registered): the row keeps the session, marked failed, so it is not loaded again.
     // From the resume's nonce only, suspended or registered by that resume's keeper; false when another state won.
     public bool FailResume(Guid requestId, Guid nonce) => Progress(() =>

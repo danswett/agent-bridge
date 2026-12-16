@@ -340,8 +340,11 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.NotEqual(nonce.Nonce, again);
         Assert.Equal("stale-nonce", store.Register(resume, nonce.Nonce, "11:2"));
         Assert.Null(store.Register(resume, again, "12:3"));
+        Assert.False(store.FailLoading(resume, "99:9"));
         Assert.Equal("session-named", store.NameSession(resume, "12:3", Guid.NewGuid().ToString("D")));
         Assert.Null(store.NameSession(resume, "12:3", session));
+        // Named meanwhile: never marked failed by a stale loading read.
+        Assert.False(store.FailLoading(resume, "12:3"));
         Assert.Equal(LaunchStatus.Registered, (await host.ResumeAsync(resume, session, request, "10:1 " + session)).Status);
         Assert.Equal(3, spawner.Spawned.Count);
     }

@@ -39,8 +39,6 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     sealed record Pending(HeadlessStart Start, TaskCompletionSource<string> Session)
     {
         public volatile KeeperProcess? Keeper;
-        // The nonce its keeper was spawned with: a resume that ends before naming its session is marked failed from it.
-        public Guid? Nonce;
         public volatile bool SpawnFailed;
         // The launch's slot proof went stale before its keeper was spawned: refused with the proof's words, nothing started.
         public volatile string? Refusal;
@@ -165,8 +163,6 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public bool KeeperAlive(Guid key) => alive is not null && Stored(key) is { } keeper && alive(keeper);
 
-    bool KeeperGone(Guid key) => Stored(key) is { } keeper && exited?.Invoke(keeper) == true;
-
     KeeperProcess? Stored(Guid key)
     {
         if (Existing()?.Launch(key)?.Identity is not { } identity) { return null; }
@@ -185,10 +181,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (store()?.Launch(start.Key) is { Registered: true, Session: { } named } replayed)
         {
             if (!replayed.Loading) { return new(LaunchOutcome.Started) { Session = named }; }
-            if (KeeperGone(start.Key))
+            if (Stored(start.Key) is { } loading && exited?.Invoke(loading) == true)
             {
-                store()?.FailResume(start.Key, replayed.Nonce);
-                return new(LaunchOutcome.Refused, ResumeRefusal(LaunchRow.ResumeFailedCode)!);
+                // Marked failed only if still that loading keeper's: one that named its session meanwhile answers with it.
+                if (store()?.FailLoading(start.Key, loading.Identity) == true) { return new(LaunchOutcome.Refused, ResumeRefusal(LaunchRow.ResumeFailedCode)!); }
+                if (store()?.Launch(start.Key) is { Registered: true, Loading: false, Session: { } committed }) { return new(LaunchOutcome.Started) { Session = committed }; }
             }
         }
         // Headless resume (ruling A): only an ended headless session, whose launch holds no live keeper here; checked before anything is held.
@@ -261,8 +258,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         else if (row.Loading)
         {
             if (!gone) { return (ResumeRefusal("resuming"), null); }
-            current.FailResume(request, row.Nonce);
-            return (ResumeRefusal(LaunchRow.ResumeFailedCode), null);
+            return (ResumeRefusal(current.FailLoading(request, keeper.Identity) ? LaunchRow.ResumeFailedCode : "stale-source"), null);
         }
         else if (!gone) { return (ResumeRefusal("live"), null); }
         return (null, (request, $"{column} {session}"));
@@ -308,7 +304,6 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
-        waiting.Nonce = nonce;
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
@@ -323,7 +318,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (waiting.Keeper is { } keeper && !alive(keeper) && pending.TryRemove(new(request, waiting)))
             {
                 log($"launch {request.ToString("D")[..8]}: the headless keeper ended without naming a session");
-                if (waiting.Start.Request.Resume is not null && waiting.Nonce is { } nonce && exited?.Invoke(keeper) == true && Existing()?.FailResume(request, nonce) == true)
+                if (waiting.Start.Request.Resume is not null && exited?.Invoke(keeper) == true && Existing()?.FailLoading(request, keeper.Identity) == true)
                 { log($"launch {request.ToString("D")[..8]}: its session could not be loaded, so it is marked resume-failed"); }
                 try { waiting.Start.Ended?.Invoke(); }
                 catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told: {e.GetType().Name}"); }
