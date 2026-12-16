@@ -1227,6 +1227,77 @@ public sealed class ConversationEndPinTests
         Assert.False(back.Pinned, back.PinState());
     }
 
+    // Owner, Dec 16 ("scrolled up a little reading the last reply, a new message yanks the view away"), and the hosted
+    // measure on #7933: 200 back and not followed, the next reply moved the line being read 12,253 and left the end
+    // followed. The reply being read leaves the live list for a history row, the conversation is shorter for a moment,
+    // and the list clamps the view onto the new end. Being at the end then re-engaged following, by the view change
+    // itself or by the next update's look at where the view is, and the end was followed wherever it went.
+    [Theory]
+    [InlineData("the view is clamped up onto the lower end")]
+    [InlineData("the end comes down to a view that does not move")]
+    public void A_reader_back_from_the_end_is_not_taken_to_it_when_the_conversation_gets_shorter_under_them(string how)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47900, final: false); view.Moved(47800);
+        Assert.False(view.Pinned);
+        var releases = view.Releases;
+
+        if (how.StartsWith("the view is clamped", StringComparison.Ordinal))
+        {
+            view.MeasuredExtent = view.Scroller.ScrollableHeight = 46500;
+            view.Moved(46500);
+        }
+        else { view.MeasuredExtent = view.Scroller.ScrollableHeight = 47800; }
+
+        Assert.False(view.Pinned, view.PinState());
+        Assert.False(view.HistoryEnd, view.PinState());
+        // The stored turn and the new reply are drawn: the end moves on, and the reader is not taken with it.
+        var at = view.Scroller.VerticalOffset;
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 50000;
+        view.Scroller.Targets.Clear();
+        view.ReplyForProbe();
+        view.DrainForProbe();
+        view.Follow();
+        Assert.DoesNotContain(50000.0, view.Scroller.Targets);
+        Assert.False(view.Pinned);
+        Assert.Equal(releases, view.Releases);
+        Assert.Equal(at, view.Scroller.VerticalOffset);
+    }
+
+    // What still counts as the reader returning: their own move to the end, by the wheel, a key or a screen reader
+    // (a view change that goes DOWN to the end), and the wheel turned down at an end the list had put them on.
+    [Theory]
+    [InlineData("scrolls down to the end")]
+    [InlineData("turns the wheel down at the clamped end")]
+    public void A_reader_who_goes_to_the_end_themselves_is_followed_again(string how)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47900, final: false); view.Moved(47800);
+        if (how.StartsWith("scrolls", StringComparison.Ordinal))
+        {
+            // A screen reader's own scroll: one final view change, no wheel or key.
+            view.Moved(48000);
+        }
+        else
+        {
+            view.MeasuredExtent = view.Scroller.ScrollableHeight = 46500;
+            view.Moved(46500);
+            Assert.False(view.Pinned);
+            view.Scroller.Wheel(-120);
+        }
+        Assert.True(view.Pinned, view.PinState());
+        var end = view.Scroller.ScrollableHeight + 300;
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = end;
+        view.Scroller.Targets.Clear();
+        view.ReplyForProbe();
+        view.DrainForProbe();
+        view.LapseWheelForProbe();
+        Assert.Contains(end, view.Scroller.Targets);
+    }
     [Fact]
     public void Follow_does_not_correct_the_end_while_the_person_is_scrolling()
     {
