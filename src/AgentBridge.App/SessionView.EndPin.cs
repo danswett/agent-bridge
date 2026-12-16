@@ -145,20 +145,33 @@ public sealed partial class SessionView
             return;
         }
         if (delta > 0 && scroll.VerticalOffset <= 0.5) { return; }
-        WheelInput(towardEnd: delta < 0);
+        WheelInput(towardEnd: delta < 0, scroll);
     }
+
+    // The end as it was when the wheel was last turned toward it, until that scroll stops or the reader turns away.
+    double? wheelEnd;
 
     // The layout, not the reader, left the view one viewport short of an end it had reached, while the wheel or a pan
     // (which released the pin) was bringing it there: the end is still the destination until the reader turns away (#4243).
     bool endLost;
 
-    void WheelInput(bool towardEnd)
+    // Following the end is the reader's choice, so only their input away from it lets go (owner, Dec 15; #1756, #4243).
+    // The wheel turned toward the end let go as well, unless the view was within half a pixel of it (#4313): while a reply
+    // streams the view is a line short between our corrections, so that notch released the pin, landed where the end had
+    // been when it began, and every later line arrived below the view. Toward the end the pin is kept, and only our
+    // correction waits for the notch (ReaderScrolling). Only within a viewport of the end: a view pinned further back (a
+    // session still opening) is not at an end that moved on, and its notch is the reader taking the view, as before. A
+    // reader who had let go and scrolls back down to the end as it
+    // was at their last notch has asked for the end again (PinViewChanged), wherever the reply has got to since.
+    void WheelInput(bool towardEnd, ScrollViewer scroll)
     {
         wheelStarting = true;
+        if (towardEnd && pinEnd && scroll.ScrollableHeight - scroll.VerticalOffset <= scroll.ViewportHeight) { StartWheelLapse(); return; }
         // Keep the normal scrolling hold without forgetting an unsettled end destination.
         var lost = (endLost || wheelAtEnd || pinCoerced) && towardEnd;
         ReleasePin();
         endLost = lost;
+        wheelEnd = towardEnd ? scroll.ScrollableHeight : null;
         StartWheelLapse();
     }
 
@@ -174,7 +187,9 @@ public sealed partial class SessionView
             if (input != wheelInputs) { return; }
             wheelStarting = false;
             wheelAtEnd = false;
-            if (endLost) { FollowPinnedEnd(); }
+            if (!scrolling) { wheelEnd = null; }
+            // A notch toward the end that moved nothing ends here, not in a view change: the end is followed again.
+            if (endLost || pinEnd) { FollowPinnedEnd(); }
         });
         wheelLapse.Start();
     }
@@ -249,8 +264,10 @@ public sealed partial class SessionView
         if (anchoring is { } target && Math.Abs(target - extent) <= ConversationFollow.EndFollowSlack && Math.Abs(offset - extent) <= ConversationFollow.EndFollowSlack) { SetEndPin(true); }
         // The person's own scroll (wheel, arrow, key) landing on the very end re-engages the pin (#4243; #1756 case 5),
         // so the last rows realising as the end comes into view are followed, not left above it.
-        if (final && !pinEnd && conversationLayoutDepth == 0 && extent > 0 && offset >= extent - 0.5
+        // A reply that grew during the notch moved the end on; the reader still scrolled as far as there was (wheelEnd).
+        if (final && !pinEnd && conversationLayoutDepth == 0 && extent > 0 && offset >= Math.Min(extent, wheelEnd ?? extent) - 0.5
             && scrollbarPointers.Count == 0 && !panning && navigationPending is null) { SetEndPin(true); }
+        if (final) { wheelEnd = null; }
         // Still pinned after a move back: layout's, not the person's (they would have released it). Undone even
         // under the pointer, as the hover hold is for moving what is read, and this already moved it (#4243).
         if (pinEnd && seen is { } before && offset < before.Offset - 0.5) { pinCoerced = true; }
@@ -269,7 +286,7 @@ public sealed partial class SessionView
     // The person is scrolling: the view is theirs from here, and stays where they leave it.
     internal void ReleasePin([System.Runtime.CompilerServices.CallerMemberName] string by = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
-        restoreReading = null; pinEnd = false; pinCoerced = false; endLost = false; wheelAtEnd = false; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; pinReleases++;
+        restoreReading = null; pinEnd = false; pinCoerced = false; endLost = false; wheelAtEnd = false; wheelEnd = null; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; pinReleases++;
         RecordPin(pinReleased, $"{by}:{line} at ({ConversationScroll?.VerticalOffset}, {ConversationScroll?.ScrollableHeight}) seen={seen} layoutDepth={conversationLayoutDepth}");
         SyncConversationAnchoring();
         if (historyFirstFrame is null && history is { } stored && historyVisible < stored.Turns.Count) { historyDraw?.Start(); }

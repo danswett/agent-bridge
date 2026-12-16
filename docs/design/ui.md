@@ -1823,6 +1823,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   on the next reply or history update, including after a screen-reader retreat.
   This end-entry tolerance is separate from the 1 px movement tolerance; it does not
   widen pin-release exemptions or override active navigation, scrolling or holds.
+  Only the reader's input away from the end lets go of it. The wheel turned toward the end
+  keeps the Windows end pin while the view is within a viewport of the end: a reply streaming
+  in leaves the view a line short between corrections, and that notch asks for the end, not to
+  leave it (#1756). A reader who had let go and wheels back down to the end as it was at their
+  last notch is followed again, wherever the reply has got to since; one who stops short is not.
   Windows tracks synchronous pane/list measure, arrange and forced measurement ownership
   separately from reader movement, so their offset coercion does not consume the end pin.
   Native last-item anchoring follows the pin and yields to reader custody and to a finger, pan
