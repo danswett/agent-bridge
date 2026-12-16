@@ -36,16 +36,42 @@ public sealed partial class FleetListTests
         Assert.Single(audited);
     }
 
+    // #7935 review: two dozen near-4 KiB offers are over one transport message, so the answer is paged by machine and every page fits.
+    [Fact]
+    public async Task Can_run_is_paged_so_every_answer_fits_one_message_and_the_pages_list_each_machine_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var models = Enumerable.Range(0, 60).Select(i => $"model-{i:D2}-" + new string('x', 48)).ToArray();
+        var offer = JsonSerializer.SerializeToElement(new FleetLaunchOffer(1, true, [new("copilot", models, ["high"], [])], []), ProtocolJson.Options);
+        Assert.True(FleetLaunchOffers.Valid(offer));
+        var ids = Enumerable.Range(1, 24).Select(i => i.ToString("x32")).ToArray();
+        roster.Machines = [.. ids.Select(id => Offering() with { Id = id, Launch = offer })];
+        var seen = new List<string>();
+        string? cursor = null;
+        for (var pages = 0; ; pages++)
+        {
+            Assert.True(pages < 24);
+            var reply = JsonSerializer.SerializeToElement(await OptionsOp().HandleAsync(Hello(AgentProtocol.ScopeRead),
+                Body(cursor is null ? """{"canRun":true}""" : $$"""{"canRun":true,"cursor":"{{cursor}}"}""")), ProtocolJson.Options);
+            Assert.True(ProtocolJson.ByteCount(new { re = long.MaxValue, ok = true, result = reply }) <= AgentBridge.Transport.SecureChannel.MaxMessageBytes);
+            seen.AddRange(reply.GetProperty("machines").EnumerateArray().Select(m => m.GetProperty("machine").GetString()!));
+            if (!reply.TryGetProperty("next", out var next)) { Assert.True(pages > 0); break; }
+            cursor = next.GetString();
+        }
+        Assert.Equal(ids, seen);
+    }
+
     [Theory]
     [InlineData("""{"canRun":false}""")]
     [InlineData("""{"canRun":"yes"}""")]
     [InlineData("""{"canRun":true,"page":{}}""")]
     [InlineData("""{"canRun":true,"canRun":true}""")]
+    [InlineData("""{"canRun":true,"cursor":"desk"}""")]
     public async Task Invalid_or_mixed_can_run_selectors_never_read_the_registry(string json)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => OptionsOp().HandleAsync(Hello(AgentProtocol.ScopeRead), Body(json)));
-        Assert.Equal("refused: fleet.list canRun takes only canRun: true", error.Message);
+        Assert.Equal("refused: fleet.list canRun takes only canRun: true, and the cursor its last page gave", error.Message);
         Assert.Empty(roster.SeenFresh);
     }
 }
