@@ -225,3 +225,160 @@ struct SendMessageButton: View {
         .disabled(!enabled || sending)
     }
 }
+
+struct SessionComposer: View {
+    let store: BridgeStore
+    let host: HostStore
+    let session: BridgeSession
+    let connection: UUID
+    let focusRequest: UUID
+    let canAnswer: Bool
+    let showActions: () -> Void
+    #if os(iOS)
+        @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+    @State private var confirmResend = false
+    @State private var uploading = false
+    @State private var error: String?
+
+    private var attempt: MutationAttempt? { host.attempts["session:\(session.id)"] }
+    private var draft: Binding<String> {
+        Binding(get: { host.replyDrafts[session.id] ?? "" }, set: { host.replyDrafts[session.id] = $0 })
+    }
+
+    private var files: Binding<[(UUID, String)]> {
+        Binding(get: { host.replyAttachments(for: session.id, on: connection) },
+                set: { host.setReplyAttachments($0, for: session.id, on: connection) })
+    }
+
+    private var stopAttempt: MutationAttempt? { host.attempts["stop:\(session.id)"] }
+    private var blocked: String? {
+        if !host.isLive { return "Offline · reconnect to send" }
+        if host.readOnlyReason != nil { return "This machine is read-only" }
+        if session.status == "ending" { return "Session ending" }
+        if !host.can("sessions.reply") { return "Replies unavailable on this machine" }
+        return nil
+    }
+
+    private var busy: Bool {
+        attempt?.isSending == true || attempt?.uncertain == true ||
+            stopAttempt?.isSending == true || stopAttempt?.uncertain == true
+    }
+
+    private var canSend: Bool {
+        blocked == nil && session.question == nil && !busy && !uploading &&
+            (!draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.wrappedValue.isEmpty)
+    }
+
+    var body: some View {
+        InlineAttachments(store: store, host: host, attachments: files, disabled: busy || blocked != nil || session.question != nil,
+                          onBusy: { uploading = $0 })
+        { chips, plus in
+            ConversationComposer(text: draft, placeholder: inputHint, enabled: blocked == nil,
+                                 canSend: canSend, focusRequest: focusRequest, submit: send, pasteImage: pasteHandler(plus),
+                                 showsSend: session.question == nil, sending: attempt?.isSending == true)
+            {
+                if host.needsReattachment.contains(session.id) {
+                    Text("The connection changed. Attach your files again before sending.").font(.callout)
+                }
+                chips
+                if let blocked, !draft.wrappedValue.isEmpty {
+                    Text(blocked).font(.caption).foregroundStyle(.secondary)
+                }
+                receipt
+            } leading: {
+                plus
+                if session.question == nil {
+                    hostLabel
+                        .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                }
+            } trailing: {
+                if session.question != nil {
+                    Button(canAnswer ? "Answer question" : "View question", systemImage: "questionmark.bubble", action: showActions)
+                        .buttonStyle(.glassProminent)
+                        .disabled(uploading)
+                } else {
+                    Text(session.model ?? session.agent.capitalized)
+                        .lineLimit(1).truncationMode(.middle)
+                    #if os(iOS)
+                        .font(.subheadline)
+                    #endif
+                }
+            }
+        }
+        .onChange(of: draft.wrappedValue) { error = nil; confirmResend = false }
+        .confirmationDialog("Send this reply again?", isPresented: $confirmResend, titleVisibility: .visible) {
+            Button("Send Again") { submit(allowRepeat: true) }
+        } message: {
+            Text("Your previous reply may already be in the conversation.")
+        }
+    }
+
+    @ViewBuilder private var hostLabel: some View {
+        #if os(iOS)
+            if sizeClass == .compact {
+                Text(host.name).font(.subheadline)
+            } else {
+                Label(host.name, systemImage: "desktopcomputer")
+            }
+        #else
+            Label(host.name, systemImage: host.isLocal ? "laptopcomputer" : "desktopcomputer")
+        #endif
+    }
+
+    private func pasteHandler(_ menu: AttachmentMenu) -> (() -> Void)? {
+        #if os(macOS)
+            if menu.available, !menu.disabled { return { menu.select(.clipboard) } }
+        #endif
+        return nil
+    }
+
+    private var inputHint: String {
+        if let blocked { return blocked }
+        if session.question != nil { return "Draft a follow-up for after the question" }
+        return "Ask \(session.agent.capitalized) anything"
+    }
+
+    @ViewBuilder private var receipt: some View {
+        if let error {
+            Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+        } else if stopAttempt?.uncertain == true {
+            Button("End session result · Review", systemImage: "exclamationmark.triangle", action: showActions)
+                .buttonStyle(.plain).foregroundStyle(.orange).font(.callout)
+        } else if let attempt, attempt.uncertain || attempt.delivery?.outcome == .unconfirmed {
+            Button("Delivery unconfirmed · Review", systemImage: "exclamationmark.triangle", action: showActions)
+                .buttonStyle(.plain).foregroundStyle(.orange).font(.callout)
+        } else if let attempt, attempt.operation.op == "session.reply" {
+            if attempt.isSending {
+                Text("Sending to \(host.name)…").font(.caption).foregroundStyle(.secondary)
+            } else if attempt.delivery?.outcome == .queued {
+                EmptyView() // The conversation tracks all outstanding replies, even after another send.
+            } else if attempt.delivery?.outcome == .delivered {
+                if draft.wrappedValue.isEmpty, files.wrappedValue.isEmpty {
+                    Text(store.isFixture ? "Simulated delivery" : "Delivered")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Button("Message wasn’t delivered · Review", systemImage: "exclamationmark.circle", action: showActions)
+                    .buttonStyle(.plain).font(.callout)
+            }
+        }
+    }
+
+    private func send() {
+        if host.repeatsUnconfirmedReply(draft.wrappedValue, sessionID: session.id) {
+            confirmResend = true
+        } else {
+            submit(allowRepeat: false)
+        }
+    }
+
+    private func submit(allowRepeat: Bool) {
+        guard canSend, store.selectedSessionID == SessionEntry(session: session, host: host).id,
+              store.canonicalHosts.contains(where: { $0 === host }) else { return }
+        do {
+            try host.sendDraft(sessionID: session.id, connection: connection, allowRepeat: allowRepeat)
+            error = nil
+        } catch { self.error = BridgeShownError.sentence(for: error) }
+    }
+}
