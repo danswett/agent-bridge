@@ -60,7 +60,7 @@ public static partial class CopilotInputBoxReader
     const string Glyph = "\u276F";
     const string ShellGlyph = "!";
     // What the box shows, empty, in shell mode (`W`).
-    const string ShellPlaceholder = "Execute shell command";
+    internal const string ShellPlaceholder = "Execute shell command";
     // How much of what is in the box a refusal shows.
     public const int ShownLength = 500;
 

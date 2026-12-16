@@ -107,6 +107,45 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         Assert.Equal((StopOutcome.Ended, true, 0, 1, 0), (result.Outcome, result.Forced, injector.Writes, control.Terminations, voids));
     }
 
+    // Chief (Dec 15): an end that leaves a draft untyped keeps its text for the person to recover, never submitted; nothing is kept when the box
+    // could not be read.
+    [Theory, InlineData("draft"), InlineData("unreadable")]
+    public async Task An_end_that_leaves_a_draft_untyped_keeps_its_text(string composer)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new StalledInjector { Keys = true, Screen = composer == "draft" ? StalledInjector.Draft : null };
+        var drafts = Path.Combine(f.CopilotHome, "ended-drafts");
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), injector, new Control(f),
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, DraftsFolder = drafts }) { AgentLaunched = id => id == Id };
+        var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true, personConfirmation: true);
+        Assert.Equal((StopOutcome.Ended, 0), (result.Outcome, injector.Writes));
+        var kept = Directory.Exists(drafts) ? Directory.GetFiles(drafts) : [];
+        if (composer == "draft") { Assert.Equal("person's draft", File.ReadAllText(Assert.Single(kept))); Assert.EndsWith($"-{Id}.txt", kept[0]); }
+        else { Assert.Empty(kept); }
+    }
+
+    [Fact]
+    public void Ended_drafts_keep_only_the_newest_and_mark_a_cut_off_one()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ended-drafts-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var at = DateTimeOffset.Parse("2026-12-15T12:00:00Z");
+            for (var i = 0; i < EndedDrafts.Kept + 2; i++) { EndedDrafts.Save(folder, "s" + i, "text", partial: false, at.AddSeconds(i)); }
+            var last = EndedDrafts.Save(folder, "../evil", "cut", partial: true, at.AddHours(1));
+            Assert.Equal(EndedDrafts.Kept, Directory.GetFiles(folder).Length);
+            Assert.Equal(folder, Path.GetDirectoryName(last));
+            Assert.Equal(EndedDrafts.PartialNote + "\ncut", File.ReadAllText(last));
+            Assert.DoesNotContain(Directory.GetFiles(folder), file => file.EndsWith("-s0.txt") || file.EndsWith("-s1.txt") || file.EndsWith("-s2.txt"));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     // r-s staging: an inbox-owned session's stop never reads its screen or types /exit; its keeper ends it, and the held process is still
     // waited for and terminated past the grace, as after /exit.
     [Theory]

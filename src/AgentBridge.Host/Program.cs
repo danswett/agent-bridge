@@ -1785,7 +1785,9 @@ static string OsName() =>
         attachments,
         new StopService(gate, source, processes, probe, injector, new WindowsProcessControl(), new StopOptions { CopilotHome = options.CopilotHome,
             // L4: an inbox-owned (headless) session is ended by its keeper, then waited for and terminated past the grace as after /exit.
-            InputOwnership = owners, InboxEnd = headless.Channels.EndAsync }, Log));
+            InputOwnership = owners, InboxEnd = headless.Channels.EndAsync,
+            // Chief (Dec 15): a draft an end leaves untyped is kept beside the staged attachments, in the profile's own folder.
+            DraftsFolder = Path.Combine(Path.GetDirectoryName(staging)!, "ended-drafts") }, Log));
 }
 
 // Why this host takes nothing from other devices whatever agent-ha-bridge does, or null: made

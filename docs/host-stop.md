@@ -112,6 +112,15 @@ A session that ignores `/exit` logs `ended …: did not exit within 12 s; termin
 and `… : ended (terminated)`; one asking a question logs `… is asking a question, so /exit
 is not typed`.
 
+An end that types nothing (an occupied or busy box, a question, a forced or agent's end of a
+session that is not idle) keeps whatever text the screen shows in the input box, so the person
+can recover a draft (Chief, Dec 15). Nothing is ever submitted. The text goes to
+`ended-drafts\<UTC time>-<session id>.txt` in the profile's own folder, beside its staged
+attachments. A box whose top is scrolled out of view is kept with a note that its start is
+missing; text is cut at 65,536 characters, and only the newest 100 files are kept. The log says
+`kept the unsubmitted draft of … (N characters) in <file>` and never holds the text. An
+inbox-owned (headless) session's console is never read, so nothing is kept for one.
+
 ## Authorized agent end
 
 The native `fleet.end` path never obtains or consumes person confirmation. An idle session
