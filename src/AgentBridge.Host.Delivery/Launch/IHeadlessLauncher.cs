@@ -23,7 +23,7 @@ public interface IHeadlessLauncher
     // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
     bool Composed { get; }
 
-    // After an app update (inbox-contract ง7.6): the launches whose keepers it suspended, with what each was spawned with.
+    // After an app update (inbox-contract ยง7.6): the launches whose keepers it suspended, with what each was spawned with.
     IReadOnlyList<HeadlessSuspended> Suspended() => [];
     // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
     // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume).

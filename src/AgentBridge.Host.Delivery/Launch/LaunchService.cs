@@ -1206,7 +1206,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             proofFresh = proved.StillFresh ?? (() => null);
         }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
-            locator.ChildPath(), options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
+            locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
@@ -1320,7 +1320,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (options.Headless is { } headless) { _ = Task.Run(() => ResumeSuspendedAsync(headless, ct)); }
     }
 
-    // After an app update (inbox-contract ง7.6): each headless launch whose keeper the update suspended between turns is resumed, one at a
+    // After an app update (inbox-contract ยง7.6): each headless launch whose keeper the update suspended between turns is resumed, one at a
     // time, by a keeper that loads its session. The session's environment is made again as at its launch: the account checked now, and a new
     // agent credential at the launch's depth, bound to the new keeper and named to the session once it is named again (it replaces the old
     // keeper's). One that cannot be resumed is given up, and the account's devices told.
@@ -1338,12 +1338,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
     }
 
+    // The HA reply address a launched agent is given, when that path is on.
+    Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
+
     async Task ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, CancellationToken ct)
     {
         var account = await CheckAccount(s.Key, ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
-            locator.ChildPath(), options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
+            locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
@@ -1965,7 +1968,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "");
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
                 options.CodexHome, options.ClaudeConfigDirExplicit, locator.ChildPath(),
-                options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
+                ReplyUrl());
             environment[Launchers.SessionVariable] = sessionId.Length > 0 ? sessionId : "launched";
             // Set to nothing when none is issued, so a token of the host's own is never inherited.
             environment[Launchers.TokenVariable] = null;
