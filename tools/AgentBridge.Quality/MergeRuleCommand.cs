@@ -1818,10 +1818,18 @@ static partial class MergeRuleCommand
     {
         if (session.FilesBySha.TryGetValue(sha, out var known))
             return known;
-        using var doc = session.Rest($"repos/{session.Slug}/compare/{Uri.EscapeDataString(session.Config.Base)}...{sha}");
+        using var doc = session.Rest(ComparePath(session.Slug, session.Config.Base, sha));
+        return session.FilesBySha[sha] = CompareFiles(doc.RootElement);
+    }
+
+    internal static string ComparePath(string slug, string @base, string sha) => $"repos/{slug}/compare/{Uri.EscapeDataString(@base)}...{sha}";
+
+    /// <summary>The files, completeness and WHOLE of a compare answer (FilesOf; merge-rule-static reads the same).</summary>
+    internal static (List<string> Files, bool Complete, long? Whole) CompareFiles(JsonElement root)
+    {
         var files = new List<string>();
         long? whole = 0;
-        var complete = doc.RootElement.TryGetProperty("files", out var list) && list.ValueKind == JsonValueKind.Array;
+        var complete = root.TryGetProperty("files", out var list) && list.ValueKind == JsonValueKind.Array;
         if (complete)
         {
             foreach (var file in list.EnumerateArray())
@@ -1840,7 +1848,7 @@ static partial class MergeRuleCommand
             }
             complete = list.GetArrayLength() < 300;
         }
-        return session.FilesBySha[sha] = (files, complete, complete ? whole : null);
+        return (files, complete, complete ? whole : null);
     }
 
     /// <summary>

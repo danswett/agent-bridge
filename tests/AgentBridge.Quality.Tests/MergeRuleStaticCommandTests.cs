@@ -1,3 +1,5 @@
+using System.Text;
+using System.Text.Json;
 using AgentBridge.Quality;
 
 namespace AgentBridge.Quality.Tests;
@@ -5,22 +7,38 @@ namespace AgentBridge.Quality.Tests;
 public sealed class MergeRuleStaticCommandTests : GitRepoTestBase
 {
     const string Head = "abababababababababababababababababababab";
-    static readonly string RealConfig = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
+    const string Slug = "example/repo";
+    static readonly string RealConfig = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"))
+        .Replace("\r\n", "\n", StringComparison.Ordinal);
 
-    static string WithException(int pr, string head) =>
-        RealConfig.Replace("\r\n", "\n", StringComparison.Ordinal)
-            .Replace("  exceptions:\n", $"  exceptions:\n    - {{ pr: {pr}, head: {head}, reason: \"synthetic test grant\" }}\n", StringComparison.Ordinal);
+    static string WithException(int pr, string head) => RealConfig.Replace("  exceptions:\n",
+        $"  exceptions:\n    - {{ pr: {pr}, head: {head}, reason: \"synthetic test grant\" }}\n", StringComparison.Ordinal);
 
-    string Base(string? config = null)
+    /// <summary>GitHub as merge-rule-static reads it: main's config file and the compare of main...head.</summary>
+    sealed class FakeGitHub : IGitHub
     {
-        Commit("base", ("quality/merge-rule.yml", config ?? RealConfig), ("README.md", "start\n"));
-        return Git("rev-parse", "HEAD").Trim();
+        public string MainConfig { get; set; } = RealConfig;
+        public string Compare { get; set; } = Files();
+        public bool Fail { get; init; }
+        public JsonDocument GraphQL(string query, IReadOnlyDictionary<string, object> variables) => throw new InvalidOperationException("no GraphQL read");
+        public JsonDocument Rest(string path) => Fail ? throw new InvalidOperationException($"gh api {path} failed (1): HTTP 502")
+            : path == $"repos/{Slug}/contents/quality/merge-rule.yml?ref=main"
+                ? JsonDocument.Parse(JsonSerializer.Serialize(new { content = Convert.ToBase64String(Encoding.UTF8.GetBytes(MainConfig)) }))
+            : path.StartsWith($"repos/{Slug}/compare/main...", StringComparison.Ordinal) ? JsonDocument.Parse(Compare)
+            : throw new InvalidOperationException($"unexpected read {path}");
+        public void PostStatus(string slug, string sha, string state, string context, string description, string? targetUrl) => throw new InvalidOperationException("never posts");
     }
 
-    (int Code, string Text) Run(string @base)
+    static string Files(params (string Name, int Added, string? Previous)[] files) => JsonSerializer.Serialize(new
+    {
+        files = files.Select(f => f.Previous is null ? (object)new { filename = f.Name, additions = f.Added, deletions = 0 }
+            : new { filename = f.Name, additions = f.Added, deletions = 0, previous_filename = f.Previous }),
+    });
+
+    static (int Code, string Text) Run(FakeGitHub github, int pr = 42, string head = Head)
     {
         using var output = new StringWriter { NewLine = "\n" };
-        var code = MergeRuleStaticCommand.Run(Repo, ["--base", @base, "--head", "HEAD", "--pr", "42", "--head-sha", Head], output);
+        var code = MergeRuleStaticCommand.Run(["--repository", Slug, "--pr", pr.ToString(), "--head-sha", head], output, github);
         return (code, output.ToString());
     }
 
@@ -32,69 +50,66 @@ public sealed class MergeRuleStaticCommandTests : GitRepoTestBase
     [InlineData("AGENTS.md", 700, 1, "::error title=merge rule (static)::Size WHOLE=700 class=sensitive soft=400 hard=600 head=" + Head + "\n")]
     public void Size_cap_bands_give_merge_rules_verdict(string path, int lines, int code, string text)
     {
-        var @base = Base();
-        Commit("change", (path, Lines("line", lines)));
-        var (actual, output) = Run(@base);
+        var (actual, output) = Run(new FakeGitHub { Compare = Files((path, lines, null)) });
         Assert.Equal(code, actual);
         Assert.Contains(text, output, StringComparison.Ordinal);
         Assert.Equal(code == 0, output.Contains("OK: ", StringComparison.Ordinal));
     }
 
     [Fact]
-    public void An_exception_for_the_exact_pr_and_head_passes_with_a_notice_and_no_other()
+    public void Mains_current_policy_counts_never_the_prs_and_a_grant_landing_on_main_counts_on_rerun()
     {
-        var @base = Base(WithException(42, Head));
-        Commit("change", ("docs/notes.md", Lines("line", 1000)));
-        var (code, output) = Run(@base);
+        // The pull request grants itself an exception in its own tree: the compare lists the file, and nothing reads it.
+        var github = new FakeGitHub { Compare = Files(("quality/merge-rule.yml", 1, null), ("docs/notes.md", 999, null)) };
+        Assert.Contains("::error title=merge rule (static)::Size WHOLE=1000 class=sensitive", Run(github).Text, StringComparison.Ordinal);
+        github.MainConfig = WithException(42, Head);
+        var (code, output) = Run(github);
         Assert.Equal(0, code);
-        Assert.Contains("over soft by 200; written exception: synthetic test grant", output, StringComparison.Ordinal);
-        Assert.Equal(1, RunWith(@base, 42, new string('c', 40)));
-        Assert.Equal(1, RunWith(@base, 43, Head));
-    }
-
-    int RunWith(string @base, int pr, string head)
-    {
-        using var output = new StringWriter();
-        return MergeRuleStaticCommand.Run(Repo, ["--base", @base, "--head", "HEAD", "--pr", pr.ToString(), "--head-sha", head], output);
+        Assert.Contains("over soft by 600; written exception: synthetic test grant", output, StringComparison.Ordinal);
+        Assert.Equal(1, Run(github, head: new string('c', 40)).Code);
+        Assert.Equal(1, Run(github, pr: 43).Code);
     }
 
     [Fact]
-    public void A_pr_that_adds_its_own_exception_is_judged_by_the_bases_config()
+    public void Behind_main_the_compare_judges_not_the_merge_commits_diff()
     {
-        var @base = Base();
-        Commit("change", ("quality/merge-rule.yml", WithException(42, Head)), ("docs/notes.md", Lines("line", 1000)));
-        var (code, output) = Run(@base);
+        // Main renamed docs/guide.md to AGENTS.md (sensitive) after the branch left it; the branch grew guide.md by 700 lines.
+        Commit("base", ("docs/guide.md", "start\n"));
+        Git("checkout", "-q", "-b", "pr");
+        Commit("pr", ("docs/guide.md", "start\n" + Lines("line", 700)));
+        Git("checkout", "-q", "main");
+        Git("mv", "docs/guide.md", "AGENTS.md");
+        Git("commit", "-q", "-m", "main renames");
+        Git("merge", "-q", "--no-ff", "-m", "merge", "pr");
+        Assert.Contains("AGENTS.md", Git("diff", "--name-only", "HEAD^1", "HEAD"), StringComparison.Ordinal);
+        var (code, output) = Run(new FakeGitHub { Compare = Files(("docs/guide.md", 700, null)) });
+        Assert.Equal(0, code);
+        Assert.Contains("OK: ", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_compare_is_read_as_merge_rule_reads_it_renames_and_300_files()
+    {
+        var renamed = MergeRuleCommand.CompareFiles(JsonDocument.Parse(Files(("new.md", 0, "old.md"))).RootElement);
+        Assert.Equal(["new.md", "old.md"], renamed.Files);
+        Assert.Equal((true, 0L), (renamed.Complete, renamed.Whole));
+        var many = Files([.. Enumerable.Range(0, 300).Select(i => ($"docs/{i}.md", 1, (string?)null))]);
+        var (code, output) = Run(new FakeGitHub { Compare = many });
         Assert.Equal(1, code);
-        Assert.Contains("::error title=merge rule (static)::Size WHOLE=1001 class=sensitive", output, StringComparison.Ordinal);
+        Assert.Contains("::error title=merge rule (static)::Size WHOLE=unknown class=non-sensitive", output, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Outcome_guard_warns_without_failing_and_a_typed_delivery_test_silences_it()
+    public void Outcome_guard_warns_without_failing_and_a_read_failure_only_warns()
     {
-        var @base = Base();
-        Commit("guarded", ("src/AgentBridge.Host.Delivery/SubmitGuard.cs", "// changed\n"));
-        var (code, output) = Run(@base);
+        var (code, output) = Run(new FakeGitHub { Compare = Files(("src/AgentBridge.Host.Delivery/SubmitGuard.cs", 1, null)) });
         Assert.Equal(0, code);
         Assert.Contains("::warning title=merge rule (static)::It touches src/AgentBridge.Host.Delivery/SubmitGuard.cs with no typed-delivery test change", output, StringComparison.Ordinal);
-        Commit("test", ("tests/AgentBridge.Host.Tests/TypedDelivery/Probe.cs", "// paired\n"));
-        Assert.DoesNotContain("::warning", Run(@base).Text, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void Whole_counts_as_githubs_compare_does_renames_binaries_and_mode_changes()
-    {
-        Commit("base", ("old/name.txt", Lines("kept", 50)), ("tool.sh", "echo\n"));
-        var @base = Git("rev-parse", "HEAD").Trim();
-        Directory.CreateDirectory(Path.Combine(Repo, "new"));
-        Git("mv", "old/name.txt", "new/name.txt");
-        File.WriteAllBytes(Path.Combine(Repo, "image.bin"), [0, 1, 2, 0, 255, 0]);
-        Git("add", "-A");
-        Git("update-index", "--chmod=+x", "tool.sh");
-        Git("commit", "-q", "-m", "rename, binary, mode");
-        var facts = MergeRuleStaticCommand.Facts(Repo, @base, "HEAD", 42, Head, "main");
-        Assert.Equal(0, facts.Whole);
-        Assert.True(facts.FilesComplete);
-        Assert.Equal(["image.bin", "new/name.txt", "old/name.txt", "tool.sh"], facts.Files.Order(StringComparer.Ordinal));
+        Assert.DoesNotContain("::warning", Run(new FakeGitHub { Compare = Files(("src/AgentBridge.Host.Delivery/SubmitGuard.cs", 1, null),
+            ("tests/AgentBridge.Host.Tests/TypedDelivery/Probe.cs", 1, null)) }).Text, StringComparison.Ordinal);
+        (code, output) = Run(new FakeGitHub { Fail = true });
+        Assert.Equal(0, code);
+        Assert.StartsWith("::warning title=merge rule (static)::Couldn't read main's merge rule or the compare", output, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -104,11 +119,9 @@ public sealed class MergeRuleStaticCommandTests : GitRepoTestBase
     [InlineData("src/AgentBridge.Host.Delivery/SubmitGuard.cs", 5)]
     public void The_static_verdict_is_merge_rules_on_the_same_facts(string path, int lines)
     {
-        var @base = Base();
-        Commit("change", (path, Lines("line", lines)));
         var config = MergeRuleConfig.Parse(RealConfig);
-        var facts = MergeRuleStaticCommand.Facts(Repo, @base, "HEAD", 42, Head, config.Base);
-        Assert.Equal(lines, facts.Whole);
+        var (files, complete, whole) = MergeRuleCommand.CompareFiles(JsonDocument.Parse(Files((path, lines, null))).RootElement);
+        var facts = new PullRequestFacts(42, "OPEN", false, "main", Head, [], files, complete, [], [], null, null) { Whole = whole };
         var verdict = MergeRule.Evaluate(config, new MainFact("success", ""), facts)!;
         var (failures, notes, warnings) = MergeRuleStaticCommand.Judge(config, facts);
         var size = config.SizeCap!.Evaluate(facts, MergeRule.SensitiveFiles(config, facts.Files).Count > 0);

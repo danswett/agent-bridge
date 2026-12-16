@@ -392,17 +392,19 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q --disable-build-servers
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
-      # The merge rule's static rules (quality/README.md, "plan job"), from main's quality/merge-rule.yml (HEAD^1's, as merge-rule reads
-      # main's, so a pull request can't loosen its own check), on what merging adds: a size_cap failure fails here in a minute, not only in
-      # merge-rule's status; outcome_guard only warns, as the description can satisfy it. Exceptions name the PR's head, not this merge commit.
+      # The merge rule's static rules (quality/README.md, "plan job"), on merge-rule's own facts: main's current quality/merge-rule.yml (never
+      # this tree's, so a pull request can't loosen its own check, and a grant that lands on main counts on a rerun) and GitHub's compare of
+      # main...head. A size_cap failure fails here in a minute, not only in merge-rule's status; outcome_guard only warns, as the description
+      # can satisfy it; a failed read only warns, as merge-rule stays the gate. Both reads need only contents: read.
       - name: Merge rule's static rules (size cap, paired test)
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft
         timeout-minutes: 2
         shell: pwsh
         env:
+          GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule-static --base HEAD^1 --head HEAD --pr "$env:PR" --head-sha "$env:HEAD_SHA"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule-static --repository "$env:GITHUB_REPOSITORY" --pr "$env:PR" --head-sha "$env:HEAD_SHA"
       # Read once here, so the shards need no token. A failed read only means no known-flake retry on
       # this run; rerun-known-flakes.yml stays the fallback (quality/README.md §5).
       - name: Open flaky issues for the known-flake retry

@@ -1,7 +1,8 @@
-{"Order":100,"Args":[],"Code":null,"Text":"Give --base REF and --head REF.","Usage":[
-  "  merge-rule-static --base REF --head REF [--pr N] [--head-sha SHA] [--config PATH]",
-  "      The merge rule's static rules on git diff BASE HEAD, with PATH",
-  "      (quality/merge-rule.yml) read at BASE: size_cap fails (exit 1) as",
-  "      merge-rule would, over soft is a notice; outcome_guard only warns, as",
-  "      the description, which merge-rule reads, can satisfy it."
+{"Order":100,"Args":[],"Code":null,"Text":"Give --repository OWNER/REPO --pr N --head-sha SHA","Usage":[
+  "  merge-rule-static --repository OWNER/REPO --pr N --head-sha SHA",
+  "      The merge rule's static rules on GitHub's compare of main...SHA, with",
+  "      main's quality/merge-rule.yml: size_cap fails (exit 1) as merge-rule",
+  "      would, over soft is a notice; outcome_guard only warns, as the",
+  "      description, which merge-rule reads, can satisfy it. A read that fails",
+  "      warns and exits 0."
 ]}

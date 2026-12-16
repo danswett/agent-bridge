@@ -231,9 +231,9 @@ progress pushes often. So a push to a draft PR runs, in CI:
 - the catalog check (the plan job);
 - the silent-revert guard (#4465), a warning-only step of that job;
 - once the PR is ready (never on a draft or a main push), the merge rule's static rules in that job
-  (`merge-rule-static`): `size_cap` from main's `quality/merge-rule.yml` on what merging adds, which
-  fails the job with merge-rule's own text, and `outcome_guard`, a warning only, since the
-  description can satisfy it;
+  (`merge-rule-static`): `size_cap` on merge-rule's own facts (main's current `quality/merge-rule.yml`
+  and GitHub's compare of main...head), which fails the job with merge-rule's own text, and
+  `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too);
 - actionlint (Workflow lint) when a workflow changes.
 
 There's nothing on Windows, no browsers, no CodeQL and no dependency review, and the
