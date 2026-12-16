@@ -10,7 +10,7 @@ public struct SessionStore: Sendable {
     private var snapshot: [String: BridgeSession]?
     private var snapshotOrder: [String] = []
     private var subscriptionID: Int?
-    private var waitingForSnapshot = true
+    public private(set) var waitingForSnapshot = true
 
     public init() {}
 

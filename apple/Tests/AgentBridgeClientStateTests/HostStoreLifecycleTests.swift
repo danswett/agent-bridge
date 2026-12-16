@@ -376,3 +376,20 @@ func snapshotDeadlineTracksOnlyNewRowsAndStillDetectsAStall(snapshot: String) as
         #expect(host.sessions.isEmpty)
     }
 }
+
+@MainActor @Test(arguments: ["usage", "update"])
+func sequenceGapDoesNotRestoreStaleReportsAfterATimeout(report: String) async throws {
+    let fixture = LifecycleHost(instance: "run", reportEvents: true)
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    defer { host.stop() }
+    host.start()
+    try await awaitReportBarrier(host, revision: 1)
+    await fixture.missNext(report + ".subscribe")
+    try await fixture.skipEvent()
+    try await awaitLifecycle {
+        let other = report == "usage" ? host.update : host.usage
+        return host.isLive && host.sessions.first?.title == "Revision 2" && other?["revision"] == .number(2)
+    }
+    #expect((report == "usage" ? host.usage : host.update) == nil)
+    #expect(await fixture.closeCount == 0)
+}

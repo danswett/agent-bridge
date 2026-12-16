@@ -358,12 +358,17 @@ final class HostStore: Identifiable {
                     if !state.receive(envelope) {
                         isLive = false
                         status = "Resynchronizing…"
+                        // The old feed can still have responses and events in the stream.
+                        // They must not restore a report if the new subscription times out.
+                        reportRequests.removeAll()
                         try await subscribe(&state, transport: current, generation: token)
                     } else {
                         if state.snapshotSessionCount > previousCount {
                             snapshotDeadline = now() + .seconds(15)
                         }
-                        receiveReport(envelope)
+                        if !state.waitingForSnapshot {
+                            receiveReport(envelope)
+                        }
                     }
                     if state.isSynchronized {
                         snapshotTimer?.cancel()
