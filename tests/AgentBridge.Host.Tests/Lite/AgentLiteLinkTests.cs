@@ -93,8 +93,8 @@ public partial class AgentLiteSenderTests
     [Theory]
     [InlineData("delivered", "same", "delivered", null)]
     [InlineData("queued", "same", "queued", null)]
-    [InlineData("delivered", "other", "unknown", "lookup:unproven")]
-    [InlineData("queued", "none", "unknown", "lookup:unproven")]
+    [InlineData("delivered", "other", "unknown", "lookup:unproven:delivered")]
+    [InlineData("queued", "none", "unknown", "lookup:unproven:queued")]
     [InlineData("unconfirmed", "none", "unconfirmed", null)]
     public async Task A_later_receipt_tells_success_only_for_the_text_that_send_sealed(string held, string digest, string outcome, string? code)
     {
@@ -130,7 +130,7 @@ public partial class AgentLiteSenderTests
 
         var reply = await sender.ReceiptAsync(caller, request, default).WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal(("unknown", "lookup:unproven"), (reply!.Outcome, reply.Code));
+        Assert.Equal(("unknown", "lookup:unproven:delivered"), (reply!.Outcome, reply.Code));
     }
 
     // A receipt carries no reply marker, so a lost reply ack is not looked up: it stays unconfirmed and nothing more is sent.

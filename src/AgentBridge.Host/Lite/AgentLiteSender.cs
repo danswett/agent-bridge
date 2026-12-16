@@ -348,7 +348,7 @@ public sealed class AgentLiteSender(
     readonly Dictionary<(string Credential, string Request), Retained> retained = [];
     readonly Lock retainedGate = new();
     internal static readonly TimeSpan ReceiptKept = TimeSpan.FromDays(1);
-    // The receiver holds a delivered or queued message under this id, but not one it can show to be this text.
+    // The receiver holds a delivered or queued message under this id, but not one it can show to be this text; the code ends with which.
     internal const string Unproven = "unproven";
 
     // What the caller is told is unconfirmed: an unconfirmed send, or an expects-reply send a receiver refused (LiteAgentSend reports it so).
@@ -388,9 +388,11 @@ public sealed class AgentLiteSender(
         if (ack.Status == "refused" && (ack.Request == request || string.IsNullOrEmpty(ack.Request))) { return new("unknown", "lookup:" + (string.IsNullOrEmpty(ack.Code) ? "refused" : ack.Code), request); }
         if (ack.Request != request) { return new("unknown", "lookup:" + BadAck, request); }
         // Success is believed only for the text this send sealed (#7458 P1): a reused id with edited text whose refusal was lost must not
-        // borrow the earlier message's outcome, and a receiver that cannot bind its record to a body names none. Not proved, not denied.
+        // borrow the earlier message's outcome, and a receiver that cannot bind its record to a body names none. Not proved, not denied:
+        // the outcome stays unknown, and the code says what the receiver holds under the id, since that is what the asker came for and
+        // a receiver lends a digest only from its 150 s replay memory (so every ask later than that would otherwise learn nothing).
         if (ack.Status == "receipt" && ack.Code is "delivered" or "queued" && (sent.DataSha256 is null || ack.DataSha256 != sent.DataSha256))
-        { return new("unknown", "lookup:" + Unproven, request); }
+        { return new("unknown", $"lookup:{Unproven}:{ack.Code}", request); }
         return ack.Status switch
         {
             "receipt" when ack.Code is "delivered" or "pending" or "queued" or "unconfirmed" or "in-flight" => new(ack.Code, null, request),

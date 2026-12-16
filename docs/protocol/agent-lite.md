@@ -416,7 +416,7 @@ refused); after a restart, or behind an inbox, refused or rate-limited attempt, 
 reply send (`replyTo`) is not looked up. The original is never sent again
 and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) asks the same way later, one probe
 per ask: `receipt <code>` answers that outcome, with `delivered` and `queued` believed under the same rule (the digest of the text that
-send sealed; another digest, none, or a reply send answers `unknown` with `lookup:unproven`: not proved, not denied), `receipt-refused <code>`
+send sealed; another digest, none, or a reply send answers `unknown` with `lookup:unproven:delivered` or `lookup:unproven:queued`: not proved, not denied, but saying what the receiver holds under the id, since a receiver lends a digest only from its 150 s replay memory), `receipt-refused <code>`
 answers `refused` with the code, `unknown` answers `unknown` without a code, and a refused probe, timeout or lost channel answers
 `unknown` with `lookup:<reason>`.
 

@@ -87,7 +87,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         Assert.Equal(("unknown", (string?)null), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
         delivery.Durable = true;
         // The restarted receiver holds the request durably but can no longer show it to be this text (P1, #7458): not proved, not denied.
-        Assert.Equal(("unknown", "lookup:unproven"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        Assert.Equal(("unknown", "lookup:unproven:queued"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
         Assert.Contains("unknownRequest", (await Assert.ThrowsAsync<ArgumentException>(() => Ask(Guid.NewGuid().ToString("D")))).Message);
         // A receiver refusing before it reads the envelope (messaging off there) names no request: its refusal code is still the reason.
         var answering = link.Reply;
