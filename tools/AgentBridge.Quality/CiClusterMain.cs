@@ -16,7 +16,7 @@ static class CiClusterMain
     /// <summary>
     /// Walk main's newest completed push runs, newest first. In each run a test's outcome is its worst across every shard
     /// (every shard's coverage TRX is read, a failure kept beside a passing retry in a green run counting as non-green),
-    /// and Incomplete when a read was capped, too large or failed, or a failed product shard left no artifact. The newest
+    /// and Incomplete when a read was capped, too large or failed, or a product shard it ran left no artifact. The newest
     /// run with the test decides MAIN-RED when it failed there; any other non-green or incomplete result there or after a
     /// pass is UNKNOWN, never walked past. A pass is PR-LOCAL only in a run created before the cluster's newest PR failure
     /// whose commit is an ancestor of every clustered PR's head (the compare API, once per commit and head); otherwise the
@@ -73,8 +73,8 @@ static class CiClusterMain
             return true;
         }
         // Every shard's results, so a pass on one platform can't hide a failure on another: each coverage TRX (passed and
-        // failed), and test-hang where a shard has no coverage. A failed run's failed shards must have left one of them.
-        if (run.Conclusion != "success" && Unaccounted(run, artifacts, s)) complete = false;
+        // failed), and test-hang where a shard has no coverage. Every product shard the run ran, green ones too, must have left one.
+        if (Unaccounted(run, artifacts, s)) complete = false;
         foreach (var name in artifacts.Keys.Where(n => n.StartsWith("coverage-", StringComparison.Ordinal)
                 || (n.StartsWith("test-hang-", StringComparison.Ordinal) && !artifacts.ContainsKey("coverage-" + n["test-hang-".Length..])))
             .Order(StringComparer.Ordinal))
@@ -88,7 +88,7 @@ static class CiClusterMain
         return result;
     }
 
-    /// <summary>Whether a product shard of the run failed (or wasn't seen) without a test-hang or coverage artifact that would name its failures.</summary>
+    /// <summary>Whether a product shard the run ran (passed or not), or one past the jobs page, left no coverage or test-hang artifact to read.</summary>
     static bool Unaccounted(MainRun run, Dictionary<string, CiClusterArtifact> artifacts, CiClusterSession s)
     {
         var page = JsonSerializer.Deserialize<JsonElement>(s.Gh("api", $"repos/{s.Repository}/actions/runs/{run.Id}/jobs?filter=latest&per_page=100"));
@@ -97,7 +97,7 @@ static class CiClusterMain
         foreach (var job in jobs.EnumerateArray())
         {
             var name = job.GetProperty("name").GetString() ?? "";
-            if (!name.StartsWith("product (", StringComparison.Ordinal) || job.GetProperty("conclusion").GetString() is "success" or "skipped") continue;
+            if (!name.StartsWith("product (", StringComparison.Ordinal) || job.GetProperty("conclusion").GetString() == "skipped") continue;
             var shard = CiClusterPrs.ShardPattern().Match(name);
             var key = shard.Success ? $"{shard.Groups["os"].Value}-{shard.Groups["k"].Value}" : name["product (".Length..^1] + "-1";
             if (!artifacts.ContainsKey("test-hang-" + key) && !artifacts.ContainsKey("coverage-" + key))
