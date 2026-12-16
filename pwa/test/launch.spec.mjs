@@ -451,10 +451,15 @@ test.describe('on a phone', () => {
     const may = field(page, 'mayStart');
     const summary = panel(page).locator('.launch-more-summary');
     await expect(may).toBeChecked();
+    const why = panel(page).locator('.launch-headless-note');
+    await expect(why).toHaveText("Headless isn't available for an isolated workspace.");
     await field(page, 'workspace').selectOption('notes');
+    await expect(why).toBeHidden();
     await expect(may).toBeHidden();
+    await expect(panel(page).locator('.launch-may-start-note')).toBeVisible();
     await field(page, 'headless').uncheck();
     await expect(may).toBeVisible();
+    await expect(panel(page).locator('.launch-may-start-note')).toBeHidden();
     await may.uncheck();
     await field(page, 'role').fill('bad role');
     await launchButton(page).tap();
@@ -475,6 +480,7 @@ test.describe('on a phone', () => {
     await expect(may).toBeChecked();
     await field(page, 'agent').selectOption('codex');
     await expect(may).toBeHidden();
+    await expect(why).toHaveText("Headless isn't available for Codex.");
     await field(page, 'agent').selectOption('copilot');
     await field(page, 'headless').uncheck();
     await launchButton(page).tap();
@@ -485,6 +491,14 @@ test.describe('on a phone', () => {
     await field(page, 'resume').selectOption(RESUMABLE);
     await expect(field(page, 'role')).toBeHidden();
     await expect(may).toBeHidden();
+    await expect(why).toHaveText("Headless isn't available for a resumed session.");
+  });
+
+  test('a machine that offers no Headless says so where the tick would be', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'headless')).toBeHidden();
+    await expect(panel(page).locator('.launch-headless-note')).toHaveText("Headless isn't available on Demo machine.");
   });
 
   test('a refusal naming a model no longer offered says so and focuses Model, in More options opened for it (#7712)', async ({ page }) => {

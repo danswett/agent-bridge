@@ -297,6 +297,9 @@ export class LaunchPanel {
       headless: h('label', { class: 'check launch-headless', hidden: true }, e.headless, ' Headless (no console: messages go to its inbox)'),
       mayStart: h('label', { class: 'check launch-may-start', hidden: true }, e.mayStart, ' May start agents (the session can start more sessions)'),
       role: field('Role (coordinators only)', e.role),
+      // Where Headless or May start agents cannot apply, one line in its place says why (ui.md 6.15 rule 4, #7713).
+      headlessNote: h('p', { class: 'note launch-headless-note', hidden: true }),
+      mayStartNote: h('p', { class: 'note launch-may-start-note', hidden: true }, 'May start agents: not with Headless.'),
       prompt: field('First message', e.prompt, e.count),
       fleetName: field('Fleet name', e.fleetName, e.nameError),
     };
@@ -315,7 +318,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'mayStart', 'role'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNote', 'mayStart', 'mayStartNote', 'role'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -602,14 +605,24 @@ export class LaunchPanel {
     const e = this.els;
     const o = this.#options;
     const worktree = o?.workspaces.find((w) => w.label === e.workspace.value)?.isolate === true;
-    e.fields.headless.hidden = !(o?.headless && !this.#resumable() && this.#agent(e.agent.value)?.id === 'copilot' && !worktree);
+    const agent = this.#agent(e.agent.value);
+    e.fields.headless.hidden = !(o?.headless && !this.#resumable() && agent?.id === 'copilot' && !worktree);
+    const why = !o || !e.fields.headless.hidden ? ''
+      : !o.headless ? `Headless isn't available on ${this.#target?.machineName || 'this machine'}.`
+        : this.#resumable() ? "Headless isn't available for a resumed session."
+          : agent?.id !== 'copilot' ? `Headless isn't available for ${agent?.label ?? 'this agent'}.`
+            : "Headless isn't available for an isolated workspace.";
+    if (e.fields.headlessNote.textContent !== why) { e.fields.headlessNote.textContent = why; }
+    e.fields.headlessNote.hidden = !why;
     // Effort and context hide, and are not sent, while Headless is ticked: its runtime applies only the model (fleet launch --headless
     // refuses them), so the form shows what the session gets; unticking shows them again with what was picked.
     const ticked = !e.fields.headless.hidden && e.headless.checked;
     for (const axis of ['effort', 'context']) { e.fields[axis].hidden = !e.fields[axis].dataset.offered || ticked; }
     // A headless session takes no agent launch scope (the host refuses one): the tick hides while Headless is ticked, keeping its choice.
     const resume = this.#resumable();
-    e.fields.mayStart.hidden = !(o?.agentLaunch && !resume && this.#agent(e.agent.value)?.kind !== 'codex' && !ticked);
+    const mayStart = o?.agentLaunch && !resume && agent?.kind !== 'codex';
+    e.fields.mayStart.hidden = !(mayStart && !ticked);
+    e.fields.mayStartNote.hidden = !(mayStart && ticked);
     e.fields.role.hidden = !o || !!resume;
     this.#drawMore();
   }
