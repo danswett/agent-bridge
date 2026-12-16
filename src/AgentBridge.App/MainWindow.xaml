@@ -411,6 +411,38 @@
                                                         TextWrapping="Wrap"
                                                         Text="{x:Bind Actions.Offline.Error, Mode=OneWay}"
                                                         Visibility="{x:Bind local:Ui.Some(Actions.Offline.Error), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <!-- Actions: Launch here (or why not, in words) and Show sessions; then the machine's updates, from the roster. -->
+                                                    <local:WrapRow Spacing="8" Margin="0,8,0,0" AutomationProperties.AutomationId="MachineActions">
+                                                        <Button
+                                                            Content="Launch here"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
+                                                            AutomationProperties.AutomationId="LaunchHere"
+                                                            AutomationProperties.Name="{x:Bind Actions.LaunchHereName, Mode=OneWay}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.CanLaunchHere), Mode=OneWay, FallbackValue=Collapsed}"
+                                                            Click="OnLaunchHere" />
+                                                        <Button
+                                                            Content="Show sessions"
+                                                            Tag="{x:Bind Actions, Mode=OneWay}"
+                                                            AutomationProperties.AutomationId="ShowMachineSessions"
+                                                            AutomationProperties.Name="{x:Bind Actions.ShowSessionsName, Mode=OneWay}"
+                                                            Visibility="{x:Bind local:Ui.Show(Actions.CanShowSessions), Mode=OneWay, FallbackValue=Collapsed}"
+                                                            Click="OnShowMachineSessions" />
+                                                    </local:WrapRow>
+                                                    <TextBlock
+                                                        Style="{StaticResource AbTypeMeta}"
+                                                        Foreground="{ThemeResource AbText2}"
+                                                        TextWrapping="Wrap"
+                                                        AutomationProperties.AutomationId="LaunchWhy"
+                                                        Text="{x:Bind LaunchWhy, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Some(LaunchWhy), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <TextBlock
+                                                        Margin="0,4,0,0"
+                                                        Style="{StaticResource AbTypeMeta}"
+                                                        Foreground="{ThemeResource AbText2}"
+                                                        TextWrapping="Wrap"
+                                                        AutomationProperties.AutomationId="MachineUpdates"
+                                                        Text="{x:Bind Updates, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Some(Updates), Mode=OneWay, FallbackValue=Collapsed}" />
                                                     <!-- Diagnose (#802): read here, copied only once the person says they reviewed it. -->
                                                     <StackPanel Spacing="8" Margin="0,8,0,0" Tag="{x:Bind Actions, Mode=OneWay}" AutomationProperties.AutomationId="MachineDiagnosis" Visibility="{x:Bind local:Ui.Show(Actions.HasDiagnosis), Mode=OneWay, FallbackValue=Collapsed}" KeyDown="OnMachineDiagnosisKeyDown">
                                                         <TextBlock
@@ -440,20 +472,6 @@
                                                     </StackPanel>
                                                     <local:WrapRow Spacing="8" Margin="0,8,0,0" Tag="{x:Bind Actions, Mode=OneWay}" AutomationProperties.AutomationId="MachineButtons" KeyDown="OnMachineDiagnosisKeyDown">
                                                         <Button
-                                                            Content="Launch here"
-                                                            Tag="{x:Bind Actions, Mode=OneWay}"
-                                                            AutomationProperties.AutomationId="LaunchHere"
-                                                            AutomationProperties.Name="{x:Bind Actions.LaunchHereName, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(Actions.CanLaunchHere), Mode=OneWay, FallbackValue=Collapsed}"
-                                                            Click="OnLaunchHere" />
-                                                        <Button
-                                                            Content="Show sessions"
-                                                            Tag="{x:Bind Actions, Mode=OneWay}"
-                                                            AutomationProperties.AutomationId="ShowMachineSessions"
-                                                            AutomationProperties.Name="{x:Bind Actions.ShowSessionsName, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(Actions.CanShowSessions), Mode=OneWay, FallbackValue=Collapsed}"
-                                                            Click="OnShowMachineSessions" />
-                                                        <Button
                                                             Content="Check"
                                                             Tag="{x:Bind Actions, Mode=OneWay}"
                                                             AutomationProperties.AutomationId="CheckHere"
@@ -474,7 +492,7 @@
                                                             AutomationProperties.AutomationId="InstallMachineUpdate"
                                                             AutomationProperties.Name="{x:Bind Actions.Update.UpdateNowName, Mode=OneWay}"
                                                             IsEnabled="{x:Bind Actions.Update.CanUpdateNow, Mode=OneWay, FallbackValue=False}"
-                                                            Visibility="{x:Bind local:Ui.Show(Actions.HasUpdate), Mode=OneWay, FallbackValue=Collapsed}"
+                                                            Visibility="{x:Bind local:Ui.Both(UpdatePending, Actions.HasUpdate), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnInstallMachine" />
                                                         <Button
                                                             Content="Diagnose"

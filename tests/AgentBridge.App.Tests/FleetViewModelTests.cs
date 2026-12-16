@@ -128,4 +128,27 @@ public sealed class FleetViewModelTests
         Assert.Equal(((string?)null, "Offline"), (vm.Line2, vm.OfflineLine));
         Assert.Equal("2 machines · 0 online", page.Summary);
     }
+
+    // F4 (#7653, ui.md §6.6): the update line is the roster's word, the version only when confirmed; only "pending" offers Update now.
+    // Offline, Launch here's absence is said in words, and no update line is shown (rule 12).
+    [Fact]
+    public void The_update_line_and_Update_now_come_from_the_roster_update_state()
+    {
+        using var doc = JsonDocument.Parse($$"""
+            { "machines": [ { "machine": "{{A}}", "state": "online", "health": {
+                "updateState": { "value": "failed", "observedAt": "2026-12-15T20:59:50Z" } } } ], "sessions": [] }
+            """);
+        Assert.Equal("failed", FleetRoster.Read(doc.RootElement)!.Machines[0].UpdateState);
+
+        FleetCard Card(string? update, bool complete = true, bool online = true) =>
+            FleetViewModel.Build(new([new(A, online, "Studio", Now, complete, "0.1.14156", UpdateState: update)], []), Now).Cards[0];
+        Assert.Equal(("Up to date · 0.1.14156", false), (Card("current").Updates, Card("current").UpdatePending));
+        Assert.Equal(("Update available · running 0.1.14156", true), (Card("pending").Updates, Card("pending").UpdatePending));
+        Assert.Equal("Update available", Card("pending", complete: false).Updates);
+        Assert.Equal(("The last update failed", false), (Card("failed").Updates, Card("failed").UpdatePending));
+        Assert.Equal(FleetViewModel.UpdatesNotReported, Card(null).Updates);
+        Assert.Null(Card("current").LaunchWhy);
+        var offline = Card("pending", online: false);
+        Assert.Equal(((string?)null, false, "Offline: it can't start sessions now."), (offline.Updates, offline.UpdatePending, offline.LaunchWhy));
+    }
 }

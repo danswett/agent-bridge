@@ -6,7 +6,7 @@ namespace AgentBridge.App.Core.FleetView;
 // What the Fleet page is built from: the account roster only (owner rule, Dec 15; ui.md §6.6, #7650), as fleet.list answers it
 // (agent-operations.md). No host hello, session snapshot or load feed reaches the page's figures.
 public sealed record RosterMachine(string Id, bool Online, string? Name = null, DateTimeOffset? LastSeen = null, bool Complete = false,
-    string? HostVersion = null, IReadOnlyDictionary<string, int>? SessionsByState = null);
+    string? HostVersion = null, IReadOnlyDictionary<string, int>? SessionsByState = null, string? UpdateState = null);
 
 // One session row. Stale: a cached copy from a machine that is offline or has not reported lately, never a current session.
 public sealed record RosterSession(string Machine, string Node, string State, string? Name = null, string? Model = null,
@@ -46,7 +46,8 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
         {
             if (Text(m, "machine") is not { } id) { continue; }
             DateTimeOffset? seen = m.TryGetProperty("lastSeen", out var ls) && ls.ValueKind == JsonValueKind.String && ls.TryGetDateTimeOffset(out var at) ? at : null;
-            var version = m.TryGetProperty("health", out var h) && MachineHealth.Read(h)?.HostVersion is { } v && MachineHealth.IsVersion(v.Value) ? v.Value : null;
+            var health = m.TryGetProperty("health", out var h) ? MachineHealth.Read(h) : null;
+            var version = health?.HostVersion is { } v && MachineHealth.IsVersion(v.Value) ? v.Value : null;
             Dictionary<string, int>? counts = null;
             if (m.TryGetProperty("sessionsByState", out var byState) && byState.ValueKind == JsonValueKind.Object)
             {
@@ -58,7 +59,7 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
                 }
             }
             machines.Add(new(id, Text(m, "state") == "online", Text(m, "machineName"), seen,
-                m.TryGetProperty("complete", out var c) && c.ValueKind == JsonValueKind.True, version, counts));
+                m.TryGetProperty("complete", out var c) && c.ValueKind == JsonValueKind.True, version, counts, health?.UpdateState?.Value));
         }
         var sessions = new List<RosterSession>();
         foreach (var s in sessionItems)

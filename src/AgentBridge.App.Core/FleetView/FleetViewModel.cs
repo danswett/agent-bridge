@@ -7,9 +7,10 @@ namespace AgentBridge.App.Core.FleetView;
 // online first. Pure: the same roster and time give the same words; nothing here reads a host, a hello or a session snapshot.
 public sealed record FleetPage(string Summary, IReadOnlyList<FleetCard> Cards);
 
-// Header (name, state word, line 2) and Running; an offline card has its Offline line and no figures.
+// Header (name, state word, line 2) and Running; an offline card has its Offline line and no figures. Updates: the roster's update
+// line; UpdatePending: the roster says this machine has an update to take; LaunchWhy: why Launch here is not offered, in words.
 public sealed record FleetCard(string Id, string Name, string State, string? Line2, string? HostVersion, bool Online,
-    FleetRunning? Running, string? OfflineLine, FleetCanRun? CanRun = null);
+    FleetRunning? Running, string? OfflineLine, FleetCanRun? CanRun = null, string? Updates = null, bool UpdatePending = false, string? LaunchWhy = null);
 
 // Can run (§6.6.1 rule 4): "2 agents · 6 models", then each agent with what its host lists, in the host's order.
 public sealed record FleetCanRun(string Line, IReadOnlyList<FleetCanRunAgent> Agents);
@@ -31,6 +32,7 @@ public static class FleetViewModel
 {
     public const string NotConfirmed = "Not confirmed yet";
     public const string NoSessions = "No sessions running";
+    public const string UpdatesNotReported = "Updates not reported yet";
 
     // viewing: the machine this window shows ("Viewing" in place of "Online"), when known.
     // canRun: fleet.list canRun's answer by machine; a machine it leaves out, or any offline one, has Can run hidden (not reported).
@@ -57,7 +59,8 @@ public static class FleetViewModel
         {
             // No figure from before it went away is shown as current: no count, no version, no sessions.
             var ago = m.LastSeen is { } at ? Words.Ago(at, now) : null;
-            return new(m.Id, name, "Offline", ago is null ? null : $"Last seen {ago}", null, false, null, ago is null ? "Offline" : $"Offline · last seen {ago}");
+            return new(m.Id, name, "Offline", ago is null ? null : $"Last seen {ago}", null, false, null, ago is null ? "Offline" : $"Offline · last seen {ago}",
+                LaunchWhy: MachineTile.LaunchWhy("Offline", viewOnly: false, held: false));
         }
         // A count is current only from a complete snapshot (agent-operations.md `complete`) with no stale row: a stale row is a
         // session not known to have ended, so leaving it out must not prove fewer. Unconfirmed, the version is not shown either (§6.6).
@@ -66,8 +69,18 @@ public static class FleetViewModel
         var count = confirmed ? Words.Plural(live.Count, "session", "sessions") : NotConfirmed;
         var version = confirmed ? m.HostVersion : null;
         var line2 = version is { } v ? $"{count} · {v}" : count;
-        return new(m.Id, name, m.Id == viewing ? "Viewing" : "Online", line2, version, true, confirmed ? Running(m, live) : new(NotConfirmed, []), null);
+        return new(m.Id, name, m.Id == viewing ? "Viewing" : "Online", line2, version, true, confirmed ? Running(m, live) : new(NotConfirmed, []), null,
+            Updates: Updates(m.UpdateState, version), UpdatePending: m.UpdateState == "pending");
     }
+
+    // The roster's word for the machine's updater (roster.md: current, pending or failed), never its diagnostic text; absent is unknown.
+    static string Updates(string? state, string? version) => state switch
+    {
+        "current" => version is null ? "Up to date" : $"Up to date · {version}",
+        "pending" => version is null ? "Update available" : $"Update available · running {version}",
+        "failed" => "The last update failed",
+        _ => UpdatesNotReported,
+    };
 
     static FleetRunning Running(RosterMachine m, IReadOnlyList<RosterSession> sessions)
     {

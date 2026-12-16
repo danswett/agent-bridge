@@ -10,6 +10,7 @@ public static class Ui
 {
     public static Visibility Show(bool on) => on ? Visibility.Visible : Visibility.Collapsed;
     public static Visibility Hide(bool on) => on ? Visibility.Collapsed : Visibility.Visible;
+    public static Visibility Both(bool a, bool b) => a && b ? Visibility.Visible : Visibility.Collapsed;
     public static Visibility Some(object? value) => value is null or "" ? Visibility.Collapsed : Visibility.Visible;
     public static Visibility Count(int n) => n > 0 ? Visibility.Visible : Visibility.Collapsed;
     public static bool Not(bool on) => !on;
