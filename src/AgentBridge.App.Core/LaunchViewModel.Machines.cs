@@ -8,12 +8,11 @@ namespace AgentBridge.App.Core;
 // that can launch now, by name; then those offline or unable to, by name (case-insensitive, then
 // id), each with its reason from what the app already holds, and disabled but for View only: that
 // one is still picked to show a folder-trust question waiting there, read-only, as before. First
-// place never makes this machine choosable. Nothing is asked of any machine to draw it.
+// place never makes this machine choosable. Nothing is asked of any machine to draw it. An entry of
+// the relay's offline roster with no connection kept for it has the machine's own key, so one
+// picked stays picked when its connection is let go (Fleet.OfflineKeep), with nothing to launch on.
 public sealed partial class LaunchViewModel
 {
-    // An entry of the relay's offline roster with no connection kept for it: listed, never picked.
-    internal const string OfflineKey = "offline:";
-
     IReadOnlyList<Choice> MachineChoices()
     {
         var now = main.Time.GetUtcNow();
@@ -21,7 +20,7 @@ public sealed partial class LaunchViewModel
         var entries = main.AllMachines
             .Select(m => (Local: m.IsLocal, m.Name, m.Key, Choice: Entry(m, roster, now)))
             .Concat(roster.Values.Where(o => main.AllMachines.All(m => m.Key != o.Id))
-                .Select(o => (Local: false, o.Name, Key: o.Id, Choice: new Choice(OfflineKey + o.Id, o.Name, o.LastSeenText, Disabled: true))));
+                .Select(o => (Local: false, o.Name, Key: o.Id, Choice: new Choice(o.Id, o.Name, o.LastSeenText, Disabled: true))));
         return entries
             .OrderBy(e => e.Local ? 0 : e.Choice.Why is null ? 1 : 2)
             .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase)

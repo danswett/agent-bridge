@@ -186,7 +186,9 @@ public sealed partial class LaunchViewModel : Observable
 
     // Every machine of the account, in LaunchViewModel.Machines.cs's order; those that cannot launch now say why.
     public IReadOnlyList<Choice> Machines { get; private set; } = [];
-    public bool Available => Machines.Any(m => m.Why is null);
+    // Launch is reachable while any machine is listed, even none able to launch: it says why, and
+    // shows a View only one's folder-trust question.
+    public bool Available => Machines.Count > 0;
     // Named even when it is the only one (ui.md 6.15 rule 2), so the person reads where it will run.
     public bool ShowMachines => Machines.Count > 0;
     Choice? selectedMachine;
@@ -391,7 +393,9 @@ public sealed partial class LaunchViewModel : Observable
         // back (rule 2): only one no longer listed at all gives way, to the first that can launch.
         var keep = list.FirstOrDefault(c => c.Value == wanted) ?? list.FirstOrDefault(c => c.Value == selectedMachine?.Value)
             ?? list.FirstOrDefault(c => c.Why is null) ?? list.FirstOrDefault(c => !c.Disabled) ?? list.FirstOrDefault();
-        if (keep?.Value != selectedMachine?.Value) { selectedMachine = keep; Target(keep is null ? null : main.MachineOf(keep.Value)); }
+        // The same one, with its connection let go or a new one made, is targeted afresh: never another.
+        var next = keep is null ? null : main.MachineOf(keep.Value);
+        if (keep?.Value != selectedMachine?.Value || next != machine) { selectedMachine = keep; Target(next); }
         else
         {
             selectedMachine = keep;

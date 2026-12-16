@@ -1021,7 +1021,8 @@ public sealed class LaunchTests : IAsyncLifetime
         host.Start();
 
         await Wait.UntilAsync(() => launch.Machines is [{ Why: "Can't take launches" }], "the reason");
-        Assert.False(launch.Available);
+        // Launch stays reachable to say why (#7942).
+        Assert.True(launch.Available);
         Assert.True(launch.ShowMachines);
         Assert.False(launch.CanLaunch);
     }
@@ -1536,6 +1537,33 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Task.Delay(300);
         Assert.DoesNotContain(launch.Resumes, r => r.Value.StartsWith('@'));
     }
+    [Fact]
+    public async Task A_picked_machine_still_on_the_offline_roster_stays_picked_after_its_connection_is_let_go()
+    {
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => { launch.SelectedMachine = launch.Machines[1]; launch.Prompt = "for the build server"; });
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+
+        link.Known = [new AgentBridge.Transport.KnownMachine("remote-id", "Build server", "host", Make.T0)];
+        link.Set(FleetState.Connected);
+        clock.Advance(Fleet.OfflineKeep);
+        await Wait.UntilAsync(() => main.MachineOf("remote-id") is null, "its connection let go");
+
+        Assert.Equal(("remote-id", true, false), TestUi.Read(() => (launch.SelectedMachine?.Value, launch.SelectedMachine?.Disabled, launch.CanLaunch)));
+        Assert.Equal("for the build server", launch.Prompt);
+        ui.Post(launch.Launch);
+        await Task.Delay(200);
+        Assert.Empty(localHost.Sent(LaunchProtocol.Launch));
+
+        link.Known = [];
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
+        await Wait.UntilAsync(() => launch.SelectedMachine?.Value == "remote-id" && launch.CanLaunch && launch.Workspace?.Value == "there", "the same machine back");
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => remoteHost.Sent(LaunchProtocol.Launch).Count == 1, "the launch to go to it");
+        Assert.Empty(localHost.Sent(LaunchProtocol.Launch));
+    }
+
     [Fact]
     public async Task A_machine_that_leaves_with_a_launch_on_its_way_says_the_launch_is_not_confirmed()
     {
