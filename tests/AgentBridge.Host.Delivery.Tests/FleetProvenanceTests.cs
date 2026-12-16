@@ -11,6 +11,25 @@ public sealed class FleetProvenanceTests : IDisposable
     LaunchProvenance Open() => new(Path, _ => { });
     public void Dispose() => Directory.Delete(folder, true);
 
+    // Self-review (Dec 15): a headless worker's resume, prepared before its keeper names the session, supersedes that session's fleet records
+    // when it binds, so the resumed worker is still a fleet worker; a session a person launched keeps its record and is never taken over.
+    [Theory]
+    [InlineData("fleet", true)]
+    [InlineData(null, false)]
+    public void A_headless_worker_resume_binds_as_the_fleet_worker_of_the_session_it_reopened(string? grant, bool fleetWorker)
+    {
+        var store = Open();
+        var first = Guid.NewGuid();
+        store.Preparing(first, Session, grant);
+        store.Bound(first, Session, Process);
+        var resume = Guid.NewGuid();
+        store.Preparing(resume, "", "fleet", supersedesFleet: true, resumes: Session, headless: true);
+        var resumed = Process with { Id = 800 };
+        Assert.True(store.BindUnfinished(resume, Session, resumed));
+        Assert.Equal(fleetWorker, Open().IsFleetWorker(Session, resumed));
+        Assert.Equal(fleetWorker, Open().IsAgentLaunched(Session, resumed));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

@@ -22,8 +22,8 @@ public sealed class HeadlessLauncherTests : IDisposable
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => DateTimeOffset.UtcNow);
 
     HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
-        Func<KeeperProcess>? starts = null, bool composed = true) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, alive: alive, ancestry: ancestry)
+        Func<KeeperProcess>? starts = null, bool composed = true, Func<KeeperProcess, bool?>? exited = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, alive: alive, ancestry: ancestry, exited: exited)
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, composed);
 
     static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
@@ -92,7 +92,9 @@ public sealed class HeadlessLauncherTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         var running = true;
         var next = Keeper with { Pid = 4300 };
-        var headless = Watch(Open(alive: k => k != Keeper || running, starts: () => spawned.Count > 1 ? next : Keeper));
+        bool? unread = null;
+        var headless = Watch(Open(alive: k => k != Keeper || running, starts: () => spawned.Count > 1 ? next : Keeper,
+            exited: k => k == Keeper ? unread ?? !running : false));
         var (key, _, launching) = await Begin(headless);
         var session = Guid.NewGuid().ToString("D");
         Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
@@ -106,9 +108,12 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.StartsWith("live:", live.Reason);
         var typed = await headless.LaunchAsync(Resume(Guid.NewGuid(), Guid.NewGuid().ToString("D")), CancellationToken.None);
         Assert.StartsWith("not-headless:", typed.Reason);
+        // A keeper this host cannot read is never taken for ended.
+        running = false;
+        var exitedUnknown = Watch(Open(alive: _ => false, exited: _ => null));
+        Assert.StartsWith("keeper-unknown:", (await exitedUnknown.LaunchAsync(Resume(Guid.NewGuid(), session), CancellationToken.None)).Reason);
         Assert.Equal(count, spawned.Count);
 
-        running = false;
         var again = Guid.NewGuid();
         var resuming = headless.LaunchAsync(Resume(again, session), CancellationToken.None);
         var arguments = spawned[^1].Arguments;
@@ -121,6 +126,35 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(again, Store()!.LaunchOf(session));
         Assert.Equal(InputOwner.Inbox, Store()!.OwnerOf(session));
         Assert.True(Store()!.Launch(key)!.GivenUp);
+    }
+
+    // Self-review (Dec 15): a resumed keeper that ends before naming its session (it could not load it) marks the launch resume-failed at
+    // once, so the session is not loaded again and a replay is never answered Started.
+    [Fact]
+    public async Task A_resumed_keeper_that_ends_before_naming_its_session_marks_the_resume_failed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var next = Keeper with { Pid = 4400 };
+        var nextRunning = true;
+        var headless = Watch(Open(alive: k => k == next && nextRunning, starts: () => spawned.Count > 1 ? next : Keeper,
+            exited: k => k == next ? !nextRunning : true));
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var ended = 0;
+        var again = Guid.NewGuid();
+        var resuming = headless.LaunchAsync(Start(again, ended: () => ended++) with
+            { Request = new LaunchRequest { Request = again.ToString("D"), Agent = "copilot", Resume = session, Headless = true } }, CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(again, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), next));
+        nextRunning = false;
+        Assert.True(SpinWait.SpinUntil(() => Store()!.Launch(again)!.ResumeFailed, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => ended == 1, TimeSpan.FromSeconds(5)));
+        var later = await headless.LaunchAsync(Start(Guid.NewGuid()) with
+            { Request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = session, Headless = true } }, CancellationToken.None);
+        Assert.StartsWith("resume-failed:", later.Reason);
+        _ = resuming;
     }
 
     // A keeper slower than the launch's wait still hands its first prompt over once it names its session.

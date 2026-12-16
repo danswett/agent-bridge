@@ -24,6 +24,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly Func<string?> copilot;
     readonly Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper;
     readonly Func<KeeperProcess, bool>? alive;
+    // Proven gone (true), proven running (false), or not known (null): what a headless resume is admitted on (KeeperProcesses.Exited).
+    readonly Func<KeeperProcess, bool?>? exited;
     readonly Func<int, ProcessAncestry> ancestry;
     // Every keeper this host started, by launch: the process its session must run under (Owns).
     readonly ConcurrentDictionary<Guid, KeeperProcess> keepers = new();
@@ -37,6 +39,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     sealed record Pending(HeadlessStart Start, TaskCompletionSource<string> Session)
     {
         public volatile KeeperProcess? Keeper;
+        // The nonce its keeper was spawned with: a resume that ends before naming its session is marked failed from it.
+        public Guid? Nonce;
         public volatile bool SpawnFailed;
         // The launch's slot proof went stale before its keeper was spawned: refused with the proof's words, nothing started.
         public volatile string? Refusal;
@@ -65,8 +69,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // keeper still runs (null: not known, so a launch that never names a session is not given up).
     public HeadlessLauncher(Func<bool> enabled, Func<InboxStore?> store, Func<string?> account, string root, Func<string?> copilot,
         Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper, Func<DateTimeOffset>? clock = null, Action<string>? log = null,
-        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null)
+        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null, Func<KeeperProcess, bool?>? exited = null)
     {
+        this.exited = exited;
         this.enabled = enabled;
         this.store = store;
         this.account = account;
@@ -160,6 +165,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public bool KeeperAlive(Guid key) => alive is not null && Stored(key) is { } keeper && alive(keeper);
 
+    bool KeeperGone(Guid key) => Stored(key) is { } keeper && exited?.Invoke(keeper) == true;
+
     KeeperProcess? Stored(Guid key)
     {
         if (Existing()?.Launch(key)?.Keeper is not { } identity) { return null; }
@@ -173,7 +180,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
         if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
         // A replay of a launch whose keeper already named its session answers with it, read before anything of this attempt is started.
-        if (store()?.Launch(start.Key) is { Registered: true, Session: { } named }) { return new(LaunchOutcome.Started) { Session = named }; }
+        // A resume's row holds its session from birth, so its registered keeper counts as named only while it may still run: one proven gone
+        // before keeper.session could not load it, and the row is marked so (never answered Started, never loaded again).
+        if (store()?.Launch(start.Key) is { Registered: true, Session: { } named } replayed)
+        {
+            if (start.Request.Resume is null || !KeeperGone(start.Key)) { return new(LaunchOutcome.Started) { Session = named }; }
+            store()?.FailResume(start.Key, replayed.Nonce);
+            return new(LaunchOutcome.Refused, ResumeRefusal(LaunchRow.ResumeFailedCode)!);
+        }
         // Headless resume (ruling A): only an ended headless session, whose launch holds no live keeper here; checked before anything is held.
         (Guid Request, string From)? source = null;
         if (start.Request.Resume is { } resumed && store()?.Launch(start.Key) is null)
@@ -197,6 +211,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             pending.TryRemove(new(start.Key, waiting));
             return new(LaunchOutcome.Refused, reply.Refused is { } code && ResumeRefusal(code) is { } said ? said : $"the headless launch was refused ({reply.Refused})");
         }
+        // A resumed keeper that cannot load its session exits before naming it: watched from the start, so the row is marked failed at once.
+        if (start.Request.Resume is not null) { _ = WatchAsync(start.Key, waiting); }
         try { return new(LaunchOutcome.Started) { Session = await waiting.Session.Task.WaitAsync(CommitWait, ct) }; }
         catch (TimeoutException)
         {
@@ -234,11 +250,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (row.ResumeFailed) { return (ResumeRefusal(LaunchRow.ResumeFailedCode), null); }
         if (row.Suspended)
         {
-            if (pending.ContainsKey(request) || keepers.TryGetValue(request, out var started) && alive?.Invoke(started) != false)
+            if (pending.ContainsKey(request) || keepers.TryGetValue(request, out var started) && exited?.Invoke(started) != true)
             { return (ResumeRefusal("resuming"), null); }
         }
-        else if (Stored(request) is not { } keeper || alive is null) { return (ResumeRefusal("keeper-unknown"), null); }
-        else if (alive(keeper)) { return (ResumeRefusal("live"), null); }
+        else if (Stored(request) is not { } keeper || exited?.Invoke(keeper) is not { } gone) { return (ResumeRefusal("keeper-unknown"), null); }
+        else if (!gone) { return (ResumeRefusal("live"), null); }
         return (null, (request, $"{column} {session}"));
     }
 
@@ -282,6 +298,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
+        waiting.Nonce = nonce;
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
@@ -296,6 +313,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (waiting.Keeper is { } keeper && !alive(keeper) && pending.TryRemove(new(request, waiting)))
             {
                 log($"launch {request.ToString("D")[..8]}: the headless keeper ended without naming a session");
+                if (waiting.Start.Request.Resume is not null && waiting.Nonce is { } nonce && exited?.Invoke(keeper) == true && Existing()?.FailResume(request, nonce) == true)
+                { log($"launch {request.ToString("D")[..8]}: its session could not be loaded, so it is marked resume-failed"); }
                 try { waiting.Start.Ended?.Invoke(); }
                 catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told: {e.GetType().Name}"); }
                 return;
