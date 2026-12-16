@@ -28,6 +28,8 @@ public sealed class SessionQueueTests
         Assert.Contains("42", row.Metadata);
         Assert.Contains("65", row.Metadata);
         Assert.Equal("First line", row.Preview);
+        Assert.Equal("Sender (unverified)", row.SenderLabel);
+        Assert.Equal("Owner (verified by this host)", QueueMessageRow.From(Message with { Owner = true }).SenderLabel);
         await queue.RefreshAsync();
         Assert.Equal(2, calls);
     }

@@ -879,8 +879,10 @@ public sealed partial class FleetStopTests : IDisposable
         Own();
         var request = Guid.NewGuid();
         Assert.True(new AgentAuditLog(Folder).Append(Row(request, "intent", "attempted")));
-        var receipt = await End(request: request);
+        var logs = new List<string>();
+        var receipt = await End(Provenance((_, _) => true, logs: logs), request);
         Assert.Equal(("unconfirmed", "duplicate-id", 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Terminations));
+        Assert.Equal([$"fleet end {id[..8]}: unconfirmed duplicate-id"], logs);
     }
     [Fact]
     public async Task A_request_id_already_bound_to_another_grant_is_refused()
@@ -1094,10 +1096,10 @@ public sealed partial class FleetStopTests : IDisposable
     }
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
-        StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null) => new(Folder, key, () => "123", Device, credentials,
+        StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, List<string>? logs = null) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
-        stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null)
+        stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null, log: logs is null ? null : logs.Add)
         { IsRemote = remote is null ? null : target => target is not null && target != Device, RemoteEnd = remote };
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null, string? target = null, bool force = false) => handler.HandleAsync(caller,
         JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id, target, Force: force ? true : null), ProtocolJson.Options));
@@ -1246,10 +1248,10 @@ public sealed partial class FleetStopTests : IDisposable
     }
     // #6392: with restrictions off a nested launch-scoped agent ends a recorded fleet worker as a launch gives it one; "on" refuses it again.
     [Theory]
-    [InlineData("off", "ended", null)]
-    [InlineData("on", "refused", "policy")]
-    [InlineData("on at dispatch", "refused", "policy")]
-    public async Task A_nested_agent_ends_a_recorded_worker_only_while_restrictions_are_off(string restrictions, string outcome, string? reason)
+    [InlineData("off", "ended", null, null)]
+    [InlineData("on", "refused", "policy", "caller-scope")]
+    [InlineData("on at dispatch", "refused", "policy", "restrictions-caller")]
+    public async Task A_nested_agent_ends_a_recorded_worker_only_while_restrictions_are_off(string restrictions, string outcome, string? reason, string? why)
     {
         void On() => File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), File.ReadAllText(Path.Combine(Folder, HostSettings.FileName)).Replace("\"agents\":{", "\"agents\":{\"restrictions\":\"on\","));
         // "on at dispatch" turns restrictions on once the stop opens the process, after the record path's first check.
@@ -1257,9 +1259,11 @@ public sealed partial class FleetStopTests : IDisposable
         if (restrictions == "on at dispatch") { control.Before = On; }
         var token = credentials.Mint(Guid.NewGuid().ToString(), "agent-launch", 101, started, AgentProtocol.ScopeReadReplyLaunch, depth: 1, ["ancestor"]);
         var nested = credentials.Check(token, new([new PeerProcess(101, started, "agent.exe")], true)).Accepted!;
-        var receipt = await Provenance((_, process) => process is { Id: 700 }).HandleAsync(nested,
+        var logs = new List<string>();
+        var receipt = await Provenance((_, process) => process is { Id: 700 }, logs: logs).HandleAsync(nested,
             JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id), ProtocolJson.Options));
         Assert.Equal((outcome, reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Equal(why is null ? Array.Empty<string>() : [$"fleet end {id[..8]}: refused policy ({why})"], logs);
     }
     [Fact]
     public async Task A_session_a_person_started_or_with_an_unreadable_launch_record_is_ended_too()
@@ -1703,6 +1707,9 @@ public sealed partial class FleetStopTests : IDisposable
     {
         var receipt = await EndByRecord(Provenance((_, _) => true, pending: true));
         Assert.Equal(("ended", null, 1), (receipt.Outcome, receipt.Reason, injector.Calls));
+        // The host's idle end still names the check behind its "policy" veto (Chief, Dec 15).
+        var observed = FleetPublisherTests.NewSession(1) with { Id = id, Cwd = f.Root };
+        Assert.Equal(("policy: stash", null), (FleetStopCommands.IdleEndVeto(Folder, observed, _ => "stash"), FleetStopCommands.IdleEndVeto(Folder, observed, _ => null)));
         // git decides by default: a folder it cannot read is pending; one it says is in no repository is not (Chief ruling, Dec 15).
         var folder = Path.Combine(f.Root, "work");
         Assert.True(UnpushedWork.Pending(folder));

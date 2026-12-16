@@ -390,7 +390,8 @@ recovers eligible never-handed-off entries after a host restart; reads do not in
 Unavailable means the lane is disabled or not yet built; its zero count is not
 proof that no messages exist elsewhere. Reading never opens a journal or enables a lane.
 Messages carry `request`, `sender` (the envelope's display provenance, not verified
-identity), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
+identity), optional `owner: true` (set by the host only for an entry its lane accepted as the
+owner's own message, so a client may label that sender verified; absent for every other entry), `queuedAt`, nonnegative `ageSeconds`, `priority` (`normal`, `fyi`, `urgent`),
 `sizeBytes` (the normalized delivery body's UTF-8 bytes), and `preview` (normalized
 first line of the offered body, possibly empty, at most 160 UTF-8 bytes). Sender display is capped
 at 192 UTF-8 bytes. After restart, original line boundaries are unavailable:

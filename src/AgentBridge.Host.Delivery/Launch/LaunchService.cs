@@ -341,7 +341,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         this.agency = agency;
         this.options = options;
         this.log = log ?? (_ => { });
-        provenance = new LaunchProvenance(options.ProvenanceFile, this.log, () => RegistryMetadataCommitted?.Invoke());
+        provenance = new LaunchProvenance(options.ProvenanceFile, this.log, () => RegistryMetadataCommitted?.Invoke(), options.Time,
+            ended: (session, process) => process.StartedAt is { } at && source.ProcessOf(session) != process && !starter.Running(new Started(process.Id, at)));
         statusLedger = new LaunchStatusLedger(options.StatusFolder, this.log);
         this.attachments = attachments;
         resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.Time);
@@ -1042,15 +1043,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (probe.Active() is { } active) { return Refused(active); }
             if (!Config.Enabled) { return Refused("launching is turned off on this machine (launch.enabled in the host's config)", KillSwitchCode); }
             if (starter.Unavailable() is { } unavailable) { return Refused(unavailable); }
-            if (options.HomeAssistantEnabled && options.HomeAssistantBaseUrl is null)
-            {
-                return Refused("Home Assistant reply path is not ready: homeAssistant.baseUrl is not configured on this host");
-            }
-            if (options.HomeAssistantEnabled && options.HomeAssistantBaseUrl is { } baseUrl &&
-                (!baseUrl.IsAbsoluteUri || baseUrl.Query.Length > 0 || baseUrl.Fragment.Length > 0 || baseUrl.UserInfo.Length > 0))
-            {
-                return Refused("Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo");
-            }
+            if (ReplyPathNotReady() is { } replyPath) { return Refused(replyPath); }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
             if (request.Headless == true && options.Headless is not { Composed: true }) { return Refused("headless launch is not available on this host"); }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
@@ -1218,7 +1211,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             proofFresh = proved.StillFresh ?? (() => null);
         }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
-            locator.ChildPath(), options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
+            locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
@@ -1266,7 +1259,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
-                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh }, ct);
+                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh,
+                Depth = agentPrincipal is not null ? 1 : 0 }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
@@ -1325,6 +1319,106 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // Once the local pipe is listening and the host serves: a resumed keeper connects to it at once.
+    public void ResumeSuspended(CancellationToken ct)
+    {
+        if (options.Headless is { } headless) { _ = Task.Run(() => ResumeSuspendedAsync(headless, ct)); }
+    }
+
+    // After an app update (inbox-contract §7.6): each headless launch whose keeper the update suspended between turns is resumed, one at a
+    // time, by a keeper that loads its session. The session's environment is made again as at its launch: the account checked now, and a new
+    // agent credential at the launch's depth, bound to the new keeper and named to the session once it is named again (it replaces the old
+    // keeper's). One that cannot be resumed is given up, and the account's devices told.
+    async Task ResumeSuspendedAsync(IHeadlessLauncher headless, CancellationToken ct)
+    {
+        try
+        {
+            foreach (var s in headless.Suspended())
+            {
+                try { await ResumeOneAsync(headless, s, "after an app update", ct); }
+                catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
+                { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
+    }
+
+    // The HA reply address a launched agent is given, when that path is on.
+    Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
+
+    // Why Home Assistant's reply path is not ready, as a launch and a conversion to headless both refuse it.
+    string? ReplyPathNotReady() => !options.HomeAssistantEnabled ? null
+        : options.HomeAssistantBaseUrl is not { } baseUrl ? "Home Assistant reply path is not ready: homeAssistant.baseUrl is not configured on this host"
+        : !baseUrl.IsAbsoluteUri || baseUrl.Query.Length > 0 || baseUrl.Fragment.Length > 0 || baseUrl.UserInfo.Length > 0
+            ? "Home Assistant reply path is not ready: homeAssistant.baseUrl must be an absolute URL without a query, fragment or userinfo"
+        : null;
+
+    // Null once the keeper loaded the session; otherwise why not, and the launch was given up.
+    // held, when given, is the last fence before the keeper loads it (ACP's load takes no lock): read after every wait the host makes, so a
+    // runtime that resumed it since is left alone and the launch given up rather than loaded beside it. The keeper's own spawn and ACP
+    // initialize still come after it.
+    const string HeldPrefix = "held: ";
+    async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
+    {
+        var account = await CheckAccount(s.Key, ct);
+        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
+        var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
+            locator.ChildPath(), ReplyUrl());
+        environment[Launchers.SessionVariable] = "launched";
+        environment[Launchers.TokenVariable] = null;
+        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
+        var provisional = Provisional(Guid.NewGuid());
+        if (credentials is not null && options.AgentsOn?.Invoke() == true)
+        {
+            try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(provisional, provisional, s.Depth); }
+            catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+            { log($"launch {Short(s.Key)}: no agent credential was issued for its resume: {e.GetType().Name}"); }
+        }
+        var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
+        {
+            Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
+        };
+        if (held?.Invoke() is { } holder)
+        {
+            DropCredential(s.Key, holder, provisional);
+            log($"launch {Short(s.Key)}: not resumed, {holder}");
+            headless.GiveUpResume(s.Key, s.Session, holder);
+            return HeldPrefix + holder;
+        }
+        log($"launch {Short(s.Key)}: resuming its headless session {why}");
+        string? failed = "its resume stopped";
+        try { failed = await headless.ResumeAsync(start, s.Session, ct); }
+        finally { if (failed is not null) { DropCredential(s.Key, failed, provisional); } }
+        return failed;
+    }
+
+    // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
+    // loads it, in the folder and with the model it ran with, Allow all only as allowAll says (what this host launched it with; a session
+    // started by hand asks), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
+    // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
+    // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
+    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised).
+    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct)
+    {
+        if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
+        // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
+        if (!Config.Enabled) { return KillSwitchCode; }
+        if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
+        if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
+        if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
+        var key = Guid.NewGuid();
+        if ((await CheckAccount(key, ct)).Refusal is { } refused) { return refused; }
+        var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
+        var exited = await exit(key, () => headless.Adopt(settings));
+        if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
+        if (exited.Refusal is { } notAdopted) { return $"its console exited but it was not adopted ({notAdopted}); resume it at the machine"; }
+        var console = new HashSet<SessionProcess>(exited.Console ?? new HashSet<SessionProcess>());
+        var resumed = await ResumeOneAsync(headless, settings, "converted from its console", ct, () => source.OtherHolder(sessionId, console));
+        return resumed is { } r && r.StartsWith(HeldPrefix, StringComparison.Ordinal)
+            ? $"its console exited but another process may hold it ({r[HeldPrefix.Length..]}); resume it at the machine" : resumed;
+    }
+
     bool KeeperAlive(IHeadlessLauncher headless, Guid key)
     {
         try { return headless.KeeperAlive(key); }
@@ -1361,9 +1455,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     internal static string Provisional(Guid key) => "h" + key.ToString("N");
 
     // H2: the credential answers only inside the keeper's tree from its spawn on, and only once the keeper has named its session.
-    void BindCredential(Guid key, int pid, DateTimeOffset startedAt)
+    void BindCredential(Guid key, int pid, DateTimeOffset startedAt, string? provisional = null)
     {
-        try { credentials?.Bind(Provisional(key), pid, startedAt); }
+        try { credentials?.Bind(provisional ?? Provisional(key), pid, startedAt); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: the agent credential could not be bound to the keeper: {e.GetType().Name}"); }
     }
@@ -1379,14 +1473,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     static readonly TimeSpan NamingWindow = TimeSpan.FromSeconds(110), NamingFirstRetry = TimeSpan.FromMilliseconds(100), NamingMaxRetry = TimeSpan.FromSeconds(5);
 
-    async Task NameWithRetryAsync(Guid key, string session)
+    async Task NameWithRetryAsync(Guid key, string session, string? provisional = null)
     {
         var (delay, left) = (NamingFirstRetry, NamingWindow);
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                if (credentials!.NameLaunched(Provisional(key), session) == false)
+                if (credentials!.NameLaunched(provisional ?? Provisional(key), session) == false)
                 { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
                 return;
             }
@@ -1413,9 +1507,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // A headless launch given up: its credential (H2) is dead too, revoked by its launch whether it is named yet or not, in one step under the
     // store's lock. An unnamed-only drop would miss one named already (the keeper committed, then its session was never bound, or a naming
     // racing this give-up) and leave it valid for days; a naming after this finds nothing to name.
-    void DropCredential(Guid key, string why)
+    void DropCredential(Guid key, string why, string? provisional = null)
     {
-        try { credentials?.RevokeLaunch(Provisional(key), why); }
+        try { credentials?.RevokeLaunch(provisional ?? Provisional(key), why); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: the unnamed agent credential could not be given up: {e.GetType().Name}"); }
     }
@@ -1928,7 +2022,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "");
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
                 options.CodexHome, options.ClaudeConfigDirExplicit, locator.ChildPath(),
-                options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
+                ReplyUrl());
             environment[Launchers.SessionVariable] = sessionId.Length > 0 ? sessionId : "launched";
             // Set to nothing when none is issued, so a token of the host's own is never inherited.
             environment[Launchers.TokenVariable] = null;
@@ -3149,6 +3243,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // ready, or its process started but no session appeared in time. A receipt carries them in place of the free text.
     public const string NotReadyCode = "target-not-ready";
     public const string NotRegisteredCode = "target-not-registered";
+    // #7799: an unconfirmed answer for a request this host is still queueing or starting; a repeat of the same id is not launched again.
+    public const string StartingCode = "starting";
     // The fixed codes of a refusal whose text a fleet receipt cannot carry: the machine could not start the session, no worker
     // credential was issued, launching is off, the workspace or its worktree failed, or the prompt is too long. A busy result is "busy".
     public const string BusyCode = "busy";

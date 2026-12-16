@@ -19,6 +19,22 @@ public class CiRunnerPoolTests
     static List<YamlMappingNode> Steps() => ((YamlSequenceNode)Pool()["steps"]).Children.Cast<YamlMappingNode>().ToList();
     static string Text(YamlMappingNode node, string key) => node.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : "";
     static YamlMappingNode Step(string id) => Steps().Single(s => Text(s, "id") == id);
+    static string DispatchRuns(string runs)
+    {
+        if (runs.Length == 0 || runs.StartsWith('{')) return runs;
+        static string Ago(string minutes) => DateTime.UtcNow.AddMinutes(-int.Parse(minutes)).ToString("yyyy-MM-ddTHH:mm:ssZ");
+        var padded = runs.StartsWith("21*", StringComparison.Ordinal);
+        var rows = (padded ? runs[3..] : runs).Split('|').Select(row => row.Split(';')).Select((f, i) => (object)new Dictionary<string, object?>
+        {
+            ["id"] = 4242 + i, ["display_title"] = f[0], ["status"] = f[1], ["created_at"] = Ago(f[2]), ["run_started_at"] = f.Length > 3 ? Ago(f[3]) : null,
+        });
+        if (padded)
+            rows = Enumerable.Range(0, 20).Select(i => (object)new Dictionary<string, object?>
+            {
+                ["id"] = 4000 + i, ["display_title"] = "Release train b", ["status"] = "completed", ["created_at"] = Ago("1"), ["run_started_at"] = Ago("1"),
+            }).Concat(rows);
+        return JsonSerializer.Serialize(new { total_count = rows.Count(), workflow_runs = rows });
+    }
     static object Runner(string pool, string status = "online", bool busy = false, bool rotated = false, string? name = null)
         => new { name, status, busy, labels = (pool == "ab-ci-linux"
             ? new[] { "self-hosted", "Linux", "X64", rotated ? "removed" : pool }
@@ -86,26 +102,89 @@ public class CiRunnerPoolTests
         Assert.Equal(expected, result.Shards);
     }
 
-    // While a release of main is queued or running, a pull request's Windows shards all wait for ab-ci-pr instead of taking the
-    // hosted runners the release's hosted jobs need: only with at least 3 ab-ci-pr runners online, and a failed read holds nothing.
-    // A push never holds, nor does a pull request whose idle ab-ci-pr runners the per-VM cap held back.
+    // While a release of main (a dispatch run-named Release dev, train or critical, started or re-run in the last 3 hours) is
+    // queued or running, a pull request's Windows shards all wait for ab-ci-pr instead of taking the hosted runners the release's
+    // hosted jobs need: only with at least 3 ab-ci-pr runners online, and a failed or unparsable read holds nothing. A refused
+    // dispatch (Release none) never holds, nor does a push or a pull request whose idle ab-ci-pr runners the per-VM cap held back.
+    // Runs are "title;status;created minutes ago[;started minutes ago]", newest first; "21*" pads with 20 completed releases.
+    const string Held = "none (a release is in flight: every Windows shard waits for ab-ci-pr)";
     [Theory]
-    [InlineData("pull_request", "4242", 0, 3, "[7,5,6,8,9,3,4,1,2]", "none (a release is in flight: every Windows shard waits for ab-ci-pr)")]
-    [InlineData("pull_request", "4242", 0, 4, "[]", "per-VM cap (3)", "vm03")]
+    [InlineData("pull_request", "Release dev a;in_progress;10;10", 0, 3, "[7,5,6,8,9,3,4,1,2]", Held)]
+    [InlineData("pull_request", "Release train a;queued;5", 0, 3, "[7,5,6,8,9,3,4,1,2]", Held)]
+    [InlineData("pull_request", "Release critical a;in_progress;300;20", 0, 3, "[7,5,6,8,9,3,4,1,2]", Held)]
+    [InlineData("pull_request", "21*Release dev a;waiting;30;30", 0, 3, "[7,5,6,8,9,3,4,1,2]", Held)]
+    [InlineData("pull_request", "Release dev a;in_progress;10;10", 0, 4, "[]", "per-VM cap (3)", "vm03")]
+    [InlineData("pull_request", "Release none a;in_progress;2;2", 0, 3, "[7]", "insufficient eligible runners")]
+    [InlineData("pull_request", "Release dev a;completed;10;10", 0, 3, "[7]", "insufficient eligible runners")]
+    [InlineData("pull_request", "Release dev a;in_progress;240;240", 0, 3, "[7]", "insufficient eligible runners")]
     [InlineData("pull_request", "", 0, 3, "[7]", "insufficient eligible runners")]
-    [InlineData("pull_request", "4242", 1, 3, "[7]", "insufficient eligible runners")]
-    [InlineData("pull_request", "not-an-id", 0, 3, "[7]", "insufficient eligible runners")]
-    [InlineData("pull_request", "4242", 0, 2, "[7]", "insufficient eligible runners")]
-    [InlineData("push", "4242", 0, 3, "[]", "no eligible runners")]
-    public void A_release_in_flight_holds_a_pull_requests_windows_shards_for_ab_ci_pr(string eventName, string releases, int fail, int online, string expected, string reason, string busyVm = "vm04")
+    [InlineData("pull_request", "Release dev a;in_progress;10;10", 1, 3, "[7]", "insufficient eligible runners")]
+    [InlineData("pull_request", "{not json", 0, 3, "[7]", "insufficient eligible runners")]
+    [InlineData("pull_request", "Release dev a;in_progress;10;10", 0, 2, "[7]", "insufficient eligible runners")]
+    [InlineData("push", "Release dev a;in_progress;10;10", 0, 3, "[]", "no eligible runners")]
+    public void A_release_in_flight_holds_a_pull_requests_windows_shards_for_ab_ci_pr(string eventName, string runs, int fail, int online, string expected, string reason, string busyVm = "vm04")
     {
         // One idle ab-ci-pr runner and the rest busy (on vm03, its VM, they leave the cap no room), plus an offline one.
         var runners = new[] { Runner("ab-ci-pr", name: "ab-ci-vm03-1"), Runner("ab-ci-pr", status: "offline", name: "ab-ci-vm03-9") }
             .Concat(Enumerable.Range(2, online - 1).Select(i => Runner("ab-ci-pr", busy: true, name: $"ab-ci-{busyVm}-{i}"))).ToArray();
         var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
-        var result = RunPool(eventName, pages, scenario: new Dictionary<string, string> { ["RELEASES"] = releases, ["RELEASES_FAIL"] = $"{fail}" });
+        var result = RunPool(eventName, pages, scenario: new Dictionary<string, string> { ["RELEASES"] = DispatchRuns(runs), ["RELEASES_FAIL"] = $"{fail}" });
         Assert.Equal(expected, result.Shards);
         Assert.EndsWith($"hosted fallback reason: {reason}", result.Summary);
+    }
+
+    // Plan's release-in-flight step (product's PR max-parallel, product-complete's pool on a main push) applies the same test as the hold, with the run token: a failed or
+    // unparsable read writes nothing, so product's parallelism is unchanged.
+    [Theory]
+    [InlineData("Release dev a;in_progress;10;10", 0, "true")]
+    [InlineData("Release train a;queued;5", 0, "true")]
+    [InlineData("Release critical a;in_progress;300;20", 0, "true")]
+    [InlineData("21*Release dev a;waiting;30;30", 0, "true")]
+    [InlineData("Release none a;in_progress;2;2", 0, "false")]
+    [InlineData("Release dev a;completed;10;10", 0, "false")]
+    [InlineData("Release dev a;in_progress;240;240", 0, "false")]
+    [InlineData("", 0, "false")]
+    [InlineData("Release dev a;in_progress;10;10", 1, null)]
+    [InlineData("{not json", 0, null)]
+    public async Task Plan_reports_a_release_in_flight_for_a_pull_requests_parallelism(string runs, int fail, string? expected)
+    {
+        var plan = ((YamlSequenceNode)((YamlMappingNode)Jobs()["plan"])["steps"]).Children.Cast<YamlMappingNode>().Single(s => Text(s, "id") == "release-in-flight");
+        Assert.Equal("github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_COMPLETE_ON_RELEASE == 'true'", Text(plan, "if"));
+        Assert.Equal("true", Text(plan, "continue-on-error"));
+        Assert.Equal("${{ github.token }}", Text((YamlMappingNode)plan["env"], "GH_TOKEN"));
+        Assert.Equal("${{ steps.release-in-flight.outputs.release }}", Text((YamlMappingNode)((YamlMappingNode)Jobs()["plan"])["outputs"], "release"));
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var start = new ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
+            start.Environment["GH_TOKEN"] = "run-token";
+            start.Environment["REPO"] = "owner/repo";
+            start.Environment["RELEASES"] = DispatchRuns(runs);
+            start.Environment["RELEASES_FAIL"] = $"{fail}";
+            start.Environment["STEP_SCRIPT"] = Text(plan, "run");
+            start.Environment["GITHUB_OUTPUT"] = Path.Combine(folder, "output");
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
+                """
+                $ErrorActionPreference = 'Stop'
+                function gh {
+                  if ("$args" -notmatch '^api repos/owner/repo/actions/workflows/ci\.yml/runs\?event=workflow_dispatch&branch=main&per_page=(\d+)$') { throw "unexpected gh $args" }
+                  $perPage = [int]$Matches[1]
+                  $global:LASTEXITCODE = [int]$env:RELEASES_FAIL
+                  if ($env:RELEASES -and -not $env:RELEASES.StartsWith('{"total_count"')) { $env:RELEASES }
+                  elseif ($env:RELEASES) { $page = $env:RELEASES | ConvertFrom-Json; $page.workflow_runs = @($page.workflow_runs | Select-Object -First $perPage); $page | ConvertTo-Json -Depth 5 }
+                }
+                try { & ([scriptblock]::Create($env:STEP_SCRIPT)) } catch { exit 1 }
+                """ })
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(30000)) { process.Kill(entireProcessTree: true); throw new TimeoutException("Release step test timed out."); }
+            Assert.True((process.ExitCode == 0) == (expected is not null), await output + await error);
+            var written = Path.Combine(folder, "output");
+            Assert.Equal(expected is null ? [] : [$"release={expected}"], File.Exists(written) ? File.ReadAllLines(written) : []);
+        }
+        finally { Fixture.Delete(folder); }
     }
 
     // The release pool (ab-ci-rel-vmN-*, ab-ci-rel-linux-vmN-*) shares the VMs: its busy runners count against their VM's cap,
@@ -406,9 +485,11 @@ public class CiRunnerPoolTests
                 function gh {
                   if ('--paginate' -in $args -and '--slurp' -in $args) {
                     $global:LASTEXITCODE = if ($env:GH_TOKEN -eq 'pool-token') { [int]$env:POOL_FAIL } else { 1 }; $env:POOL_PAGES
-                  } elseif ("$args" -match 'actions/workflows/ci\.yml/runs\?event=workflow_dispatch&branch=main') {
+                  } elseif ("$args" -match 'actions/workflows/ci\.yml/runs\?event=workflow_dispatch&branch=main&per_page=(\d+)') {
+                    $perPage = [int]$Matches[1]
                     $global:LASTEXITCODE = if ($env:GH_TOKEN -eq 'run-token') { [int]$env:RELEASES_FAIL } else { 1 }
-                    if ($env:RELEASES) { $env:RELEASES -split '\|' }
+                    if ($env:RELEASES -and -not $env:RELEASES.StartsWith('{"total_count"')) { $env:RELEASES }
+                    elseif ($env:RELEASES) { $page = $env:RELEASES | ConvertFrom-Json; $page.workflow_runs = @($page.workflow_runs | Select-Object -First $perPage); $page | ConvertTo-Json -Depth 5 }
                   } else {
                     $global:LASTEXITCODE = if ($env:GH_TOKEN -eq 'run-token') { [int]$env:JOBS_FAIL } else { 1 }
                     if ($env:POOL_JOBS) { $env:POOL_JOBS -split '\|' }

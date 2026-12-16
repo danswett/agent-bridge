@@ -245,6 +245,9 @@ public static class McpTools
                 if (watched.Result!.Outcome == LaunchOutcome.Started && watched.Registered || watched.Result.Outcome == LaunchOutcome.Failed
                     || watched.Result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy && watched.Reason is null)
                 { Apply(watched); }
+                // #7799: still queueing or starting on its machine. Said so, so the agent follows it by this id and never launches it again under a new one.
+                else if (watched.Reason == Delivery.Launch.LaunchService.StartingCode)
+                { answer["reason"] = "starting: the launch is still starting on its machine; call again with the same request to follow it, never a new one"; }
             }
             catch (Exception e) when (e is McpToolException or JsonException) { }
         }

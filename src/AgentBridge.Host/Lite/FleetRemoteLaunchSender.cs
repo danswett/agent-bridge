@@ -150,7 +150,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                         catch (OperationCanceledException) { }
                     }
                     if (ct.IsCancellationRequested) { return Refuse("unavailable"); }
-                    if (read >= 2 || deadline.IsCancellationRequested) { unread = why; }
+                    if (read >= 2 || deadline.IsCancellationRequested) { unread = why; RosterRefused?.Invoke(why); }
                 }
             }
             if (unread is not null)
@@ -323,6 +323,9 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     }
 
     // A 32-hex device id, or the 29-character node id (agent_bridge_ + first 16 hex) resolved against present hosts only.
+    // RosterStats: each launch whose roster read failed (its availability precheck skipped), by its cause.
+    internal Action<string>? RosterRefused { get; init; }
+
     string? Resolve(string? target)
     {
         if (target is null) { return null; }
