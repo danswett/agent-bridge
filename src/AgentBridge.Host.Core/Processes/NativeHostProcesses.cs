@@ -10,11 +10,18 @@ public static class NativeHostProcesses
     public static bool IsMcpClient(string? image, DateTimeOffset? startedAt, string? commandLine) =>
         image is not null && startedAt is not null && PlainArguments(commandLine) is ["mcp"];
 
+    // A readable run of a command that only talks to a host (send, inbox read, fleet list or end, mcp) holds no
+    // profile, so an update neither holds nor refuses for it. Anything else (serve, a keeper holding a headless
+    // session, a migration mid-transaction) still blocks.
+    public static bool IsClient(string? image, DateTimeOffset? startedAt, string? commandLine) =>
+        image is not null && startedAt is not null
+        && PlainArguments(commandLine) is ["mcp", ..] or ["send", ..] or ["inbox", "read", ..] or ["fleet", "list" or "end", ..];
+
     public static IEnumerable<Observed> Serving(string appFolder, IEnumerable<Observed> running)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
         return running.Where(p => (p.Image is null || p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-            && !IsMcpClient(p.Image, p.StartedAt, p.CommandLine));
+            && !IsClient(p.Image, p.StartedAt, p.CommandLine));
     }
 
     public static IEnumerable<Observed> Running()

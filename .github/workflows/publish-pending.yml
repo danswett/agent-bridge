@@ -8,12 +8,15 @@ name: Publish pending release
 # GitHub delays a 5-minute schedule by hours on a busy repository (Dec 13: none from 07:41 to past 09:46, so v0.1.13413
 # waited), so each push run of CI on main finishing wakes it too, and that run waits up to 16 minutes for the window
 # to open. The schedule stays for main idle after a deferral.
+# On the release train (vars.AB_CI_RELEASE_TRAIN, docs/design/validation-rings-and-release-train.md §3.10) a push publishes
+# nothing; instead this dispatches ci.yml's release=train run of main's head once the newest release is 4 hours old and that
+# head's R0 and R1 passed. Full finishing on main wakes it too, so a head is dispatched when its R1 turns green.
 on:
   schedule:
     - cron: '*/5 * * * *'
   # Only for a push run on main (the job's if:); it checks out main and reads runs through the API, never the triggering run's code.
   workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [CI]
+    workflows: [CI, Full]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -32,7 +35,7 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
-      actions: write # re-running one publish job
+      actions: write # re-running one publish job, or dispatching the release train
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,11 +45,12 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - run: dotnet build tools/AgentBridge.Quality -c Release -m:1
-      - name: Re-run the deferred publish of main's newest run that passed, once the window opens
+      - name: Re-run the deferred publish of main's newest run that passed, once the window opens, or dispatch the release train
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           # Woken by CI: wait for the window. On the schedule or by hand: one check.
           WAIT_MINUTES: ${{ github.event_name == 'workflow_run' && '16' || '0' }}
-        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository "$REPOSITORY" --wait-minutes "$WAIT_MINUTES"
+          RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN == 'true' && 'true' || 'false' }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository "$REPOSITORY" --wait-minutes "$WAIT_MINUTES" --release-train "$RELEASE_TRAIN"

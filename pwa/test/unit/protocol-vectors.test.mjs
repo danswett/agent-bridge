@@ -460,6 +460,7 @@ const NOT_REPLAYED = {
   HealthObservation: 'signed registry health is not projected by the PWA yet',
   MachineHealth: 'signed registry health is not projected by the PWA yet',
   LaneDeliveryStop: 'signed registry health is not projected by the PWA yet',
+  HeldSince: 'signed registry health is not projected by the PWA yet',
   PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
   SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',
   MachineLoadFigures: 'the local pipe\'s load.get reply, for launch admission; the PWA only talks to the relay and never receives it',
@@ -515,6 +516,7 @@ const NOT_REPLAYED = {
   SessionRestored: 'no host sends a session\'s restored yet, and the PWA does not read it (#780)',
 
   AgentHelloRequest: 'agent.hello is local pipe only; no PWA or relay channel serves it (#720)',
+  AgentHelloPending: 'agent.hello is local pipe only; no PWA or relay channel serves it (#720)',
   AgentHelloResult: 'agent.hello is local pipe only; no PWA or relay channel serves it (#720)',
   AgentRenewResult: 'agent.renew is local pipe only; no PWA or relay channel serves it (#4287)',
   AgentAdoptRequest: 'agent.adopt is local pipe only; no PWA or relay channel serves it (#721)',
@@ -526,6 +528,8 @@ const NOT_REPLAYED = {
   SamePcPinResult: 'host.roster.pin is same-PC app/local pipe only; no PWA or relay channel serves it (#3450)',
   ShowWindowRequest: 'the PWA does not send session.window.show yet (#5058)',
   ShowWindowResult: 'the PWA does not read session.window.show results yet (#5058)',
+  ClearInputRequest: 'sent as a plain { id, confirm? } object by sessions-page clearInput; no typed writer yet (owner P0, Dec 14)',
+  ClearInputResult: 'read by ClearInput by outcome only, an unknown one shown as not cleared (clear-input.test.mjs)',
 
   JournalEntry: 'read by readEntry into what Review shows, not as sent; test/unit/diagnostics.test.mjs replays it',
   JournalStage: 'part of JournalEntry, read by readEntry',

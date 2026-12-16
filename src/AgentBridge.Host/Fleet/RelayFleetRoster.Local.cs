@@ -84,7 +84,7 @@ public sealed partial class RelayFleetRoster
                     var last = reduced.GetValueOrDefault(input.Id);
                     // A shard revision is never reused: its revocation fence depends on the device roster, not only its bytes (cut 6).
                     var shard = input.Record is { ValueKind: JsonValueKind.Object } sr && sr.TryGetProperty("view", out _);
-                    var memo = !shard && last is { } r && r.Name == input.Name && r.Live == input.Live && r.LastSeen == input.LastSeen
+                    var memo = !shard && last is { } r && r.Name == input.Name && r.Live == input.Live && r.LastSeen == input.LastSeen && r.Start == input.Start && r.Present == input.Present
                         && SameBytes(r.Source, source) ? r : Reduce(input, source, last);
                     next[input.Id] = memo;
                     parsed.Add(memo.Machine);
@@ -105,14 +105,17 @@ public sealed partial class RelayFleetRoster
     }
 
     // One machine's reconciled frame. A registry row keeps its Source frame so an unchanged row can reuse its parse.
-    internal sealed record ReconciledFrame(string Id, string? Name, bool Live, DateTimeOffset? LastSeen, JsonElement? Source, JsonElement? Record, bool Stale = false)
+    // Start: how an offline host said it starts (boot or logon), from the relay's roster (KnownMachine.Start); null online or unsaid.
+    // Present: the host is in the relay's presence, whatever its record says (FleetMachine.InPresence).
+    internal sealed record ReconciledFrame(string Id, string? Name, bool Live, DateTimeOffset? LastSeen, JsonElement? Source, JsonElement? Record, bool Stale = false, string? Start = null,
+        bool Present = false)
     {
         public JsonElement Frame() => Source is null
-            ? JsonSerializer.SerializeToElement(Live ? new { machine = Id, name = Name, online = true } : (object)new { machine = Id, name = Name, online = false, lastSeen = LastSeen })
-            : JsonSerializer.SerializeToElement(new { machine = Id, name = Name, online = Live, lastSeen = LastSeen, stale = Stale, record = Record });
+            ? JsonSerializer.SerializeToElement(Live ? new { machine = Id, name = Name, online = true, present = true } : (object)new { machine = Id, name = Name, online = false, lastSeen = LastSeen, start = Start, present = Present })
+            : JsonSerializer.SerializeToElement(new { machine = Id, name = Name, online = Live, lastSeen = LastSeen, stale = Stale, start = Start, present = Present, record = Record });
 
         // Frame() without its record, so a registry row is read in place instead of reserialized.
-        public JsonElement Header() => JsonSerializer.SerializeToElement(new { machine = Id, name = Name, online = Live, lastSeen = LastSeen, stale = Stale });
+        public JsonElement Header() => JsonSerializer.SerializeToElement(new { machine = Id, name = Name, online = Live, lastSeen = LastSeen, stale = Stale, start = Start, present = Present });
     }
 
     // #6440: the last parse of each registry row, reused while its frame bytes and presence fields are unchanged,
@@ -120,7 +123,7 @@ public sealed partial class RelayFleetRoster
     // index of the last parse keeps its FleetSession (ReadSession is pure). Rows are held from the registry
     // cache's own merged rows, which are never disposed; retained session fields own session-sized documents.
     // Membership is checked before the memo, so a roster change needs no reset. Guarded by the cache lock.
-    sealed record Reduced(JsonElement Source, string? Name, bool Live, DateTimeOffset? LastSeen, FleetMachine Machine, JsonElement[] Rows);
+    sealed record Reduced(JsonElement Source, string? Name, bool Live, DateTimeOffset? LastSeen, FleetMachine Machine, JsonElement[] Rows, string? Start = null, bool Present = false);
     Dictionary<string, Reduced> reduced = new(StringComparer.Ordinal);
 
     Reduced Reduce(ReconciledFrame input, JsonElement source, Reduced? prior)
@@ -136,7 +139,7 @@ public sealed partial class RelayFleetRoster
         if (prior is not null && machine.Sessions.Count == prior.Machine.Sessions.Count
             && machine.Sessions.Zip(prior.Machine.Sessions).All(p => ReferenceEquals(p.First, p.Second)))
         { machine = machine with { Sessions = prior.Machine.Sessions }; }
-        return new(source, input.Name, input.Live, input.LastSeen, machine, rows);
+        return new(source, input.Name, input.Live, input.LastSeen, machine, rows, input.Start, input.Present);
     }
 
     static bool SameBytes(JsonElement a, JsonElement b)
@@ -169,15 +172,15 @@ public sealed partial class RelayFleetRoster
             var live = !stale && host is not null && (!hasRecord || frame.GetProperty("online").GetBoolean());
             yield return new(id, host?.Name ?? offline?.Name ?? Text(frame, "name"), live,
                 offline?.LastSeen ?? (frame.TryGetProperty("lastSeen", out var seen) && seen.ValueKind == JsonValueKind.String ? seen.GetDateTimeOffset() : null),
-                frame, (live || stale) && hasRecord ? record : null, stale);
+                frame, (live || stale) && hasRecord ? record : null, stale, live ? null : offline?.Start, host is not null);
         }
         foreach (var host in online.Values.Where(p => !listed.Contains(p.Id) && !removed.Contains(p.Id)))
         {
-            yield return new(host.Id, host.Name, true, null, null, null);
+            yield return new(host.Id, host.Name, true, null, null, null, Present: true);
         }
         foreach (var host in known?.Values.Where(p => !listed.Contains(p.Id) && !online.ContainsKey(p.Id) && !removed.Contains(p.Id)) ?? [])
         {
-            yield return new(host.Id, host.Name, false, host.LastSeen, null, null);
+            yield return new(host.Id, host.Name, false, host.LastSeen, null, null, Start: host.Start);
         }
     }
 
@@ -196,6 +199,17 @@ public sealed partial class RelayFleetRoster
         {
             attempt.Fail(RosterReadMiss.Disconnected);
             throw new InvalidOperationException("refused: this host isn't connected to the relay");
+        }
+        // Battery B8 (#7704): a read that needs the current publication, and finds the view a step behind the stream or presence
+        // (their change event not yet handled), publishes it here and reads that, rather than refusing and being asked again. The
+        // parse reuses every unchanged row, so this costs one row's work; an unchanged view costs nothing. A stream whose last
+        // publication failed is not tried again here (its next change, or presence's, tries it), so a failing input cannot spin.
+        if (RegistryReads.FreshRequested && current.RegistrySnapshot is { } stream
+            && !(Volatile.Read(ref publicationError) is { } failed && ReferenceEquals(failed.Connection, current) && ReferenceEquals(failed.Registry, stream))
+            && (view is null || !ReferenceEquals(view.Connection, current) || !ReferenceEquals(stream, view.Registry) || !ReferenceEquals(current.Snapshot, view.Presence)))
+        {
+            Refresh();
+            view = Volatile.Read(ref published);
         }
         try { return await ReadViewAsync(current, view, attempt, ct, id, machine); }
         catch (OperationCanceledException) { attempt.Fail(RosterReadMiss.Canceled); throw; }

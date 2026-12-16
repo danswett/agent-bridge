@@ -34,6 +34,9 @@ public static class RosterFieldCatalog
     public static readonly RosterFieldGroup DurableError = new("durableError", RosterDurableError.RelayCapability);
     public static readonly RosterFieldGroup Wait = new("wait", RosterWait.RelayCapability);
     public static readonly RosterFieldGroup ExecutionIdentity = new("executionIdentity", RosterExecutionIdentity.RelayCapability);
+    public static readonly RosterFieldGroup LaneHold = new("laneHold", RosterLaneHold.RelayCapability);
+    public static readonly RosterFieldGroup LastTool = new("lastTool", RosterLastTool.RelayCapability);
+    public static readonly RosterFieldGroup Turn = new("turn", RosterTurn.RelayCapability);
     public static readonly RosterFieldGroup StopIntent = new("stopIntent", RosterStopIntent.RelayCapability);
 
     // Whole-row readers check cross-member rules, so every member of a group shares one instance and runs it once.
@@ -58,6 +61,9 @@ public static class RosterFieldCatalog
         new("state", Session, 'E', Host, row => Text(row, "state", RegistrySessionStates.IsKnown)),
         new("since", Session, 'E', Host, row => !row.TryGetProperty("since", out var since) || Time(since, out _)),
         new(RosterWait.Member, Wait, 'E', Host, Guard(RosterWait.ValidRow)),
+        new(RosterLaneHold.Member, LaneHold, 'E', Host, Guard(RosterLaneHold.ValidRow)),
+        new(RosterLastTool.Member, LastTool, 'S', Host, Guard(RosterLastTool.ValidRow)),
+        new(RosterTurn.Member, Turn, 'S', Host, Guard(RosterTurn.ValidRow)),
         new("model", ModelContext, 'E', Host, ModelContextValid),
         new("contextUse", ModelContext, 'E', Host, ModelContextValid),
         // Before the evidence check, so a refused durable group is trimmed first and a durable error then fails as a lane error.

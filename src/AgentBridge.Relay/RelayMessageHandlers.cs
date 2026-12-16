@@ -83,6 +83,14 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     { throw new RelayQueueException("not-target"); }
                     receipt = await queue.AcknowledgeAsync(peer.Account, peer.Device, request, session, lifetime.Token);
                 }
+                // S9: the target host's session outcome for its own bound request (O3); a malformed outcome is bad-request.
+                else if (type == "message-outcome")
+                {
+                    if (!string.Equals(host, peer.Device, StringComparison.OrdinalIgnoreCase))
+                    { throw new RelayQueueException("not-target"); }
+                    if (Text(message, "outcome") is not { } outcome) { throw new RelayQueueException("bad-request"); }
+                    receipt = await queue.OutcomeAsync(peer.Account, peer.Device, request, session, outcome, Text(message, "reason"), lifetime.Token);
+                }
                 else { throw new RelayQueueException("bad-request"); }
             }
         }
@@ -99,6 +107,7 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
             ["state"] = receipt?.State, ["error"] = error
         };
         if (receipt?.Reason is { } reason) { result["reason"] = reason; }
+        RelayMessageQueue.AddOutcome(result, receipt);
         await peer.SendAsync(result, lifetime.Token);
     }
 

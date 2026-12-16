@@ -135,7 +135,12 @@ internal static class CopilotDiscovery
     //
     // unidentified are the runtimes whose command line could not be read: a lock one of them
     // wrote is a live session discovery cannot see, so it holds rather than being dropped.
-    public static IReadOnlyList<DiscoveredSession> Find(string copilotHome, IReadOnlyList<AgentProcess> processes, ICollection<string>? holds = null, IReadOnlyList<AgentProcess>? unidentified = null)
+    //
+    // relaunchOf (#7432): child pid -> the wrapper of a CLI that relaunched itself under one --session-id. Such a wrapper is not the session's
+    // process (its child is) unless it holds a lock in another session's folder (a /resume it made, which it may be in); one passed over is
+    // added to partOf, for the caller to account for once its child is.
+    public static IReadOnlyList<DiscoveredSession> Find(string copilotHome, IReadOnlyList<AgentProcess> processes, ICollection<string>? holds = null, IReadOnlyList<AgentProcess>? unidentified = null,
+        IReadOnlyDictionary<int, int>? relaunchOf = null, ICollection<int>? partOf = null)
     {
         unidentified ??= [];
         var root = Path.Combine(copilotHome, "session-state");
@@ -180,10 +185,17 @@ internal static class CopilotDiscovery
 
         var live = new Dictionary<string, DiscoveredSession>(StringComparer.OrdinalIgnoreCase);
         var settled = new HashSet<int>();
+        var wrappers = (relaunchOf ?? new Dictionary<int, int>()).Where(r => byPid.ContainsKey(r.Key) && byPid.ContainsKey(r.Value)).Select(r => r.Value).ToHashSet();
         foreach (var process in processes)
         {
             var named = CommandLine.CopilotSessionId(process.CommandLine);
             if (named is null) { continue; }
+            if (wrappers.Contains(process.Id) && !candidates.Any(c => c.Pid == process.Id && !string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase)))
+            {
+                settled.Add(process.Id);
+                partOf?.Add(process.Id);
+                continue;
+            }
             var dir = Path.Combine(root, named);
             var winner = candidates.FirstOrDefault(c => c.Pid == process.Id && string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase));
             if (winner is null)
@@ -802,9 +814,27 @@ internal static class RegistrationDiscovery
             }
         }
 
+        // #7796: one Claude process holds one session at a time, but /clear (and an in-CLI /resume) starts another under a new
+        // id in the same process, and Claude registrations carry no ending. The earlier one then stayed listed for as long as
+        // the process ran, bound to it: End on that ghost ended the real session, and a reply to it was typed into the real one.
+        // Of several unended registrations of one running Claude process, only the one written last is its session. An earlier
+        // one is neither listed nor called ended, so going back to it (/resume) lists it again as soon as it is written. Codex
+        // is left out: sessions under a shared app-server can rightly name one process.
+        HashSet<string>? replaced = null;
+        if (agent == AgentKind.Claude)
+        {
+            foreach (var sharing in best.Values.Where(r => !r.Ended && r.ProcessId > 0 && running.TryGetValue(r.ProcessId, out var p) && OfGeneration(r, p))
+                .GroupBy(r => r.ProcessId).Where(g => g.Count() > 1))
+            {
+                var current = sharing.OrderByDescending(r => r.Updated ?? DateTimeOffset.MinValue).ThenBy(r => r.SessionId, StringComparer.Ordinal).First();
+                foreach (var earlier in sharing.Where(r => !ReferenceEquals(r, current))) { (replaced ??= new(StringComparer.Ordinal)).Add(earlier.SessionId); }
+            }
+        }
+
         var live = new List<DiscoveredSession>();
         foreach (var r in best.Values)
         {
+            if (replaced?.Contains(r.SessionId) == true) { continue; }
             // The current registration (not an older copy elsewhere) says it ended: it stays ended whatever now runs
             // under its pid (its runtime, an unreadable one, a reuse; checked first, or a reused pid kept it listed),
             // and a thread lock is told so. Only a proven later generation is admitted again (SessionSource.Successor).
