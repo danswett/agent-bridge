@@ -56,8 +56,7 @@ public sealed partial class LaunchViewModel
         if (ShowModel && model is { } m && m.Value != (a?.Defaults?.Model ?? AgentDefault)) { list.Add($"Model {m.Label}"); }
         if (ShowEffort && effort is { } e && e.Value != (a?.Defaults?.Effort ?? AgentDefault)) { list.Add($"Effort {e.Label}"); }
         if (ShowContext && context is { } c && c.Value != (a?.Defaults?.Context ?? AgentDefault)) { list.Add($"Context {c.Label}"); }
-        var allow = o.Defaults.Permissions == LaunchProtocol.AllowAll;
-        if (permissions is { } pm && (pm.Value == LaunchProtocol.AllowAll) != allow) { list.Add(pm.Label); }
+        if (permissions is { Value: not LaunchProtocol.AllowAll } pm) { list.Add(pm.Label); }
         if (ShowHeadless && !headless) { list.Add("Headless off"); }
         if (ShowMayStartAgents && !mayStartAgents) { list.Add("May not start agents"); }
         if (ShowCoordinatorRole && coordinatorRole.Trim() is { Length: > 0 } role) { list.Add($"Role {role}"); }
