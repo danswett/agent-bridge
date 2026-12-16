@@ -38,13 +38,17 @@ export function confirmHeadless(machineName, signal) {
 
 export class ToHeadless {
   #pending = false;
+  #converted = false;
   #offered = false;
   #held = null;
   #gone = new AbortController();
   // convert(): the machine's ToHeadlessResult. confirm(signal): whether the person said yes.
-  constructor({ convert, confirm, machineName }) {
+  // report(text, tone, speak): the page's notice, which outlives this card: a conversion ends the session's console, and its
+  // card goes with it, so the outcome is said there too, and spoken there (speak) only once this card has gone.
+  constructor({ convert, confirm, machineName, report = null }) {
     this.convert = convert;
     this.confirm = confirm;
+    this.report = report;
     this.machineName = machineName ?? 'the machine';
     this.button = h('button', { type: 'button', class: 'button secondary', onclick: () => this.press() }, 'Convert to headless');
     this.status = h('p', { class: 'answer-status', role: 'status', 'aria-live': 'polite' });
@@ -56,10 +60,22 @@ export class ToHeadless {
     this.element.hidden = !offered;
     this.#draw();
   }
-  get pressable() { return this.#offered && !this.#gone.signal.aborted && !this.#pending && !this.#held?.text && !this.#held?.updating && !this.#held?.offline; }
+  get pressable() { return this.#offered && !this.#gone.signal.aborted && !this.#pending && !this.#converted && !this.#held?.text && !this.#held?.updating && !this.#held?.offline; }
   destroy() { this.#gone.abort(); this.#draw(); }
-  #draw() { this.button.disabled = !this.pressable; }
+  // In flight or converted, the button keeps focus (ui.md A4): aria-disabled, never disabled, so the confirmation sheet can
+  // give focus back to it. A press does nothing meanwhile.
+  #draw() {
+    const kept = this.#pending || this.#converted;
+    this.button.disabled = !kept && !this.pressable;
+    if (kept) { this.button.setAttribute('aria-disabled', 'true'); } else { this.button.removeAttribute('aria-disabled'); }
+    this.button.setAttribute('aria-busy', String(this.#pending));
+  }
   #say(text, tone) { this.status.dataset.tone = tone; this.status.textContent = text; }
+  #end(text, tone) {
+    const gone = this.#gone.signal.aborted;
+    this.#say(gone ? '' : text, tone);
+    this.report?.(text, tone, gone);
+  }
   async press() {
     if (!this.pressable) { return; }
     this.#pending = true;
@@ -69,12 +85,13 @@ export class ToHeadless {
       this.#say(`Converting on ${this.machineName}...`, 'progress');
       const result = await this.convert();
       const reason = typeof result?.reason === 'string' ? headlessReason(result.reason) : null;
-      if (result?.outcome === 'converted') { this.#say(`Converted to headless on ${this.machineName}.`, 'ok'); }
-      else { this.#say(`Not converted: ${reason ?? 'the machine refused'}.`, 'warn'); }
+      this.#converted = result?.outcome === 'converted';
+      if (this.#converted) { this.#end(`Converted to headless on ${this.machineName}.`, 'ok'); }
+      else { this.#end(`Not converted on ${this.machineName}: ${reason ?? 'the machine refused'}.`, 'warn'); }
     } catch (error) {
       const why = error?.reason ?? error?.message ?? 'the connection failed';
       const lost = error?.fromHost === false; // no answer came back, so the console may have gone
-      this.#say(lost ? `Not confirmed: ${why}; look at the session on ${this.machineName}.` : `Not converted: ${why}.`, lost ? 'warn' : 'bad');
+      this.#end(lost ? `Not confirmed: ${why}; look at the session on ${this.machineName}.` : `Not converted on ${this.machineName}: ${why}.`, lost ? 'warn' : 'bad');
     } finally { this.#pending = false; this.#draw(); }
   }
 }
