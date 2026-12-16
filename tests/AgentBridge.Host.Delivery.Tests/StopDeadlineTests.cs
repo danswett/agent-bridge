@@ -138,6 +138,24 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         Assert.Null(SubmitGuard.Draft(AgentKind.Copilot, StalledInjector.Empty));
     }
 
+    // Quality P2 (Dec 15): keeping a draft never stops the end, whatever it throws (here a folder name the file system refuses outright).
+    [Fact]
+    public async Task A_draft_that_cannot_be_kept_still_ends_the_session()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new StalledInjector { Keys = true, Screen = StalledInjector.Draft };
+        var control = new Control(f);
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), injector, control,
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, DraftsFolder = "bad\0folder" }) { AgentLaunched = id => id == Id };
+        var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true, personConfirmation: true);
+        Assert.Equal((StopOutcome.Ended, 0, 1), (result.Outcome, injector.Writes, control.Terminations));
+    }
+
     [Fact]
     public void Ended_drafts_keep_only_the_newest_and_mark_a_cut_off_one()
     {

@@ -374,13 +374,15 @@ public sealed class StopService : ISessionStopper
                             log($"end of {Short(session.Id)} could not read its input box to keep a draft: {e.GetType().Name}");
                         }
                     }
-                    if (rows is null || SubmitGuard.Draft(now.Agent, rows) is not { } draft) { return; }
+                    if (rows is null) { return; }
+                    // Keeping a draft never stops the end: whatever reading or writing it throws is logged by type, and the end goes on.
                     try
                     {
+                        if (SubmitGuard.Draft(now.Agent, rows) is not { } draft) { return; }
                         var kept = EndedDrafts.Save(folder, session.Id, draft.Text, draft.Partial, options.Time.GetUtcNow());
                         log($"kept the unsubmitted draft of {Short(session.Id)} ({draft.Text.Length} characters{(draft.Partial ? ", its top cut off" : "")}) in {kept}");
                     }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    catch (Exception e) when (e is not OutOfMemoryException)
                     { log($"end of {Short(session.Id)} could not keep its draft: {e.GetType().Name}"); }
                 }
                 if (options.InputOwnership?.InboxOwns(session.Id) == true)
