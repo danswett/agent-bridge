@@ -270,7 +270,11 @@ public sealed partial class SessionView
         if (final) { wheelEnd = null; }
         // Still pinned after a move back: layout's, not the person's (they would have released it). Undone even
         // under the pointer, as the hover hold is for moving what is read, and this already moved it (#4243).
-        if (pinEnd && seen is { } before && offset < before.Offset - 0.5) { pinCoerced = true; }
+        if (pinEnd && seen is { } before && offset < before.Offset - 0.5)
+        {
+            if (!pinCoerced) { TracePin($"followed view moved back {before.Offset - offset:0.#} with the extent going from {before.Extent:0.#} to {extent:0.#}"); }
+            pinCoerced = true;
+        }
         if (Math.Abs(offset - extent) <= 0.5) { pinCoerced = false; }
         if (seen is { } moved && Math.Abs(offset - moved.Offset) >= 0.5)
         {
@@ -286,8 +290,10 @@ public sealed partial class SessionView
     // The person is scrolling: the view is theirs from here, and stays where they leave it.
     internal void ReleasePin([System.Runtime.CompilerServices.CallerMemberName] string by = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
+        var followed = pinEnd;
         restoreReading = null; pinEnd = false; pinCoerced = false; endLost = false; wheelAtEnd = false; wheelEnd = null; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; pinReleases++;
         RecordPin(pinReleased, $"{by}:{line} at ({ConversationScroll?.VerticalOffset}, {ConversationScroll?.ScrollableHeight}) seen={seen} layoutDepth={conversationLayoutDepth}");
+        if (followed) { TracePin($"end let go by {by}:{line}"); }
         SyncConversationAnchoring();
         if (historyFirstFrame is null && history is { } stored && historyVisible < stored.Turns.Count) { historyDraw?.Start(); }
     }
@@ -349,8 +355,21 @@ public sealed partial class SessionView
     // Counts the corrections that moved the view (#3782, #3842); OnConversationLaidOut skips them in a storm.
     readonly LayoutStormGuard layoutStorm = new(TimeProvider.System);
 
-    void Anchoring(ScrollViewer scroll, double to)
+    // #1756: what the pin did, for a report of the view leaving the bottom or bouncing there to be read back from the
+    // session it happened in. The code path and the numbers only, and no more than PinTrace lets through.
+    readonly PinTrace pinTrace = new(TimeProvider.System);
+    Action<string> pinLog = AppLog.Write;
+
+    void TracePin(string what)
     {
+        var scroll = ConversationScroll;
+        foreach (var line in pinTrace.Lines($"{what}; view {scroll?.VerticalOffset:0.#} of {scroll?.ScrollableHeight:0.#}, viewport {scroll?.ViewportHeight:0.#}; pinned={pinEnd} scrolling={scrolling} wheel={wheelStarting} panning={panning} gripped={follow.Gripped} over={follow.Held} bars={scrollbarPointers.Count} key={keyTarget is not null} layout={conversationLayoutDepth}")) { pinLog(line); }
+    }
+
+    void Anchoring(ScrollViewer scroll, double to, [System.Runtime.CompilerServices.CallerMemberName] string by = "")
+    {
+        // A correction of ours that takes the view up within a viewport of the end is what a bounce at the bottom looks like.
+        if (to < scroll.VerticalOffset - 0.5 && scroll.ScrollableHeight - scroll.VerticalOffset <= scroll.ViewportHeight) { TracePin($"{by} moved the view up {scroll.VerticalOffset - to:0.#} near the end"); }
         layoutStorm.Run();
         anchoring = to;
         anchorAt = to;
