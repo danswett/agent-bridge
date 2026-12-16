@@ -134,6 +134,11 @@ public sealed class HostMeterTests : IDisposable
         var error = new StringWriter();
         Assert.Equal(6, await HostMeterCommands.RunAsync(["meter", "--window", "5"], root, new StringWriter(), error, Restarting, _ => Task.CompletedTask));
         Assert.Contains("restarted", error.ToString());
+        var back = 0;
+        var past = meter.Snapshot() with { At = meter.Snapshot().At.AddSeconds(-1) };
+        Task<JsonElement> Back(LocalEndpoint _) => Task.FromResult(JsonSerializer.SerializeToElement(back++ == 0 ? meter.Snapshot() : past, ProtocolJson.Options));
+        Assert.Equal(6, await HostMeterCommands.RunAsync(["meter", "--window", "5"], root, new StringWriter(), error, Back, _ => Task.CompletedTask));
+        Assert.Contains("clock moved back", error.ToString());
         foreach (var bad in new[] { new[] { "meter", "--window", "0" }, ["meter", "--window", "86401"], ["meter", "--window"], ["meter", "--window", "5", "--window", "6"], ["meter", "--profile", "a", "--profile", "b"] })
         { Assert.Equal(2, await HostMeterCommands.RunAsync(bad, root, new StringWriter(), new StringWriter(), Read, Wait)); }
     }

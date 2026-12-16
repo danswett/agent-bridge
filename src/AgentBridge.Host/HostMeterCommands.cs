@@ -54,6 +54,8 @@ public static class HostMeterCommands
             var last = await Read();
             // Another host run in between has counts of its own from zero: a rate across the two would be wrong, so none is given.
             if (last.Since != first.Since) { error.WriteLine("meter unavailable: the host restarted during the window"); return 6; }
+            // The snapshots are read on the host's wall clock: one set back during the window measured no window, so no rate is given.
+            if (last.At <= first.At) { error.WriteLine("meter unavailable: the host's clock moved back during the window"); return 6; }
             output.WriteLine(JsonSerializer.Serialize(Rates(first, last), ProtocolJson.Options));
             return 0;
         }
@@ -65,7 +67,7 @@ public static class HostMeterCommands
     // Over the window the two snapshots measured (their own clock), each count's growth only: a name first seen in the window grew from 0.
     internal static HostMeterRates Rates(HostMeterSnapshot first, HostMeterSnapshot last)
     {
-        var seconds = Math.Max((last.At - first.At).TotalSeconds, 0.001);
+        var seconds = (last.At - first.At).TotalSeconds;
         var calls = first.Calls.ToDictionary(c => c.Verb, c => c.Count, StringComparer.Ordinal);
         var timers = first.Timers.ToDictionary(t => t.Owner, StringComparer.Ordinal);
         return new(HostMeter.Schema, first.At, last.At, Math.Round(seconds, 3),
