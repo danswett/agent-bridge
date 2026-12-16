@@ -1591,6 +1591,22 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal((LaunchOutcome.Started, 1), (started.Outcome, intents));
     }
 
+    // Self-review (Dec 15): a fleet worker an agent resumes in place stays a fleet worker (its earlier records superseded); a session a person
+    // ever launched keeps that history and is never taken over.
+    [Theory]
+    [InlineData("fleet", true)]
+    [InlineData(null, false)]
+    public async Task An_agents_resume_of_a_fleet_worker_keeps_it_a_fleet_worker_and_never_takes_over_a_persons(string? earlier, bool fleetWorker)
+    {
+        Resumable(FleetId, app, "A builder");
+        Earlier(earlier);
+        var launcher = Launcher(Config());
+        var started = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = FleetId, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, FleetId), (started.Outcome, started.Session));
+        Assert.Equal(fleetWorker, launcher.IsFleetWorker(FleetId, source.ProcessOf(FleetId)));
+    }
+
     [Fact]
     public async Task An_inbox_owned_session_is_not_resumed_into_a_console()
     {
