@@ -21,7 +21,8 @@ internal static class ProductTestShards
     }
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<string, string?> env,
-        Func<ProcessStartInfo, (int Exit, string Output)> execute, bool windows, Func<int>? physicalCores = null, Func<bool>? windowsArm64 = null)
+        Func<ProcessStartInfo, (int Exit, string Output)> execute, bool windows, Func<int>? physicalCores = null, Func<bool>? windowsArm64 = null,
+        Func<(int Cpus, int Runners)>? linuxShare = null)
     {
         if (args.Count == 1 && args[0] is ("--help" or "-h")) { output.WriteLine(Usage); return 0; }
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -41,7 +42,9 @@ internal static class ProductTestShards
             var projects = ProductTestRetry.Selection(Need("--target"), out var solution);
             var results = Path.GetFullPath(options.GetValueOrDefault("--results") ?? "TestResults");
             Require(!Path.Exists(results), "A shard requires a fresh results directory.");
-            var cap = ProductTestRetry.Cap(env, physicalCores ?? ProductTestRetry.PhysicalCores, output);
+            var cap = windows ? ProductTestRetry.Cap(env, physicalCores ?? ProductTestRetry.PhysicalCores, output)
+                : ProductTestRetry.LinuxCap(env, linuxShare ?? ProductTestRetry.LinuxShare, output);
+            var workers = cap == 0 ? 4 : windows || env("AB_TEST_THREADS") is { Length: > 0 } ? cap : 1;
             var filter = options.GetValueOrDefault("--filter") ?? "";
             scratch = Path.Combine(Path.GetTempPath(), "ab-product-shard-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(scratch);
@@ -69,7 +72,7 @@ internal static class ProductTestShards
             var coverage = new ConcurrentBag<string>();
             var pending = new ConcurrentQueue<(string Target, string Filter, string Assembly, string Results)>(jobs);
             // Dedicated workers keep draining the queue even when every other worker is blocked.
-            Task.WaitAll(Enumerable.Range(0, Math.Min(jobs.Count, cap == 0 ? 4 : cap)).Select(_ => Task.Factory.StartNew(() =>
+            Task.WaitAll(Enumerable.Range(0, Math.Min(jobs.Count, workers)).Select(_ => Task.Factory.StartNew(() =>
             {
                 while (pending.TryDequeue(out var job))
                 {
@@ -87,7 +90,7 @@ internal static class ProductTestShards
                         {
                             // Linux retries only on main, where the plan lists the known flakes; elsewhere it runs once.
                             var code = windows || env(KnownFlakes.Variable) is { Length: > 0 } ? ProductTestRetry.Run(["--target", job.Target, "--filter", job.Filter, "--results", job.Results],
-                                output, ChildEnv, Execute, physicalCores, windowsArm64, ReserveKnownFlakes) : Execute(Coverage(job.Target, job.Filter, job.Results)).Exit;
+                                output, ChildEnv, Execute, physicalCores, windowsArm64, ReserveKnownFlakes) : Execute(Coverage(job.Target, job.Filter, job.Results, cap)).Exit;
                             if (code != 0) Interlocked.Increment(ref failed);
                             var rows = ProductTrx.Read(job.Results, allowEmpty: true).ToArray();
                             Require(rows.Length > 0 && rows.All(r => r.Empty || r.Assembly.Equals(job.Assembly, StringComparison.OrdinalIgnoreCase)),
@@ -124,13 +127,16 @@ internal static class ProductTestShards
         finally { if (scratch is not null) Directory.Delete(scratch, recursive: true); }
     }
 
-    static ProcessStartInfo Coverage(string target, string filter, string results)
+    static ProcessStartInfo Coverage(string target, string filter, string results, int cap)
     {
         List<string> test = ["test", target, "-c", "Release", "--no-build", "--nologo", "--blame-crash", "--blame-hang",
             "--blame-hang-timeout", "5m", "--blame-hang-dump-type", "none", "--results-directory", results, "--logger", "trx"];
         if (filter.Length > 0) test.AddRange(["--filter", filter]);
-        return Dotnet(["tool", "run", "dotnet-coverage", "collect", "--nologo", "-s", "build/coverage.settings.xml",
+        var start = Dotnet(["tool", "run", "dotnet-coverage", "collect", "--nologo", "-s", "build/coverage.settings.xml",
             "-f", "cobertura", "-o", Path.Combine(results, "coverage.cobertura.xml"), "dotnet " + string.Join(" ", test.Select(ProductTestRetry.Quote))]);
+        // The test host inherits it, so xunit's default thread count follows the runner's share.
+        if (cap != 0) start.Environment["DOTNET_PROCESSOR_COUNT"] = cap.ToString(CultureInfo.InvariantCulture);
+        return start;
     }
     static ProcessStartInfo Dotnet(IEnumerable<string> args)
     {

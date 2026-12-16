@@ -19,6 +19,9 @@ namespace AgentBridge.Host;
 public static class KeeperCommand
 {
     static readonly TimeSpan DrainEvery = TimeSpan.FromSeconds(30);
+    // F25 #7807: a `copilot --acp` that never answers initialize or session/new ends this keeper (and its runtime) rather than living forever
+    // unnamed. Under the host's own give-up (HeadlessLauncher CommitWait + KeeperGiveUp), so the keeper's own exit is normally what the host sees.
+    internal static readonly TimeSpan NegotiateWithin = TimeSpan.FromMinutes(3);
     static KeeperRuntimeJob? Job;
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter error)
@@ -69,7 +72,7 @@ public static class KeeperCommand
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
                     // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
-                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true);
+                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
                     var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine);
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's

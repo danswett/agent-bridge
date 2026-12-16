@@ -392,7 +392,7 @@ public sealed partial class ReplyService : ISessionReplier
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent,
                         request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; }, NothingTyped)
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff);
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff, request.RefreshStillCurrent);
                 track.ReplyMayHaveBeenSent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
@@ -515,6 +515,16 @@ public sealed partial class ReplyService : ISessionReplier
     // KeysWent: some or all of the reply may have reached the session, whatever the result.
     sealed record Attempt(ReplyResult? Result, Typed? Typed, bool KeysWent = false);
 
+    // The lane's fence reads a screen snapshot only a few seconds old, and the checks before the typing turn can outlast it
+    // (live, Dec 15: 4-6 s), which read every retry of an owner's reply as stale until someone typed in the window.
+    // A refresh that fails leaves the snapshot to age out, so the fence fails closed as before.
+    async Task RefreshFenceAsync(Func<Task>? refresh)
+    {
+        if (refresh is null) { return; }
+        try { await refresh(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"lane fence refresh failed ({e.GetType().Name})"); }
+    }
+
     async Task<Attempt> CopilotAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle, Func<bool>? stillCurrent,
         ReplyRequest request, Action<ClearedComposer> rememberClear, Action? nothingTyped = null)
     {
@@ -594,6 +604,7 @@ public sealed partial class ReplyService : ISessionReplier
         JsonlMark? boundary = null;
         try
         {
+            await RefreshFenceAsync(request.RefreshStillCurrent);
             if (Freshness() is { } stale) { return Done(Stale(stale)); }
             if (probe.Active() is { } active) { return Done(Refused(active)); }
             var now = source.GetForDelivery(session.Id);
@@ -967,7 +978,7 @@ public sealed partial class ReplyService : ISessionReplier
     // (Composer). Then, as Confirm-DaemonClaudeSubmit did, an Enter the agent took as part of a
     // paste (Claude absorbs it; Codex makes it a new line, seen live) is pressed again, at most
     // twice, and only while the box on screen still holds exactly this reply.
-    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null)
+    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null, Func<Task>? refreshCurrent = null)
     {
         var agent = session.Agent;
         var submit = queueSubmit ? QueueSubmitPolicy.Inputs[agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : SubmitKey.Enter;
@@ -1011,6 +1022,7 @@ public sealed partial class ReplyService : ISessionReplier
         bool working;
         try
         {
+            await RefreshFenceAsync(refreshCurrent);
             if (probe.Active() is { } active) { return Done(Refused(active)); }
             // #5301 review: a lane-parked overlay shows Errored in Get; the lane's own send reads the session as delivery sees it.
             var now = source.GetForDelivery(session.Id);

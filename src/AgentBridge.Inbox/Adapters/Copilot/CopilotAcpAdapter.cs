@@ -84,14 +84,28 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // still completes, with no session, so the keeper sends nothing and ends.
     public string? ResumeFailure { get { lock (gate) { return resumeFailure; } } }
     string? resumeFailure;
+    // F25 #7807: initialize and session/new (or session/load) must be answered within this, or negotiation fails with a TimeoutException
+    // (its owner then ends the runtime, which fails the requests still waiting). Null: no bound, as long as the runtime runs.
+    public TimeSpan? NegotiateWithin { get; init; }
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
-        lock (gate) { negotiation ??= NegotiateOnceAsync(); }
+        lock (gate) { negotiation ??= Bounded(NegotiateOnceAsync()); }
         var n = await negotiation.WaitAsync(ct);
         lock (gate) { return n with { Snapshot = new(current?.Id, new HashSet<Guid>(questions.Keys)) }; }
     }
     // What an open question shows a person: the tool call's title and kind, and the options the agent offered. Null once resolved.
     public AcpQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
+    async Task<Negotiation> Bounded(Task<Negotiation> work)
+    {
+        if (NegotiateWithin is not { } within) { return await work; }
+        try { return await work.WaitAsync(within); }
+        catch (TimeoutException)
+        {
+            // The abandoned negotiation fails once the transport closes; observed here, never left unobserved.
+            _ = work.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            throw new TimeoutException($"acp:negotiation-timeout: the agent did not answer within {within.TotalSeconds:0} s");
+        }
+    }
     // https://agentclientprotocol.com/protocol/v1/initialization (version 1) then /session-setup (session/new; cwd is required).
     async Task<Negotiation> NegotiateOnceAsync()
     {
