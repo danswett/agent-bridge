@@ -2,8 +2,15 @@
 
 # Slipgates — native Apple clients
 
-Swift 6 protocol and state libraries, with SwiftUI apps for macOS 15+, iOS 18+
-and iPadOS 18+.
+This draft proposes raising the minimum versions to macOS 26, iOS 26 and
+iPadOS 26, with Xcode 26 and Swift 6.2 or newer. Apple distribution,
+including internal TestFlight, remains blocked until
+[#548](https://github.com/danswett/agent-bridge/issues/548) closes.
+
+The mobile app embeds a WidgetKit extension. It reads only session counts,
+the update time and a demo flag from the shared App Group. Counts expire
+after five minutes without an update. The app wiring follows separately.
+Select **AgentBridgeMobileDemo** to run the offline debug fixture.
 
 ## Run
 
