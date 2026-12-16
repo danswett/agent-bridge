@@ -212,6 +212,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             return new(LaunchOutcome.Refused, reply.Refused is { } code && ResumeRefusal(code) is { } said ? said : $"the headless launch was refused ({reply.Refused})");
         }
         // A resumed keeper that cannot load its session exits before naming it: watched from the start, so the row is marked failed at once.
+        // A replay after a host restart spawns nothing for a keeper already loading: that keeper is the one watched.
+        if (start.Request.Resume is not null && waiting.Keeper is null && store()?.Launch(start.Key) is { Loading: true } && Stored(start.Key) is { } stillLoading)
+        { waiting.Keeper = stillLoading; }
         if (start.Request.Resume is not null) { _ = WatchAsync(start.Key, waiting); }
         try
         {

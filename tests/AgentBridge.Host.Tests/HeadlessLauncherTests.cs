@@ -191,6 +191,32 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(again)!.ResumeFailed);
     }
 
+    // Self-review (Dec 15): a resume replayed after a host restart while its keeper is still loading watches that keeper, so a load that
+    // fails then answers the replay at once.
+    [Fact]
+    public async Task A_replayed_loading_resume_watches_its_keeper_and_answers_a_failed_load_at_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var next = Keeper with { Pid = 4600 };
+        var loading = true;
+        var headless = Watch(Open(alive: _ => true, starts: () => spawned.Count > 1 ? next : Keeper, exited: k => k != next));
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var again = Guid.NewGuid();
+        HeadlessStart Resume() => Start(again) with { Request = new LaunchRequest { Request = again.ToString("D"), Agent = "copilot", Resume = session, Headless = true } };
+        _ = headless.LaunchAsync(Resume(), CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(again, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), next));
+        var restarted = Watch(Open(alive: k => k != next || loading, exited: k => k == next ? !loading : true));
+        var replay = restarted.LaunchAsync(Resume(), CancellationToken.None);
+        Assert.False(replay.IsCompleted);
+        loading = false;
+        var answered = await replay.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.StartsWith("resume-failed:", answered.Reason);
+    }
+
     // A keeper slower than the launch's wait still hands its first prompt over once it names its session.
     [Fact]
     public async Task A_keeper_that_names_its_session_after_the_wait_still_hands_over_the_first_prompt()
