@@ -956,7 +956,9 @@ async Task<int> ServeAsync(HostHandover handover)
         // #6398: the activation and durable-error stores; used only with a relay advertising rosterDurableErrorV1, and they
         // write nothing until then.
         activations: new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, hostMeter.Time.For("FleetActivations"), Log),
-        errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, hostMeter.Time.For("DurableSessionErrors"), Log));
+        errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, hostMeter.Time.For("DurableSessionErrors"), Log),
+        // Roster cut 7b (#6122): a Copilot execution's CLI version, used only with rosterExecutionIdentityV1 (off today).
+        cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of);
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
