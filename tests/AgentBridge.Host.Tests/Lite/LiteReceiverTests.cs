@@ -741,15 +741,22 @@ public class LiteReceiverTests
         public LiteDelivery? Recorded(VerifiedEnvelope envelope) => new(true, null) { Outcome = LiteKind.Delivered };
     }
 
-    // P1 (#7458): the durable record binds its body only by HMAC, so its answer carries a digest only from an attempt the lane admitted.
-    // Edited text under a reused id that the lane refused, or a receiver that restarted, lends none: the sender cannot take it as proof.
+    // P1 (#7458): the durable record binds its body only by HMAC, so its answer carries a digest only from an attempt whose body the lane took.
+    // An inbox pending (no lane check), edited text under a reused id that was refused, or a restarted receiver lends none: no proof.
     [Theory]
-    [InlineData("pending", true)]
+    [InlineData("lane", true)]
+    [InlineData("inbox", false)]
     [InlineData("refused", false)]
     [InlineData("restarted", false)]
-    public async Task A_durable_receipt_carries_a_digest_only_from_a_lane_admitted_attempt(string first, bool digest)
+    public async Task A_durable_receipt_carries_a_digest_only_from_an_attempt_whose_body_the_lane_took(string first, bool digest)
     {
-        using var r = new Rig(custom: new DurablyDelivered(first == "pending" ? new LiteDelivery(false, null) { Outcome = LiteKind.Pending } : new LiteDelivery(false, "requestReused")));
+        var attempt = first switch
+        {
+            "lane" => new LiteDelivery(false, null) { Outcome = LiteKind.Pending, LaneBody = true },
+            "inbox" => new LiteDelivery(false, null) { Outcome = LiteKind.Pending },
+            _ => new LiteDelivery(false, "requestReused"),
+        };
+        using var r = new Rig(custom: new DurablyDelivered(attempt));
         if (first != "restarted") { await r.Send(r.Request(text: "edited")); }
         var ack = await r.Send(r.Probe());
         Receipt(ack, "delivered", Id("1"));

@@ -116,15 +116,15 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         {
             if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Stopped(Refuse(Rate, body.Request)); }
             // The durable record (Eng, Dec 14) outlives the 150 s replay memory; a confirmed delivery in memory still wins.
-            // The record binds its body only by HMAC, so its answer carries a digest only from an attempt the lane itself admitted
-            // (pending or queued: the lane checked that body against the record). A refused, rate-limited or forgotten attempt lends
+            // The record binds its body only by HMAC, so its answer carries a digest only from an attempt whose body the lane itself took
+            // against that record (LaneBody: a lane Offer that was not refused). An inbox, refused, rate-limited or forgotten attempt lends
             // none, so the sender learns the state but cannot take it as proof for its text.
             var remembered = Replays.Peek(key, owner);
             if (remembered is not { State: "delivered" }
                 && (deliver as ILiteReceiptRecord)?.Recorded(verified) is { Outcome: LiteKind.Delivered or LiteKind.Queued or LiteKind.Pending or LiteKind.Unconfirmed } held)
             {
                 return new LiteAck("receipt", held.Outcome.ToString()!.ToLowerInvariant(), body.Request, mode.KillEpoch)
-                { DataSha256 = remembered is { State: "pending" or "queued" } admitted ? admitted.DataSha256 : null };
+                { DataSha256 = remembered is { LaneBody: true } taken ? taken.DataSha256 : null };
             }
             // A refusal that could not have typed answers its own status (#3891); older receivers said `receipt` + `refused:<code>` even when it may have.
             return remembered is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)
@@ -170,7 +170,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         var attention = (deliver as ILiteAttention)?.Attention;
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
         { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention, ReplyTo: replyTo,
-            Durable: result is { Outcome: LiteKind.Queued, Durable: true } ? true : null)); }
+            Durable: result is { Outcome: LiteKind.Queued, Durable: true } ? true : null), result.LaneBody); }
         var ack = (result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime(), ReplyTo: replyTo)
             : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery)) with { Attention = attention };
@@ -188,7 +188,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     }
 
     // What this id's first attempt became, for a later receipt lookup.
-    LiteAck Done(string key, long generation, LiteAck ack) { Replays.Record(key, generation, ack.Status, ack.Code); return ack; }
+    LiteAck Done(string key, long generation, LiteAck ack, bool laneBody = false) { Replays.Record(key, generation, ack.Status, ack.Code, laneBody); return ack; }
 }
 
 // Verified request ids, in memory (a restart forgets them; the 120 s envelope lifetime bounds that; durable store is R6).
@@ -200,7 +200,7 @@ public sealed class ReplayStore(TimeProvider time)
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(150);
 
     // What the first attempt became (docs/protocol/agent-lite.md "Receipt lookup", #3875): a state and nothing else, never the text.
-    public readonly record struct Outcome(string State, string? Code, string? DataSha256 = null);
+    public readonly record struct Outcome(string State, string? Code, string? DataSha256 = null, bool LaneBody = false);
     // The signed principal of the original request (a session, or a script's identity) keeps one sender from reading another's outcome on the same host.
     readonly record struct Entry(DateTimeOffset Until, Outcome Outcome, string Principal, long Generation);
     readonly Dictionary<string, Entry> ids = new(StringComparer.Ordinal);
@@ -229,10 +229,11 @@ public sealed class ReplayStore(TimeProvider time)
         }
     }
 
-    // Fence expired attempts from a replacement entry; delivered stays terminal within its own generation.
-    public void Record(string key, long generation, string state, string? code)
+    // Fence expired attempts from a replacement entry; delivered stays terminal within its own generation. laneBody, once an attempt of this
+    // entry's digest had its body taken by the lane, stays: a later answer of the same entry cannot unprove it.
+    public void Record(string key, long generation, string state, string? code, bool laneBody = false)
     {
-        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Generation == generation && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = e.Outcome with { State = state, Code = code } }; } }
+        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Generation == generation && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = e.Outcome with { State = state, Code = code, LaneBody = e.Outcome.LaneBody || laneBody } }; } }
     }
 
     // Looks an id up without adding it: null when it is unknown, expired, or was made by another principal.

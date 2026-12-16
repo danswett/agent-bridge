@@ -382,8 +382,9 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    `lite-action` (case b). A later change to the probe is a different action or answer status, never a silent reinterpretation.
 3. **The answer.** `receipt` carries `delivered`, `pending`, `queued`, `unconfirmed` or `in-flight` in `code`; `receipt-refused` carries
    a proven refusal code; `unknown` has no code. `request` is the asked id; no session or text is exposed. Unproven refusals, including
-   legacy restart/reoffers without history, stay `unconfirmed`. Answers carry the original signed `dataSha256`, unchanged by reoffers
-   or completion, so a sender can require it to match the text it sent.
+   legacy restart/reoffers without history, stay `unconfirmed`. An answer from the replay memory carries the first-seen signed
+   `dataSha256`, unchanged by reoffers or completion; a durable-record answer carries it only as the durable answer below allows, and
+   otherwise none. A sender must require it to match the text it sent, and never takes an answer without it as proof.
 4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
    machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
    all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
@@ -411,8 +412,8 @@ wins; a request the record does not hold for that sender, or one it refused or d
 last probe, an `unknown`, or a refused probe leaves the send `unconfirmed` with its original code. Either success is believed only for
 this text (P1, #7458): the receipt's `dataSha256` must equal the digest of the text this send sealed, so a reused id with edited text
 whose refusal was lost never borrows the earlier message's outcome. The durable record binds its body only by HMAC, so its answer carries
-a digest only from an attempt of the same request the lane itself admitted (`pending` or `queued` in the replay memory); after a restart,
-or behind a refused or rate-limited attempt, it carries none and the send stays `unconfirmed`. A receipt carries no reply marker, so a
+a digest only from an attempt of the same request whose body the lane itself took against that record (a lane offer that was not
+refused); after a restart, or behind an inbox, refused or rate-limited attempt, it carries none and the send stays `unconfirmed`. A receipt carries no reply marker, so a
 reply send (`replyTo`) is not looked up. The original is never sent again
 and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) is a separate slice.
 
@@ -430,7 +431,8 @@ also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merg
 
 **Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
 unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
-journal is **memory only, 150 s**: a restart forgets it, and a lookup after one is `unknown`.
+journal is **memory only, 150 s**: a restart forgets it. The durable answer above (Eng, Dec 14) can still report the lane's outcome
+after one, but without a digest, so the sender's lookup stays `unconfirmed` (#7458).
 
 ### Durable lane terminal prerequisite
 

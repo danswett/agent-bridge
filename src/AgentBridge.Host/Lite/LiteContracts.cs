@@ -33,6 +33,9 @@ public sealed record LiteDelivery(bool Typed, string? Code)
     public DateTimeOffset? At { get; init; }
     // Set only by the lane's queued, which follows its protected payload and journal flush; Claude's own queue is memory only.
     public bool Durable { get; init; }
+    // The lane's Offer took this attempt's body against its journal record (HMAC), so the durable record answers for this body (#7458).
+    // Never an inbox, legacy typed or refused path: their pending or queued says nothing about the body the lane holds.
+    public bool LaneBody { get; init; }
 }
 internal interface ILiteReplayQuery
 {

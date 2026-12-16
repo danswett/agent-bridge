@@ -1674,7 +1674,13 @@ public sealed partial class AgentLiteDeliveryTests
         });
         var channel = new LiteChannel(peer, "host", stat, target.Machine, f.Account, true); var receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
         Assert.Equal(refusal == "rate" ? "pending" : refusal == "queueHeld" ? "queued" : "delivered", (await receiver.ReceiveAsync(channel, Request(Req), default)).Status);
-        if (refusal == "rate") { Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target)); }
+        if (refusal == "rate")
+        {
+            Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+            // Before the restart the lane took this body against its record (#7458), so the durable answer lends this text's digest.
+            var taken = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
+            Assert.Equal(("receipt", "delivered", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (taken.Status, taken.Code, taken.DataSha256));
+        }
         else if (refusal == "busy") { f.Status = SessionStatus.Working; }
         receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
         if (refusal == "rate")
