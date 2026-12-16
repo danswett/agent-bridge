@@ -2035,7 +2035,8 @@ but no `auto_arm.last_slice_label` (`last-slice`); when either receipt present (
 `independent-review-2`) isn't clean, or an unresolved review thread's first comment
 contains `P1`; for a new, copied or renamed-in `.ps1`, or a `.ps1` edit that adds lines; over 460
 WHOLE (additions plus deletions), or 600 for a fix round (an allowed poster's receipt on an earlier
-commit of `history`), never more; on a hold label; and, for a sensitive change (a
+commit of `history`), each lowered to merge-rule's `size_cap` hard limit for the change's class
+(520 for a sensitive change), never more; on a hold label; and, for a sensitive change (a
 `sensitive_paths` match on a current or previous path, or merge-rule's security marks), unless
 both receipts are clean. Clean is matched positively (fail closed): state success, a description
 starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
