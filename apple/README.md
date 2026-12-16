@@ -33,6 +33,8 @@ the connected host offers them, such as a capable remote Windows host.
 - Local and encrypted remote fleet feeds; reconnect, snapshots and sequence-gap
   recovery; usage/update snapshots and events retain wire order during recovery
   and manual refresh; explicit offline state and canonical local/remote identity.
+- On iPhone and iPad, brief interruptions such as permission prompts keep the
+  connection and staged files. Returning from the background reconnects once.
 - Global search, Needs You, pins, persistent manual/recent/machine order, unread
   state, recently ended sessions, Markdown, reasoning and recent tools. Delegate
   details show task/latest text, reasoning, tool durations, nesting and finished
