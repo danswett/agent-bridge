@@ -98,6 +98,27 @@ test.describe('on a phone', () => {
     await expect(field(page, 'prompt')).toHaveValue('');
   });
 
+  // The Fleet name box (#7614): a new session's name, trimmed; one the host would refuse is not sent; it clears once its session
+  // started, as that session holds it; resuming has none.
+  test('a fleet name goes with a new session, and a name the host would refuse or a resume sends none', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'fleetName').fill('SG (bad) name!');
+    await launchButton(page).tap();
+    await expect(status(page)).toContainText('a fleet name is 1 to 64');
+    expect(await log(page)).toEqual([]);
+
+    await field(page, 'fleetName').fill(' SG Headless 1 ');
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Session started in a new worktree.');
+    expect((await log(page))[0].fleetName).toBe('SG Headless 1');
+    await expect(field(page, 'fleetName')).toHaveValue('');
+
+    await go(page, 'launch');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await expect(field(page, 'fleetName')).toBeHidden();
+  });
+
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);
@@ -197,6 +218,103 @@ test.describe('on a phone', () => {
     expect(sent.length).toBeGreaterThan(1);
     expect(new Set(sent.map((s) => s.request)).size).toBe(1);
     expect(await page.evaluate(() => window.agentBridgeDemo.host.launches.size)).toBe(1);
+  });
+
+  test('a machine that does not admit a headless launch offers no Headless tick', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const tick = field(page, 'headless');
+    await expect(tick).toBeHidden();
+  });
+
+  // Owner decision (Dec 15): headless by default. The tick shows only while the machine admits it, for a new Copilot session in a plain
+  // workspace, ticked; a new worktree hides it and launches a console session; it is ticked again after a launch starts.
+  test('Headless is offered ticked only while the machine admits it, for a new Copilot session in a plain workspace', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
+    await openPanel(page);
+    const tick = field(page, 'headless');
+    // The default workspace is a new worktree: no tick, and the launch goes as a console session.
+    await expect(tick).toBeHidden();
+    await expect(field(page, 'effort')).toBeVisible();
+    await field(page, 'workspace').selectOption('notes');
+    await expect(tick).toBeVisible();
+    await expect(tick).toBeChecked();
+    // Ticked, effort hides and is not sent (the headless runtime applies only the model); unticked, it is back.
+    await expect(field(page, 'effort')).toBeHidden();
+    await tick.uncheck();
+    await expect(field(page, 'effort')).toBeVisible();
+    await tick.check();
+    await expect(field(page, 'effort')).toBeHidden();
+    await field(page, 'agent').selectOption('codex');
+    await expect(tick).toBeHidden();
+    await field(page, 'agent').selectOption('copilot');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await expect(tick).toBeHidden();
+    // Ticked but not shown: a resume goes without it.
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[0].headless).toBeUndefined();
+    await openPanel(page);
+    await field(page, 'resume').selectOption('');
+    await field(page, 'workspace').selectOption('agent-bridge');
+    await expect(tick).toBeHidden();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[1].headless).toBeUndefined();
+    await openPanel(page);
+    await field(page, 'workspace').selectOption('notes');
+    await expect(tick).toBeChecked();
+    await field(page, 'prompt').fill('Hello.');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [, , sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'copilot', workspace: 'notes', headless: true, prompt: 'Hello.' });
+    await expect(tick).toBeChecked();
+  });
+
+  test('a ticked launch whose send fails leaves Headless unticked, and Try again resends it headless', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
+    await openPanel(page);
+    await field(page, 'workspace').selectOption('notes');
+    const tick = field(page, 'headless');
+    await expect(tick).toBeChecked();
+    // The machine answers the launch with an error, not an outcome: the send failed.
+    const caps = await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      const was = h.capabilities;
+      h.capabilities = was.filter((c) => c !== 'sessions.launch');
+      return was;
+    });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'failed');
+    await expect(tick).not.toBeChecked();
+    // Try again is the same launch, still headless: only a fresh press goes as a console session.
+    await page.evaluate((was) => { window.agentBridgeDemo.host.capabilities = was; }, caps);
+    await panel(page).getByRole('button', { name: 'Try again' }).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ workspace: 'notes', headless: true });
+  });
+
+  test('a ticked launch the machine refuses leaves Headless unticked, so the next press is a console session', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
+    await openPanel(page);
+    await field(page, 'workspace').selectOption('notes');
+    const tick = field(page, 'headless');
+    await expect(tick).toBeChecked();
+    await page.evaluate(() => window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: 'the headless launch store has no room' }));
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await expect(tick).not.toBeChecked();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [, sent] = await log(page);
+    expect(sent.workspace).toBe('notes');
+    expect(sent.headless).toBeUndefined();
+    await expect(tick).toBeChecked();
   });
 
   test('a machine with no approved folder says how to approve one at the machine', async ({ page }) => {
@@ -1020,6 +1138,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await script(page, unconfirmed);
     await field(page, 'agent').selectOption('codex');
     await field(page, 'prompt').fill('Add pagination.');
+    await field(page, 'fleetName').fill('SG Late');
     await launchButton(page).tap();
     await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
     await expect(field(page, 'prompt')).toHaveValue('Add pagination.');
@@ -1030,6 +1149,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await expect(status(page)).toHaveClass(/\bok\b/);
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     await expect(field(page, 'prompt')).toHaveValue('');
+    await expect(field(page, 'fleetName')).toHaveValue('');
     // Said once: the machine listed again redraws the status, but leaves its words alone.
     await page.evaluate(() => {
       window.__statusChanges = 0;

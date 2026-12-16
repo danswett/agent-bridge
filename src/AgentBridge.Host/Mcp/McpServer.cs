@@ -11,6 +11,9 @@ public interface IMcpConnection : IMcpCalls
     string? Principal { get; }
     bool IsOpen { get; }
     bool Has(string capability);
+    // A tokenless hello the host answered "pending" (#7427): when to ask again, and the asking (true once attributed).
+    TimeSpan? RetryAttributionAfter => null;
+    Task<bool> RetryAttributionAsync(CancellationToken ct = default) => Task.FromResult(false);
 }
 
 // The MCP server over stdio (docs/design/beta-messaging.md section 5): JSON-RPC 2.0, one message per line, as mcp/src/server.mjs
@@ -21,6 +24,15 @@ public interface IMcpConnection : IMcpCalls
 public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest = null)
 {
     const int MaxText = 16 * 1024;
+    // How many times a pending attribution is asked again on one connection before the server stops asking.
+    const int MaxAttributionRetries = 60;
+
+    // One line at a time on stdout: replies and the tools/list_changed notification a completed attribution sends.
+    readonly SemaphoreSlim writing = new(1, 1);
+    StreamWriter? output;
+    CancellationToken running;
+    IMcpConnection? retrying;
+    internal Task Retries { get; private set; } = Task.CompletedTask;
 
     static readonly string Instructions = $"{Product.Name} messaging is connected on this machine. When you need to message, read or start another agent session, " +
         "use these tools instead of any other messaging route; they carry your identity and the permissions the owner gave you. " +
@@ -35,8 +47,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" an earlier read returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
         ("send_to_agent_session", null, false, "Send a message once to an agent session on one of your own machines through this machine's host. outcome is delivered, refused, undeliverable, queued/pending (may still arrive: never resend), unconfirmed (may have arrived: never resend), discarded or off. priority/reason and expects_reply match CLI send; correlation and nothingSent preserve the host's evidence. exit_code matches CLI outcomes (legacy argument errors also use 2). A refusal code under unconfirmed is advisory, not proof nothing was sent. Vouched busy returns immediately; MCP never retries the send.",
             """{"type":"object","required":["text"],"properties":{"machine":{"type":"string","description":"Optional exact device-id pin (32 hex digits); never a name."},"session_id":{"type":"string","description":"Full session UUID, 16 hex digits or agent_bridge_ node id. Reply-requested sends resolve and freshly recheck the full id. Give exactly one of session_id and role."},"role":{"type":"string","description":"A catalog role (fleet.roles): send to that role's seat holder, resolved and freshly rechecked before delivery, as CLI send --role. Give exactly one of session_id and role."},"text":{"type":"string","description":"The whole message, up to 4096 characters."},"priority":{"type":"string","enum":["normal","urgent"],"default":"normal"},"reason":{"type":"string","description":"Required for urgent: nonblank, at most 256 characters without controls."},"expects_reply":{"type":"boolean","default":false}}}"""),
-        ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine, or on another of your machines named by machine, through the grantless native Phase 1 launch path (as fleet launch --target). Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. Unconfirmed may have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. Resume is not supported by this path, and role is a role-catalog class, not a worker role.",
-            """{"type":"object","required":["agent","workspace"],"properties":{"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your machines; never a name. Omitted: this machine."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"role":{"type":"string","description":"Role class from this host's role catalog (fleet.roles): fills model, effort, context and display role; a given value that differs, an unknown class or an unreadable catalog is refused. Records no role and grants nothing."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
+        ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine, or on another of your machines named by machine, through the grantless native Phase 1 launch path (as fleet launch --target). Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. It waits for the host's answer, then follows an unconfirmed one for up to 90 s and reports started once the session registers; unconfirmed after that may still have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. resume (a stored session id, with no workspace) reopens that session in its own folder, refused only while it is live. role is a role-catalog class, not a worker role.",
+            """{"type":"object","required":["agent"],"properties":{"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your machines; never a name. Omitted: this machine."},"resume":{"type":"string","description":"A stored session id to reopen in its own folder, instead of a workspace (owner, Dec 15). Refused only while that session is live."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"role":{"type":"string","description":"Role class from this host's role catalog (fleet.roles): fills model, effort, context and display role; a given value that differs, an unknown class or an unreadable catalog is refused. Records no role and grants nothing."},"headless":{"type":"boolean","default":false,"description":"Start a headless Copilot session (no console: its messages go to its inbox), as fleet launch --headless. Only agent copilot in a workspace that is not a new worktree, with no effort or context; the host refuses it unless its person-set agents.headless.copilot is on."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
         ("read_launch_result", LaunchProtocol.Launch, false, "What a launch made through this server came to. With machine, only a launch made to that machine.",
             """{"type":"object","required":["request"],"properties":{"machine":{"type":"string","description":"Optional exact device id the launch was pinned to."},"request":{"type":"string","description":"The \"request\" launch_agent_session returned."}}}"""),
         ("get_launch_options", LaunchProtocol.Options, false, "What launch_agent_session can name on this machine.",
@@ -88,19 +100,65 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     {
         using var reader = new StreamReader(input, new UTF8Encoding(false));
         var writer = new StreamWriter(output, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
-        while (await reader.ReadLineAsync(ct) is { } line)
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        (this.output, running) = (writer, stop.Token);
+        try
         {
-            if (string.IsNullOrWhiteSpace(line)) { continue; }
-            commit = null;
-            var reply = await HandleAsync(line, ct);
-            using var log = commit?.Log; // released however this line ends, a failed write included (the session's log stays readable)
-            if (reply is not null) { await writer.WriteLineAsync(reply.ToJsonString()); await writer.FlushAsync(ct); }
-            if (commit is { } c)
+            while (await reader.ReadLineAsync(ct) is { } line)
             {
+                if (string.IsNullOrWhiteSpace(line)) { continue; }
                 commit = null;
-                // A crash before the mark replays these frames flagged with the same ids; an unrecorded showing is not committed.
-                try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
-                if (await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct)) { c.Log?.Compact(); }
+                var reply = await HandleAsync(line, ct);
+                using var log = commit?.Log; // released however this line ends, a failed write included (the session's log stays readable)
+                if (reply is not null) { await WriteAsync(reply, ct); }
+                if (commit is { } c)
+                {
+                    commit = null;
+                    // A crash before the mark replays these frames flagged with the same ids; an unrecorded showing is not committed.
+                    try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+                    if (await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct)) { c.Log?.Compact(); }
+                }
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            try { await Retries; } catch (Exception) { } // a retry that failed leaves the connection unattributed; nothing to report
+        }
+    }
+
+    async Task WriteAsync(JsonObject message, CancellationToken ct)
+    {
+        await writing.WaitAsync(ct);
+        try { await output!.WriteLineAsync(message.ToJsonString()); await output.FlushAsync(ct); }
+        finally { writing.Release(); }
+    }
+
+    // The connection the server uses, and while its attribution is pending (#7427), one loop that asks again as the host said and,
+    // once attributed, tells the client its tools changed.
+    async Task<IMcpConnection?> Connect()
+    {
+        var conn = await ensure();
+        if (conn is { RetryAttributionAfter: not null } && !ReferenceEquals(conn, retrying) && output is not null)
+        {
+            retrying = conn;
+            Retries = RetryAsync(conn, running);
+        }
+        return conn;
+    }
+
+    async Task RetryAsync(IMcpConnection conn, CancellationToken ct)
+    {
+        for (var i = 0; i < MaxAttributionRetries && conn.IsOpen && conn.RetryAttributionAfter is { } after; i++)
+        {
+            await Task.Delay(after, ct);
+            bool attributed;
+            try { attributed = await conn.RetryAttributionAsync(ct); }
+            catch (McpToolException) { return; }
+            if (attributed)
+            {
+                await WriteAsync(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = "notifications/tools/list_changed" }, ct);
+                return;
             }
         }
     }
@@ -120,7 +178,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
         {
             case "initialize":
                 var version = message["params"]?["protocolVersion"] is JsonValue v && v.TryGetValue<string>(out var pv) ? pv : "2025-03-26";
-                result = new JsonObject { ["protocolVersion"] = version, ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
+                result = new JsonObject { ["protocolVersion"] = version, ["capabilities"] = new JsonObject { ["tools"] = new JsonObject { ["listChanged"] = true } },
                     ["serverInfo"] = new JsonObject { ["name"] = "slipgates", ["version"] = "0.1.0" }, ["instructions"] = Instructions };
                 break;
             case "ping": result = new JsonObject(); break;
@@ -135,7 +193,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     {
         var tools = new JsonArray();
         // No host: stay quiet so the agent falls back.
-        if (await ensure() is { } conn)
+        if (await Connect() is { } conn)
         {
             foreach (var tool in Tools.Where(t => Allowed(conn, t)))
             {
@@ -169,7 +227,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             var a = Validate(name, args);
             // Resolved before connecting: opening the connection already sends hello and registers the inbox reader (#6862 N8c).
             var role = name == "launch_agent_session" ? Role(a) : null;
-            if (await ensure() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
+            if (await Connect() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
             if (!Allowed(conn, tool)) { throw new McpToolException($"{name} is not available on this connection.", McpFailure.Refused); }
             if (name == "read_inbox")
             {
@@ -278,9 +336,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 break;
             case "launch_agent_session":
                 Str("prompt", MaxText, true); RequestKey(true);
-                Str("agent"); Str("workspace"); Machine();
+                Str("agent"); Machine();
+                // A resume reopens a stored session in its own folder: a workspace or a resume, not both (as LaunchProtocol).
+                Str("resume", optional: true);
+                if (a.ContainsKey("resume") == a.ContainsKey("workspace")) { throw new McpToolException("Give a workspace for a new session, or resume for a stored one, not both."); }
+                Str("workspace", optional: true);
                 foreach (var key in new[] { "name", "profile", "model", "effort", "context", "permissions", "role" }) { Str(key, optional: true); }
-                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "profile" or "model" or "effort" or "context" or "permissions" or "role")) is { } unsupported)
+                if (a.ContainsKey("headless") && !(a["headless"] is JsonValue hv && hv.TryGetValue<bool>(out _)))
+                { throw new McpToolException("headless must be a boolean."); }
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "resume" or "profile" or "model" or "effort" or "context" or "permissions" or "role" or "headless")) is { } unsupported)
                 { throw new McpToolException($"Native launch does not support argument {unsupported}."); }
                 break;
             case "read_launch_result": RequestKey(); Machine(); break;

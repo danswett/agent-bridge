@@ -10,7 +10,10 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // §5/§8 Copilot over ACP (`copilot --acp`). ACP v1 runs one session/prompt per session at a time: a turn ends only when the agent answers
 // the prompt with a stopReason, and only then may the client prompt again (https://agentclientprotocol.com/protocol/v1/prompt-turn).
 // So a send during a turn is held in this adapter's FIFO, never refused or typed, and becomes the next session/prompt.
-public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity) : IInboxAdapter
+// resume: a session to load (ACP session/load) rather than one to start; see ResumeFailure.
+// forms: offer elicitation forms (clientCapabilities.elicitation.form), which is what makes Copilot give its model ask_user; each
+// elicitation/create is then an open question, answered with its fields. Off, the agent has no ask_user and never sends one.
+public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity, string? resume = null, bool forms = false) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     const string OnePrompt = "acp:one-prompt-per-turn";
@@ -21,24 +24,24 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         [Cap.CancelTurn] = new(Support.Qualified, "cancel-unknown-only"), [Cap.CancelScope] = new(Support.Qualified, "session"),
         [Cap.EffectTimeFencing] = new(Support.Unsupported, "acp:no-expected-turn"), [Cap.KeyedIdempotence] = new(Support.Unsupported, "acp:no-client-message-id"),
         [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"), [Cap.StateEvents] = new(Support.Qualified, "acp:prompt-response-turn-end"),
-        [Cap.Questions] = new(Support.Qualified, "acp:session-request-permission"), [Cap.Answer] = new(Support.Qualified, "acp:offered-options-only"),
+        [Cap.Questions] = new(Support.Qualified, "acp:request-permission-and-elicitation-form"), [Cap.Answer] = new(Support.Qualified, "acp:offered-options-or-form-fields"),
         [Cap.AnswerResolution] = new(Support.Qualified, "acp:tool-call-update-after-response"),
     }, MaxInputBytes);
     // Turn-content session/update variants (prompt-turn#session-updates); command, mode, config, info and usage updates may come outside any turn.
     static readonly HashSet<string> TurnContent = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"];
     // Only identity, progress and result outlive submission: the payload is dropped once its prompt write was attempted or it was withdrawn.
-    sealed class Op(Guid id, string fingerprint, ReadOnlyMemory<byte> payload)
+    sealed class Op(Guid id, string fingerprint, InboxPromptBody prompt)
     {
         public readonly (Guid Id, string Fingerprint) Key = (id, fingerprint);
-        public ReadOnlyMemory<byte>? Payload = payload;
+        public InboxPromptBody? Prompt = prompt;
         // The caller's withdrawal while held; released (never waited on, as its callback takes the gate) once the op leaves the FIFO.
         public CancellationTokenRegistration Withdrawal;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End);
-    // An open session/request_permission: the agent's request id, to answer it, its tool call (for resolution evidence), the turn it was
-    // asked in (closed at that turn's end) and what is shown.
+    // An open session/request_permission or elicitation/create: the agent's request id, to answer it, its tool call (for resolution
+    // evidence), the turn it was asked in (closed at that turn's end) and what is shown. A form's Question has Fields; a permission's has Options.
     sealed record Asked(JsonElement NativeId, string? ToolCall, string Turn, AcpQuestion Question);
     // What the turn's tool calls said of themselves (title, kind), so an id-only permission request still shows what it would allow.
     readonly Dictionary<string, (string? Title, string? Kind, string? Turn)> tools = [];
@@ -49,6 +52,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     readonly Dictionary<Guid, Asked> questions = [];
     // Reserved before the response is written, so a retry shares the one attempt and a conflicting fingerprint never claims a question.
     readonly Dictionary<Guid, (string Fingerprint, Task<AdapterResult> Result)> answers = [];
+    // Answer operations whose question-resolved evidence was seen, so the keeper's query can settle them answer-resolved (headless ask_user Q2).
+    readonly HashSet<Guid> answerResolved = [];
     // Answered questions awaiting the agent's tool_call_update for their tool call: the correlated evidence that it took the answer. Only an
     // update that shows the call progressing counts (the call is blocked on the request until the response reaches the agent; a pending one
     // proves nothing). One seen while the response is still being written is kept, and counts once that write succeeds.
@@ -70,8 +75,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     long cursor, turns;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
-    // The agent's session id from session/new; null until negotiated. The keeper reports it to the host (keeper.session) before any prompt.
+    // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
+    public bool TakesImages { get; private set; }
+    // The agent's session id from session/new (or the loaded one); null until negotiated, and after a failed load. The keeper reports it to
+    // the host (keeper.session) before any prompt.
     public string? SessionId { get { lock (gate) { return sessionId; } } }
+    // Why the session to resume was not loaded: "acp:load-unsupported" (the agent declared no loadSession) or the load's error. Negotiation
+    // still completes, with no session, so the keeper sends nothing and ends.
+    public string? ResumeFailure { get { lock (gate) { return resumeFailure; } } }
+    string? resumeFailure;
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
         lock (gate) { negotiation ??= NegotiateOnceAsync(); }
@@ -85,9 +97,24 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         acp.Notified += OnNotified; acp.Closed += OnClosed; acp.Requested += OnRequested;
         _ = acp.RunAsync();
-        var init = await acp.RequestAsync("initialize", new(1, new(new(false, false), false), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, default);
+        var init = await acp.RequestAsync("initialize", new(1, new(new(false, false), false, forms ? new(new()) : null), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, default);
         if (init.GetProperty("protocolVersion").GetInt32() != 1) { throw new NotSupportedException("acp:protocol-version"); }
         CanLoadSession = init.TryGetProperty("agentCapabilities", out var caps) && caps.TryGetProperty("loadSession", out var load) && load.ValueKind == JsonValueKind.True;
+        TakesImages = caps.ValueKind == JsonValueKind.Object && caps.TryGetProperty("promptCapabilities", out var prompts) && prompts.ValueKind == JsonValueKind.Object
+            && prompts.TryGetProperty("image", out var image) && image.ValueKind == JsonValueKind.True;
+        if (resume is not null)
+        {
+            // The load replays the session's history as session/update before it answers; sessionId is set only after, so none of it is
+            // read as a turn's content.
+            string? failure = !CanLoadSession ? "acp:load-unsupported" : null;
+            if (failure is null)
+            {
+                try { await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
+                catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
+            }
+            lock (gate) { if (failure is null) { sessionId = resume; } else { resumeFailure = failure; } Emit("negotiated", null, null); }
+            return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
+        }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         lock (gate) { sessionId = session.GetProperty("sessionId").GetString(); Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
@@ -97,6 +124,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         var f = envelope.Fields;
         if (f.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
+        // A reply with attachments (InboxPrompt) names the host's staged files; any other payload is the prompt's text.
+        var body = f.ContentType != InboxPrompt.ContentType ? new InboxPromptBody(Encoding.UTF8.GetString(f.Payload.Span), [])
+            : InboxPrompt.Decode(f.Payload.Span);
+        if (body is null) { return Done(Outcome.Unsupported, "unsupported:prompt-body"); }
         Op op;
         lock (gate)
         {
@@ -105,7 +136,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // At the cap a settled identity makes room; unsettled work is never evicted, so new work is refused without effect instead.
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload));
+            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body));
         }
         if (ct.CanBeCanceled)
         {
@@ -115,8 +146,41 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         _ = PumpAsync();
         return op.Admission.Task;
     }
+    // At most this much of a prompt's images goes inline, each at most InlineImageBytes (under common model image limits); the rest are linked.
+    internal const long InlineImageBytes = 3 * 1024 * 1024, InlineBytes = 15 * 1024 * 1024;
+    static readonly HashSet<string> InlineTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+    // A prompt's ContentBlocks: its words, then each file in order. An image the agent can take inline goes as an image (its uri naming the
+    // staged copy); anything else, or an image that cannot be read now, is a resource_link to the staged copy, which the agent, running as
+    // the same user on this machine, reads itself.
+    internal static List<AcpContent> Content(InboxPromptBody body, bool images)
+    {
+        var blocks = new List<AcpContent>();
+        if (body.Text.Length > 0 || body.Files.Count == 0) { blocks.Add(new("text", Text: body.Text)); }
+        var budget = InlineBytes;
+        foreach (var file in body.Files)
+        {
+            var uri = new Uri(file.Path).AbsoluteUri;
+            if (images && InlineTypes.Contains(file.MimeType) && Inline(file.Path, ref budget) is { } data)
+            { blocks.Add(new("image", Data: data, MimeType: file.MimeType, Uri: uri)); }
+            else { blocks.Add(new("resource_link", Uri: uri, Name: file.Name, MimeType: file.MimeType, Size: file.Size)); }
+        }
+        return blocks;
+    }
+    static string? Inline(string path, ref long budget)
+    {
+        try
+        {
+            if (new FileInfo(path) is not { Exists: true, Length: var length } || length > InlineImageBytes || length > budget) { return null; }
+            var bytes = File.ReadAllBytes(path);
+            if (bytes.Length > budget) { return null; }
+            budget -= bytes.Length;
+            return Convert.ToBase64String(bytes);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
     public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer));
-    // An answer selects one option the agent offered for that open question (the payload is its optionId). Writing it is provider admission
+    // An answer selects one option the agent offered for that open question (the payload is its optionId), or for a form gives its fields
+    // (the payload is a JSON object of the form's own field names to values, sent as the elicitation's content). Writing it is provider admission
     // only: JSON-RPC carries no acknowledgement. Resolution is the agent's later, progressing tool_call_update for that question's tool call,
     // reported as a question-resolved event (§3 answer-resolved needs correlated runtime evidence). A question no longer open is stale with no
     // effect. The operation, its capacity and its question are reserved together, so a retry shares the one attempt, another fingerprint
@@ -124,6 +188,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct)
     {
         var (op, choice) = (envelope.Fields.OperationId, Encoding.UTF8.GetString(envelope.Fields.Payload.Span));
+        JsonElement? content = null;
         lock (gate) { if (Known(op, envelope) is { } known) { return known; } }
         return Claimed();
 
@@ -141,12 +206,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                         ?? (envelope.Origin.Kind != OriginKind.Person ? Done(Outcome.Refused, "answer-requires-person")
                         : envelope.Fields.QuestionId != questionId || !questions.TryGetValue(questionId, out asked!) ? Done(Outcome.Stale, "stale:question", RejectedStale)
                         : asked.Turn != (current ?? writing)?.Id ? Done(Outcome.Stale, "stale:turn", RejectedStale)
+                        : asked.Question.Fields is { } fields ? (content = FormContent(choice, fields)) is null ? Done(Outcome.Refused, "answer:not-the-forms-fields") : null
                         : !asked.Question.Options.Any(o => o.Id == choice) ? Done(Outcome.Refused, "answer:not-an-offered-option")
                         : answers.Count >= capacity && !answers.Any(a => a.Value.Result.IsCompleted) ? Done(Outcome.Refused, "backpressure:adapter-capacity")
                         : null);
                     if (early is null)
                     {
-                        if (answers.Count >= capacity) { answers.Remove(answers.First(a => a.Value.Result.IsCompleted).Key); }
+                        if (answers.Count >= capacity) { var evicted = answers.First(a => a.Value.Result.IsCompleted).Key; answers.Remove(evicted); answerResolved.Remove(evicted); }
                         questions.Remove(questionId); // claimed: no second answer or cancel can respond to the same request
                         holdPrompts++; // and no next prompt (which may reuse its native id) is written before its response
                         Retire(questionId, asked.Turn);
@@ -163,8 +229,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 AdapterResult result;
                 try
                 {
-                    await acp.RespondAsync(asked.NativeId, new AcpPermissionResult(new("selected", choice)), AcpJson.Default.AcpPermissionResult, CancellationToken.None);
-                    result = new(Outcome.Answered, choice, State: ProviderAdmitted);
+                    await (content is { } given ? acp.RespondAsync(asked.NativeId, new AcpElicitationResult("accept", given), AcpJson.Default.AcpElicitationResult, CancellationToken.None)
+                        : acp.RespondAsync(asked.NativeId, new AcpPermissionResult(new("selected", choice)), AcpJson.Default.AcpPermissionResult, CancellationToken.None));
+                    result = new(Outcome.Answered, content is null ? choice : "accept", State: ProviderAdmitted);
                 }
                 catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, choice, "outcome-unknown:" + e.GetType().Name); }
                 lock (gate)
@@ -190,19 +257,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         : prior.Fingerprint == envelope.Fingerprint ? prior.Result : Done(Outcome.Refused, "identity-conflict", IdentityConflict);
     async Task PumpAsync()
     {
-        Turn turn; AcpPrompt prompt;
+        Turn turn; InboxPromptBody body; string session;
         lock (gate)
         {
             if (writing is not null || current is not null || holdPrompts > 0 || quiesced || lost || held.Count == 0) { return; }
             (writing, early) = (turn = new($"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
             held[0].Withdrawal.Unregister();
             held.RemoveAt(0);
-            (turn.Op.Now.Turn, prompt, turn.Op.Payload) = (turn.Id, new(sessionId!, [new("text", Encoding.UTF8.GetString(turn.Op.Payload!.Value.Span))]), null);
+            (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Prompt!, sessionId!, null);
             var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history
             ended.Remove(old); cancels.Remove(old);
         }
         Task<JsonElement> response;
-        try { response = await acp.SendRequestAsync("session/prompt", prompt, AcpJson.Default.AcpPrompt, default); }
+        // Built outside the gate (it may read images); `writing` holds dispatch meanwhile.
+        try { response = await acp.SendRequestAsync("session/prompt", new AcpPrompt(session, Content(body, TakesImages)), AcpJson.Default.AcpPrompt, default); }
         // A partial write may have reached the agent: the op reconciles, `writing` stays set so dispatch stays blocked, and early content is discarded.
         catch (Exception e) when (e is not OutOfMemoryException) { Lose(turn); turn.Op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:" + e.GetType().Name)); return; }
         // Turn content counts only from the start of this prompt's write, and only once the write succeeded.
@@ -238,8 +306,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             try
             {
-                foreach (var q in orphaned)
-                { await acp.RespondAsync(q.NativeId, new AcpPermissionResult(new("cancelled", null)), AcpJson.Default.AcpPermissionResult, CancellationToken.None); }
+                foreach (var q in orphaned) { await Close(q.NativeId, q.Question.Fields is not null); }
             }
             catch (Exception e) when (e is not OutOfMemoryException) { } // the transport is gone: no next prompt can reach the agent either
             finally { lock (gate) { holdPrompts--; } }
@@ -284,7 +351,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 questions.Clear();
                 foreach (var a in pending) { Retire(a.Question.Id, a.Turn); Emit("question-closed", null, null, a.Question.Id); }
             }
-            foreach (var a in pending) { await acp.RespondAsync(a.NativeId, new AcpPermissionResult(new("cancelled", null)), AcpJson.Default.AcpPermissionResult, CancellationToken.None); }
+            foreach (var a in pending) { await Close(a.NativeId, a.Question.Fields is not null); }
             await acp.NotifyAsync("session/cancel", new AcpCancel(sessionId!), AcpJson.Default.AcpCancel, CancellationToken.None);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -315,8 +382,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var e in batch) { yield return e; afterCursor = e.Cursor; }
         }
     }
-    public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(!ops.TryGetValue(operationId, out var op)
-        ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : null, State: op.Now.State)); } }
+    // An answer operation is known by its one written attempt: admitted, then answer-resolved once its correlated evidence is seen; its NativeId is
+    // the answered one, so the keeper journal matches it to the admission it recorded.
+    public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(ops.TryGetValue(operationId, out var op)
+        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : null, State: op.Now.State)
+        : answers.TryGetValue(operationId, out var a) && a.Result is { IsCompletedSuccessfully: true, Result: { Outcome: Outcome.Answered } answered }
+            ? new AdapterResult(Outcome.Evidence, answered.NativeId, State: answerResolved.Contains(operationId) ? AnswerResolved : ProviderAdmitted)
+        : new AdapterResult(Outcome.Unknown, Reason: "unknown-operation")); } }
     // Quiesce stops new prompts; held work keeps custody. Resume only for this runtime incarnation.
     public Task QuiesceAsync(CancellationToken ct) { lock (gate) { quiesced = true; } return Task.CompletedTask; }
     public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => runtimeEpoch != RuntimeEpoch ? throw new InvalidOperationException("stale:runtime-epoch") : Resume();
@@ -353,6 +425,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // or comes outside any turn, fails closed ("cancelled": the tool does not run), as does one offering no usable option, so no request is left unanswered.
     void OnRequested(JsonElement id, string method, JsonElement p)
     {
+        if (method == "elicitation/create") { OnElicitation(id, p); return; }
         if (method != "session/request_permission" || Text(p, "sessionId") is not { } session) { return; }
         var options = p.TryGetProperty("options", out var o) && o.ValueKind == JsonValueKind.Array
             ? o.EnumerateArray().Select(x => (Id: Text(x, "optionId"), Name: Text(x, "name"), Kind: Text(x, "kind"))).ToArray() : [];
@@ -382,6 +455,61 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             Emit("question", current, null, qid);
         }
     }
+    // elicitation/create (https://agentclientprotocol.com/rfds/elicitation), which Copilot's ask_user sends once forms are offered, becomes
+    // one open question bound to its turn, as a permission request does. Its id is FormQuestionId(session, toolCallId): the host names the
+    // question by the same tool call, from the ask_user call in the session's own events, so it can address the answer without the adapter.
+    // Never left unanswered: forms not offered is method-not-found and a mode other than form is invalid params (url mode is not offered);
+    // a form that comes outside any turn, names no session or tool call, says nothing, has no fields or is past the caps is cancelled, as is any
+    // during a cancel.
+    void OnElicitation(JsonElement id, JsonElement p)
+    {
+        if (!forms || Text(p, "mode") != "form")
+        {
+            _ = acp.RespondErrorAsync(id, forms ? -32602 : -32601, forms ? "acp:elicitation-mode-unsupported" : "acp:elicitation-not-offered", default)
+                .ContinueWith(_ => { }, TaskScheduler.Default);
+            return;
+        }
+        var (message, toolCall) = (Text(p, "message"), Text(p, "toolCallId"));
+        var schema = p.TryGetProperty("requestedSchema", out var rs) && rs.ValueKind == JsonValueKind.Object && rs.TryGetProperty("properties", out var props)
+            && props.ValueKind == JsonValueKind.Object ? props.EnumerateObject().Select(x => x.Name).ToArray() : [];
+        lock (gate)
+        {
+            if (lost) { return; }
+            var session = Text(p, "sessionId");
+            var turn = (current ?? writing)?.Id;
+            var qid = toolCall is null || session is null ? Guid.Empty : FormQuestionId(session, toolCall);
+            // A duplicate of the open request keeps it. Another request for the same tool call (or one for an answered or closed one) cannot
+            // be told apart from it by the host, so it is cancelled, as is a request-scoped form or one for another session.
+            if (questions.TryGetValue(qid, out var open) && open.NativeId.GetRawText() == id.GetRawText()) { return; }
+            if (session != sessionId || questions.ContainsKey(qid) || retired.ContainsKey(qid) || cancelling is not null && cancelling == current?.Id
+                || questions.Count >= capacity || retired.Count >= capacity
+                || turn is null || toolCall is null || string.IsNullOrWhiteSpace(message) || schema.Length == 0)
+            {
+                _ = Close(id, form: true).ContinueWith(_ => { }, TaskScheduler.Default);
+                return;
+            }
+            questions[qid] = new(id, toolCall, turn, new(qid, message, "form", [], schema));
+            Emit("question", current, null, qid);
+        }
+    }
+    // The question a form for this tool call is, in this session: what the host names when it answers the ask_user it read from the events.
+    public static Guid FormQuestionId(string session, string toolCall) =>
+        new(SHA256.HashData(Encoding.UTF8.GetBytes($"acp-form|{session}|{toolCall}")).AsSpan(0, 16));
+    // A form answer's content: a JSON object naming only the form's own fields (any of them; the agent checks it against its schema). Null otherwise.
+    static JsonElement? FormContent(string payload, IReadOnlyList<string> fields)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(payload);
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.EnumerateObject().All(x => fields.Contains(x.Name))
+                ? doc.RootElement.Clone() : null;
+        }
+        catch (JsonException) { return null; }
+    }
+    // A question closed without an answer: a permission is "cancelled" (its tool does not run), a form is "cancel".
+    Task Close(JsonElement id, bool form) => form
+        ? acp.RespondAsync(id, new AcpElicitationResult("cancel"), AcpJson.Default.AcpElicitationResult, CancellationToken.None)
+        : acp.RespondAsync(id, new AcpPermissionResult(new("cancelled", null)), AcpJson.Default.AcpPermissionResult, CancellationToken.None);
     // Under gate: an opened question leaves for good within its turn.
     void Retire(Guid question, string turn) => retired[question] = turn;
     void Lose(Turn t) { lock (gate) { (t.Op.Now.Reconciling, early) = (true, false); Emit("unknown", t, null); } }
@@ -401,7 +529,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     void Withdraw(Op op, string reason)
     {
-        lock (gate) { if (!held.Remove(op)) { return; } op.Withdrawal.Unregister(); ops.Remove(op.Key.Id); op.Payload = null; }
+        lock (gate) { if (!held.Remove(op)) { return; } op.Withdrawal.Unregister(); ops.Remove(op.Key.Id); op.Prompt = null; }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
     void Emit(string kind, Turn? t, ReceiptState? state, Guid? question = null, Guid? op = null)
@@ -411,11 +539,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult();
     }
     // Under gate: the agent took the answer (its tool call moved on after the response was written).
-    void Resolved(string call, Resolving r) { resolving.Remove(call); Emit("question-resolved", null, AnswerResolved, r.Question, r.Op); }
+    void Resolved(string call, Resolving r) { resolving.Remove(call); if (answers.ContainsKey(r.Op)) { answerResolved.Add(r.Op); } Emit("question-resolved", null, AnswerResolved, r.Question, r.Op); }
     static Task<AdapterResult> Done(Outcome outcome, string reason, ReceiptState? state = null) => Task.FromResult(new AdapterResult(outcome, Reason: reason, ProvenNoEffect: true, State: state));
 }
 
 // An open permission question as a person sees it: what the tool call would do, and the options the agent offered (allow once, always
 // allow, deny, ...). Answering means choosing one optionId.
-public sealed record AcpQuestion(Guid Id, string Title, string Kind, IReadOnlyList<AcpOption> Options);
+// A form (Kind "form") has its field names, from its requestedSchema, and no options; a permission has its options and no fields.
+public sealed record AcpQuestion(Guid Id, string Title, string Kind, IReadOnlyList<AcpOption> Options, IReadOnlyList<string>? Fields = null);
 public sealed record AcpOption(string Id, string Name, string Kind);
