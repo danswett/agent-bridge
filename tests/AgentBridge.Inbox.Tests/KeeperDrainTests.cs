@@ -15,7 +15,7 @@ public sealed class KeeperDrainTests : IDisposable
     readonly Guid stream = Guid.NewGuid();
     readonly Runtime runtime = new();
     long seq;
-    readonly DateTimeOffset now = new(2026, 12, 13, 20, 0, 0, TimeSpan.Zero);
+    DateTimeOffset now = new(2026, 12, 13, 20, 0, 0, TimeSpan.Zero);
 
     public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
@@ -185,6 +185,28 @@ public sealed class KeeperDrainTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
         Assert.Single(errors);
         Assert.Equal(1, runtime.Sends(a));
+    }
+
+    // §4 GC rides the keeper's timer: a result acknowledged and a day past settlement is deleted, whichever session it was for.
+    [Fact]
+    public async Task The_timer_collects_acknowledged_results_a_day_past_settlement()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (e, live) = (E("other"), E("other"));
+        var id = Admit(host, e);
+        Admit(host, live);
+        Assert.Null(host.Transition(id, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+        Assert.True(host.AckOutcome(id, e.Fingerprint, 2));
+        now += InboxStore.Retention;
+        using var stop = new CancellationTokenSource();
+        var timer = drain.RunAsync(TimeSpan.FromMilliseconds(10), stop.Token);
+        for (var i = 0; i < 500 && host.Outcome(id) is not null; i++) { await Task.Delay(10); }
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => timer);
+        Assert.Null(host.Outcome(id));
+        Assert.Equal(S.Queued, host.Outcome(live.Fields.OperationId)!.Value.Receipt.State);
     }
 
     // Eng condition 2: a keeper that dies between its submit and the record redelivers nothing; its successor reconciles instead.
