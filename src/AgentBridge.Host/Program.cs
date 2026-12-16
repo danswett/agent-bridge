@@ -875,6 +875,9 @@ async Task<int> ServeAsync(HostHandover handover)
     // holds one (SessionService.G5), so it never says read-only beside actions offered, or offers
     // none without saying why.
     string? OfferedReadOnly() => ReadOnlyReason() ?? g5.Recent();
+    // OfferedReadOnly (what hello says) as one of MachineHealth.ViewOnlyCodes, in the same precedence; null when it is not view only.
+    string? ViewOnlyCode() => settings.ReadOnly ? (settingsProblem is null ? "config" : "config-problem")
+        : g5.Recent() is not null ? "agent-ha-bridge" : null;
     // Signing an agent in again from a person's pinned device (#972, sessions.signin): only where
     // permissions.phoneSignIn is on, and only for an agent with an adapter here. Never read-only.
     // The pin is a device the person-device roster pins (RosterSignInAuthority); a #402 trusted-peer
@@ -954,6 +957,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var rosterGate = HostRosterGate.For(hostRoster, () => identity.Account?.AccountId);
     var rosterObserve = new HostRosterObserve(hostRoster, () => settings.Security.Roster, HostRoster.Now, Log);
     var fleetTrust = new AgentBridge.Host.Fleet.FleetTrust(hostRoster, identity.Folder, () => identity.Account?.AccountId);
+    // This host's discovery hold and when it began, for the roster (MachineHealth.DiscoveryHeld).
+    HeldSince? HeldNow(DateTimeOffset now) => source.HeldSince is { } since ? new("held", since, now) : null;
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
@@ -964,6 +969,9 @@ async Task<int> ServeAsync(HostHandover handover)
             // The owner's fleet view: this host's channel and architecture ride the roster beside its version (rosterHostBuildV1).
             HostChannel = new(AgentBridge.Host.Fleet.FleetHostBuild.LocalDev ? "dev" : "release", now),
             HostArch = AgentBridge.Host.Fleet.FleetHostBuild.LocalArch is { } arch ? new(arch, now) : null,
+            // The Fleet page (owner, Dec 15): why this host is view only, and since when its discovery is held, as fixed words.
+            ViewOnly = ViewOnlyCode() is { } code ? new(code, now) : null,
+            DiscoveryHeld = HeldNow(now),
         },
         // Cut 22: the lane's own fresh screen reads ride the row; each read that changes them wakes the publication.
         screen: (id, process) => laneComposition?.Screens.Proof(id, process),
@@ -1475,6 +1483,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability),
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 relaySupportsHostBuild: MachineHealth.PublishHostBuild && relay.Capabilities.Contains(MachineHealth.HostBuildCapability),
+                relaySupportsHostState: MachineHealth.PublishHostState && relay.Capabilities.Contains(MachineHealth.HostStateCapability),
                 // Eng flip (#6397): every online roster reader runs #6947 or later (v0.1.13043; host floors met per the owner, Dec 12), so widened stamps break none.
                 relaySupportsFieldObservedAtV2: relay.Capabilities.Contains(RosterFieldObservedAt.WidenedCapability),
                 // Owner flip (#6397 slice 7): every host reads the wait axis (v0.1.13138 or later; all hosts at or above 0.1.13155, Dec 12).
