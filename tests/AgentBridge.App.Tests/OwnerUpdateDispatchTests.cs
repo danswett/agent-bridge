@@ -43,6 +43,18 @@ public sealed class OwnerUpdateDispatchTests
         Assert.True(fixture.Row.CanInstall);
         Assert.Single(fixture.Dispatch.Presses);
     }
+    [Theory]
+    [InlineData(UpdateAck.Accepted, "under way")]
+    [InlineData(UpdateAck.Refused, "not updated")]
+    [InlineData(UpdateAck.Confirm, "not sent")]
+    public async Task Update_all_machines_reads_how_each_press_ended_from_the_hosts_answer(UpdateAck outcome, string expected)
+    {
+        await using var fixture = await Fixture.OpenAsync();
+        Assert.Equal(AgentBridge.App.Core.FleetView.UpdateAll.NotSent, AgentBridge.App.Core.FleetView.UpdateAll.Ended(fixture.Row));
+        fixture.Dispatch.Install = (_, _) => Task.FromResult(new UpdateCommandResult(outcome));
+        await fixture.Row.InstallNowAsync(_ => Task.FromResult(outcome != UpdateAck.Confirm));
+        Assert.Equal(expected, AgentBridge.App.Core.FleetView.UpdateAll.Ended(fixture.Row));
+    }
     [Fact]
     public async Task Unanswered_confirmation_is_reported_before_60_seconds_without_duplicate_dispatch()
     {
