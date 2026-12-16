@@ -267,6 +267,54 @@ public class DiscoveryTests
         Assert.Equal(A, ((SessionRemoved)events[^1].Data).Id);
     }
 
+    // #7796: /clear starts another session, under a new id, in the same Claude process, and the earlier registration has no ending.
+    static void ClaudeRegistrationAt(Fixture f, string id, int pid, DateTimeOffset updated)
+    {
+        Directory.CreateDirectory(f.ClaudeRegistrations);
+        File.WriteAllText(Path.Combine(f.ClaudeRegistrations, id + ".json"), new System.Text.Json.Nodes.JsonObject
+        {
+            ["SessionId"] = id, ["ProcessId"] = pid, ["TranscriptPath"] = f.ClaudeTranscript(id), ["WorkingDirectory"] = "/work/repo",
+            ["Updated"] = updated.ToString("o"), ["HookStatus"] = "", ["HookStatusAt"] = "",
+        }.ToJsonString());
+    }
+
+    [Fact]
+    public async Task Of_two_Claude_registrations_naming_one_running_process_only_the_one_written_last_is_its_session()
+    {
+        using var f = new Fixture();
+        ClaudeRegistrationAt(f, A, 700, Fixture.T0);
+        f.Processes.Run(AgentKind.Claude, 700);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Assert.Equal(A, Assert.Single(source.Snapshot()).Id);
+
+        // /clear: the same process registers a new session.
+        ClaudeRegistrationAt(f, B, 700, Fixture.T0.AddMinutes(1));
+        await source.RefreshAsync();
+        var current = Assert.Single(source.Snapshot());
+        Assert.Equal((B, 700), (current.Id, current.ProcessId));
+        Assert.Null(source.Get(A));
+
+        // Back to the first (/resume inside the CLI): it is written again, and is the session once more.
+        ClaudeRegistrationAt(f, A, 700, Fixture.T0.AddMinutes(2));
+        await source.RefreshAsync();
+        Assert.Equal(A, Assert.Single(source.Snapshot()).Id);
+    }
+
+    [Fact]
+    public async Task Two_Claude_processes_each_keep_their_own_session_whichever_was_written_last()
+    {
+        using var f = new Fixture();
+        ClaudeRegistrationAt(f, A, 700, Fixture.T0);
+        ClaudeRegistrationAt(f, B, 701, Fixture.T0.AddMinutes(1));
+        f.Processes.Run(AgentKind.Claude, 700);
+        f.Processes.Run(AgentKind.Claude, 701);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+
+        Assert.Equal([A, B], source.Snapshot().Select(s => s.Id).Order());
+    }
+
     [Fact]
     public async Task A_Claude_session_with_no_hook_installed_is_found_from_Claude_Code_s_own_session_file_while_its_process_runs()
     {

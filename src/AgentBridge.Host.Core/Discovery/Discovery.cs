@@ -814,9 +814,27 @@ internal static class RegistrationDiscovery
             }
         }
 
+        // #7796: one Claude process holds one session at a time, but /clear (and an in-CLI /resume) starts another under a new
+        // id in the same process, and Claude registrations carry no ending. The earlier one then stayed listed for as long as
+        // the process ran, bound to it: End on that ghost ended the real session, and a reply to it was typed into the real one.
+        // Of several unended registrations of one running Claude process, only the one written last is its session. An earlier
+        // one is neither listed nor called ended, so going back to it (/resume) lists it again as soon as it is written. Codex
+        // is left out: sessions under a shared app-server can rightly name one process.
+        HashSet<string>? replaced = null;
+        if (agent == AgentKind.Claude)
+        {
+            foreach (var sharing in best.Values.Where(r => !r.Ended && r.ProcessId > 0 && running.TryGetValue(r.ProcessId, out var p) && OfGeneration(r, p))
+                .GroupBy(r => r.ProcessId).Where(g => g.Count() > 1))
+            {
+                var current = sharing.OrderByDescending(r => r.Updated ?? DateTimeOffset.MinValue).ThenBy(r => r.SessionId, StringComparer.Ordinal).First();
+                foreach (var earlier in sharing.Where(r => !ReferenceEquals(r, current))) { (replaced ??= new(StringComparer.Ordinal)).Add(earlier.SessionId); }
+            }
+        }
+
         var live = new List<DiscoveredSession>();
         foreach (var r in best.Values)
         {
+            if (replaced?.Contains(r.SessionId) == true) { continue; }
             // The current registration (not an older copy elsewhere) says it ended: it stays ended whatever now runs
             // under its pid (its runtime, an unreadable one, a reuse; checked first, or a reused pid kept it listed),
             // and a thread lock is told so. Only a proven later generation is admitted again (SessionSource.Successor).

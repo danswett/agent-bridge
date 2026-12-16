@@ -165,7 +165,16 @@ jobs:
           # R1 coalesces, so its run is found by the commit its title names (release-full-run's rule), past skipped and cancelled runs.
           r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=main&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
           [ "$r1" = success ] || fail "R1 (full.yml, Full $SHA) is $r1, not green; release=$mode publishes only a validated commit"
-          daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0].conclusion // "none"') || unread "the daily ring"
+          daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0] // {} | "\(.id // "none") \(.conclusion // "none")"') || unread "the daily ring"
+          read -r daily_id daily <<< "$daily"
+          # The permanent win-arm64 waiver (#2454; Arm64Waiver.Waivable, which a test pins this list to): a daily ring red only on
+          # those legs isn't red. Dec 15: one app-installer (win-arm64) failure held every train release for 20 hours.
+          if [ "$daily" = failure ]; then
+            [[ "$daily_id" =~ ^[0-9]+$ ]] || fail "unexpected daily run id '$daily_id'"
+            failed=$(gh api "repos/$REPO/actions/runs/$daily_id/jobs?filter=latest&per_page=100" --paginate --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name') || unread "the daily ring's jobs"
+            others=$(printf '%s\n' "$failed" | grep -vxF -e 'app (win-arm64)' -e 'app-installer (win-arm64)' -e 'product (windows-11-arm)' | grep -c . || true)
+            if [ -n "$failed" ] && [ "$others" = 0 ]; then daily=waived; fi
+          fi
           [ "$daily" != failure ] && [ "$daily" != timed_out ] || fail "the latest daily whole ring is $daily; release=$mode waits for it to pass (critical-release is the fix lane)"
           latest=$(gh api "repos/$REPO/releases?per_page=100" --jq '[.[] | select(.draft == false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | sort_by(ltrimstr("v") | split(".") | map(tonumber)) | last // ""') || unread "the releases"
           if [ -n "$latest" ]; then
@@ -403,6 +412,11 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q --disable-build-servers
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
+      # Fleet machine names in the lines this change adds (Chief rule, Dec 15): a minute in, with each file:line, not in a
+      # product shard 20 minutes later; a main push doesn't select the machine-name tests at all. Those tests stay the backstop.
+      - name: No fleet machine names in this change
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll machine-name-scan --base HEAD^1 --head HEAD
       # Read once here, so the shards need no token. A failed read only means no known-flake retry on
       # this run; rerun-known-flakes.yml stays the fallback (quality/README.md §5).
       - name: Open flaky issues for the known-flake retry
@@ -553,7 +567,7 @@ jobs:
     # list leaves this job, and the token and inventory steps fail open to hosted.
     # A main push with AB_CI_MAIN_PUSH_SHARDS set skips it: product takes that static list instead (docs/design/ci-runners.md),
     # so it never waits for a hosted runner here (Dec 14: 17 minutes queued for this 20-second check). So does a release dispatch
-    # with use_ab_ci: its Windows shards queue for ab-ci-release unadmitted, and its Linux shards stay hosted.
+    # with use_ab_ci: its Windows shards queue for ab-ci-release unadmitted, and its Linux shards stay hosted (AB_CI_RELEASE_LINUX_SHARDS aside).
     if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci)"
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -672,6 +686,31 @@ jobs:
             $ubuntu = @(2..4 | Select-Object -First $linux)
             $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
             $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
+            # While a release of main (a ci.yml dispatch run-named Release dev, train or critical) is queued or running, a pull
+            # request's Windows shards all wait for ab-ci-pr rather than take the hosted runners the release's own hosted jobs need.
+            # Only with at least 3 ab-ci-pr runners online, and only for a release started in the last 3 hours (a stuck one doesn't hold
+            # every PR); a failed read holds nothing. The 100 newest dispatches span days, far more than those 3 hours.
+            # Only when the cap admitted every idle ab-ci-pr runner: one it held back would take a waiting shard at once.
+            if ($env:EVENT -eq 'pull_request' -and $shards.Count -lt $eligible.Count -and $admitted -ge $counts[$pool]) {
+              $online = @($pages.runners | Where-Object {
+                $labels = @($_.labels.name)
+                $_.status -eq 'online' -and @('self-hosted', 'windows', 'x64', 'ab-ci', 'ab-ci-pr').Where({ $_ -notin $labels }).Count -eq 0
+              }).Count
+              if ($online -ge 3) {
+                try {
+                  $env:GH_TOKEN = $env:RUN_TOKEN
+                  $runs = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&per_page=100")
+                  if ($LASTEXITCODE -eq 0) {
+                    $since = [DateTimeOffset]::UtcNow.AddHours(-3)
+                    $releases = @((($runs -join "`n") | ConvertFrom-Json).workflow_runs | Where-Object {
+                      $_.status -ne 'completed' -and "$($_.display_title)" -match '^Release (dev|train|critical) ' -and
+                        [DateTimeOffset]$(if ($_.run_started_at) { $_.run_started_at } else { $_.created_at }) -gt $since
+                    })
+                    if ($releases.Count) { $shards = $eligible; $reason = 'none (a release is in flight: every Windows shard waits for ab-ci-pr)' }
+                  }
+                } catch { }
+              }
+            }
           } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
           "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT
@@ -752,9 +791,10 @@ jobs:
     # Same-repo PR Windows shards need AB_CI_PR_SHARDS: with AB_CI_RUNNER_POOLS, the shards admitted to idle ab-ci-pr runners; without, 8-9.
     # Linux stays hosted until its independently gated pool has been qualified.
     # A release dispatch on main with use_ab_ci (the routing guard's one alternative) queues every Windows shard for the release pool
-    # (ab-ci-release), unadmitted, only while AB_CI_SELF_HOSTED is on; its Linux stays hosted.
+    # (ab-ci-release), unadmitted, only while AB_CI_SELF_HOSTED is on; its Linux stays hosted except the shards listed in
+    # AB_CI_RELEASE_LINUX_SHARDS, which queue for the release pool's Linux runners (never shard 1).
     # A main push also takes the shards listed in AB_CI_MAIN_PUSH_SHARDS (Windows) and AB_CI_MAIN_PUSH_LINUX_SHARDS (Linux); a spilled one (plan's main-spill) takes no self-hosted Windows slot at all.
-    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.plan.outputs.main-spill != 'true' && (vars.AB_CI_RUNNER_POOLS != 'true' || github.event_name == 'workflow_dispatch' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard)))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && '["self-hosted","linux","x64","ab-ci-linux"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
+    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'ubuntu-latest' && matrix.shard != '1' && contains(format(',{0},', github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' && vars.AB_CI_RELEASE_LINUX_SHARDS || ''), format(',{0},', matrix.shard))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.plan.outputs.main-spill != 'true' && (vars.AB_CI_RUNNER_POOLS != 'true' || github.event_name == 'workflow_dispatch' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard)))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && (github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
@@ -904,8 +944,9 @@ jobs:
           exit $LASTEXITCODE
         # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
         # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
-        # Windows runs nine shards of quality/test-shards-windows.json, generated Dec 12 from main run 49075774981:
-        # 844/833/807/829/1048/805/891/875/807 s serial per shard (Linux keeps quality/test-shards.json's four).
+        # Windows runs nine shards of quality/test-shards-windows.json, regenerated Dec 15 from main runs 49695853555
+        # and 49692295258: 796/781/764/749/923/761/772/739/842 s serial per shard, the two runs' mean (Dec 12's plan
+        # gave 683-1067 s on the same runs). Linux keeps quality/test-shards.json's four.
         # Keep the per-test 5m hang timeout.
         timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 20 }}
         env:
@@ -2076,7 +2117,7 @@ jobs:
       - name: Connector read-contract mock
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'connector-conformance')) }}
         run: node --test tools/connector-conformance/mock-host.test.mjs
-      - name: Selected package gates evaluate the actual jq query
+      - name: Selected package gates evaluate the actual gate step
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'ci-gate')) }}
         run: node --test tools/ci-gate/gate.test.mjs
       - name: The MCP server's packages
@@ -2376,7 +2417,10 @@ jobs:
     name: ${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}
     needs: [plan, runner-pool, product, product-complete, ha-integration, light-node, light-dotnet, light-pwa]
     if: always()
-    runs-on: ubuntu-latest
+    # main_green waits on this seconds-long job, which queued behind every hosted job of a merge burst (Dec 14: the burst's
+    # main pushes each held about 160 hosted job-minutes). A push to main runs it on main's own pool, as plan and
+    # product-complete do; everything else, app-gate included, stays hosted.
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       # Only the waiver step reads this run's jobs, which needs can't show: a matrix is one result.
@@ -2391,91 +2435,117 @@ jobs:
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
           persist-credentials: false
+      # Only a failure builds anything. On main's own pool (a push to main) it builds in a clean workspace through the runner's
+      # NuGet mirror and starts no build server, as plan does; a hosted gate skips both.
+      - name: Isolate reused main runner state
+        if: contains(needs.*.result, 'failure') && runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1", "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
           dotnet-version: '10.0.404'
+      - name: Main runner NuGet mirror
+        if: contains(needs.*.result, 'failure') && runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release --disable-build-servers -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
       - name: Build the native waiver
         if: ${{ contains(needs.*.result, 'failure') }}
-        run: dotnet build tools/AgentBridge.Quality -c Release
+        run: dotnet build tools/AgentBridge.Quality -c Release --disable-build-servers
+      # The check steps are pwsh, which both a hosted Ubuntu runner and main's Windows pool have (jq is not on the pool).
       - name: Waive the failed win-arm64 legs (permanent, #2454)
         id: waiver
         if: ${{ contains(needs.*.result, 'failure') }}
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           NEEDS: ${{ toJSON(needs) }}
         run: |
-          printf '%s' "$NEEDS" > "$RUNNER_TEMP/needs.json"
-          fetched=
-          for attempt in 1 2 3; do
-            if gh api --paginate --slurp "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/jobs.json"; then
-              fetched=yes
-              break
-            fi
-            sleep $((attempt * 5))
-          done
-          if [ -z "$fetched" ]; then
-            echo "::warning title=quality-gate::the jobs API failed 3 times, so no win-arm64 failure is waived"
+          $needsFile = Join-Path $env:RUNNER_TEMP 'needs.json'
+          $jobsFile = Join-Path $env:RUNNER_TEMP 'jobs.json'
+          $waivedFile = Join-Path $env:RUNNER_TEMP 'waived.json'
+          [IO.File]::WriteAllText($needsFile, $env:NEEDS)
+          $fetched = $false
+          foreach ($attempt in 1..3) {
+            $pages = gh api --paginate --slurp "repos/$env:REPO/actions/runs/$env:RUN_ID/jobs?filter=latest&per_page=100"
+            if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($jobsFile, ($pages -join "`n")); $fetched = $true; break }
+            Start-Sleep -Seconds ($attempt * 5)
+          }
+          if (-not $fetched) {
+            '::warning title=quality-gate::the jobs API failed 3 times, so no win-arm64 failure is waived'
             exit 0
-          fi
-          dotnet run --project tools/AgentBridge.Quality -c Release --no-build -- arm64-waiver --needs "$RUNNER_TEMP/needs.json" --jobs "$RUNNER_TEMP/jobs.json" --out "$RUNNER_TEMP/waived.json" --summary "$GITHUB_STEP_SUMMARY"
-          waived=$(cat "$RUNNER_TEMP/waived.json")
-          if [ "$waived" != "[]" ]; then
-            echo "Run: [$RUN_ID](https://github.com/$REPO/actions/runs/$RUN_ID)." >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning title=quality-gate win-arm64 waiver::Run $RUN_ID; waived job ids: $waived. Raw failed jobs remain red."
-            effective=$(echo "$NEEDS" | jq -c --argjson w "$waived" 'with_entries(.key as $k | if ($w | any(. == $k)) then .value.result = "success" else . end)')
-            echo "needs=$effective" >> "$GITHUB_OUTPUT"
-          fi
+          }
+          dotnet run --project tools/AgentBridge.Quality -c Release --no-build --disable-build-servers -- arm64-waiver --needs $needsFile --jobs $jobsFile --out $waivedFile --summary $env:GITHUB_STEP_SUMMARY
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $waived = [IO.File]::ReadAllText($waivedFile).TrimEnd("`r", "`n")
+          if ($waived -ne '[]') {
+            "Run: [$env:RUN_ID](https://github.com/$env:REPO/actions/runs/$env:RUN_ID)." | Add-Content $env:GITHUB_STEP_SUMMARY
+            "::warning title=quality-gate win-arm64 waiver::Run $env:RUN_ID; waived job ids: $waived. Raw failed jobs remain red."
+            $ids = @($waived | ConvertFrom-Json)
+            $effective = $env:NEEDS | ConvertFrom-Json -AsHashtable
+            foreach ($key in @($effective.Keys)) { if ($ids -ccontains $key) { $effective[$key].result = 'success' } }
+            "needs=$(ConvertTo-Json -InputObject $effective -Depth 20 -Compress)" | Add-Content $env:GITHUB_OUTPUT
+          }
       - name: The app's result, waiver-adjusted (an Arm64 leg may be red, x64 may not)
         id: app
+        shell: pwsh
         env:
           NEEDS: ${{ steps.waiver.outputs.needs || toJSON(needs) }}
-        run: echo "result=$(echo "$NEEDS" | jq -r '.app.result')" >> "$GITHUB_OUTPUT"
+        run: '"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? ''null'')" | Add-Content $env:GITHUB_OUTPUT'
       - name: Every job the plan selected passed, and none failed
+        shell: pwsh
         env:
           # The waiver's needs when it waived something, otherwise the real ones.
           NEEDS: ${{ steps.waiver.outputs.needs || toJSON(needs) }}
           # Whole jobs the catalog makes post-merge: they skip pull requests, which aren't gated on them.
           PR_OFF: ${{ github.event_name == 'pull_request' && 'app-installer' || '' }}
         run: |
-          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          bad=$(echo "$NEEDS" | jq -r '[to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key] | join(", ")')
-          if [ -n "$bad" ]; then
-            echo "::error title=quality-gate::failed or cancelled: $bad"
+          $needs = ConvertFrom-Json $env:NEEDS -AsHashtable
+          foreach ($job in $needs.GetEnumerator()) { "$($job.Key): $($job.Value.result ?? 'null')" }
+          $bad = @($needs.GetEnumerator() | Where-Object { $_.Value.result -cin 'failure', 'cancelled' } | ForEach-Object Key) -join ', '
+          if ($bad) {
+            "::error title=quality-gate::failed or cancelled: $bad"
             exit 1
-          fi
+          }
           # A plan that passed gives whole-ring and every job here exactly true or false. Anything
           # else, an output renamed or lost, would leave a job unselected without a word, and main
           # no longer runs every job regardless.
-          unknown=$(echo "$NEEDS" | jq -r '
-            (.plan.outputs // {}) as $plan
-            | if .plan.result != "success" then "" else
-                [("whole-ring", (keys[] | select(. != "plan" and . != "runner-pool" and . != "product-complete")))
-                  | select(($plan[.] // "") as $v | $v != "true" and $v != "false")]
-                | join(", ") end')
-          if [ -n "$unknown" ]; then
-            echo "::error title=quality-gate::the plan gave no true or false for: $unknown"
+          $plan = if ($needs.plan.outputs) { $needs.plan.outputs } else { @{} }
+          $unknown = ''
+          if ($needs.plan.result -ceq 'success') {
+            [string[]] $named = @($needs.Keys | Where-Object { $_ -cnotin 'plan', 'runner-pool', 'product-complete' })
+            [Array]::Sort($named, [StringComparer]::Ordinal)
+            $unknown = @(@('whole-ring') + $named | Where-Object { $plan[$_] -cnotin 'true', 'false' }) -join ', '
+          }
+          if ($unknown) {
+            "::error title=quality-gate::the plan gave no true or false for: $unknown"
             exit 1
-          fi
+          }
           # Selected: every job when the whole ring runs, otherwise those the plan gave true.
           # App packaging and both test paths always use their own outputs, on main too (#1910).
           # Each selected job must have succeeded; a skipped one was meant to run and didn't.
           # Except runner-pool: it has no needs, so only its own if skips it (static main-push admission), whole ring or not.
-          missing=$(echo "$NEEDS" | jq -r --arg off "$PR_OFF" '
-            (.plan.outputs // {}) as $plan
-            | ($plan["whole-ring"] == "true") as $all
-            | ($off | split(" ")) as $off
-            | [to_entries[] | select(.key == "plan" or .key == "runner-pool" or .key == "product-complete" or ($all and .key != "app-pack" and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
-                | select(.key != "runner-pool" or .value.result != "skipped")
-                | select(.key | IN($off[]) | not)
-                | select(.value.result != "success") | "\(.key) (\(.value.result))"]
-            | join(", ")')
-          if [ -n "$missing" ]; then
-            echo "::error title=quality-gate::selected but did not succeed: $missing"
+          $all = $plan['whole-ring'] -ceq 'true'
+          $off = @("$env:PR_OFF".Split(' ') | Where-Object { $_ })
+          $missing = @($needs.GetEnumerator() | Where-Object {
+              ($_.Key -cin 'plan', 'runner-pool', 'product-complete' -or ($all -and $_.Key -cnotin 'app-pack', 'app', 'app-installer') -or $plan[$_.Key] -ceq 'true') -and
+                -not ($_.Key -ceq 'runner-pool' -and $_.Value.result -ceq 'skipped') -and
+                $_.Key -cnotin $off -and $_.Value.result -cne 'success'
+            } | ForEach-Object { "$($_.Key) ($($_.Value.result ?? 'null'))" }) -join ', '
+          if ($missing) {
+            "::error title=quality-gate::selected but did not succeed: $missing"
             exit 1
-          fi
+          }
       # A green draft is a green fast ring, not a green PR gate; its check is named apart (above).
       - name: A draft's result is partial
         if: github.event_name == 'pull_request' && github.event.pull_request.draft
