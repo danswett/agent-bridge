@@ -31,3 +31,7 @@ On Mac, New Local Agent opens a separate local chat. Select a trusted folder and
 ## Session names
 
 Right-click or touch and hold a session to rename it. Save asks the connected host to store a display name. Reset restores the original title. A stale editor cannot rename a replacement session. Notification previews keep the original title.
+
+## Count summaries
+
+In Connection Settings, start or end a Live Activity. Only counts and their update time go to the widget container. The feed waits for all expected online hosts. The last reading expires after five minutes, and account removal clears the client snapshot. Real device acceptance is pending.

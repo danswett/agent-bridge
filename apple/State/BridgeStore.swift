@@ -66,6 +66,8 @@ final class BridgeStore {
     @ObservationIgnored private var signInGeneration = UUID()
     @ObservationIgnored private var hostRelays: [String: ObjectIdentifier] = [:]
 
+    var followingRelay: Bool { relayTask != nil }
+
     var isLive: Bool {
         hosts.contains { $0.isLive }
     }

@@ -8,6 +8,9 @@ import SwiftUI
 struct ConnectionView: View {
     @Bindable var store: BridgeStore
     @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+        @Environment(SessionGlances.self) private var glances
+    #endif
     @State private var relayAddress: String
     @State private var deviceName: String
     @State private var profile: String
@@ -85,6 +88,21 @@ struct ConnectionView: View {
                 Section {
                     NavigationLink { SettingsNotificationsView(notifications: store.notifications) } label: { Label("Notifications", systemImage: "bell") }
                 }
+                #if os(iOS)
+                    Section {
+                        let feed = SessionFeed(store)
+                        Button(glances.following ? "End Live Activity" : "Start Live Activity", systemImage: "waveform.circle") {
+                            dismiss()
+                            Task { await glances.toggle(feed) }
+                        }
+                        .disabled(!glances.following && (feed.counts?.total ?? 0) == 0)
+                        Text("Add Slipgates from the widget gallery on your Home Screen or Lock Screen. Tap the widget to open waiting questions or see all sessions.")
+                    } header: {
+                        Text("Widgets & Live Activities")
+                    } footer: {
+                        Text("Only session counts and the update time are shared. Counts refresh while the app is open and expire after five minutes. Start a Live Activity when sessions are connected.")
+                    }
+                #endif
                 Section("Reading") {
                     Toggle("Show reasoning and tool history", isOn: $showDetails)
                 }
