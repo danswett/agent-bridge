@@ -1215,10 +1215,10 @@ appear in the transcript; this field carries no file bytes or fetch authority.
 
 | `outcome` | Meaning | Typed? |
 |---|---|---|
-| `delivered` | On the typed path, the host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. Each recorded prompt confirms one reply only. On the mailboxed path, the session's committed read confirms delivery | Yes for typed replies; no for mailboxed replies |
+| `delivered` | On the typed path, the host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. A person's reply to Claude Code typed after words its input box already showed also counts when the prompt is exactly those words then the reply's, whitespace aside (Claude takes them as one prompt). Each recorded prompt confirms one reply only. On the mailboxed path, the session's committed read confirms delivery | Yes for typed replies; no for mailboxed replies |
 | `unconfirmed` | On the typed path, the host typed it but saw no such prompt: the agent recorded something else, or the reply without all its files, the session ended, or nothing came within the wait below. At stage `mailboxed`, the reply is filed but unread. Never automatically retried | Yes for typed replies; no for mailboxed replies |
 | `stale` | The session has ended, or its process has | No |
-| `busy` | An answer or another reply to this session is being typed | No |
+| `busy` | An answer or another reply to this session is being typed. A person's reply first waits up to 30 seconds for an agent's message being typed into the session, and no agent message starts while it waits | No |
 | `refused` | The host will not type it: an invalid reply (above), **a question or permission prompt pending in the session** (the words would answer it, and Enter accept it; answer it first, at the machine for one marked `answerAtMachine`), a transcript the host cannot read to rule that out, an attachment the host does not hold (expired, removed, sent by another device, still arriving, or gone with an earlier reply) or cannot hand over, an elevated or otherwise unreachable session, an agent or platform without delivery yet, or agent-ha-bridge active for this user | No |
 
 #### Reply stages

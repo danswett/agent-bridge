@@ -310,6 +310,8 @@ public sealed partial class ReplyService : ISessionReplier
     // are logged, the last of them naming the quiet; then one line per StaleEvery, each naming the first and latest attempt;
     // the run's end says how long it was. A stale run is a symptom to see once, not a log flood (tester log 2026-12-14).
     internal const int StaleLogged = 3, StaleEvery = 30;
+    // How long a person's reply waits for an agent's delivery to finish typing into the same session before it is busy.
+    internal static readonly TimeSpan PersonClaimPatience = TimeSpan.FromSeconds(30);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int Count, Guid First)> staleRuns = new(StringComparer.Ordinal);
 
     (bool Quiet, string Note) StaleStreak(string target, Guid attempt, bool stale)
@@ -371,10 +373,20 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 return Refused($"replying is not supported for {session.Agent.ToString().ToLowerInvariant()} yet; reply at the machine");
             }
-            if (!gate.TryClaim(session.Id, key)) { return Busy(); }
+            // Owner priority (m125): a person's direct reply waits out an agent's delivery that is typing; agent text yields to it.
+            var waits = person && request.HandoffText is null;
+            if (!(waits ? await gate.ClaimForPersonAsync(session.Id, key, PersonClaimPatience)
+                : !person && request.Sender is not { Owner: true } ? gate.TryClaimYielding(session.Id, key) : gate.TryClaim(session.Id, key)))
+            { return Busy(); }
             Claim? claim = null;
             try
             {
+                if (waits)
+                {
+                    // The wait may have outlived the session or its process: deliver to the session as it is now.
+                    if (source.GetForDelivery(request.Id) is not { } now || now.Id != session.Id || now.Agent != session.Agent) { return Stale("the session has ended"); }
+                    session = now;
+                }
                 if (session.Question is { } asking) { return Asking(asking); }
                 if (LaunchHeld?.Invoke(session.Id) is { } held) { return Refused(held); }
                 if (Mailbox?.Route(request, person, session, peer, source, guard) is { } mailed) { return mailed; }
@@ -1020,6 +1032,7 @@ public sealed partial class ReplyService : ISessionReplier
         // Whether a send before this one went: a refusal then is no longer "nothing typed".
         var sent = false;
         bool working;
+        string? before = null;
         try
         {
             await RefreshFenceAsync(refreshCurrent);
@@ -1047,8 +1060,8 @@ public sealed partial class ReplyService : ISessionReplier
             }
             // Codex shows whether its box is empty in its footer. Claude shows a suggested next
             // prompt in an empty box, which a screen read cannot tell from typed words, so its
-            // box is typed into whatever it shows: words someone left there would go with the
-            // reply, and Claude's record of them would leave the reply unconfirmed.
+            // box is typed into whatever it shows: words someone left there go with the reply as
+            // one prompt, which confirms the reply only when it is exactly those words then the reply's (m125).
             // claudeBusyQueue (#3828, slice C): Claude's suggestion cannot be told from typed words, so the box must be positively empty or show exactly the known hint.
             // #4791: a box under a labeled rule was refused outright before, so words in one are never typed after.
             if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)
@@ -1064,6 +1077,8 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 return Done(Refused($"{name}'s input box at the machine holds a command that a reply would run; send or clear it there first"));
             }
+            // m125: words already in Claude's unlabeled box (a draft, or a delivery's leftover) go with the reply as one prompt.
+            before = agent == AgentKind.Claude && handoff is null && !box.Empty ? box.Content : null;
             // The agent only appends, and a line still being written at this point is not a
             // prompt typed now: reading from here, it does not parse.
             from = Jsonl.Length(transcript);
@@ -1154,12 +1169,12 @@ public sealed partial class ReplyService : ISessionReplier
                 // As for Copilot: anything the late watch sees past `from`, or cannot read, relinquishes the recovery Enter.
                 if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0) { watched?.Advance(); }
                 watched?.Observe();
-                return FirstOf(since.Prompts, plan.Says, p => p.At);
+                return FirstOf(since.Prompts, p => plan.Says(p) || before is not null && plan.SaysAfter(p, before), p => p.At);
             },
             async seen =>
             {
                 if (handoff is not null) { (watched, seen.Unchanged) = (seen, () => Unchanged(hook: false)); }
-                var confirmed = await ConfirmAgentAsync(agent, transcript, from, plan, timeline, seen);
+                var confirmed = await ConfirmAgentAsync(agent, transcript, from, plan, timeline, seen, before);
                 // MSGREL-4B: the whole handoff was typed and Enter went, but nothing was recorded since `from` (#5977 for Claude and Codex).
                 return handoff is null || stillCurrent is null || requestId is null || result.Status != InjectionStatus.Typed
                     || (result.SubmitWritten ?? result.EnterWritten) == false || confirmed.Outcome != AnswerOutcome.Unconfirmed
@@ -1273,7 +1288,7 @@ public sealed partial class ReplyService : ISessionReplier
 
     // Watches the agent's record for the prompt that is this reply, and the files it took in.
     // Claude records a reply it queues at once, but reads its files only when it takes it.
-    async Task<ReplyResult> ConfirmAgentAsync(AgentKind agent, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Seen seen)
+    async Task<ReplyResult> ConfirmAgentAsync(AgentKind agent, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Seen seen, string? before = null)
     {
         var name = agent == AgentKind.Claude ? "Claude" : "Codex";
         var started = options.Time.GetTimestamp();
@@ -1291,9 +1306,11 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 if (mine is null)
                 {
-                    if (!plan.Says(prompt)) { other = true; continue; }
+                    var merged = !plan.Says(prompt);
+                    if (merged && (before is null || !plan.SaysAfter(prompt, before))) { other = true; continue; }
                     if (!TakePrompt(transcript, prompt.Offset)) { continue; }
                     mine = prompt.Offset;
+                    if (merged) { log($"{name} recorded a reply as one prompt with the words its input box already held before it"); }
                     seen.At ??= timeline.Elapsed();
                     timeline.Recorded(prompt.At);
                 }
