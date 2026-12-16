@@ -816,6 +816,10 @@ async Task<int> ServeAsync(HostHandover handover)
         var deaf = new DeafSessionWatch(source, Fenced(new WorkerInjector(log: Log)), stops, launcher, log: Log);
         deafReplies.Measured = deaf.NoteReplyAsync;
         source.Changed += (_, change) => { if (change.Session is { } changed) { _ = deaf.NoteSessionAsync(changed); } };
+        // #7947: a Codex question asked through its code-mode tool is in no transcript; it is read from the screen, to list only.
+        var codexScreenQuestions = new AgentBridge.Host.Delivery.Codex.CodexScreenQuestions(source, Fenced(new WorkerInjector(log: Log)), log: Log);
+        source.ScreenQuestion = codexScreenQuestions.Get;
+        source.Changed += (_, change) => { if (change.Session is { } changed) { _ = codexScreenQuestions.NoteSessionAsync(changed); } };
     }
     // Folder-trust questions answered by a person from their devices, where config.json allows it.
     var trustAnswers = new FolderTrustAnswers(identity.Key, launcher, Log) { Trust = trustedPeers };

@@ -95,6 +95,32 @@ public sealed record CodexQuestionScreen(IReadOnlyList<ScreenRow> Rows, int Firs
         return (new([.. Enumerable.Range(question - 1, footer - question + 2).Select(i => new ScreenRow(i, rows[i].TrimEnd(' ')))], first, count, marked, footer), null);
     }
 
+    // The prompt recognised with nothing known of the call (a code-mode call, whose arguments are JavaScript source the host
+    // never reads): the counter line, one row of question, a blank, rows numbered from 1 with the last "None of the above",
+    // a blank, and either of the prompt's footers. Enough to say a person is being asked and what; never enough to type on.
+    public static (string Text, IReadOnlyList<string> Labels)? Seen(IReadOnlyList<string> rows)
+    {
+        var counter = -1;
+        for (var i = rows.Count - 1; i >= 0 && counter < 0; i--) { if (rows[i].Trim(' ') == "Question 1/1 (1 unanswered)") { counter = i; } }
+        if (counter < 0 || counter + 3 >= rows.Count || rows[counter + 1].Trim(' ') is not { Length: > 0 } text || rows[counter + 2].Trim(' ').Length != 0) { return null; }
+        var labels = new List<string>();
+        var at = counter + 3;
+        for (; at < rows.Count; at++)
+        {
+            var row = rows[at].TrimEnd(' ');
+            if (!row.StartsWith(Mark, StringComparison.Ordinal) && !row.StartsWith(Unmarked, StringComparison.Ordinal)) { break; }
+            var number = (labels.Count + 1).ToString(CultureInfo.InvariantCulture) + ". ";
+            if (!row.AsSpan(Mark.Length).StartsWith(number, StringComparison.Ordinal)) { break; }
+            var rest = row[(Mark.Length + number.Length)..];
+            var gap = rest.IndexOf("  ", StringComparison.Ordinal);
+            labels.Add(gap < 0 ? rest : rest[..gap]);
+        }
+        if (labels.Count < 2 || labels[^1] != CodexQuestionForm.None || at + 1 >= rows.Count || rows[at].Trim(' ').Length != 0) { return null; }
+        var footer = rows[at + 1].Trim(' ');
+        if (footer != Footer0 && footer != "tab or esc to clear notes | enter to submit answer") { return null; }
+        return (text, [.. labels.Take(labels.Count - 1)]);
+    }
+
     // The same rows with the mark on another row of the list: what the screen must read once the walk has landed there.
     internal IReadOnlyList<ScreenRow> With(int marked) =>
         [.. Rows.Select(r => r.Row < FirstOption || r.Row >= FirstOption + Count ? r
@@ -150,6 +176,35 @@ public static class CodexQuestionRollout
     }
 
     public static CodexCallState Since(string path, string callId, long from) => Scan(path, callId, from, requireStart: false);
+
+    // The id of a code-mode call (custom_tool_call "exec") the rollout's last megabyte shows begun and not yet returned, in
+    // a turn not over: the only state in which Codex can be asking through it. Its input is never read. Null otherwise,
+    // and when the rollout cannot be read.
+    public static string? PendingCode(string path)
+    {
+        var length = Jsonl.Length(path);
+        string? pending = null;
+        return Jsonl.Lines(path, Math.Max(0, length - (1L << 20)), skipFirst: length > 1L << 20, Line) is null ? null : pending;
+
+        void Line(ReadOnlySpan<byte> bytes, long start)
+        {
+            var call = bytes.IndexOf("\"custom_tool_call"u8) >= 0;
+            if (!call && bytes.IndexOf("\"turn_aborted\""u8) < 0 && bytes.IndexOf("\"task_complete\""u8) < 0 && bytes.IndexOf("\"task_started\""u8) < 0) { return; }
+            JsonDocument doc;
+            try { doc = JsonDocument.Parse(bytes.ToArray()); }
+            catch (JsonException) { return; }
+            using (doc)
+            {
+                if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("payload", out var p) || p.ValueKind != JsonValueKind.Object) { return; }
+                switch (CodexQuestionForm.Str(p, "type"))
+                {
+                    case "custom_tool_call" when CodexQuestionForm.Str(p, "name") == "exec": pending = CodexQuestionForm.Str(p, "call_id"); break;
+                    case "custom_tool_call_output" when CodexQuestionForm.Str(p, "call_id") == pending: pending = null; break;
+                    case "turn_aborted" or "task_complete" or "task_started": pending = null; break;
+                }
+            }
+        }
+    }
 
     static CodexCallState Scan(string path, string callId, long from, bool requireStart)
     {
