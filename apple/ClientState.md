@@ -29,3 +29,11 @@ text taking precedence over a matching preview. A complete, durable snapshot
 can show that an entry left the queue. If the host disappears, the entry
 remains uncertain. An inbox receipt has a separate state. None of these
 transitions triggers delivery or replay.
+
+## Session counts and filtering
+
+A partial reconnect suppresses a new snapshot until every expected machine
+is live. The iOS app group snapshot holds counts, time and an optional demo
+flag. Its contents become stale after five minutes. Session links can open
+only the complete or waiting list. The Needs You filter remembers answered
+rows in memory until cleared and drops offline and ended sessions.

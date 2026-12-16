@@ -32,3 +32,32 @@ import Testing
     let sorted = SessionOrdering.sorted(entries, pinned: [], manualOrder: ["second:a", "first:b", "first:a"], sortOrder: "machine")
     #expect(sorted.map(\.id) == ["first:b", "first:a", "second:a"])
 }
+
+@MainActor @Test func needsYouKeepsAnsweredRowsInOrderUntilTheFilterIsCleared() throws {
+    let waiting = try #require(SampleSessions.sessions.first { $0.question != nil })
+    let entry = SessionEntry(session: waiting, host: nil)
+    let answered = try orderingEntry(waiting.id)
+    let others = try [orderingEntry("a"), orderingEntry("b")]
+    var filter = NeedsYouFilter()
+    let rows = [others[0], entry, others[1]]
+    #expect(rows.filter { filter.includes($0) }.map(\.id) == rows.map(\.id))
+    filter.set(true, waiting: [others[0].id])
+    #expect(rows.filter { filter.includes($0) }.map(\.id) == [others[0].id, entry.id])
+    filter.remember([entry.id])
+    #expect(filter.includes(answered))
+    filter.set(false, waiting: [])
+    #expect(filter.includes(others[1]))
+    filter.set(true, waiting: [])
+    #expect(!filter.includes(answered))
+}
+
+@MainActor @Test func needsYouExcludesOfflineAndEndedSessionsEvenWithRetainedQuestions() throws {
+    let waiting = try #require(SampleSessions.sessions.first { $0.question != nil })
+    let host = HostStore(id: "offline", name: "Offline", isLocal: false) { throw RelayError.disconnected }
+    let offline = SessionEntry(session: waiting, host: host)
+    let ended = SessionEntry(session: waiting, host: nil, ended: true)
+    var filter = NeedsYouFilter()
+    filter.set(true, waiting: [offline.id, ended.id])
+    #expect(!offline.needsYou && !ended.needsYou)
+    #expect(!filter.includes(offline) && !filter.includes(ended))
+}
