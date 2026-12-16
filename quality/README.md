@@ -670,13 +670,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      repeating the same mirror. Downloads get three attempts on Azure and six on Canonical, with 5/20/30-second backoff, and from the second attempt on Canonical apt is given the next listed mirror (the list is rotated).
      Updates get an initial attempt plus three retries with 15/30/60-second backoff for
      classified network errors and HTTP 429; this also admits transient errors from the
-     runner's existing `https://packages.microsoft.com/` feed, only during updates.
+     runner's existing `https://packages.microsoft.com/` feed, only during updates. On GitHub-hosted
+     runners the action moves the image's `microsoft-prod` source aside for its download and puts it back
+     after it (main run 49821222700: its index answered 403); none of the packages comes from it.
      Exhausted throttling or Microsoft-feed errors fail closed, even with cached debs,
      without switching Ubuntu mirrors. Mixed signature, hash, lock or other fatal errors
      still fail immediately. Canonical gets the same bounded network
      retries, then fails loudly with the attempt log; it never switches back to Azure.
      Archives only: cached apt lists are never restored. Every run requires live signed
-     `apt-get update` with runner keys, including Microsoft's feed; failed updates never install.
+     `apt-get update` with runner keys, including Microsoft's feed where it stays (self-hosted); failed updates never install.
      On non-forced hits, apt `--print-uris` with SHA256 and an empty archive directory supplies
      authenticated sizes/hashes. Verify ALL required debs, then copy ONLY those for `apt-get install --no-download`.
      Missing/invalid archives, weak hashes or planning failure discard the cache for authenticated downloads.
