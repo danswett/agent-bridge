@@ -115,6 +115,10 @@ for ab-ci-pr)`. Pushes are unchanged.
 and hosted together; a push runs all 13. The repository variable `AB_CI_PR_MAX_PARALLEL` (a whole number, 1-13) replaces the 7
 for pull requests; unset, 7 holds, and every selected shard still runs. It sheds hosted load in a burst: on Dec 15, 41
 hosted jobs (Pro's cap is 40) from about eight overlapping pull-request runs held Merge rule's hosted evaluate queued.
+While a release of main is in flight (the release hold's test, read by the `plan` job's `Release of main in flight` step
+with the run token), `AB_CI_PR_RELEASE_MAX_PARALLEL` (1-13; unset, 3) replaces it, so the release's hosted jobs aren't
+queued behind a pull-request burst (Dec 16: release 49731133829's hosted Ubuntu shards waited 35+ minutes). A failed read
+changes nothing.
 
 **Static main-push admission (`AB_CI_MAIN_PUSH_SHARDS`, Eng ruling Dec 14).** The check above runs hosted, because it
 holds the App key, so a main push's product waited for a hosted runner before any shard could start (Dec 14 burst: 17

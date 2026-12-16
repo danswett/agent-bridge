@@ -133,6 +133,60 @@ public class CiRunnerPoolTests
         Assert.EndsWith($"hosted fallback reason: {reason}", result.Summary);
     }
 
+    // Plan's release-in-flight step (product's PR max-parallel) applies the same test as the hold, with the run token: a failed or
+    // unparsable read writes nothing, so product's parallelism is unchanged.
+    [Theory]
+    [InlineData("Release dev a;in_progress;10;10", 0, "true")]
+    [InlineData("Release train a;queued;5", 0, "true")]
+    [InlineData("Release critical a;in_progress;300;20", 0, "true")]
+    [InlineData("21*Release dev a;waiting;30;30", 0, "true")]
+    [InlineData("Release none a;in_progress;2;2", 0, "false")]
+    [InlineData("Release dev a;completed;10;10", 0, "false")]
+    [InlineData("Release dev a;in_progress;240;240", 0, "false")]
+    [InlineData("", 0, "false")]
+    [InlineData("Release dev a;in_progress;10;10", 1, null)]
+    [InlineData("{not json", 0, null)]
+    public async Task Plan_reports_a_release_in_flight_for_a_pull_requests_parallelism(string runs, int fail, string? expected)
+    {
+        var plan = ((YamlSequenceNode)((YamlMappingNode)Jobs()["plan"])["steps"]).Children.Cast<YamlMappingNode>().Single(s => Text(s, "id") == "release-in-flight");
+        Assert.Equal("github.event_name == 'pull_request'", Text(plan, "if"));
+        Assert.Equal("true", Text(plan, "continue-on-error"));
+        Assert.Equal("${{ github.token }}", Text((YamlMappingNode)plan["env"], "GH_TOKEN"));
+        Assert.Equal("${{ steps.release-in-flight.outputs.release }}", Text((YamlMappingNode)((YamlMappingNode)Jobs()["plan"])["outputs"], "release"));
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var start = new ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
+            start.Environment["GH_TOKEN"] = "run-token";
+            start.Environment["REPO"] = "owner/repo";
+            start.Environment["RELEASES"] = DispatchRuns(runs);
+            start.Environment["RELEASES_FAIL"] = $"{fail}";
+            start.Environment["STEP_SCRIPT"] = Text(plan, "run");
+            start.Environment["GITHUB_OUTPUT"] = Path.Combine(folder, "output");
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
+                """
+                $ErrorActionPreference = 'Stop'
+                function gh {
+                  if ("$args" -notmatch '^api repos/owner/repo/actions/workflows/ci\.yml/runs\?event=workflow_dispatch&branch=main&per_page=(\d+)$') { throw "unexpected gh $args" }
+                  $perPage = [int]$Matches[1]
+                  $global:LASTEXITCODE = [int]$env:RELEASES_FAIL
+                  if ($env:RELEASES -and -not $env:RELEASES.StartsWith('{"total_count"')) { $env:RELEASES }
+                  elseif ($env:RELEASES) { $page = $env:RELEASES | ConvertFrom-Json; $page.workflow_runs = @($page.workflow_runs | Select-Object -First $perPage); $page | ConvertTo-Json -Depth 5 }
+                }
+                try { & ([scriptblock]::Create($env:STEP_SCRIPT)) } catch { exit 1 }
+                """ })
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(30000)) { process.Kill(entireProcessTree: true); throw new TimeoutException("Release step test timed out."); }
+            Assert.True((process.ExitCode == 0) == (expected is not null), await output + await error);
+            var written = Path.Combine(folder, "output");
+            Assert.Equal(expected is null ? [] : [$"release={expected}"], File.Exists(written) ? File.ReadAllLines(written) : []);
+        }
+        finally { Fixture.Delete(folder); }
+    }
+
     // The release pool (ab-ci-rel-vmN-*, ab-ci-rel-linux-vmN-*) shares the VMs: its busy runners count against their VM's cap,
     // and its idle ones, with none of the pools' labels, are never admitted. A plan on a release runner is excluded like any.
     [Theory]
