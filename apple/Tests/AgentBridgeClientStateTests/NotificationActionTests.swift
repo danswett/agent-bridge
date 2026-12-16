@@ -342,3 +342,39 @@ private actor NoticeHost {
     #expect(feedback.status == nil)
     #expect(feedback.unsentResponse == nil)
 }
+
+@Test func notificationBurstBuildsOnlyOneCategorySetUntilAnActionChanges() throws {
+    var registry = BridgeNoticeActionRegistry()
+    let notices = try (0 ... 64).map { try actionNotice(actionSession(questionID: "q\($0)")) }
+    for notice in notices { registry.register(notice, scope: "one") }
+    var builds = 0
+    for _ in 0 ..< 64 {
+        if let snapshot = registry.takeCategoryUpdate() {
+            #expect(snapshot.count == 64)
+            builds += 1
+        }
+    }
+    #expect(builds == 1)
+    registry.remove(notices[64].id)
+    #expect(registry.takeCategoryUpdate() == nil)
+    registry.remove(notices[0].id)
+    #expect(registry.takeCategoryUpdate()?.count == 63)
+    for notice in notices { registry.remove(notice.id) }
+    #expect(registry.takeCategoryUpdate()?.isEmpty == true)
+}
+
+@Test func notificationCategoriesReflectReplacementAndConsumptionButNotARejectedPress() throws {
+    var registry = BridgeNoticeActionRegistry()
+    let notice = try actionNotice()
+    registry.register(notice, scope: "a")
+    let old = try #require(registry.takeCategoryUpdate()?[notice.id])
+    registry.register(notice, scope: "b")
+    let fresh = try #require(registry.takeCategoryUpdate()?[notice.id])
+    #expect(old.token != fresh.token)
+    #expect(registry.consume(identifier: notice.id, token: old.token.uuidString, machine: "m", session: "s", action: "choice.0", text: nil) == nil)
+    #expect(registry.takeCategoryUpdate() == nil)
+    #expect(registry.consume(identifier: notice.id, token: fresh.token.uuidString, machine: "m", session: "s", action: "choice.0", text: nil) != nil)
+    registry.remove(notice.id)
+    #expect(registry.takeCategoryUpdate()?.isEmpty == true)
+    #expect(registry.takeCategoryUpdate() == nil)
+}

@@ -343,7 +343,8 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
     }
 
     private func refreshCategories() {
-        center.setNotificationCategories(Set(actionRegistry.bindings.values.map { Self.category(notice: $0.notice, token: $0.token) }))
+        guard let bindings = actionRegistry.takeCategoryUpdate() else { return }
+        center.setNotificationCategories(Set(bindings.values.map { Self.category(notice: $0.notice, token: $0.token) }))
     }
 
     static func category(notice: BridgeSessionNotice, token: UUID) -> UNNotificationCategory {
