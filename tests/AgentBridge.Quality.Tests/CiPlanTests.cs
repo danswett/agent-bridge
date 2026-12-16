@@ -516,6 +516,23 @@ public class CiPlanTests
         Assert.Empty(problems.Select(p => p.Message));
     }
 
+    // The coalesce job reads the plan's list of runs, not a selection, so it is held to its own shape instead.
+    [Theory]
+    [InlineData("    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''", "    if: needs.plan.outputs.coalesce != ''")]
+    [InlineData("    needs: plan\n    if: github.event_name == 'push'", "    needs: [plan, product]\n    if: github.event_name == 'push'")]
+    [InlineData("    timeout-minutes: 3\n    continue-on-error: true\n", "    timeout-minutes: 3\n")]
+    public void The_coalesce_job_that_strays_from_its_shape_is_reported(string from, string to)
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var text = File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml")).Replace("\r\n", "\n", StringComparison.Ordinal);
+        Assert.Equal(1, text.Split(from).Length - 1);
+
+        var problems = CiPlan.Check(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")), text.Replace(from, to, StringComparison.Ordinal));
+
+        Assert.Equal(["ci.yml coalesce must need exactly [plan], run only if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != '', and continue on error"],
+            problems.Select(p => p.Message));
+    }
+
     [Theory]
     [InlineData("app")]
     [InlineData("app-installer")]
