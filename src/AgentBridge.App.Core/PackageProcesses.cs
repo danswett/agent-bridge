@@ -39,7 +39,7 @@ public static partial class PackageProcesses
             if (kind is null) { continue; }
             if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
                 && !stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
-            // A CLI run (send, inbox read, fleet list, mcp) is a client of a host, not a profile's serving host.
+            // A CLI run (send, inbox, fleet, status, mcp, ...) is a client of a host, not a profile's serving host.
             if (kind == "host" && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
             // Its pipe, not whether this process may look at it, says whose host it is: the update
             // holds and then restores it as one of the installation's transaction.
@@ -59,7 +59,7 @@ public static partial class PackageProcesses
     }
 
     // CLI runs of this installation other than mcp children (which live as long as their session): a
-    // bounded wait for them to end lets a send or inbox read finish before Update.exe ends the package.
+    // bounded wait for them to end lets a send or inbox read finish; Update.exe ends any that remain before Update.exe ends the package.
     public static async Task ClientsEndedAsync(TimeSpan most, CancellationToken ct = default)
     {
         var until = DateTimeOffset.UtcNow + most;
@@ -71,7 +71,7 @@ public static partial class PackageProcesses
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
         return running.Where(p => p.Pid != ownPid && p.Image is not null && p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
-            && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine) && NativeHostProcesses.PlainArguments(p.CommandLine)?.FirstOrDefault() != "mcp")
+            && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine) && NativeHostProcesses.Verb(p.CommandLine) != "mcp")
             .Select(p => p.Pid);
     }
 

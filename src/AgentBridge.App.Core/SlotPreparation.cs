@@ -27,7 +27,8 @@ public static class SlotPreparation
         "Assets/Fonts/SlipgatesSans-OFL.txt", "Assets/Fonts/SlipgatesMono.ttc", "Assets/Fonts/SlipgatesMono-OFL.txt",
         "coreclr.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll"];
 
-    // Preparation has no activation side effects. Existing slots are only read, never repaired.
+    // Preparation has no activation side effects. Existing slots are only read here; launch repair (SlotPointer.Restore)
+    // moves a damaged slot aside before preparing it again.
     public static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity) =>
         Prepare(root, version, package, digest, releaseIdentity, static path =>
         { if (!PrivateFolder.IsPrivate(path)) throw new IOException("Slot staging is not private; no slot is prepared."); });

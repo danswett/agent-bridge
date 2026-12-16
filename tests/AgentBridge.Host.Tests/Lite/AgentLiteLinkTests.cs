@@ -3,6 +3,23 @@ using Xunit;
 
 public partial class AgentLiteSenderTests
 {
+    // #7833: an unanswered or refused handshake reached a remote launch as "unconfirmed", though nothing had been sent.
+    public static TheoryData<Exception> OpenFaults => new()
+    {
+        new TimeoutException("the peer did not answer"), new InvalidOperationException("handshake refused"),
+        new System.Security.Cryptography.CryptographicException("bad handshake"), new IOException("peer is not connected"),
+        new OperationCanceledException("the hub closed"),
+    };
+
+    [Theory, MemberData(nameof(OpenFaults))]
+    public async Task A_request_whose_channel_never_opened_reads_as_the_peer_offline_whatever_the_fault(Exception fault)
+    {
+        var offline = await Assert.ThrowsAsync<LitePeerOfflineException>(() => RelayLiteLink.OpenedForRequestAsync(Task.FromException<int>(fault)));
+
+        Assert.Equal(fault.Message, offline.Message);
+        Assert.Equal(42, await RelayLiteLink.OpenedForRequestAsync(Task.FromResult(42)));
+    }
+
     [Fact]
     public async Task An_opened_link_sends_once_and_closes_before_returning_the_acknowledgement()
     {
