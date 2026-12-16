@@ -117,7 +117,8 @@ This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4
 | Copilot CLI | Permission prompts: a shell command, path access, a file edit or read, a URL, an MCP tool, a custom tool | Yes, beyond agent-ha-bridge (below): approve once or deny. Refused, `answerAtMachine`, when `permissions.remoteApproval` is off. A character not drawn where it runs and a right-to-left letter are shown escaped (#220); such an approval carries `escaped`, and Approve on it takes the two-step confirmation from a person's device this machine approved, through the relay only, or is held at the machine by `permissions.escapedApproval` (#803, [v1-sessions.md](protocol/v1-sessions.md#escaped-approvals)). Deny goes as for any approval. While other permission requests wait, such a character in the text Copilot was given for any of them, the listed one's own included, makes the listed one `answerAtMachine`, Deny included, unless it is only in a path request's access kind (#690, below) |
 | Copilot CLI | Other permission prompts (hooks, memory, workflows, extensions), a request to run outside the sandbox, one whose details cannot be read | Refused, `answerAtMachine` |
 | Claude Code | `AskUserQuestion`, one to four questions, each one option (`choice`) or several (`multi`, at least one, the first nine rows) | Yes |
-| Claude Code | Free text in `AskUserQuestion` ("Type something") | Refused: no field offers `allowOther` (below) |
+| Claude Code | Free text in `AskUserQuestion` ("Type something else"), one question of one option (`choice`) | Yes, `allowOther`: up to 64 characters, each a cell wide, typed only into the prompt as it is read on screen (#7947, below) |
+| Claude Code | Free text in any other `AskUserQuestion` (several questions, or `multi`) | Refused: no field offers `allowOther` (below) |
 | Claude Code | More than four questions, a question without options, two questions with the same text | Refused, `answerAtMachine` |
 | Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort |
 | Codex | An approval its `PermissionRequest` hook recorded (`<id>.approval.json`) | Yes: approve or deny, always `unconfirmed` (below). Its message is the whole command, fenced; a marker holding only the hook's 300-character preview (agent-ha-bridge's hook, an older host) or a command past 16,384 characters is `truncated`, and refused like any truncated question (#209). One whose `tool_input` holds anything but the command and its description (an MCP tool's `host`, a `workdir`), or a network approval (`description` `network-access <target>`), is answered at the machine (#338). One the host escaped anything in carries `escaped`, and Approve on it takes the same two-step confirmation as a Copilot permission prompt's, which names the approval's `<DecisionId>#<digest>` id (#803, #958) |
@@ -131,11 +132,13 @@ the machine.", after "Answer at the machine · *machine*". It changes no deliver
 These are what agent-ha-bridge answers, with two deliberate gaps and one deliberate
 addition. The addition, at the user's request: Copilot's permission prompts, which
 agent-ha-bridge only mirrors as an alert. The gaps: Claude's free
-text: agent-ha-bridge's only walk to "Type something" presses Down two rows past the
-options, Enter, the words and Enter, and its own code marks that path "not re-verified"
-(its README says `AskUserQuestion` never ran against a real question); a walk that misses
-answers in the person's name. And a Claude multi-select left empty, which agent-ha-bridge
-refuses for Claude too. Both can be added once walked live.
+text for several questions or a list of several options: agent-ha-bridge's only walk to
+"Type something" presses Down two rows past the options, Enter, the words and Enter, and
+its own code marks that path "not re-verified" (its README says `AskUserQuestion` never
+ran against a real question); a walk that misses answers in the person's name. One
+question of one option was walked live (Claude Code 2.1.340, #7947) and takes the words;
+the other shapes were captured but are not planned yet. And a Claude multi-select left
+empty, which agent-ha-bridge refuses for Claude too; it can be added once walked live.
 
 macOS and Linux do not offer `sessions.answer` yet (tmux delivery comes later); an answer
 sent anyway is refused with "not supported on this platform yet".
@@ -766,6 +769,21 @@ order, committed with its own Enter:
   toggles were dropped), then Down once per row, the options plus "Type something", lands
   on Submit, and Enter presses it. agent-ha-bridge verified this against Claude Code
   2.1.273: `2`, `3` and four Downs recorded "Billing, Search".
+* **Words of your own** (#7947; one question of one option only). The prompt draws a row
+  after its last option, numbered like one: "Type something else". As captured from
+  Claude Code 2.1.340: Down from the last option lands on it; there the footer reads
+  "Enter to submit" in place of "Enter to select"; words typed replace the row's label in
+  place; Enter submits them and the transcript records them as the question's answer. The
+  host reads the screen in the typing turn and types only if the prompt is on it exactly
+  as captured (the question on one row, each option in order, the selection on the first,
+  that row, the footer). Then three sends, each held to the screen by the worker just
+  before its first key: Down once per option, while every row from the question to the
+  footer still reads as it was read; the words, once that row is the selected one and the
+  footer offers to submit; Enter, once the row reads as exactly the words. A send whose
+  rows do not hold types nothing more: the answer is refused if no key had gone, and
+  unconfirmed otherwise, with the prompt left for the person at the machine. Refused before any key: more than 64 characters (whether
+  a long answer wraps or scrolls has not been captured), and a character that is not one
+  cell wide (an emoji, a combining mark, a format character).
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
   is recorded for the call 1.5 s after the keys, and the transcript still shows it
   unanswered, the host presses Enter once, with the same last checks as the answer. Never

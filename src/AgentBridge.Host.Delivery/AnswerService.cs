@@ -389,9 +389,11 @@ public sealed class AnswerService : ISessionAnswerer
             case "claude":
                 return () =>
                 {
+                    // Words of the person's own (#7947) were planned from the screen; read again later, only what Claude should
+                    // have recorded for them matters.
                     if (ClaudeTranscript.Find(at.Transcript, at.Call).Input is not { } input
                         || ClaudeForm.Read(input).Form is not { } form
-                        || ClaudePlanner.Plan(form, asked).Plan is not { } plan) { return Task.FromResult<AnswerResult?>(null); }
+                        || (ClaudeOther.Asked(form, asked) ? ClaudeOther.Expected(form, asked) : ClaudePlanner.Plan(form, asked).Plan) is not { } plan) { return Task.FromResult<AnswerResult?>(null); }
                     return Task.FromResult(LateClaude(at.Transcript, at.Call, at.Offset, plan, timeline));
                 };
             default:
@@ -1835,7 +1837,18 @@ public sealed class AnswerService : ISessionAnswerer
             var (form, unreadable) = ClaudeForm.Read(input);
             if (form is null) { return Refused(unreadable!); }
             if (!form.Matches(question)) { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
-            var (planned, problem) = ClaudePlanner.Plan(form, request);
+            ClaudePlan? planned;
+            string? problem;
+            if (ClaudeOther.Asked(form, request))
+            {
+                // Words of the person's own (#7947) go only into the prompt as it is read on screen now, in this typing turn:
+                // each of their sends is held to those rows, so nothing is typed into a prompt that cannot be recognised.
+                if (await ReadRowsAsync(pid) is not { } rows) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
+                var (screen, unseen) = ClaudeOther.Read(rows, form.Fields[0]);
+                if (screen is null) { return Refused(unseen!); }
+                (planned, problem) = ClaudeOther.Plan(form, request, screen);
+            }
+            else { (planned, problem) = ClaudePlanner.Plan(form, request); }
             if (planned is null) { return Refused(problem!); }
             (plan, from) = (planned, call.ScannedTo);
 

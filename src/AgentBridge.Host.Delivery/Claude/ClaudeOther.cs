@@ -87,17 +87,8 @@ public static partial class ClaudeOther
     // A send whose rows do not hold types nothing, and the prompt is left as it was for the person at the machine.
     public static (ClaudePlan? Plan, string? Problem) Plan(ClaudeForm form, AnswerRequest answer, ClaudeOtherScreen screen)
     {
-        if (form.Fields is not [{ Multi: false } field]) { return (null, "an answer of your own can be typed only into a question asked by itself; answer at the machine"); }
-        if (answer.Fields is null || !answer.Fields.TryGetValue(field.Name, out var value) || value.ValueKind != JsonValueKind.Object
-            || !value.TryGetProperty("other", out var other) || other.ValueKind != JsonValueKind.String)
-        { return (null, $"\"{field.Name}\": no answer of your own was given"); }
-        var words = InjectableText.Flatten(InjectableText.Collapse(other.GetString()!));
-        if (words.Length == 0) { return (null, $"\"{field.Name}\": the other answer is empty"); }
-        if (words.Length > MaxWords) { return (null, $"\"{field.Name}\": an answer of your own longer than {MaxWords} characters cannot be checked on Claude's screen; shorten it, or answer at the machine"); }
-        // Shown on a row and read back from it: a character with no cell of its own, or one that is not a character, cannot be.
-        if (words.Any(c => char.IsSurrogate(c) || c == '�' || char.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.PrivateUse
-            or UnicodeCategory.OtherNotAssigned or UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark))
-        { return (null, $"\"{field.Name}\": this answer holds characters that cannot be checked on Claude's screen; answer at the machine"); }
+        var (field, words, problem) = Words(form, answer);
+        if (field is null || words is null) { return (null, problem); }
         var row = $"{screen.Marked}{(field.Options.Count + 1).ToString(CultureInfo.InvariantCulture)}. ";
         ScreenRowCheck[] submits = [new(screen.FooterRow, ScreenCheck.WithAny, ["Enter to submit"]), new(screen.FooterRow, ScreenCheck.WithNone, ["Enter to select"])];
         KeySend[] sends =
@@ -107,6 +98,33 @@ public static partial class ClaudeOther
             new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [new(screen.OtherRow, row + words)], submits),
         ];
         return (new(new KeyPlan(sends), [(field.Name, words)]), null);
+    }
+
+    // Whether the answer is words of the person's own for a question asked by itself: what AnswerService sends this
+    // way. Anything else (several questions, a list of several choices) goes to ClaudePlanner, which refuses the words.
+    public static bool Asked(ClaudeForm form, AnswerRequest answer) =>
+        form.Fields is [{ Multi: false } field] && answer.Fields is { } given && given.TryGetValue(field.Name, out var value)
+        && value.ValueKind == JsonValueKind.Object && value.TryGetProperty("other", out _);
+
+    // What Claude should record for the words, with no keys: for an answer already typed that is read again later
+    // (a resend, a restart), when there is no screen to plan from and nothing more to type.
+    public static ClaudePlan? Expected(ClaudeForm form, AnswerRequest answer) =>
+        Words(form, answer) is ({ } field, { } words, _) ? new(new KeyPlan([]), [(field.Name, words)]) : null;
+
+    static (ClaudeField? Field, string? Words, string? Problem) Words(ClaudeForm form, AnswerRequest answer)
+    {
+        if (form.Fields is not [{ Multi: false } field]) { return (null, null, "an answer of your own can be typed only into a question asked by itself; answer at the machine"); }
+        if (answer.Fields is null || !answer.Fields.TryGetValue(field.Name, out var value) || value.ValueKind != JsonValueKind.Object
+            || !value.TryGetProperty("other", out var other) || other.ValueKind != JsonValueKind.String)
+        { return (null, null, $"\"{field.Name}\": no answer of your own was given"); }
+        var words = InjectableText.Flatten(InjectableText.Collapse(other.GetString()!));
+        if (words.Length == 0) { return (null, null, $"\"{field.Name}\": the other answer is empty"); }
+        if (words.Length > MaxWords) { return (null, null, $"\"{field.Name}\": an answer of your own longer than {MaxWords} characters cannot be checked on Claude's screen; shorten it, or answer at the machine"); }
+        // Shown on a row and read back from it: a character with no cell of its own, or one that is not a character, cannot be.
+        if (words.Any(c => char.IsSurrogate(c) || c == '�' || char.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.PrivateUse
+            or UnicodeCategory.OtherNotAssigned or UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark))
+        { return (null, null, $"\"{field.Name}\": this answer holds characters that cannot be checked on Claude's screen; answer at the machine"); }
+        return (field, words, null);
     }
 
     [GeneratedRegex(@"^(> )?\d+\. ", RegexOptions.CultureInvariant)]
