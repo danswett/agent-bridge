@@ -115,6 +115,10 @@ for ab-ci-pr)`. Pushes are unchanged.
 and hosted together; a push runs all 13. The repository variable `AB_CI_PR_MAX_PARALLEL` (a whole number, 1-13) replaces the 7
 for pull requests; unset, 7 holds, and every selected shard still runs. It sheds hosted load in a burst: on Dec 15, 41
 hosted jobs (Pro's cap is 40) from about eight overlapping pull-request runs held Merge rule's hosted evaluate queued.
+While a release of main is in flight (the release hold's test, read by the `plan` job's `Release of main in flight` step
+with the run token), `AB_CI_PR_RELEASE_MAX_PARALLEL` (1-13; unset, 3) replaces it, so the release's hosted jobs aren't
+queued behind a pull-request burst (Dec 16: release 49731133829's hosted Ubuntu shards waited 35+ minutes). A failed read
+changes nothing.
 
 **Static main-push admission (`AB_CI_MAIN_PUSH_SHARDS`, Eng ruling Dec 14).** The check above runs hosted, because it
 holds the App key, so a main push's product waited for a hosted runner before any shard could start (Dec 14 burst: 17
@@ -148,7 +152,7 @@ while their `quality-gate` jobs drained, and spilled the next run's shards to a 
 more it outputs `main-spill=true`,
 and this run's Windows shards and `product-complete` go hosted, whether the static list, `runner-pool`'s admission or an unset `AB_CI_RUNNER_POOLS` would have
 placed them (`plan` itself,
-already running, stays). Unset or empty is
+already running, stays; `product-complete` takes the release pool instead while no release is in flight and `AB_CI_COMPLETE_ON_RELEASE` is `true`, below). Unset or empty is
 the kill switch. A failed or malformed runs-page read writes nothing, which keeps the run on the pool. The Linux list and pull
 requests are unchanged.
 
@@ -190,8 +194,16 @@ No machine is hardcoded; the inventory is GitHub's.
 Release dispatches (`release=dev|train` or `critical-release`) queued for hosted runners behind PR and main CI, so the
 Chief and owner approved a pool only they use. Windows runners `ab-ci-rel-vmN-*` carry `[self-hosted, windows, x64,
 ab-ci-release]` and Linux runners `ab-ci-rel-linux-vmN-*` carry `[self-hosted, linux, x64, ab-ci-release]`, with no
-`ab-ci`, `ab-ci-main`, `ab-ci-pr` or `ab-ci-linux` label: `ab-ci-smoke.yml` (bare `ab-ci`) and every push and pull
-request never select them, and `runner-pool` never admits them. A dispatch takes the pool only with the boolean input
+`ab-ci`, `ab-ci-main`, `ab-ci-pr` or `ab-ci-linux` label: `ab-ci-smoke.yml` (bare `ab-ci`) and every pull request
+never select them, and `runner-pool` never admits them. The one push job that does is `product-complete` on a main push
+while `plan`'s `release-in-flight` read found no release of main in flight (Chief interim, Dec 16: it queued 8-33 minutes
+behind `ab-ci-main`'s shards while this pool sat idle), spilled or not. That read runs on a main push only with the repository
+variable `AB_CI_COMPLETE_ON_RELEASE` `true`. Nothing checks that this pool has a runner online, so while it has none, clear
+the variable, or main pushes' `product-complete` (and `main_green`) waits. A release in flight, a failed read or the variable
+unset keeps its `ab-ci-main` route (hosted once spilled). Plan's `Product-complete on the release pool` step records the
+choice, so `main-spill` doesn't count such a run as holding `ab-ci-main` for its `product-complete`. `plan` stays on `ab-ci-main`: it is the first job, so nothing it could route on
+knows about a release yet. A release dispatched after that read can find `product-complete` (about a minute and a half) on one
+of its runners. A dispatch takes the pool only with the boolean input
 `use_ab_ci` ticked (the routing guard's one alternative; on by default, and `publish-pending`'s train sets it) and
 `AB_CI_SELF_HOSTED` `true`; otherwise the run is all hosted. Then `plan`, `product-complete` and every Windows product
 shard run on the Windows runners, with no idle check (the run skips `runner-pool` and `main-spill`) or per-VM cap (a shard

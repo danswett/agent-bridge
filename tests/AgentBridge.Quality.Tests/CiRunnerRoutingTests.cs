@@ -167,6 +167,33 @@ public sealed class CiRunnerRoutingTests
         }));
     }
 
+    // A main push's product-complete takes the release pool while plan read no release of main in flight, spilled or not; a release in
+    // flight, or a failed read (empty), keeps the route it had: ab-ci-main, or hosted once spilled. Pull requests, other branches and the
+    // master switch off stay hosted.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "true", "", "false", "ab-ci-release")]
+    [InlineData("push", "refs/heads/main", "true", "true", "false", "ab-ci-release")]
+    [InlineData("push", "refs/heads/main", "true", "", "true", "ab-ci-main")]
+    [InlineData("push", "refs/heads/main", "true", "true", "true", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "true", "", "", "ab-ci-main")]
+    [InlineData("push", "refs/heads/main", "true", "true", "", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/main", "false", "", "false", "ubuntu-latest")]
+    [InlineData("push", "refs/heads/other", "true", "", "false", "ubuntu-latest")]
+    [InlineData("pull_request", "refs/pull/1/merge", "true", "", "false", "ubuntu-latest")]
+    public void A_main_push_runs_product_complete_on_the_release_pool_while_no_release_is_in_flight(
+        string eventName, string gitRef, string enabled, string spill, string release, string expected)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(RepositoryWorkflow()));
+        var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
+        Assert.Equal(expected, Route(jobs, "product-complete", new Dictionary<string, string?>
+        {
+            ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["github.repository"] = "owner/repo",
+            ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? "owner/repo" : null,
+            ["vars.AB_CI_SELF_HOSTED"] = enabled, ["needs.plan.outputs.main-spill"] = spill, ["needs.plan.outputs.release"] = release,
+        }));
+    }
+
     // A release dispatched on main with use_ab_ci (the guard's one alternative, on by default) queues every Windows shard for the
     // release pool, admitted or not, whatever AB_CI_PR_SHARDS and AB_CI_RUNNER_POOLS say: never hosted, never ab-ci-main or
     // ab-ci-pr. AB_CI_SELF_HOSTED off (the master switch), unticked or another ref stays hosted; Ubuntu and Windows on Arm stay hosted.
@@ -318,6 +345,8 @@ public sealed class CiRunnerRoutingTests
     [Theory]
     [InlineData("((" + Guard + ") || " + RunnerRouting.Dispatch + ") && github.ref == 'refs/heads/main' && fromJSON(" + Control + ") || 'ubuntu-latest'", true)]
     [InlineData("((" + Guard + ") || " + RunnerRouting.Dispatch + ") && fromJSON(" + Linux + ") || 'ubuntu-latest'", true)]
+    [InlineData("((" + Guard + ") || " + RunnerRouting.Dispatch + ") && github.ref == 'refs/heads/main' && fromJSON(" + RunnerRouting.CompletePools + ") || 'ubuntu-latest'", true)]
+    [InlineData("vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON(" + RunnerRouting.CompletePools + ") || 'ubuntu-latest'", false)]
     [InlineData("vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON(" + Control + ") || 'ubuntu-latest'", false)]
     [InlineData("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && fromJSON(" + Linux + ") || 'ubuntu-latest'", false)]
     [InlineData("((" + Guard + ") || github.event_name == 'workflow_dispatch') && fromJSON(" + Control + ") || 'ubuntu-latest'", false)]
