@@ -6,6 +6,9 @@
     actor PreviewHost {
         private let stream = AsyncThrowingStream<BridgeEnvelope, any Error>.makeStream()
         private var sequence = 0
+        private var attachments = Set<String>()
+        private let previewQueued = ProcessInfo.processInfo.arguments.contains("--preview-queued")
+        private var queuedReply: (session: String, request: String, text: String, at: Date)?
         /// A launch can recreate the same demo ID. Keep its override independent
         /// of the agent's title, just as the host does across session updates.
         private var displayTitles: [String: JSONValue] = [:]
@@ -59,8 +62,8 @@
         private var sessions: [JSONValue] = {
             let json = #"""
             [
-              {"id":"preview-review","title":"Review the Apple clients","agent":"claude","status":"waiting","repository":"example/agent-bridge","branch":"apple-parity","updatedAt":"2026-11-02T21:00:00Z","activity":{"response":"## Ready for review\n\nThe native clients now share **encrypted connections**, session actions, and machine views.\n\n- macOS workbench\n- iPhone and iPad layouts\n- Capability-gated controls"},"question":{"id":"preview-question","kind":"form","message":"Which client should receive the next visual review?","fields":[{"name":"platform","title":"Client","type":"choice","required":true,"allowOther":true,"options":[{"value":"mac","label":"macOS (Recommended)"},{"value":"ipad","label":"iPadOS"}]}]}},
-              {"id":"preview-build","title":"Build protocol compatibility tests","agent":"codex","status":"working","repository":"example/agent-bridge","updatedAt":"2026-11-02T20:58:00Z","activity":{"response":"Checking encrypted channels and request ordering.","currentTool":{"name":"swift test","summary":"Running protocol fixtures","status":"running"}}}
+              {"id":"preview-review","title":"Review the Apple clients","agent":"claude","status":"waiting","repository":"example/agent-bridge","branch":"apple-parity","updatedAt":"2026-11-02T21:00:00Z","question":{"id":"preview-question","kind":"form","message":"Which client should receive the next visual review?","fields":[{"name":"platform","title":"Client","type":"choice","required":true,"allowOther":true,"options":[{"value":"mac","label":"macOS (Recommended)"},{"value":"ipad","label":"iPadOS"}]}]}},
+              {"id":"preview-build","title":"Build protocol compatibility tests","agent":"codex","model":"GPT-5 Codex","status":"working","repository":"example/agent-bridge","updatedAt":"2026-11-02T20:58:00Z","activity":{"currentTool":{"name":"swift test","summary":"Running protocol fixtures","status":"running"}}}
             ]
             """#
             return (try? JSONDecoder().decode([JSONValue].self, from: Data(json.utf8))) ?? []
@@ -117,13 +120,32 @@
             return .object(page)
         }
 
+        private func queueSnapshot(for session: String) -> JSONValue {
+            var messages: [JSONValue] = []
+            if let reply = queuedReply, reply.session == session {
+                var preview = ""
+                for character in reply.text {
+                    guard !character.isNewline, preview.utf8.count + character.utf8.count <= 160 else { break }
+                    preview.append(character)
+                }
+                messages.append(.object([
+                    "request": .string(reply.request), "sender": .string("Demo client"),
+                    "queuedAt": .string(reply.at.ISO8601Format()), "ageSeconds": .number(max(0, floor(-reply.at.timeIntervalSinceNow))),
+                    "priority": .string("normal"), "sizeBytes": .number(Double(reply.text.utf8.count)), "preview": .string(preview),
+                ]))
+            }
+            return .object(["available": .bool(true), "durable": .bool(true), "count": .number(Double(messages.count)),
+                            "messages": .array(messages), "truncated": .bool(false)])
+        }
+
         private func respond(_ request: BridgeRequest) throws -> BridgeEnvelope {
             let result: JSONValue
             var updatedSession: JSONValue?
             switch request.op {
             case "hello": result = .object(["protocol": .number(1), "machine": .object(["id": .string("preview"), "name": .string("Demo machine"), "instance": .string("preview-only")]),
-                                            "capabilities": .array(["sessions.read", "sessions.history", "sessions.answer", "sessions.reply", "sessions.stop", "sessions.launch", "usage"].map(JSONValue.string))])
+                                            "capabilities": .array(["sessions.read", "sessions.history", "sessions.answer", "sessions.reply", "sessions.attach", "sessions.stop", "sessions.launch", "usage"].map(JSONValue.string))])
             case "sessions.subscribe": result = .object([:])
+            case "usage.subscribe" where previewQueued: throw RelayError.hostRefused
             case "usage.get", "usage.subscribe": result = .object(["agents": .array([])])
             case "session.history": result = try history(request)
             case "session.title":
@@ -134,6 +156,14 @@
                 displayTitles[id] = displayTitle
                 updatedSession = session
                 result = .object(["id": .string(id), "displayTitle": displayTitle])
+            case "attachment.start":
+                // Acknowledge metadata immediately so the demo never receives file contents.
+                guard let id = request.data["attachment"]?.string, let size = request.data["size"] else { throw RelayError.hostRefused }
+                attachments.insert(id)
+                result = .object(["received": size, "complete": .bool(true)])
+            case "attachment.discard":
+                let discarded = attachments.remove(request.data["attachment"]?.string ?? "") != nil
+                result = .object(["discarded": .bool(discarded)])
             case "session.get":
                 let base = sessions.first { $0["id"] == request.data["id"] } ?? .object([:])
                 if let agent = request.data["agent"]?.string {
@@ -144,6 +174,9 @@
                                                            "summary": .string("Protocol fixtures passed"), "startedAt": .string("2026-11-02T21:00:00Z"),
                                                            "endedAt": .string("2026-11-02T21:00:03Z")])])
                     fields["activity"] = .object(activity)
+                    if previewQueued, request.data["include"]?.string == "queue", let id = fields["id"]?.string {
+                        fields["queue"] = queueSnapshot(for: id)
+                    }
                     result = withDisplayTitle(.object(fields))
                 } else {
                     result = base
@@ -154,7 +187,41 @@
             case "session.launch": result = .object(["outcome": .string("started"), "session": .string("preview-new"), "reason": .string("Simulated launch. No process was started.")])
             case "session.stop":
                 result = request.data["confirm"] == nil ? .object(["outcome": .string("confirm"), "confirm": .string("preview-confirm"), "confirmSeconds": .number(30)]) : .object(["outcome": .string("ended"), "reason": .string("Simulated stop. No process was stopped.")])
-            case "session.answer", "session.reply": result = .object(["outcome": .string("delivered"), "reason": .string("Simulated delivery. No keys were sent.")])
+            case "session.answer": result = .object(["outcome": .string("delivered"), "reason": .string("Simulated delivery. No keys were sent.")])
+            case "session.reply":
+                guard let id = request.data["id"]?.string, let requestID = request.data["request"]?.string,
+                      let index = sessions.firstIndex(where: { $0["id"]?.string == id }),
+                      case var .object(fields) = sessions[index], fields["question"] == nil || fields["question"] == .null
+                else {
+                    result = .object(["outcome": .string("stale")])
+                    break
+                }
+                if conversations[id]?.contains(where: { $0.id == requestID }) != true {
+                    // A retry of the same queued request must not look like a
+                    // fresh delivery or advance the transcript.
+                    let text = request.data["text"]?.string ?? ""
+                    if previewQueued, queuedReply == nil || (queuedReply?.session == id && queuedReply?.request == requestID) {
+                        if queuedReply == nil { queuedReply = (id, requestID, text, Date()) }
+                        result = .object(["outcome": .string("queued")])
+                        break
+                    }
+                    let files = request.data["attachments"]?.array?.compactMap { $0["id"]?.string } ?? []
+                    guard attachments.isSuperset(of: files) else {
+                        result = .object(["outcome": .string("refused")])
+                        break
+                    }
+                    attachments.subtract(files)
+                    let turn = Turn(id: requestID, at: Date().ISO8601Format(), prompt: text.isEmpty ? "Sent an attachment" : text,
+                                    response: "I’ve added your message to this **demo conversation**. No live agent received it.")
+                    conversations[id, default: []].append(turn)
+                    var activity = turn.activity
+                    activity["background"] = fields["activity"]?["background"]
+                    fields["activity"] = .object(activity)
+                    fields["updatedAt"] = .string(turn.at)
+                    sessions[index] = .object(fields)
+                    updatedSession = sessions[index]
+                }
+                result = .object(["outcome": .string("delivered"), "reason": .string("Simulated delivery. No keys were sent.")])
             default: result = .null
             }
             let response = try envelope(.object(["re": .number(Double(request.id)), "ok": .bool(true), "result": result]))
