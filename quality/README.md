@@ -2278,11 +2278,13 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   those pull requests is a cluster, classified against main's newest 10 completed ci.yml push runs, newest first. In each
   run a test's outcome is its worst across every shard: every `coverage-OS-K` TRX is read (`test-hang-OS-K` where a shard has
   no coverage), a failure kept beside a passing retry in a green run counts as non-green, and the run counts as
-  incomplete when a read is capped, too large or fails, or a failed product shard left no artifact. **MAIN-RED**: main's newest run with the test failed it. **PR-LOCAL**: main
+  incomplete when a read is capped, too large or fails, or a product shard the run ran (green ones too) left no artifact. **MAIN-RED**: main's newest run with the test failed it. **PR-LOCAL**: main
   passed it in a run created before the cluster's newest pull request failure whose commit is an ancestor of every
   clustered pull request's head (the compare API's `ahead` or `identical`, once per commit and head), with no newer
   non-green result. **UNKNOWN**: anything else, including a newer timeout, error or incomplete run, which is never walked
-  past to an older pass. Every read is bounded: 150 API calls, 40 downloads a side, an artifact listed or downloaded over
+  past to an older pass. Every read is bounded: 150 API calls (downloads included), 40 downloads a side, each download's
+  `gh` child killed past 2 minutes with at most 64 KB of its stderr kept, only runs a check's URL names in this
+  repository, an artifact listed or downloaded over
   25 MB skipped, at most 200 zip entries, 50 MB inflated a TRX entry and 100 MB a run, and only `.trx` entries, streamed
   through `XmlReader` in memory (no DTDs, nothing extracted). What goes unread is warned about and listed as "coverage
   incomplete". It writes a table to the job summary (test, class, pull requests, main's evidence run, first seen), one
