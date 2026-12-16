@@ -11,6 +11,7 @@ namespace AgentBridge.App.Core.FleetView
     public sealed class FleetCardViewModel(FleetCard card, bool narrow) : Observable
     {
         bool runningOpen = !narrow, canRunOpen = !narrow, showAll;
+        FleetHealthLines health = FleetHealthLines.None;
         MachineRowViewModel? actions;
 
         public FleetCard Card
@@ -27,6 +28,16 @@ namespace AgentBridge.App.Core.FleetView
         // Health is not in the roster yet (#4974, F3): its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
         public string HealthText => card.Online ? "Not measured yet" : card.OfflineLine ?? "Offline";
         public string HealthIcon => MachineTile.Health(!card.Online, null).Icon;
+        // The figures and the measurement in words under it, from the load channel while the page is shown (FleetLoadWatch).
+        public FleetHealthLines Health
+        {
+            get => health;
+            internal set { if (health != value) { health = value; Raise(nameof(HealthFigures)); Raise(nameof(HealthNote)); Raise(nameof(FiguresShown)); Raise(nameof(FiguresGreyed)); } }
+        }
+        public string? HealthFigures => health.Figures;
+        public string? HealthNote => health.Note;
+        public bool FiguresShown => health.Figures is not null && !health.Greyed;
+        public bool FiguresGreyed => health.Figures is not null && health.Greyed;
         public bool HasRunning => card.Running is not null;
         public string RunningLine => card.Running?.Line ?? "";
 
@@ -98,7 +109,7 @@ namespace AgentBridge.App.Core
         public bool FleetShown
         {
             get => fleetShown;
-            set { if (Set(ref fleetShown, value) && value) { _ = ReadRosterAsync(); } }
+            set { if (Set(ref fleetShown, value)) { if (value) { _ = ReadRosterAsync(); } else { SyncFleetLoads(); } } }
         }
 
         // Narrower than 760 px: a new card's Running starts closed (ui.md §6.6.1 rule 10).
@@ -176,6 +187,7 @@ namespace AgentBridge.App.Core
             }
             var summary = FleetCardsShown ? page.Summary : FleetSummary;
             if (FleetPageSummary != summary) { FleetPageSummary = summary; Raise(nameof(FleetPageSummary)); }
+            SyncFleetLoads();
         }
     }
 }

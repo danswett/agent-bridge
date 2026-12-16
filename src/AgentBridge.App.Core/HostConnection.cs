@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.App.Core.FleetView;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -104,6 +105,8 @@ public sealed class HostConnection : IAsyncDisposable
     // as sent. They come only to the channels in a flow, and are not kept here: a code is the
     // sheet's for as long as it is open, and no one else's.
     public event Action<string, JsonElement>? AgentSignIn;
+    // Raised on the UI thread: a load.update on the channel followed now, to whoever subscribed (FleetLoadWatch).
+    public event Action<MachineLoad>? LoadUpdated;
 
     public bool Can(string capability) => Capabilities.Contains(capability);
 
@@ -795,6 +798,12 @@ public sealed class HostConnection : IAsyncDisposable
                     var name = ev.Name;
                     var data = ev.Data.Clone();
                     PostSessions(ch, () => AgentSignIn?.Invoke(name, data));
+                    break;
+                }
+            case FleetLoadWatch.UpdateEvent:
+                {
+                    var load = Received.Read<MachineLoad>(ev.Data);
+                    PostSessions(ch, () => LoadUpdated?.Invoke(load));
                     break;
                 }
             case UsageProtocol.Update:

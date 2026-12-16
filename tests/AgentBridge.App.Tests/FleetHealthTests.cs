@@ -1,0 +1,70 @@
+using System.Globalization;
+using AgentBridge.App.Core;
+using AgentBridge.App.Core.FleetView;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using Xunit;
+
+// Fleet Health figures (#7652, ui.md §6.6.1 rule 3): the lines under a card's Health word, from the machine's load on its end-to-end
+// channel while the page is shown. Unknown is left out, never 0; the age is the record's, never a timer's.
+public sealed class FleetHealthTests
+{
+    static readonly DateTimeOffset Now = new(2026, 12, 15, 22, 0, 0, TimeSpan.Zero);
+    const long Gb = 1024L * 1024 * 1024;
+
+    static MachineLoad Load(MachineLoadState state = MachineLoadState.Fresh, long? age = 12_000, double? cpu = 38, long? free = 9 * Gb + Gb / 10,
+        long? total = 32 * Gb, params SessionLoadState[] sessions) => new()
+    {
+        State = state,
+        AgeMs = age,
+        StaleAfterMs = 15_000,
+        Cpu = cpu is null ? null : new(cpu),
+        Memory = free is null && total is null ? null : new(total, free),
+        Sessions = [.. sessions.Select((s, i) => new SessionLoad { Session = $"s{i}", State = s })],
+    };
+
+    static FleetHealthLines Lines(MachineLoad? load) => FleetHealth.Lines(load, Now, TimeZoneInfo.Utc, CultureInfo.InvariantCulture);
+
+    [Fact]
+    public void Fresh_figures_say_what_the_host_sent_and_leave_out_what_it_did_not()
+    {
+        Assert.Equal(new("CPU 38% · 9.1 GB free of 32 GB", "Updated 12s ago", false), Lines(Load()));
+        Assert.Equal(new("9.1 GB free of 32 GB", "Updated just now", false), Lines(Load(cpu: null, age: 3_000)));
+        Assert.Equal(new("CPU 38% · 9.1 GB free", "Updated 12s ago", false), Lines(Load(total: null)));
+        Assert.Equal(new("CPU 0%", "Updated 12s ago", false), Lines(Load(cpu: 0, free: null, total: null)));
+        Assert.Equal(new(null, "Updated 12s ago", false), Lines(Load(cpu: 140, free: null, total: null)));
+        Assert.Equal(FleetHealthLines.None, Lines(null));
+    }
+
+    [Fact]
+    public void A_measurement_not_fresh_is_said_in_words_and_the_last_figures_are_greyed()
+    {
+        var partial = Load(MachineLoadState.Partial, sessions: [SessionLoadState.Fresh, SessionLoadState.Fresh, SessionLoadState.Partial]);
+        Assert.Equal("Partial · 2 of 3 sessions measured · Updated 12s ago", Lines(partial).Note);
+        Assert.Equal("Partial · Updated 12s ago", Lines(Load(MachineLoadState.Partial)).Note);
+        Assert.Equal(new("CPU 38% · 9.1 GB free of 32 GB", "Last measured 4 min ago", true), Lines(Load(MachineLoadState.Stale, age: 240_000)));
+        // The record's own age past its own limit is stale, as the host would call it next.
+        Assert.Equal("Last measured 20s ago", Lines(Load(age: 20_000)).Note);
+        Assert.Equal(new(null, "Can't be measured on this machine", false), Lines(Load(MachineLoadState.Unavailable)));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_watch_subscribes_takes_each_update_and_unsubscribes_when_the_card_goes()
+    {
+        await using var demo = DemoHost.Start(remote: true);
+        var ui = new LockedDispatcher();
+        await using var host = new HostConnection(ct => LocalClient.ConnectAsync(demo.Endpoint, TimeSpan.FromSeconds(1), ct), ui) { RetryDelay = TimeSpan.FromMilliseconds(100) };
+        host.Start();
+        var watch = new FleetLoadWatch(host);
+        await Wait.UntilAsync(() => watch.Load?.Cpu?.Percent == 38 && demo.LoadSubscribers == 1, "the subscribe's record");
+
+        await demo.SetLoadAsync(DemoHost.DemoLoad() with { State = MachineLoadState.Stale, AgeMs = 240_000 });
+        await Wait.UntilAsync(() => watch.Load?.State == MachineLoadState.Stale, "the pushed update");
+
+        watch.Dispose();
+        await Wait.UntilAsync(() => demo.LoadSubscribers == 0, "the unsubscribe");
+        await demo.SetLoadAsync(DemoHost.DemoLoad());
+        Assert.Equal(MachineLoadState.Stale, watch.Load?.State);
+    }
+}
