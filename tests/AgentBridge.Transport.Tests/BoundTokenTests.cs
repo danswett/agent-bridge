@@ -56,7 +56,32 @@ public sealed class BoundTokenTests
         Assert.Equal(boundTokens ? Wire.DeviceId(key.Public) : null, Claims(relay, again.Renewal!.Value.Token).Device);
         // Bound by that renewal, it gets its app a token on the same connection, without reconnecting.
         using var appKey = P256KeyPair.Generate();
-        Assert.Equal(boundTokens, await again.AppTokenAsync(Wire.DeviceId(appKey.Public)) is not null);
+        Assert.Equal(boundTokens, await again.AppTokenAsync(appKey.Public) is not null);
+    }
+
+    // Eng m210 (4): at most four app devices per host, and ten app tokens an hour; a fifth app key or an eleventh token is refused,
+    // and the kill switch stops them all.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_gets_tokens_for_at_most_four_apps_and_ten_an_hour_and_none_with_renewal_off()
+    {
+        await using var relay = await TestRelay.StartAsync(o => o.Roster.Backend = "memory");
+        var tokens = relay.App.Services.GetRequiredService<Tokens>();
+        using var hostKey = P256KeyPair.Generate();
+        var bound = tokens.Issue(new Account("84", "kai"), device: Wire.DeviceId(hostKey.Public)).Token;
+        await using var host = await RelayClient.ConnectAsync(relay.Url, bound, hostKey, "vm", "host", boundTokens: true);
+        var apps = Enumerable.Range(0, 5).Select(_ => P256KeyPair.Generate()).ToArray();
+        for (var i = 0; i < 4; i++) { Assert.NotNull(await host.AppTokenAsync(apps[i].Public)); }
+        Assert.Null(await host.AppTokenAsync(apps[4].Public));
+        for (var i = 0; i < 6; i++) { Assert.NotNull(await host.AppTokenAsync(apps[0].Public)); }
+        Assert.Null(await host.AppTokenAsync(apps[0].Public));
+        foreach (var a in apps) { a.Dispose(); }
+
+        await using var off = await TestRelay.StartAsync(o => { o.Roster.Backend = "memory"; o.TokenRenewal.Enabled = false; });
+        var offBound = off.App.Services.GetRequiredService<Tokens>().Issue(new Account("85", "lee"), device: Wire.DeviceId(hostKey.Public)).Token;
+        await using var offHost = await RelayClient.ConnectAsync(off.Url, offBound, hostKey, "vm", "host", boundTokens: true);
+        using var appKey = P256KeyPair.Generate();
+        Assert.Null(await offHost.AppTokenAsync(appKey.Public));
     }
 
     // Eng m201: the app gets its own token from its host, bound to the app's key, for kind app only, ending with the host's, and a host
@@ -74,7 +99,7 @@ public sealed class BoundTokenTests
         var (hostToken, hostEnds) = tokens.Issue(account, device: Wire.DeviceId(hostKey.Public), until: DateTimeOffset.UtcNow.AddDays(3));
         await using var host = await RelayClient.ConnectAsync(relay.Url, hostToken, hostKey, "vm", "host", boundTokens: true);
 
-        var appToken = await host.AppTokenAsync(Wire.DeviceId(appKey.Public));
+        var appToken = await host.AppTokenAsync(appKey.Public);
         Assert.NotNull(appToken);
         Assert.Equal(hostEnds.ToUnixTimeSeconds(), appToken!.Value.ExpiresAt.ToUnixTimeSeconds());
         var claims = Claims(relay, appToken.Value.Token);
@@ -87,10 +112,10 @@ public sealed class BoundTokenTests
         Assert.Equal(CloseCodes.AuthFailed, (await RefusedAsync(relay, appToken.Value.Token, other, "app")).Code);
         Assert.Null(await app.RenewTokenAsync(appKey));
         // An app cannot get one, nor a host for itself.
-        Assert.Null(await app.AppTokenAsync(Wire.DeviceId(other.Public)));
-        Assert.Null(await host.AppTokenAsync(Wire.DeviceId(hostKey.Public)));
+        Assert.Null(await app.AppTokenAsync(other.Public));
+        Assert.Null(await host.AppTokenAsync(hostKey.Public));
 
         await using var legacy = await RelayClient.ConnectAsync(relay.Url, tokens.Issue(account).Token, other, "old", "host", boundTokens: true);
-        Assert.Null(await legacy.AppTokenAsync(Wire.DeviceId(appKey.Public)));
+        Assert.Null(await legacy.AppTokenAsync(appKey.Public));
     }
 }

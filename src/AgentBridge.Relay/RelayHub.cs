@@ -113,6 +113,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // The device its token is bound to (TokenClaims.Device; checked against the proven key at admission), and whether it said in
         // hello that it understands bound tokens (boundTokens), so its renewals are bound and its app gets a token of its own.
         public string? TokenDevice { get; set; }
+        // An app token's host device (TokenClaims.Host): the app connection lasts while that host is not removed.
+        public string? TokenHost { get; init; }
         public bool BoundTokens { get; init; }
         public int AppTokensIssued { get; set; }
         public byte[] PublicKey { get; init; } = [];
@@ -263,6 +265,19 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             await conn.CloseAsync(CloseCodes.Removed, "removed");
             return;
         }
+        // An app token whose host the account removed is a bad token now (Eng m210 (2)), refused as any bad token is.
+        if (conn.TokenHost is { } tokenHost)
+        {
+            var hostAdmission = await deviceRoster.AdmissionAsync(conn.Account.Id, tokenHost);
+            if (hostAdmission == DeviceRoster.Admission.Removed)
+            {
+                metrics.Refused(CloseCodes.AuthFailed);
+                await conn.CloseAsync(CloseCodes.AuthFailed, "bad-token");
+                return;
+            }
+            // The host's own read failing must not let a possibly removed host's app in: try again later.
+            if (hostAdmission == DeviceRoster.Admission.Unavailable) { admission = DeviceRoster.Admission.Unavailable; }
+        }
         // A latched account's store could not answer: turned away to try again, never served as if it were not in enforce.
         if (admission == DeviceRoster.Admission.Unavailable)
         {
@@ -390,7 +405,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
 
         return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello))
-            { TokenExpires = claims.Expires, TokenRenewed = claims.Renewed, TokenDevice = claims.Device, PublicKey = pub,
+            { TokenExpires = claims.Expires, TokenRenewed = claims.Renewed, TokenDevice = claims.Device, TokenHost = claims.Host, PublicKey = pub,
               BoundTokens = kind == "host" && hello.TryGetProperty("boundTokens", out var boundTokens) && boundTokens.ValueKind == JsonValueKind.True };
     }
 
@@ -437,11 +452,18 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         object Refused(string code) => new { t = "app-token-result", id, refused = code };
         if (conn.Kind != "host") { return Refused("not-host"); }
         if (conn.TokenDevice is null) { return Refused("not-bound"); }
-        var device = m.TryGetProperty("device", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
-        if (!Wire.IsDeviceId(device)) { return Refused("bad-request"); }
+        // The app's public key, from which its device id is derived here (Eng m210 (1)): never a device id the host names.
+        string? device = null;
+        try
+        {
+            if (m.TryGetProperty("pub", out var pubElement) && pubElement.ValueKind == JsonValueKind.String && Wire.Unhex(pubElement.GetString()!) is var appPub)
+            { P256KeyPair.AssertOnCurve(appPub); device = Wire.DeviceId(appPub); }
+        }
+        catch (Exception e) when (e is FormatException or CryptographicException) { device = null; }
+        if (device is null) { return Refused("bad-request"); }
         if (conn.AppTokensIssued >= MaxAppTokens) { return Refused("rate-limited"); }
         var admission = await deviceRoster.AdmissionAsync(conn.Account.Id, conn.DeviceId);
-        if (tokenRenewal.AppToken(conn.Account, conn.DeviceId, conn.TokenDevice, conn.TokenExpires, device!.ToLowerInvariant(), admission) is not { } issued) { return Refused("not-issued"); }
+        if (tokenRenewal.AppToken(conn.Account, conn.DeviceId, conn.TokenDevice, conn.TokenExpires, device, admission, out var why) is not { } issued) { return Refused(why); }
         conn.AppTokensIssued++;
         return new { t = "app-token-result", id, token = issued.Token, expiresAt = issued.ExpiresAt };
     }
@@ -934,6 +956,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             if (admission == DeviceRoster.Admission.Unavailable) { continue; }
             c.Pending = admission == DeviceRoster.Admission.Pending;
             if (admission == DeviceRoster.Admission.Removed) { await c.CloseAsync(CloseCodes.Removed, "removed"); }
+            // An app on its host's token pair goes with its host.
+            else if (c.TokenHost is { } tokenHost && await deviceRoster.AdmissionAsync(accountId, tokenHost) == DeviceRoster.Admission.Removed)
+            { await c.CloseAsync(CloseCodes.AuthFailed, "bad-token"); }
         }
         await BroadcastPresenceAsync(accountId);
     }

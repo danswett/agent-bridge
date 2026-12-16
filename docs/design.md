@@ -508,11 +508,16 @@ Each connection tries, in order:
    nothing of the device it is bound to. A sign-in (`POST /v1/auth/token`) that names its `device` gets
    a bound token. A host that says in `hello` it understands them (`boundTokens: true`) has its renewals
    bound to its device; an unbound token still renews only on a device the account knew before, in
-   every admission mode. Such a host asks `app-token` (`id`, `device`: its app's device id) on its
-   connection and is answered `app-token-result` (`id`, `token`, `expiresAt`) or a fixed `refused`
-   code: only a host whose own token is bound to it, admitted (open or approved), at most 16 a
-   connection. An app's token (`k: "app"`) is bound to the app's device, admitted only as kind `app`,
-   ends when the host's token does and is never renewed: the app asks its host again.
+   every admission mode. Such a host asks `app-token` (`id`, `pub`: its app's public key, from which
+   the relay derives the device id; Eng m210) on its connection and is answered `app-token-result`
+   (`id`, `token`, `expiresAt`) or a fixed `refused` code (`not-bound`, `bad-request`,
+   `too-many-apps`, `rate-limited`, `not-issued`): only a host whose own token is bound to it,
+   admitted (open or approved), with renewal on (the kill switch stops these too), at most 16 a
+   connection, at most 4 distinct app devices per host within a token lifetime (a changed app key gets
+   a fresh token; the old one lasts only to its own end) and 10 tokens an hour per host. An app's token
+   (`k: "app"`) is bound to the app's device and names its host (`h`); it is admitted only as kind
+   `app`, ends when the host's token does, is never renewed (the app asks its host again), and is
+   refused as a bad token, and its connection closed, once the account removes that host.
 
    *Transition window.* Tokens issued before this, and those of hosts that have not updated, stay
    unbound and keep working until they end; an older host's renewals stay unbound, so the residual
