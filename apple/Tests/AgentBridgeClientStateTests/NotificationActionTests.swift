@@ -265,3 +265,80 @@ private actor NoticeHost {
     let result = try await BridgeNotificationDelivery.perform(actionRequest(actionNotice(session), text: "Continue"), host: host, scope: "account-one") { true }
     #expect(result == "Sent, but not confirmed. Check the conversation before sending it again.")
 }
+
+@MainActor @Test func notificationTapRejectsMissingSessionsOtherMachinesAndCachedOfflineRows() async throws {
+    let fixture = NoticeHost()
+    let host = HostStore(id: "m", name: "Mac", isLocal: false) { await fixture.connection() }
+    host.start()
+    defer { host.stop() }
+    try await awaitNotice { host.isLive }
+    #expect(BridgeStore.notificationTarget(machineID: "m", sessionID: "s", hosts: [host])?.id == "m:s")
+    #expect(BridgeStore.notificationTarget(machineID: "m", sessionID: "gone", hosts: [host]) == nil)
+    #expect(BridgeStore.notificationTarget(machineID: "other", sessionID: "s", hosts: [host]) == nil)
+    host.stop()
+    #expect(!host.sessions.isEmpty)
+    #expect(BridgeStore.notificationTarget(machineID: "m", sessionID: "s", hosts: [host]) == nil)
+}
+
+@MainActor @Test func notificationDisconnectDuringFreshReadPreservesOnlyTheUnsentInputForReview() async throws {
+    let session = actionSession(questionID: nil)
+    let fixture = NoticeHost(fresh: session, initial: session, holdGet: true)
+    let host = HostStore(id: "m", name: "Mac", isLocal: false) { await fixture.connection() }
+    host.start()
+    defer { host.stop() }
+    try await awaitNotice { host.isLive }
+    host.replyDrafts["s"] = "Existing draft"
+    let request = try actionRequest(actionNotice(session), text: "My unsent message")
+    var feedback = BridgeNoticeFeedback()
+    feedback.begin(request)
+    let sending = Task {
+        await BridgeNotificationDelivery.perform(request, host: host, scope: "account-one", onInterruptedRead: {
+            feedback.interrupted(request)
+        }) { true }
+    }
+    try await awaitNotice { await fixture.operations.contains { $0.op == "session.get" } }
+    host.stop()
+    await fixture.release()
+    let result = await sending.value
+    feedback.finish(request, result: result)
+    #expect(result.hasPrefix("Not sent"))
+    #expect(feedback.unsentResponse == "My unsent message")
+    #expect(host.replyDrafts["s"] == "Existing draft")
+    #expect(host.attempts.isEmpty)
+    #expect(await fixture.operations.allSatisfy { $0.op != "session.reply" })
+}
+
+@MainActor @Test func notificationDisconnectAfterSendingNeverOffersAnUnsentResponse() async throws {
+    let fixture = NoticeHost()
+    let host = HostStore(id: "m", name: "Mac", isLocal: false) { await fixture.connection() }
+    host.start()
+    defer { host.stop() }
+    try await awaitNotice { host.isLive }
+    var current = true
+    host.onMutationResult = { _, _ in current = false }
+    let request = try actionRequest(actionNotice())
+    let result = await BridgeNotificationDelivery.perform(request, host: host, scope: "account-one", onInterruptedRead: {
+        Issue.record("The action already reached the host.")
+    }) { current }
+    #expect(result.hasPrefix("Delivery was not confirmed"))
+    #expect(await fixture.operations.filter { $0.op == "session.answer" }.count == 1)
+}
+
+@Test func notificationResetAndNewerPressInvalidateOlderFeedback() throws {
+    let first = try actionRequest(actionNotice())
+    let second = try actionRequest(actionNotice())
+    var feedback = BridgeNoticeFeedback()
+    feedback.begin(first)
+    feedback.interrupted(first)
+    #expect(feedback.unsentResponse == first.action.title)
+    feedback.begin(second)
+    feedback.interrupted(first)
+    feedback.finish(first, result: "Old receipt")
+    #expect(feedback.unsentResponse == nil)
+    #expect(feedback.status != "Old receipt")
+    feedback = BridgeNoticeFeedback()
+    feedback.interrupted(second)
+    feedback.finish(second, result: "Late receipt")
+    #expect(feedback.status == nil)
+    #expect(feedback.unsentResponse == nil)
+}
