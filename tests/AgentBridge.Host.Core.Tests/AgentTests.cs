@@ -370,6 +370,84 @@ public class CodexTests
         Assert.Equal(("echo hi", ToolStatus.Done), (Assert.Single(s.Activity.History!).Summary, s.Activity.History![0].Status));
     }
 
+    // #7947: Codex's blocking question (request_user_input, Plan mode), as codex-cli 0.172.0 writes it to its rollout (captured
+    // live, Dec 16): a function_call whose arguments are a JSON string, closed by its function_call_output. Nothing answers it
+    // from here yet, so it is listed to be answered at the machine; before this the session sat "working" with nothing shown.
+    const string SizeAsk = """{"questions":[{"header":"Size","id":"size","question":"Which size should the banner be?","options":[{"label":"Small","description":"compact"},{"label":"Large","description":"roomy"}]}]}""";
+
+    [Fact]
+    public async Task A_Codex_question_waits_as_a_form_to_answer_at_the_machine_until_its_call_returns()
+    {
+        using var f = new Fixture();
+        var rollout = f.CodexTranscript(Id);
+        f.CodexRegistration(Id, 950, rollout);
+        f.Processes.Run(AgentKind.Codex, 950);
+        Fixture.Append(rollout, Codex.Event(new { type = "task_started" }, 1),
+            Codex.Item(new { type = "function_call", name = "request_user_input", arguments = SizeAsk, call_id = "call9" }, 2));
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+        var waiting = source.Get(Id)!;
+        Assert.Equal(SessionStatus.Waiting, waiting.Status);
+        var question = waiting.Question!;
+        Assert.Equal(("call9", QuestionKind.Form, true), (question.Id, question.Kind, question.AnswerAtMachine));
+        // Named by the question's own id, which is what Codex records the answer under; its header as the title.
+        var field = Assert.Single(question.Fields);
+        Assert.Equal(("size", "Size", FieldType.Choice), (field.Name, field.Title, field.Type));
+        Assert.Equal(["Small", "Large"], field.Options!.Select(o => o.Value));
+        Assert.Null(field.AllowOther);
+        Assert.Contains("Which size should the banner be?", question.Message);
+        Assert.Contains("**Small**: compact", question.Message);
+
+        Fixture.Append(rollout, Codex.Item(new { type = "function_call_output", call_id = "call9", output = """{"answers":{"size":{"answers":["Large"]}}}""" }, 3));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Question);
+    }
+
+    // The other question tool, request_user_input_async, is no prompt: it returns at once, prints the question as text and ends
+    // the turn, and the person answers with an ordinary message. Nothing waits. Nor does a call whose arguments cannot be read.
+    [Theory]
+    [InlineData("request_user_input_async", SizeAsk)]
+    [InlineData("request_user_input", "not json")]
+    [InlineData("request_user_input", """{"questions":[]}""")]
+    [InlineData("request_user_input", """{"questions":[{"id":"size","question":"Which size?","options":[]}]}""")]
+    [InlineData("request_user_input", """{"questions":[{"question":"Which size?","options":["S","L"]}]}""")]
+    [InlineData("request_user_input", """{"questions":[{"id":"a","question":"One?","options":["S"]},{"id":"a","question":"Two?","options":["L"]}]}""")]
+    [InlineData("exec_command", SizeAsk)]
+    public async Task What_is_not_a_readable_blocking_Codex_question_lists_none(string tool, string arguments)
+    {
+        using var f = new Fixture();
+        var rollout = f.CodexTranscript(Id);
+        f.CodexRegistration(Id, 950, rollout);
+        f.Processes.Run(AgentKind.Codex, 950);
+        Fixture.Append(rollout, Codex.Event(new { type = "task_started" }, 1),
+            Codex.Item(new { type = "function_call", name = tool, arguments, call_id = "call9" }, 2));
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Null(source.Get(Id)!.Question);
+    }
+
+    [Fact]
+    public async Task A_Codex_question_interrupted_at_the_machine_is_no_longer_asked()
+    {
+        using var f = new Fixture();
+        var rollout = f.CodexTranscript(Id);
+        f.CodexRegistration(Id, 950, rollout);
+        f.Processes.Run(AgentKind.Codex, 950);
+        Fixture.Append(rollout, Codex.Event(new { type = "task_started" }, 1),
+            Codex.Item(new { type = "function_call", name = "request_user_input", arguments = SizeAsk, call_id = "call9" }, 2));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Assert.NotNull(source.Get(Id)!.Question);
+
+        Fixture.Append(rollout, Codex.Event(new { type = "turn_aborted", reason = "interrupted" }, 3));
+        await source.RefreshAsync();
+
+        Assert.Null(source.Get(Id)!.Question);
+    }
+
     [Fact]
     public async Task An_exec_approval_request_waits_as_an_approval_until_the_command_starts()
     {

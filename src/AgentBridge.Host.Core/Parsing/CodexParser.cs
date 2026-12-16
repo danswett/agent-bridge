@@ -425,6 +425,14 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
                 }
             case "function_call":
                 Start(Json.Str(p, "call_id"), Json.Str(p, "name") ?? "function", ToolSummary.From(Json.Get(p, "arguments")), at);
+                // #7947: the blocking question holds the turn until its function_call_output (End), an interrupt or the turn's
+                // end. Listed, so the session is seen waiting on a person and not as working; before, it showed nothing. The
+                // async tool of the similar name is no prompt (it returns at once and the question is plain text).
+                if (Json.Str(p, "name") == "request_user_input" && Json.Str(p, "call_id") is { } asked && Asked(p) is { } input
+                    && QuestionMapper.FromCodexRequestUserInput(asked, input, Now(at)) is { } question)
+                {
+                    S.Ask(question);
+                }
                 break;
             case "custom_tool_call":
                 Start(Json.Str(p, "call_id"), Json.Str(p, "name") ?? "tool", ToolSummary.From(Json.Get(p, "input")), at);
@@ -548,6 +556,20 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
         S.Tools.End(id, succeeded, at);
         S.Answer(id);
         S.Activity(at);
+    }
+
+    // A function call's arguments, which Codex writes as a JSON string; null when they are not a JSON object.
+    static JsonElement? Asked(JsonElement call)
+    {
+        if (Json.Get(call, "arguments") is not { } arguments) { return null; }
+        if (arguments.ValueKind == JsonValueKind.Object) { return arguments; }
+        if (arguments.ValueKind != JsonValueKind.String) { return null; }
+        try
+        {
+            using var parsed = JsonDocument.Parse(arguments.GetString()!);
+            return parsed.RootElement.ValueKind == JsonValueKind.Object ? parsed.RootElement.Clone() : null;
+        }
+        catch (JsonException) { return null; }
     }
 
     void Approve(string id, string ask, string? reason, string? subject, DateTimeOffset? at)

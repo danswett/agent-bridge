@@ -576,4 +576,63 @@ internal static class QuestionMapper
             AnswerAtMachine = drivable ? null : true,
         };
     }
+    // Codex's blocking question (#7947): request_user_input { questions: [ { id, header, question, options: [ { label,
+    // description } ] } ] }, which Codex offers in Plan mode and draws as a numbered list (codex-cli 0.172.0, captured live,
+    // Dec 16). Codex records each answer under the question's id, so the id is the field's name; descriptions go under the
+    // message, each question's under its own text, as Claude's do. Codex adds a last row of its own, "None of the above", with
+    // notes behind Tab: that is its free text, and it is not offered here yet.
+    //
+    // Listed to be answered at the machine, always, for now. Nothing types into this prompt yet, and two things seen at the
+    // keyboard say why it must not be typed into blind: a digit selects that option and submits at once, with no Enter, and
+    // the list wraps, so no number of Ups reaches a known row. Null when it cannot be read as such a question: nothing is
+    // listed for a call the host cannot describe.
+    public static Question? FromCodexRequestUserInput(string id, JsonElement input, DateTimeOffset askedAt)
+    {
+        if (Json.Arr(input, "questions") is not { } list) { return null; }
+        var fields = new List<Field>();
+        var questions = new List<string>();
+        foreach (var q in list.EnumerateArray())
+        {
+            var (name, text) = (Json.Str(q, "id"), Json.Str(q, "question"));
+            if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(text) || fields.Any(f => f.Name == name)) { return null; }
+            var note = new StringBuilder(text);
+            var options = new List<Option>();
+            if (Json.Arr(q, "options") is { } opts)
+            {
+                foreach (var o in opts.EnumerateArray())
+                {
+                    var label = o.ValueKind == JsonValueKind.String ? Json.Text(o) : Json.Str(o, "label");
+                    if (string.IsNullOrWhiteSpace(label)) { continue; }
+                    options.Add(new Option(label));
+                    if (Json.Str(o, "description") is { Length: > 0 } description)
+                    {
+                        note.Append(note.Length == text.Length ? "\n\n- **" : "\n- **").Append(label).Append("**: ").Append(description);
+                    }
+                }
+            }
+            if (options.Count == 0) { return null; }
+            questions.Add(note.ToString());
+            fields.Add(new Field
+            {
+                Name = name,
+                Title = Json.Str(q, "header"),
+                Description = Json.Str(q, "header") is null ? null : text,
+                Type = FieldType.Choice,
+                Options = options,
+                Required = true,
+            });
+        }
+        if (fields.Count == 0) { return null; }
+        var message = string.Join("\n\n", questions);
+        return new Question
+        {
+            Id = id,
+            Kind = QuestionKind.Form,
+            Message = Cut(message),
+            Truncated = IsCut(message),
+            Fields = fields,
+            AskedAt = askedAt,
+            AnswerAtMachine = true,
+        };
+    }
 }
