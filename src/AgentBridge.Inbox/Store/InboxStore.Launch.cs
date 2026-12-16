@@ -7,11 +7,17 @@ namespace AgentBridge.Inbox.Store;
 // registered within the grace. The row stays, so the request never starts again; the person relaunches under a new request.
 // Suspended ("* <session>"): an app update stopped the keeper between turns, and the session is kept for a new keeper to load (Resume, then
 // Register at the new nonce). Resume failed ("! <session>"): that load failed; the session stays the launch's and is not loaded again.
+// Loading ("<identity>+ <session>"): the keeper registered on a suspended row and is loading the session; its keeper.session for that session
+// commits it ("<identity> <session>"), so a row is only ever named by a keeper that loaded it (headless resume, Dec 15).
 public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset StartedAt, string? Session = null)
 {
     public const string GiveUpCode = "given-up", SuspendedCode = "suspended", ResumeFailedCode = "resume-failed";
-    internal const string SuspendedMark = "*", FailedMark = "!";
+    internal const string SuspendedMark = "*", FailedMark = "!", LoadingMark = "+";
     public bool Registered => Keeper is { Length: > 0 } and not (SuspendedMark or FailedMark);
+    // Registered on a suspended row, its session not yet loaded and named (keeper.session).
+    public bool Loading => Registered && Keeper!.EndsWith(LoadingMark, StringComparison.Ordinal);
+    // The registered keeper's identity, without the loading mark.
+    public string? Identity => !Registered ? null : Loading ? Keeper![..^LoadingMark.Length] : Keeper;
     public bool GivenUp => Keeper is "";
     public bool Suspended => Keeper is SuspendedMark;
     public bool ResumeFailed => Keeper is FailedMark;
@@ -49,9 +55,20 @@ public sealed partial class InboxStore
             if (row.GivenUp) { return LaunchRow.GiveUpCode; }
             if (row.Suspended) { return LaunchRow.SuspendedCode; }
             if (row.ResumeFailed) { return LaunchRow.ResumeFailedCode; }
-            if (row.Keeper is not { } registered) { return "not-registered"; }
-            if (registered != keeper) { return "wrong-keeper"; }
-            if (row.Session is { } named) { return named != session ? "session-named" : OwnerOf(session) == InputOwner.Inbox ? null : "session-released"; }
+            if (row.Keeper is null) { return "not-registered"; }
+            if (row.Identity != keeper) { return "wrong-keeper"; }
+            if (row.Session is { } named)
+            {
+                if (named != session) { return "session-named"; }
+                if (OwnerOf(session) != InputOwner.Inbox) { return "session-released"; }
+                // A loading keeper names the session it loaded: the row is committed, and named from then on.
+                if (row.Loading)
+                {
+                    Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper = $2", requestId, $"{keeper} {session}", $"{row.Keeper} {session}");
+                    Commit();
+                }
+                return (string?)null;
+            }
             if (OwnerOf(session) == InputOwner.Inbox) { return "session-owned"; }
             if (Scalar<long>("SELECT count(*) FROM launches WHERE keeper LIKE '% ' || $0", session) > 0) { return "session-named-elsewhere"; }
             if (Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
@@ -85,7 +102,7 @@ public sealed partial class InboxStore
     {
         // The row joins the keeper and its session with a space (NameSession), so an identity with one is never registered, nor a state mark.
         if (string.IsNullOrEmpty(keeper) || keeper.Contains(' ') || keeper is LaunchRow.SuspendedMark or LaunchRow.FailedMark
-            || !Fits(keeper, MaxNameBytes)) { return "invalid-keeper"; }
+            || keeper.EndsWith(LaunchRow.LoadingMark, StringComparison.Ordinal) || !Fits(keeper + LaunchRow.LoadingMark, MaxNameBytes)) { return "invalid-keeper"; }
         return Progress(() =>
         {
             using var t = Begin();
@@ -95,12 +112,12 @@ public sealed partial class InboxStore
             if (row.ResumeFailed) { return LaunchRow.ResumeFailedCode; }
             if (row.Suspended)
             {
-                if (!Fits($"{keeper} {row.Session}", MaxNameBytes)) { return "invalid-keeper"; }
-                Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper = $2", requestId, $"{keeper} {row.Session}", $"{LaunchRow.SuspendedMark} {row.Session}");
+                if (!Fits($"{keeper}{LaunchRow.LoadingMark} {row.Session}", MaxNameBytes)) { return "invalid-keeper"; }
+                Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper = $2", requestId, $"{keeper}{LaunchRow.LoadingMark} {row.Session}", $"{LaunchRow.SuspendedMark} {row.Session}");
                 Commit();
                 return (string?)null;
             }
-            if (row.Keeper is { } registered) { return registered == keeper ? null : "wrong-keeper"; }
+            if (row.Keeper is not null) { return row.Identity == keeper ? null : "wrong-keeper"; }
             Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper IS NULL", requestId, keeper);
             Commit();
             Fault?.Invoke("after-register");
@@ -134,7 +151,7 @@ public sealed partial class InboxStore
     public bool Suspend(Guid requestId, string keeper) => Progress(() =>
     {
         using var t = Begin();
-        if (Launch(requestId) is not { Registered: true, Session: { } session } row || row.Keeper != keeper) { return false; }
+        if (Launch(requestId) is not { Registered: true, Loading: false, Session: { } session } row || row.Keeper != keeper) { return false; }
         Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", requestId, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
             $"{keeper} {session}");
         Commit();

@@ -22,7 +22,9 @@ internal sealed class LaunchProvenance
     readonly HashSet<Guid> superseding = [];
     bool unavailable;
     // Role: the launch's own role name (a coordinator's role, #4318), kept so a later caller is judged by what was recorded, never by a name.
-    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false, bool Headless = false);
+    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false, bool Headless = false,
+    // A resume in place (#4318) or a headless worker's resume: the session's earlier records go when this one binds, after a restart too.
+    bool Supersedes = false);
 
     // How long a fleet reservation that never got a process counts against the caps: the longest follow window (a folder-trust question waits up to 30 minutes)
     // plus 10 minutes. After it the row stays (so an unregistered process that is still running is never adoptable) but no longer counts, which is also how a restart
@@ -80,7 +82,7 @@ internal sealed class LaunchProvenance
                 && origins.Where(o => o.Key != request && string.Equals(o.Value.Session, reopened, StringComparison.OrdinalIgnoreCase)).Select(o => o.Value).ToArray() is { Length: > 0 } fleetEarlier
                 && fleetEarlier.All(o => o.Grant == "fleet" && o.Process is not null && !o.RecoveryPending))
             { superseding.Add(request); }
-            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless);
+            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless, Supersedes: superseding.Contains(request));
             Save();
         }
     }
@@ -147,9 +149,9 @@ internal sealed class LaunchProvenance
         {
             Check();
             if (!origins.TryGetValue(request, out var earlier) || earlier.Process is not null) { return false; }
-            origins[request] = earlier with { Session = session, Process = process };
+            origins[request] = earlier with { Session = session, Process = process, Supersedes = false };
             // A headless worker's resume (Preparing's supersedesFleet) replaces the fleet records of the session it reopened, as Bound does.
-            if (superseding.Remove(request))
+            if (superseding.Remove(request) | earlier?.Supersedes == true)
             {
                 foreach (var old in origins.Where(e => e.Key != request && string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).Select(e => e.Key).ToList()) { origins.Remove(old); }
             }
@@ -187,7 +189,7 @@ internal sealed class LaunchProvenance
             var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, Scope: earlier?.Scope, RecoveryPending: earlier?.RecoveryPending ?? false, AgentOrigin: earlier?.AgentOrigin ?? false, Headless: earlier?.Headless ?? false);
             if (origins.GetValueOrDefault(request) == origin) { return; }
             origins[request] = origin;
-            if (superseding.Remove(request))
+            if (superseding.Remove(request) | earlier?.Supersedes == true)
             {
                 foreach (var old in origins.Where(e => e.Key != request && string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).Select(e => e.Key).ToList()) { origins.Remove(old); }
             }

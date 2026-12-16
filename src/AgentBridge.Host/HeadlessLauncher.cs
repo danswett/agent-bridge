@@ -150,7 +150,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
 
     // A resumed launch's row holds its session from the start (born suspended), so only a registered keeper's counts as named.
-    public string? Named(Guid key) => Existing()?.Launch(key) is { Registered: true, Session: { } named } ? named : null;
+    public string? Named(Guid key) => Existing()?.Launch(key) is { Registered: true, Loading: false, Session: { } named } ? named : null;
 
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
@@ -169,7 +169,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     KeeperProcess? Stored(Guid key)
     {
-        if (Existing()?.Launch(key)?.Keeper is not { } identity) { return null; }
+        if (Existing()?.Launch(key)?.Identity is not { } identity) { return null; }
         var parts = identity.Split(' ')[0].Split(':');
         return parts.Length == 2 && int.TryParse(parts[0], out var pid) && long.TryParse(parts[1], out var ticks) && ticks is >= 0 and <= 3155378975999999999
             ? new(pid, new DateTimeOffset(ticks, TimeSpan.Zero)) : null;
@@ -184,9 +184,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         // before keeper.session could not load it, and the row is marked so (never answered Started, never loaded again).
         if (store()?.Launch(start.Key) is { Registered: true, Session: { } named } replayed)
         {
-            if (start.Request.Resume is null || !KeeperGone(start.Key)) { return new(LaunchOutcome.Started) { Session = named }; }
-            store()?.FailResume(start.Key, replayed.Nonce);
-            return new(LaunchOutcome.Refused, ResumeRefusal(LaunchRow.ResumeFailedCode)!);
+            if (!replayed.Loading) { return new(LaunchOutcome.Started) { Session = named }; }
+            if (KeeperGone(start.Key))
+            {
+                store()?.FailResume(start.Key, replayed.Nonce);
+                return new(LaunchOutcome.Refused, ResumeRefusal(LaunchRow.ResumeFailedCode)!);
+            }
         }
         // Headless resume (ruling A): only an ended headless session, whose launch holds no live keeper here; checked before anything is held.
         (Guid Request, string From)? source = null;

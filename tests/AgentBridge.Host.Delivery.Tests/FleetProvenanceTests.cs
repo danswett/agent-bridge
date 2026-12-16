@@ -25,6 +25,8 @@ public sealed class FleetProvenanceTests : IDisposable
         var resume = Guid.NewGuid();
         store.Preparing(resume, "", "fleet", supersedesFleet: true, resumes: Session, headless: true);
         var resumed = Process with { Id = 800 };
+        // A host restart between preparing and binding keeps what the resume supersedes.
+        store = Open();
         Assert.True(store.BindUnfinished(resume, Session, resumed));
         Assert.Equal(fleetWorker, Open().IsFleetWorker(Session, resumed));
         Assert.Equal(fleetWorker, Open().IsAgentLaunched(Session, resumed));

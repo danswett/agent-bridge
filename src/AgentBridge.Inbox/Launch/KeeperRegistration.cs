@@ -53,7 +53,7 @@ public sealed class KeeperRegistration(HeadlessLaunch launch, KeeperSpawner spaw
         var row = store.Launch(requestId);
         // A given-up row (inbox-contract §7.6) admits no keeper; its late original, refused for what it is, exits.
         if (row is { GivenUp: true }) { return LaunchRow.GiveUpCode; }
-        var replay = row is { Keeper: { } committed } && committed == client.Identity;
+        var replay = row is { Identity: { } committed } && committed == client.Identity;
         if (!replay && !await spawner.SpawnedAsync(requestId, nonce, client, ct)) { return NotSpawned; }
         return launch.Register(requestId, nonce, client.Identity);
     }

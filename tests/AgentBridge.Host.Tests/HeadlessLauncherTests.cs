@@ -119,6 +119,9 @@ public sealed class HeadlessLauncherTests : IDisposable
         var arguments = spawned[^1].Arguments;
         Assert.Equal((session, again.ToString("D"), @"C:\work"), (Value(arguments, "--resume"), Value(arguments, "--request"), Value(arguments, "--cwd")));
         Assert.Null(await headless.Registration()!.RegisterAsync(again, Guid.Parse(Value(arguments, "--nonce")), next));
+        // Registered, still loading: not named until its keeper.session, so a replay never answers Started for a load that may fail.
+        Assert.True(Store()!.Launch(again)!.Loading);
+        Assert.Null(headless.Named(again));
         Assert.Equal("session-named", headless.Launch()!.CommitSession(again, next.Identity, Guid.NewGuid().ToString("D")));
         Assert.Null(headless.Launch()!.CommitSession(again, next.Identity, session));
         headless.Committed(again, session);
@@ -126,6 +129,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(again, Store()!.LaunchOf(session));
         Assert.Equal(InputOwner.Inbox, Store()!.OwnerOf(session));
         Assert.True(Store()!.Launch(key)!.GivenUp);
+        Assert.Equal((false, session), (Store()!.Launch(again)!.Loading, headless.Named(again)));
     }
 
     // Self-review (Dec 15): a resumed keeper that ends before naming its session (it could not load it) marks the launch resume-failed at
