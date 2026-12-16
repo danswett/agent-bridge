@@ -170,6 +170,37 @@ test.describe('on a phone', () => {
     expect(sent).toMatchObject({ workspace: 'agent-bridge', model: 'gpt-6-sol', effort: 'high', permissions: 'ask' });
   });
 
+  // ui.md 6.15 rule 9 and 9.1 A6 (#7714): a control is named by its label alone, its note is its description, and a failure is said
+  // assertively, once.
+  test('a note at a control is its description, not its name, and a failed launch is said once, on the alert line (#7714)', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'prompt')).toHaveAccessibleName('First message');
+    await expect(field(page, 'fleetName')).toHaveAccessibleName('Fleet name');
+    await field(page, 'workspace').selectOption('notes');
+    await page.evaluate(() => {
+      const all = JSON.parse(localStorage.getItem('agent-bridge.app.launchChoices'));
+      for (const id of Object.keys(all)) { all[id].workspace = 'retired-folder'; }
+      localStorage.setItem('agent-bridge.app.launchChoices', JSON.stringify(all));
+    });
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await openPanel(page);
+    await expect(field(page, 'workspace')).toHaveAccessibleName('Workspace');
+    await expect(field(page, 'workspace')).toHaveAccessibleDescription('retired-folder is no longer offered on Demo machine. Using the default.');
+
+    await script(page, { outcome: 'refused', reason: 'the headless launch store has no room' });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    const said = await status(page).textContent();
+    expect(said).toMatch(/\S/);
+    await expect(page.locator('.receipt-alert')).toHaveText(said);
+    await expect(status(page)).toHaveAttribute('aria-live', 'off');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    await expect(status(page)).toHaveAttribute('aria-live', 'polite');
+  });
+
   test('a remembered workspace no longer offered falls back to the configured default, not the first offered (#7961)', async ({ page }) => {
     await page.addInitScript(() => {
       let demo;
