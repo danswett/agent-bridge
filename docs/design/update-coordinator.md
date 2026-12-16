@@ -83,7 +83,8 @@ departure edits the canonical document in the same pull request.
 CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
 - **C1** the hostw artifact becomes one single-file bundle for every machine, carrying the
   `[slot-apply-v1] [slot-entry-v1] [coordinator-v1]` FileDescription marker. The marker alone must
-  change nothing on the legacy path (see the wiring row).
+  change nothing on the legacy path (see the wiring row). Images with the stable entry's repair and
+  fallback (#7822) also lead with `[slot-repair-v1]` (#7990), which only the re-bootstrap (D3a) reads.
 - **C2** with the setting on, the app applies through the coordinator and slots, not `InPlaceHandoff`.
 - **C3** with the setting on, D3c preserves the hosts (no stop) and bypasses the legacy file-replacement and departure gates.
 - **C4** with the setting on, a running slot reports its own version, so app and host may differ until the host restarts onto the installed files.
