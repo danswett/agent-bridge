@@ -55,10 +55,12 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Empty(routed);
     }
 
-    [Fact]
-    public async Task Files_go_to_an_idle_typed_session_directly_under_the_senders_principal_never_through_the_lane()
+    [Theory]
+    [InlineData(AgentKind.Copilot)]
+    [InlineData(AgentKind.Claude)]
+    public async Task Files_go_to_an_idle_typed_session_directly_under_the_senders_principal_never_through_the_lane(AgentKind agent)
     {
-        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        var f = new Fixture { Agent = agent, Rows = agent == AgentKind.Claude ? ClaudeBox : EmptyBox }; f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f);
         var envelope = Bound("hello", TwoFiles);
 
@@ -67,8 +69,10 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.True(result.Typed);
         var typed = Assert.Single(f.Typed);
         Assert.Equal(TwoFiles.Select(x => x.Id), typed.Attachments!.Select(a => a.Id));
-        // No fenced handoff (it would drop the @path mentions), and idle only: nothing queued behind a working agent.
-        Assert.Null(typed.HandoffText);
+        // Idle only: nothing queued behind a working agent. Claude's goes through the fenced handoff, @path mentions and all, into a
+        // positively empty box (#7670 review).
+        Assert.Equal(agent == AgentKind.Claude, typed.HandoffText is not null);
+        Assert.True(typed.RequireEmptyBox);
         Assert.True(typed.RequireIdle);
         Assert.Equal(LiteAttachments.Peer(envelope.Body.Principal.Machine, envelope.Body.Principal.Session), f.LastPeer);
         Assert.Empty(f.Plans);

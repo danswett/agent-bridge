@@ -751,6 +751,69 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.NotEmpty(console.Plans);
     }
 
+    // #7670 review: an agent's files to Claude go in the fenced handoff, so a draft, dialog or turn drawn before any key, between chunks
+    // or before Enter stops it, and the @path mentions are part of the proven text.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("before")]
+    [InlineData("between")]
+    [InlineData("enter")]
+    public async Task Files_to_Claude_in_a_handoff_are_mentioned_and_a_dialog_stops_it_before_keys_between_chunks_or_before_Enter(string at)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var words = "look " + new string('x', 120) + " end";
+        void Dialog() => console.Rows[^1] = "eNtEr To CoNfIrM · eSc To CaNcEl";
+        if (at == "before") { console.BeforeInject = Dialog; }
+        var typed = ""; var first = true;
+        console.OnInject = plan =>
+        {
+            typed += Typed(plan);
+            console.Rows = ClaudeIdle(typed);
+            if (plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            {
+                var id = "toolu_" + Guid.NewGuid().ToString("N");
+                Fixture.Append(claude, ClaudePrompt(typed),
+                    Claude.Assistant(second++, "tool_use", Claude.ToolUse(id, "Read", new JsonObject { ["file_path"] = typed.Split(' ')[0][1..] })),
+                    Claude.ToolResult(id, second++));
+                return;
+            }
+            if (at == "between" && first || at == "enter" && typed.EndsWith(" end", StringComparison.Ordinal)) { console.BeforeInject = Dialog; }
+            first = false;
+        };
+        var shot = Upload(Png(100));
+
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = words,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => words,
+            Attachments = [new AttachmentRef { Id = shot }] }, Peer);
+
+        var outcome = at switch { "none" => AnswerOutcome.Delivered, "before" => AnswerOutcome.Refused, _ => AnswerOutcome.Unconfirmed };
+        Assert.Equal(outcome, result.Outcome);
+        Assert.Equal(at == "before" ? ReplyKeyDisposition.NoKeysSent : ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+        Assert.Equal(at == "none" ? 1 : 0, console.Plans.SelectMany(p => p.Plan.Sends).Count(s => s.Submit != SubmitKey.None));
+        if (at != "before") { Assert.StartsWith("@", typed); }
+        if (at is "none" or "enter") { Assert.EndsWith(" end", typed); }
+        if (at == "between") { Assert.DoesNotContain(" end", typed); }
+        // Refused before any key, the file stays for a retry.
+        if (at == "before") { Assert.Equal(1, store.Count); }
+    }
+
+    [Fact]
+    public async Task A_Codex_handoff_with_files_is_refused_before_anything_is_claimed_or_typed()
+    {
+        console.Rows = CodexIdle();
+        var shot = Upload(Png(100));
+
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "look",
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => "look",
+            Attachments = [new AttachmentRef { Id = shot }] }, Peer);
+
+        Assert.Equal((AnswerOutcome.Refused, ReplyKeyDisposition.NoKeysSent), (result.Outcome, result.KeyDisposition));
+        Assert.Empty(console.Plans);
+        Assert.Equal(1, store.Count);
+    }
+
     [Fact]
     public async Task A_Claude_reply_whose_file_is_never_read_is_unconfirmed()
     {

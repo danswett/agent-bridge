@@ -220,7 +220,10 @@ public sealed class LiteDeliver(
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var strict = EmptyOnly(id);
-        var emptyBox = busyQueue || strict;
+        // #7670 review: files to Claude go through the fenced handoff (its per-chunk read-back, screen checks and separately verified Enter,
+        // around the text and its @path mentions alike), so its box must be positively empty, as a strict target's is.
+        var claudeFiles = direct && session.Agent == AgentKind.Claude;
+        var emptyBox = busyQueue || strict || claudeFiles;
         var composer = await ComposerAsync(session, pid, busyQueue, emptyBox, ct);
         if (composer.Idle != true || composer.Empty != true)
         {
@@ -233,7 +236,7 @@ public sealed class LiteDeliver(
         // makes it ambiguous now, whatever it named a moment ago.
         if (source.GetForDelivery(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return Refused(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
         if (!Ready(now, busyQueue)) { return Refused(LiteCodes.Busy, now.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
-        var handoff = !direct && session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
+        var handoff = (!direct || claudeFiles) && session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
         if (handoff) { safe = Escape(DeliveryEnvelope.NormalizeBody(text)); if (safe.Length == 0) { return Refused(LiteCodes.NotReplyTarget); } }
         // Busy-Claude queue (#3856): one relay message per session at a time. A held slot or a full store refuses before any key, with its own code
         // (never busy, which would allow the one HA fallback and so bypass the cap).
