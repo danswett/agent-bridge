@@ -247,6 +247,33 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.True(Open().LaunchedBy(headless, named, keepers));
     }
 
+    // #7801: one write refused for a moment latched the record, and every launch was refused until the host restarted.
+    [Fact]
+    public void A_record_write_refused_for_a_moment_is_tried_again_and_later_launches_are_not_refused()
+    {
+        var waits = 0;
+        var store = new LaunchProvenance(Path, _ => { }, wait: _ => { waits++; Directory.Delete(Path); });
+        Directory.CreateDirectory(Path); // in the way of the rename, as a file another process holds is
+        var request = Guid.NewGuid();
+        store.Preparing(request, Session, "fleet");
+        Assert.Equal(1, waits);
+        store.Bound(request, Session, Process);
+        store.Preparing(Guid.NewGuid(), Guid.NewGuid().ToString());
+        Assert.True(Open().IsFleetWorker(Session, Process));
+    }
+
+    [Fact]
+    public void A_record_write_refused_past_the_bounded_wait_still_refuses_every_later_launch()
+    {
+        var waits = 0;
+        var store = new LaunchProvenance(Path, _ => { }, wait: _ => waits++);
+        Directory.CreateDirectory(Path);
+        Assert.Contains("could not be saved", Assert.Throws<InvalidOperationException>(() => store.Preparing(Guid.NewGuid(), Session)).Message);
+        Assert.True(waits > 0);
+        Directory.Delete(Path);
+        Assert.Contains("unavailable", Assert.Throws<InvalidOperationException>(() => store.Preparing(Guid.NewGuid(), Session)).Message);
+    }
+
     [Fact]
     public void Missing_or_corrupt_launch_records_never_grant_fleet_authority()
     {

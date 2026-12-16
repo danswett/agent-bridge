@@ -45,9 +45,13 @@ the connected host offers them, such as a capable remote Windows host.
   The warnings also recognize characters already escaped by the host. The
   card keeps each escape as written and flags an absent approval message.
 - Structured questions/approvals, replies and two-step stop. An uncertain action
-  remains bound to its original UUID and host process; reconnect never silently
-  sends a fresh press. A delivered composer reply removes only its sent prefix
-  from the saved draft once, preserving text appended while delivery was pending.
+  stays bound to its original UUID and host process. Reconnect never resends it.
+  If a session or launch request can no longer be retried safely, check what
+  happened before choosing Dismiss Receipt. This unlocks new actions without
+  cancelling or repeating the original one. End Session has a separate receipt.
+  Queued replies report acceptance by the host or inbox. A queued or delivered
+  composer reply removes only its sent prefix once, preserving later edits.
+  Unconfirmed replies keep the draft and ask before repeating the same text.
   Question answers and notification replies have separate draft state. Replies
   check the complete encoded 48 KiB request budget before delivery; answers also
   check the host's 16 KiB budget using its pinned .NET 10 JSON escaping rules.
@@ -71,6 +75,15 @@ is the equivalent launch argument. Debug builds also support `--ui-fixture` for
 interactive, simulated answer/reply/stop/launch receipts. That fixture opens no
 socket, starts no process and types no keys into agents. Never use it as evidence
 of a live host connection.
+
+## Request and snapshot timeouts
+
+A timed-out request leaves other work on the channel intact. The client drops
+one late response per timed-out request (up to 256 outstanding late responses)
+and never replays the request. Setup still requires a valid greeting and session
+subscription. Two consecutive missed background greetings on a live connection
+trigger recovery. Each new session in a snapshot renews its 15-second inactivity
+deadline. Partial snapshots never replace the last synchronized list.
 
 ## Verify
 

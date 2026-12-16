@@ -60,7 +60,15 @@ public sealed class MainSpillTests
     {
         // product-complete isn't listed until every shard finishes; it runs on the pool even with no shard admitted there.
         Assert.True(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard7, "completed", Main), (Shard2, "in_progress", "windows-latest"))));
-        Assert.True(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard2, "queued", "windows-latest"))));
+        Assert.True(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard2, "in_progress", "windows-latest"),
+            ("product (ubuntu-latest, 2/4)", "in_progress", "ubuntu-latest"))));
+        // ... but not while a hosted shard still waits for a runner: that product-complete is far off.
+        Assert.False(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard2, "queued", "windows-latest"))));
+        Assert.False(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard7, "completed", Main), (Shard2, "in_progress", "windows-latest"),
+            ("product (ubuntu-latest, 2/4)", "queued", "ubuntu-latest"))));
+        Assert.False(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard2, "waiting", "windows-latest"))));
+        // A shard on the pool still holds it, started or not.
+        Assert.True(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard7, "queued", Main), (Shard2, "queued", "windows-latest"))));
         // Every shard done (a cancelled run's too) and product-complete done: only hosted always() jobs remain.
         Assert.False(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard7, "completed", Main), (Shard2, "completed", "windows-latest"),
             ("product-complete", "completed", Main), ("quality-gate", "queued", Hosted))));
