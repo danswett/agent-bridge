@@ -32,7 +32,7 @@ private let commandNow = Date(timeIntervalSince1970: 1_793_300_000)
 
 @Test func folderTrustSignatureBindsTheChoiceAndDisplayedQuestion() throws {
     let machine = try P256.KeyAgreement.PrivateKey(rawRepresentation: commandMachineKey).publicKey.x963Representation
-    let question = try #require(BridgeTrustQuestion(json: .object(["id": .string("5d0c9f3e-2b1a-4c8d-9e7f-6a5b4c3d2e1f"), "folder": .string("/workspace/bridge"), "warning": .string("Trust this folder?"), "answerable": .bool(true)])))
+    let question = try #require(BridgeTrustQuestion(json: .object(["id": .string("5d0c9f3e-2b1a-4c8d-9e7f-6a5b4c3d2e1f"), "agent": .string("codex"), "kind": .string("codex"), "folder": .string("/workspace/bridge"), "warning": .string("Trust this folder?"), "answerable": .bool(true)])))
     let trust = try question.answer(choice: .trust, currentQuestionID: question.id, machinePublicKey: machine, signerPrivateKey: commandPhoneKey,
                                     capabilities: ["launch.trust"], isLocal: false, requestID: commandRequest, now: commandNow)
     #expect(trust.data["command"]?["mac"]?.string == "OO_ZAWL1C15dpDTn1IcnT-RZXcsEtdN-9poKPLlx5bA")
