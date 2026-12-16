@@ -1,4 +1,6 @@
+using System.IO.Compression;
 using System.Text.Json;
+using System.Xml;
 
 namespace AgentBridge.Quality;
 
@@ -16,7 +18,7 @@ static class CiClusterMain
     /// <summary>
     /// Walk main's newest completed push runs, newest first. In each run a test's outcome is its worst across every shard
     /// (every shard's coverage TRX is read, a failure kept beside a passing retry in a green run counting as non-green),
-    /// and Incomplete when a read was capped, too large or failed, or a product shard it ran left no artifact. The newest
+    /// and Incomplete when a read was capped, too large, failed or withheld a TRX (NotPublished), or a product shard it ran left no artifact. The newest
     /// run with the test decides MAIN-RED when it failed there; any other non-green or incomplete result there or after a
     /// pass is UNKNOWN, never walked past. A pass is PR-LOCAL only in a run created before the cluster's newest PR failure
     /// whose commit is an ancestor of every clustered PR's head (the compare API, once per commit and head); otherwise the
@@ -67,7 +69,7 @@ static class CiClusterMain
         var complete = true;
         bool Take(string name)
         {
-            if (s.Read(artifacts[name], $"main run {run.Id} {name}", main: true) is not { } outcomes) return complete = false;
+            if (s.Read(artifacts[name], $"main run {run.Id} {name}", main: true, refuse: Withheld) is not { } outcomes) return complete = false;
             foreach (var g in open)
                 if (outcomes.TryGetValue(g.Test, out var o)) result[g.Test] = CiClusterTrx.Worse(result.GetValueOrDefault(g.Test), o);
             return true;
@@ -86,6 +88,26 @@ static class CiClusterMain
             foreach (var g in open)
                 if (result.GetValueOrDefault(g.Test) is null or "Passed") result[g.Test] = "Incomplete";
         return result;
+    }
+
+    /// <summary>
+    /// Why a main run's artifact can't be evidence, or null: stage-ci-diagnostics withheld a TRX it refused to publish and
+    /// left a <c>not-published-N.trx</c> entry holding <c>&lt;NotPublished /&gt;</c> in its place, so a result (a first
+    /// attempt that failed before a passing retry, say) is missing. A refused artifact makes the run incomplete: UNKNOWN.
+    /// </summary>
+    internal static string? Withheld(byte[] zip)
+    {
+        using var archive = new ZipArchive(new MemoryStream(zip, writable: false), ZipArchiveMode.Read);
+        if (archive.Entries.Count > CiClusterTrx.MaxEntries) return null; // CiClusterTrx refuses it anyway
+        var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 1 << 20 };
+        foreach (var entry in archive.Entries.Where(e => e.FullName.EndsWith(".trx", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (Path.GetFileName(entry.FullName).StartsWith("not-published-", StringComparison.OrdinalIgnoreCase)) return $"it holds {entry.FullName}, a TRX withheld as NotPublished";
+            using var reader = XmlReader.Create(entry.Open(), settings);
+            try { if (reader.MoveToContent() == XmlNodeType.Element && reader.LocalName == "NotPublished") return $"{entry.FullName} is a NotPublished marker"; }
+            catch (XmlException) { } // not a marker; parsing it is CiClusterTrx's job
+        }
+        return null;
     }
 
     /// <summary>Whether a product shard the run ran (passed or not), or one past the jobs page, left no coverage or test-hang artifact to read.</summary>

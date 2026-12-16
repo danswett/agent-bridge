@@ -101,4 +101,28 @@ public sealed class CiClusterMainTests
         Assert.Empty(none.Classify().Findings);
         Assert.Equal(["graphql"], none.Calls.Select(c => c[1]));
     }
+
+    [Theory]
+    [InlineData("trx/not-published-1.trx")] // stage-ci-diagnostics' name for it
+    [InlineData("trx/other.trx")] // any .trx whose root is the marker
+    public void A_withheld_first_attempt_beside_a_passing_retry_is_unknown(string marker)
+    {
+        var f = TwoPrs();
+        f.Main((900, 2, [("T.X", "Passed")]), (800, 3, [("T.X", "Passed")]));
+        f.Rest[$"repos/{Repo}/actions/runs/900/artifacts?per_page=100"] = Artifacts(("coverage-ubuntu-latest-1", 901), ("coverage-windows-latest-2", 902));
+        f.Rest[$"repos/{Repo}/actions/runs/900/jobs?filter=latest&per_page=100"] =
+            Jobs(("product (ubuntu-latest, 1/4)", "success"), ("product (windows-latest, 2/9)", "success"));
+        // The Windows shard's first TRX was refused publication; only its passing retry was published.
+        f.Zips[$"repos/{Repo}/actions/artifacts/902/zip"] = CiClusterTrxTests.ZipOf(a =>
+        {
+            CiClusterTrxTests.Write(a, marker, "<NotPublished />");
+            CiClusterTrxTests.Write(a, "trx/retry-results/results-2.trx",
+                $"<TestRun xmlns=\"{CiClusterTrxTests.Ns}\"><Results><UnitTestResult testName=\"T.X\" outcome=\"Passed\" /></Results></TestRun>");
+        });
+        var (findings, s) = f.Classify();
+        Assert.Equal(("UNKNOWN", (long?)900), (findings[0].Class, findings[0].MainRun));
+        Assert.Equal(["main run 900 coverage-windows-latest-2 not read"], s.Incomplete);
+        Assert.Contains("NotPublished", Assert.Single(s.Warnings), StringComparison.Ordinal);
+        Assert.Null(CiClusterMain.Withheld(CiClusterTrxTests.Zip(("T.X", "Passed"))));
+    }
 }
