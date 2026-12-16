@@ -210,10 +210,10 @@ private struct CompactCount: View {
     let entry: SnapshotEntry
 
     var body: some View {
-        if let current = entry.current {
-            let count = entry.needsYou ? current.waiting : current.total
-            Text(count > 99 ? "99+" : "\(count)").monospacedDigit()
-                .accessibilityLabel(entry.needsYou ? "\(count) waiting" : "\(count) sessions")
+        if let count = entry.snapshot?.activitySummary(at: max(entry.date, .now)) {
+            Text(count.compact).monospacedDigit()
+                .contentTransition(.numericText())
+                .accessibilityLabel(count.label)
                 .privacySensitive()
         } else {
             Text("–").accessibilityLabel(entry.headline)
@@ -221,18 +221,67 @@ private struct CompactCount: View {
     }
 }
 
+private struct ActivityDetail: View {
+    let entry: SnapshotEntry
+    var island = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !island {
+                HStack {
+                    Label(entry.snapshot?.demo == true ? "Demo sessions" : "Slipgates", systemImage: entry.symbol)
+                        .font(.headline).lineLimit(1)
+                    Spacer()
+                    if let current = entry.current {
+                        Text(current.updatedAt, style: .time).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let value = entry.current {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { counts(value) }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) { counts(value) }
+                }
+            } else {
+                Label("Open to refresh", systemImage: "clock").font(.subheadline)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .monospacedDigit().privacySensitive()
+    }
+
+    @ViewBuilder private func counts(_ value: BridgeSnapshot) -> some View {
+        Label("\(value.waiting) waiting", systemImage: "questionmark.bubble.fill")
+            .font(.subheadline.bold())
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(entry.tint.opacity(0.18), in: .capsule)
+        Label("\(value.working) working", systemImage: "waveform")
+            .font(.subheadline)
+        Text("\(value.total) total").font(.caption).foregroundStyle(.secondary)
+    }
+}
+
 private struct SessionsActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: BridgeActivityAttributes.self) { context in
             let entry = SnapshotEntry(context)
-            SessionSummary(entry: entry).padding().widgetURL(entry.url)
+            ActivityDetail(entry: entry).padding().widgetURL(entry.url)
         } dynamicIsland: { context in
             let entry = SnapshotEntry(context)
             let icon = Image(systemName: entry.symbol).foregroundStyle(entry.tint)
                 .accessibilityLabel(entry.headline).privacySensitive()
             return DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    Label(entry.snapshot?.demo == true ? "Demo" : "Slipgates", systemImage: entry.symbol)
+                        .font(.headline).foregroundStyle(entry.tint).lineLimit(1).privacySensitive()
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    if let current = entry.current {
+                        Text(current.updatedAt, style: .time).font(.caption).monospacedDigit().privacySensitive()
+                    }
+                }
                 DynamicIslandExpandedRegion(.bottom) {
-                    SessionSummary(entry: entry).padding(.horizontal, 8)
+                    ActivityDetail(entry: entry, island: true).padding(.horizontal, 8)
                 }
             } compactLeading: {
                 icon

@@ -56,3 +56,18 @@ extension BridgeSnapshot {
         return URL(string: "agentbridge://sessions/waiting")
     }
 }
+
+extension BridgeSnapshot {
+    struct ActivitySummary: Equatable {
+        let count: Int
+        let label: String
+        var compact: String { count > 99 ? "99+" : String(count) }
+    }
+
+    func activitySummary(at date: Date) -> ActivitySummary? {
+        guard current(at: date) != nil else { return nil }
+        if waiting > 0 { return ActivitySummary(count: waiting, label: "\(waiting) waiting") }
+        if working > 0 { return ActivitySummary(count: working, label: "\(working) working") }
+        return ActivitySummary(count: total, label: total == 1 ? "1 idle session" : "\(total) idle sessions")
+    }
+}
