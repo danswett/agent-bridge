@@ -192,15 +192,18 @@ or unknown id, a held host, a kill switch or an excluded workspace refuses (`sco
 person-only.
 
 Who may call: the caller must be a live agent session credential with `read+reply+launch` scope at depth 0
-and not adopted (the same subject check as a granted launch). Any such session may end any agent-launched
-session on this host (owner, Nov 16 on #2741), except a standing worker (#6860, one not launched with
-`--end-when-idle`). Phase 1 is grantless (owner, Dec 13): a standing worker is ended, with no flag, by the agent
-whose launch started that very process (its terminal `session.launch` audit row names the caller, the session and the
-process) or by the Chief; any other agent is refused `standing`. A lead is never a fleet worker, so only a person ends
-one. It cannot end its own session.
+and not adopted (the same subject check as a granted launch). Phase 1 is grantless (owner, Dec 15, "don't make it overly
+restrictive"): any such session may end any session on this host whose process the host knows, whoever started it. No launch
+record, role, display role, standing, workspace or provenance is asked for, and uncommitted or unpushed work does not refuse it.
+The only guard is a working (mid-turn) session: it is refused `working` unless the end says `force` (`fleet end --force`). A
+forced end, or one of a session that is waiting, asking, holding background work or has an occupied input box, is ended without
+typing into it (the process is ended, as for one asking); an idle one has `/exit` typed first, as before. A hung or errored
+session an agent launched is recovered on its launch record (below); one with no record is ended as a forced end. Every end is
+audited (intent, then terminal row, naming the caller, the session and its process). It cannot end its own session, and the
+kill switches (`agents.enabled`, `launch.enabled`, read-only) still refuse.
 
-Work is never ended over: the host reads git in the session's folder, once per request, and refuses with
-`policy` on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit
+The host's own idle end (`agents.endWhenIdle`) keeps its stricter rules: work is never ended over by it. It reads git in the
+session's folder, once per request, and does not end on uncommitted or untracked files (whatever `status.showUntrackedFiles` says), a stash, a commit
 on any local branch that has not been pushed, a local branch with no upstream, or git that cannot be read
 or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer).
 A folder git itself says is in no repository (exit 128, "not a git repository") has no git work to lose and is not refused for it

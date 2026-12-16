@@ -107,6 +107,28 @@ public class CiRunnerPoolTests
         Assert.EndsWith($"hosted fallback reason: {reason}", result.Summary);
     }
 
+    // The release pool (ab-ci-rel-vmN-*, ab-ci-rel-linux-vmN-*) shares the VMs: its busy runners count against their VM's cap,
+    // and its idle ones, with none of the pools' labels, are never admitted. A plan on a release runner is excluded like any.
+    [Theory]
+    [InlineData("pull_request", "", "[7]")]
+    [InlineData("push", "", "[7]")]
+    [InlineData("push", "ab-ci-rel-vm03-1", "[7,5]")]
+    public void Release_runners_count_against_their_vms_cap_and_are_never_admitted(string eventName, string plan, string expected)
+    {
+        static object Release(string name, bool busy, string os) => new { name, status = "online", busy,
+            labels = new[] { "self-hosted", os, "X64", "ab-ci-release" }.Select(label => new { name = label }) };
+        var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
+        var runners = Enumerable.Range(1, 4).Select(i => Runner(pool, name: $"ab-ci-vm03-{i}"))
+            .Concat([Release("ab-ci-rel-vm03-1", true, "Windows"), Release("ab-ci-rel-linux-vm03-1", true, "Linux"),
+                Release("ab-ci-rel-vm03-2", false, "Windows"), Release("ab-ci-rel-vm04-1", false, "Windows"), Release("ab-ci-rel-linux-vm04-1", false, "Linux")]).ToArray();
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
+        var result = RunPool(eventName, pages, scenario: new Dictionary<string, string> { ["POOL_JOBS"] = plan });
+        // vm03: the cap of 3 minus its 2 busy release runners admits 1 of its 4 idle runners; no release runner is idle capacity.
+        Assert.Equal(expected, result.Shards);
+        Assert.Equal("[]", result.UbuntuProduct);
+        Assert.Contains($"{pool}=4;", result.Summary, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(0, "[]")]
     [InlineData(1, "[2]")]
@@ -243,12 +265,9 @@ public class CiRunnerPoolTests
     [InlineData("pull_request", 0, "[]")]
     [InlineData("pull_request", 1, "[7]")]
     [InlineData("pull_request", 3, "[7,5,6]")]
-    // A release dispatch of main (use_ab_ci) takes main's pool as a push does, keeping one runner back too.
-    [InlineData("workflow_dispatch", 1, "[]")]
-    [InlineData("workflow_dispatch", 4, "[7,5,6]")]
     public void Only_idle_capacity_in_the_correct_pool_is_assigned_and_the_rest_overflows(string eventName, int count, string expected)
     {
-        var pool = eventName is "push" or "workflow_dispatch" ? "ab-ci-main" : "ab-ci-pr";
+        var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
         var pages = new[] {
             new { total_count = 4 + count, runners = new[] { Runner(pool, busy: true), Runner(pool, status: "offline"), Runner(pool, rotated: true), Runner(pool == "ab-ci-main" ? "ab-ci-pr" : "ab-ci-main") } },
             new { total_count = 4 + count, runners = Enumerable.Range(0, count).Select(_ => Runner(pool)).ToArray() },
