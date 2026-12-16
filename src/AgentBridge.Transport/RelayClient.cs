@@ -344,14 +344,15 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
 
     // A token for the app beside this host, bound to the app's device id (A3; the relay's TokenRenewal.AppToken): only for a host whose
     // own token is bound. Null when refused or unanswered (an older relay never answers).
-    public async Task<(string Token, DateTimeOffset ExpiresAt)?> AppTokenAsync(string appDevice, CancellationToken ct = default)
+    // appPub: the app's public key; the relay derives the device id it binds the token to from it.
+    public async Task<(string Token, DateTimeOffset ExpiresAt)?> AppTokenAsync(byte[] appPub, CancellationToken ct = default)
     {
         var id = Interlocked.Increment(ref nextPush);
         try
         {
             var result = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
             renewRequests[id] = result;
-            await SendTextAsync(new { t = "app-token", id, device = appDevice }, ct);
+            await SendTextAsync(new { t = "app-token", id, pub = Wire.Hex(appPub) }, ct);
             var r = await result.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
             return r.TryGetProperty("token", out var token) && token.ValueKind == JsonValueKind.String && token.GetString() is { Length: > 0 and <= 4096 } fresh
                 && r.TryGetProperty("expiresAt", out var until) && until.ValueKind == JsonValueKind.String && until.TryGetDateTimeOffset(out var at) ? (fresh, at) : null;

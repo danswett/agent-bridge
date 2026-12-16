@@ -9,7 +9,8 @@ public sealed record Account(string Id, string Login);
 
 // What a valid token says besides its account (A3, Eng m200/m201). Device: the device id it is bound to (d), whose key alone may use
 // it; null for a token from before binding. App: issued to a host's app (k = "app"), for kind app only, and never renewed.
-public sealed record TokenClaims(DateTimeOffset Expires, bool Renewed = false, string? Device = null, bool App = false);
+// Host: an app token's host device (h), whose removal from the account's roster ends it (Eng m210).
+public sealed record TokenClaims(DateTimeOffset Expires, bool Renewed = false, string? Device = null, bool App = false, string? Host = null);
 
 // Relay account tokens: HMAC-signed, stateless. The relay never stores GitHub tokens.
 public sealed class Tokens
@@ -31,7 +32,7 @@ public sealed class Tokens
     // renewed: issued by TokenRenewal rather than a sign-in, which the token then says (r), so a machine that first connects with one
     // is marked in the account's machine list (Eng m201).
     // device: bind it to that device id. app: an app's token. until: an earlier end than TokenLifetime (an app's never outlasts its host's).
-    public (string Token, DateTimeOffset Expires) Issue(Account a, bool renewed = false, string? device = null, bool app = false, DateTimeOffset? until = null)
+    public (string Token, DateTimeOffset Expires) Issue(Account a, bool renewed = false, string? device = null, bool app = false, DateTimeOffset? until = null, string? host = null)
     {
         var expires = DateTimeOffset.UtcNow + lifetime;
         if (until < expires) { expires = until.Value; }
@@ -39,6 +40,7 @@ public sealed class Tokens
         if (renewed) { claims["r"] = 1; }
         if (device is not null) { claims["d"] = device; }
         if (app) { claims["k"] = "app"; }
+        if (host is not null) { claims["h"] = host; }
         var body = B64(JsonSerializer.SerializeToUtf8Bytes(claims));
         return ($"{body}.{B64(HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(body)))}", expires);
     }
@@ -73,7 +75,11 @@ public sealed class Tokens
             if (j.TryGetProperty("d", out var d) && !(d.ValueKind == JsonValueKind.String && Wire.IsDeviceId(device = d.GetString()))) { return null; }
             var app = j.TryGetProperty("k", out var k);
             if (app && !(k.ValueKind == JsonValueKind.String && k.GetString() == "app")) { return null; }
-            claims = new TokenClaims(ends, renewed, device, app);
+            // An app token names its host and its own device; nothing else names a host.
+            string? host = null;
+            if (j.TryGetProperty("h", out var h) ? !app || !(h.ValueKind == JsonValueKind.String && Wire.IsDeviceId(host = h.GetString())) : app) { return null; }
+            if (app && device is null) { return null; }
+            claims = new TokenClaims(ends, renewed, device, app, host);
             return new Account(j.GetProperty("a").GetString()!, j.GetProperty("l").GetString()!);
         }
         catch (Exception e) when (e is FormatException or JsonException or KeyNotFoundException) { return null; }

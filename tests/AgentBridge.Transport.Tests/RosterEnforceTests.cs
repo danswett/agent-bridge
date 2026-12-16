@@ -73,7 +73,10 @@ public class RosterEnforceTests
     sealed class FlakyStore(IRosterStore inner) : IRosterStore
     {
         public volatile bool Broken, BreakAfterWrite;
-        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) => Broken ? throw new IOException("down") : inner.ReadAsync(name, ct);
+        // When at least zero, reads that many more times and then fails every read.
+        public int ReadsLeft = -1;
+        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) =>
+            Broken || (Volatile.Read(ref ReadsLeft) >= 0 && Interlocked.Decrement(ref ReadsLeft) < 0) ? throw new IOException("down") : inner.ReadAsync(name, ct);
         public async Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct)
         {
             var r = await inner.WriteAsync(name, body, etag, ct);
@@ -294,6 +297,57 @@ public class RosterEnforceTests
         Assert.Equal(CloseCodes.Removed, (int?)other.Relay.CloseStatus);
         var refused = await Assert.ThrowsAsync<RelayRefusedException>(() => relay.ConnectAsync(token, "app-b", "app", KeyOf("B")));
         Assert.Equal(CloseCodes.Removed, refused.Code);
+    }
+
+    // Eng m210 (2): an app token ends with its host: once the account removes the host, the app is refused as a bad token.
+    [Fact]
+    public async Task An_app_token_ends_when_its_host_is_removed_from_the_roster()
+    {
+        var (relay, roster, w, token) = await StartAsync();
+        await using var lifetime = relay;
+        await roster.AppendAsync(Account, [Wire(w, "addB")]);
+        var phone = await relay.ConnectAsync(token, "phone-g", "phone", KeyOf("G"));
+        Assert.True(await phone.Relay.EnforceRosterAsync());
+        var hostKey = KeyOf("B");
+        var bound = relay.App.Services.GetRequiredService<Tokens>().Issue(new Account(Account, "octo"), device: AgentBridge.Transport.Wire.DeviceId(hostKey.Public)).Token;
+        await using var host = await RelayClient.ConnectAsync(relay.Url, bound, hostKey, "host-b", "host", boundTokens: true);
+        using var appKey = P256KeyPair.Generate();
+        var app = await host.AppTokenAsync(appKey.Public);
+        Assert.NotNull(app);
+        await (await RelayClient.ConnectAsync(relay.Url, app!.Value.Token, appKey, "app", "app")).DisposeAsync();
+
+        w.Remove("rmB", "G", "addB", "addB");
+        await AppendOverSocketAsync(phone, Wire(w, "rmB"));
+        await host.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        var refused = await Assert.ThrowsAsync<RelayRefusedException>(() => RelayClient.ConnectAsync(relay.Url, app.Value.Token, appKey, "app", "app"));
+        Assert.Equal(CloseCodes.AuthFailed, refused.Code);
+    }
+
+    // Eng m210 (2): when the host's roster read fails after the app's own read succeeds, the app is turned away to try again,
+    // never let in on a host that may have been removed.
+    [Fact]
+    public async Task An_app_token_whose_host_cannot_be_read_is_turned_away_to_try_later()
+    {
+        var w = Scenario();
+        var store = new FlakyStore(new MemoryRosterStore());
+        await using var relay = await TestRelay.StartAsync(o => { o.Roster.DevicesStore = store; o.TokenKey = Convert.ToBase64String(new byte[32]); });
+        var roster = relay.App.Services.GetRequiredService<DeviceRoster>();
+        await roster.AppendAsync(Account, [Wire(w, "G"), Wire(w, "addB")]);
+        var token = relay.TokenFor(1, "octo");
+        var phone = await relay.ConnectAsync(token, "phone-g", "phone", KeyOf("G"));
+        Assert.True(await phone.Relay.EnforceRosterAsync());
+        var hostKey = KeyOf("B");
+        var bound = relay.App.Services.GetRequiredService<Tokens>().Issue(new Account(Account, "octo"), device: AgentBridge.Transport.Wire.DeviceId(hostKey.Public)).Token;
+        await using var host = await RelayClient.ConnectAsync(relay.Url, bound, hostKey, "host-b", "host", boundTokens: true);
+        using var appKey = P256KeyPair.Generate();
+        var app = await host.AppTokenAsync(appKey.Public);
+        Assert.NotNull(app);
+
+        store.ReadsLeft = 1;   // the app's own read answers; the host's read fails
+        var refused = await Assert.ThrowsAsync<RelayRefusedException>(() => RelayClient.ConnectAsync(relay.Url, app!.Value.Token, appKey, "app", "app"));
+        Assert.Equal(CloseCodes.Restarting, refused.Code);
+        store.ReadsLeft = -1;
+        await (await RelayClient.ConnectAsync(relay.Url, app!.Value.Token, appKey, "app", "app")).DisposeAsync();
     }
 
     // A failed read after a roster change must not un-pend connected devices; a device connecting then is turned away.
