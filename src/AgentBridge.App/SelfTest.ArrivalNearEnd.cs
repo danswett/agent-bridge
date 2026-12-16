@@ -61,8 +61,12 @@ static partial class SelfTest
             view.ReleasePin();
             var back = Math.Max(0, scroll.ScrollableHeight - 200);
             view.ChangeConversationView(scroll, back);
-            if (!await Until(() => Math.Abs(scroll.VerticalOffset - back) <= 1.5, TimeSpan.FromSeconds(5))) { check(true, $"{what}: not measured, the view did not reach 200 back from the end ({scroll.VerticalOffset:0.#} of {scroll.ScrollableHeight:0.#})"); return; }
+            // By its distance from the end, not the offset asked for: rows measured above while it moves shift both (its first hosted run:
+            // "53687 of 53887", 200 back as asked, and not the offset computed before the extent grew).
+            bool Back() => Math.Abs(scroll.ScrollableHeight - scroll.VerticalOffset - 200) <= 60;
+            if (!await Until(Back, TimeSpan.FromSeconds(5))) { check(true, $"{what}: not measured, the view did not rest about 200 back from the end ({scroll.VerticalOffset:0.#} of {scroll.ScrollableHeight:0.#})"); return; }
             await Frames(30);
+            if (!Back() || view.FollowsConversationEnd) { check(true, $"{what}: not measured, the view did not stay back and let go ({scroll.VerticalOffset:0.#} of {scroll.ScrollableHeight:0.#}; followed {view.FollowsConversationEnd})"); return; }
             var read = lines.Select(line => (Line: line, At: Drawn(line))).FirstOrDefault(l => l.At.Count == 1 && l.At[0] >= 0 && l.At[0] < scroll.ViewportHeight - 40);
             if (read.Line is null) { check(true, $"{what}: not measured, no single tail line is drawn in view at {scroll.VerticalOffset:0.#} of {scroll.ScrollableHeight:0.#}"); return; }
             var (startTop, startOffset, startExtent, followed) = (read.At[0], scroll.VerticalOffset, scroll.ScrollableHeight, view.FollowsConversationEnd);
