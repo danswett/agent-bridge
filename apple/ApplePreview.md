@@ -71,3 +71,7 @@ In **Reading**, choose System, Rounded or Serif. Use the preview to check **Extr
 ## Conversation controls
 
 Dictate and Send share a Liquid Glass capsule. Turn on Reduce Transparency or Increase Contrast for an opaque group with an outline. The text field keeps a solid background. On iPhone and iPad, Add and Remove attachment targets measure at least 44 points in both directions.
+
+## Dropping a photo
+
+Drag one image onto **Add attachment** in a reply. Check the receiving machine and choose **Upload Photo** to stage it, or **Cancel** to discard the drop. Sending the reply is a separate step. Switching conversations or reconnecting invalidates the offer. Use the photo picker if the source app cannot supply an image file.
