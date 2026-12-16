@@ -2367,8 +2367,9 @@ machine, online ones first, then the account's offline machines (#213):
        showing one machine show one word.
        - **Thresholds (Chief S54, Dec 15):** Full when available memory is under 10% of total or the
          commit charge is over 95% of the commit limit; Tight when available memory is under 20% or
-         CPU is over 85%; otherwise Healthy. Not measured when the load is stale or unavailable, or
-         memory was not read. The roster carries only the word, the measurement state and its time
+         CPU is over 85%; otherwise Healthy. Not measured when the load is stale or unavailable; a
+         figure past a threshold still sets Tight or Full when another was not read, and Healthy needs
+         memory to have been read. The roster carries only the word, the measurement state and its time
          (roster.md, `health.load`); the figures and heaviest sessions below come from the load
          channel when a card is open.
        - Under it, one line of the host's figures: "CPU 38% · 9.1 GB free of 32 GB", and the age,

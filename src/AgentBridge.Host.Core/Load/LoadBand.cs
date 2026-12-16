@@ -5,7 +5,8 @@ namespace AgentBridge.Host.Core.Load;
 
 // The machine's health band for the roster (#4974; owner and Chief S54, Dec 15): one word and the measurement state, never a figure (the
 // figures stay on the end-to-end load channel). Full: available memory under 10% or commit charge over 95%. Tight: available memory
-// under 20% or CPU over 85%. Not measured when the load is stale or unavailable, or memory was not read.
+// under 20% or CPU over 85%. Not measured when the load is stale or unavailable. A figure past a threshold sets Tight or Full even when
+// another was not read (a measured overload is never hidden); Healthy needs memory to have been read.
 public static class LoadBand
 {
     public static (string Band, string State) Of(WireLoad load)
