@@ -43,15 +43,31 @@ export const kvGet = (key) => kv('readonly', key);
 export const kvPut = (key, value) => kv('readwrite', key, value);
 export const kvDelete = (key) => kv('delete', key);
 
-export async function loadIdentity() {
-  let rec = await kv('readonly', 'device');
+// The device id this browser last had, beside the key: where the key goes and this stays (or an account stays signed in), a
+// new key is said to be one, not made silently (#7843 G20).
+export const DEVICE_ID = 'agent-bridge.app.device-id';
+
+// replaced: a new key was made where this browser had been used before (it had a device id, or a saved account), so its
+// machines see a new device.
+export async function loadIdentity({ store = kv, storage = globalThis.localStorage, signedIn = false } = {}) {
+  let rec = await store('readonly', 'device');
+  let made = false;
   if (!rec) {
     const kp = await P256KeyPair.generate();
     rec = { privateKey: kp.privateKey, public: kp.public };
-    await kv('readwrite', 'device', rec);
+    await store('readwrite', 'device', rec);
+    made = true;
   }
   const key = new P256KeyPair(rec.privateKey, new Uint8Array(rec.public));
-  return { key, deviceId: await deviceIdOf(key.public) };
+  const deviceId = await deviceIdOf(key.public);
+  let before = null;
+  try { before = storage?.getItem(DEVICE_ID) ?? null; storage?.setItem(DEVICE_ID, deviceId); } catch { /* only the notice is lost */ }
+  return { key, deviceId, replaced: made && (signedIn || (before !== null && before !== deviceId)) };
+}
+
+// Asks the browser to keep this device's key and what it holds through storage pressure, once signed in. Best effort.
+export function keepStorage(storage = globalThis.navigator?.storage) {
+  return Promise.resolve(storage?.persisted?.()).then((kept) => kept || storage?.persist?.()).catch(() => false);
 }
 
 export const deviceIdOf = async (pub) =>
