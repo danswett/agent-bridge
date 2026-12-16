@@ -9,8 +9,10 @@ public enum HostPhase { Starting, Running, Quiescing, Stopped }
 // Pending is host status beside the receipt, never a receipt state: a reply carrying it with no receipt took no custody.
 public sealed record HostReply(Receipt? Receipt, long Revision = 0, string? Refused = null, string? Pending = null, TimeSpan? RetryAfter = null);
 
-// e custody/restart core (§3, §7.3, §7.5) over the a2 store and one adapter. INERT: nothing constructs it yet. Messages only: Append is the one
-// dispatched verb (steer/answer need the owner-revision fence of cut g, cancel its adapters); launch-once is cut f. Narrowest readings, open:
+// e custody/restart core (§3, §7.3, §7.5) over the a2 store and one adapter. INERT: nothing constructs it yet. Append and a person's Answer are the
+// dispatched verbs (steer needs the owner-revision fence of cut g, cancel its adapters); launch-once is cut f. An answer is fenced (§5) on the
+// runtime epoch, the running turn and its open question; until cut g the owner revision it is fenced on is 0, as nothing advances it yet, and
+// the question (bound to its turn, never reopened) is what keeps a late answer from landing anywhere else. Narrowest readings, open:
 // - the §3 dispatch intent is the a1 claim, Queued + reconciling + reason "dispatching", committed with its outbox row before the adapter call;
 //   StartAsync runs once and external dispatch waits for Running, so at start every persisted claim not in this incarnation's in-process live
 //   set belongs to a previous incarnation and becomes reason "reconciling:host-restart";
@@ -140,7 +142,7 @@ public sealed class InboxHost : IDisposable
     async Task<HostReply> DispatchOwned(Guid operationId, CancellationToken ct)
     {
         if (store.Outcome(operationId) is not { Receipt: { State: Queued, Reconciling: false } r, Revision: var revision }
-            || store.Load(operationId) is not { Fields.Verb: Verb.Append } env || !Mine(env)) { return Reply(operationId); }
+            || store.Load(operationId) is not { Fields.Verb: Verb.Append or Verb.Answer } env || !Mine(env)) { return Reply(operationId); }
         var f = env.Fields;
         if (f.ExpiresAt <= clock()) { return Settle(operationId, revision, r.Move(Expired)); }
         if (r.Reason?.StartsWith(Held, StringComparison.Ordinal) == true) { return Reply(operationId); }
@@ -157,12 +159,14 @@ public sealed class InboxHost : IDisposable
         }
         Fault?.Invoke("after-claim");
         AdapterResult result;
-        try { result = await adapter.SendAsync(env, ct); }
+        try { result = f.Verb == Verb.Answer ? await adapter.AnswerAsync(f.QuestionId!.Value, env, ct) : await adapter.SendAsync(env, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { result = new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
         Fault?.Invoke("after-call");
         var next = result switch
         {
             { Outcome: Outcome.Admitted } => r.Move(ProviderAdmitted, result.NativeId),
+            // The runtime took the person's answer: admitted, or already resolved when it says so.
+            { Outcome: Outcome.Answered } => r.Move(result.State == AnswerResolved ? AnswerResolved : ProviderAdmitted, result.NativeId),
             { Outcome: Outcome.Stale, ProvenNoEffect: true } => r.Move(RejectedStale, result.Reason),
             { Outcome: Outcome.Refused or Outcome.Unsupported, ProvenNoEffect: true } => NoEffect(r, result.Reason ?? "refused"),
             _ => r.Uncertain(result.Reason ?? "outcome-unknown:" + result.Outcome),

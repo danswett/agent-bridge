@@ -31,6 +31,15 @@ public sealed class KeeperDrainTests : IDisposable
             new(OriginKind.Agent, "pc", "s1"));
     }
 
+    // A person's answer to a question of the running turn, on its own stream.
+    Envelope Answer(Guid question, string turn = "turn-1")
+    {
+        var bytes = Encoding.UTF8.GetBytes("""{"drink":"tea"}""");
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AddressMode.Exact, E1), Guid.NewGuid(), 1, 1, Verb.Answer, MessageClass.Normal,
+            Schedule.NextEligibleBoundary, turn, 0, question, "application/json", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(OriginKind.Person, "pc", null));
+    }
+
     // Host-side admission: an append to the account store, nothing else.
     static Guid Admit(InboxStore store, Envelope e) { Assert.Equal(S.Queued, store.Admit(e).Receipt!.State); return e.Fields.OperationId; }
 
@@ -392,6 +401,37 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(1, live.Sends);
     }
 
+    // The turn that asked waits on its answer while the pass waits on that turn's end (ACP holds the next prompt): a wake dispatches the
+    // answer anyway, and the held prompt stays the pass's own. An answer for no open question, or another turn, is stale and never sent.
+    [Theory]
+    [InlineData("open")]
+    [InlineData("closed")]
+    [InlineData("other-turn")]
+    public async Task A_persons_answer_is_dispatched_while_the_pass_waits_on_a_held_prompt(string how)
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, E()), Admit(host, E()));
+        live.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var drain = Drain(Store(), runtime: live)!;
+        var started = drain.StartAsync();
+        await WaitUntil(() => live.Sends == 2);
+
+        var question = Guid.NewGuid();
+        if (how != "closed") { live.Open.Add(question); }
+        var answer = Admit(host, Answer(question, how == "other-turn" ? "turn-0" : "turn-1"));
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(how == "open" ? S.ProviderAdmitted : S.RejectedStale, host.Outcome(answer)!.Value.Receipt.State);
+        Assert.Equal(how == "open" ? [question] : [], live.Answers);
+        // The keeper journal holds the answer's admission, so a keeper that dies before the receipt settles never leaves it uncertain.
+        Assert.Equal(how == "open" ? KeeperState.Admitted : null, host.Submission(answer)?.State);
+        Assert.False(started.IsCompleted);
+
+        live.Hold.SetResult(new(Outcome.Admitted, live.Turn, State: S.ProviderAdmitted));
+        await started.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((S.ProviderAdmitted, 2), (host.Outcome(b)!.Value.Receipt.State, live.Sends));
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(a)!.Value.Receipt.State);
+    }
+
     static async Task WaitUntil(Func<bool> done)
     {
         for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(20); }
@@ -404,13 +444,15 @@ public sealed class KeeperDrainTests : IDisposable
     sealed class LiveRuntime : IInboxAdapter
     {
         public readonly Dictionary<Guid, S> Progress = [];
+        public readonly HashSet<Guid> Open = [];
+        public readonly List<Guid> Answers = [];
         readonly HashSet<Guid> took = [];
         public string Turn = "turn-1";
         public int Sends;
         // The second send waits for it, as ACP holds a prompt until the running turn ends.
         public TaskCompletionSource<AdapterResult>? Hold;
         public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>().ToDictionary(c => c,
-            c => c == Cap.DurableIngestionQuery ? new Capability(Support.Unsupported, "adapter-lifetime-only") : Capability.Supported), 256 * 1024), E1, new(null, new HashSet<Guid>())));
+            c => c == Cap.DurableIngestionQuery ? new Capability(Support.Unsupported, "adapter-lifetime-only") : Capability.Supported), 256 * 1024), E1, new(Turn, new HashSet<Guid>(Open))));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
             Sends++; took.Add(e.Fields.OperationId);
@@ -420,7 +462,11 @@ public sealed class KeeperDrainTests : IDisposable
             ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new AdapterResult(Outcome.Evidence, Turn, State: Progress.GetValueOrDefault(id, S.ProviderAdmitted)));
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
-        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct)
+        {
+            Answers.Add(questionId); Open.Remove(questionId);
+            return Task.FromResult(new AdapterResult(Outcome.Answered, "accept", State: S.ProviderAdmitted));
+        }
         public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
         public Task QuiesceAsync(CancellationToken ct) => Task.CompletedTask;
         public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => Task.CompletedTask;
