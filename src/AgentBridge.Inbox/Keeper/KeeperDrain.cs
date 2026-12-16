@@ -21,8 +21,8 @@ public sealed class KeeperDrain : IDisposable
     readonly InboxStore store;
     readonly string session;
     readonly FileStream held;
-    readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1);
-    int again;
+    readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1), answering = new(1, 1);
+    int again, answersAgain;
 
     KeeperDrain(InboxHost host, InboxStore store, string session, FileStream held) => (this.host, this.store, this.session, this.held) = (host, store, session, held);
 
@@ -59,8 +59,9 @@ public sealed class KeeperDrain : IDisposable
     {
         Volatile.Write(ref again, 1);
         // #7218 F1: a running pass can wait long on one admission (ACP holds a prompt until the running turn ends), so a call meanwhile persists
-        // the progress of work already handed off now; the pass's own claim is live and skipped, and nothing is dispatched here.
-        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); }
+        // the progress of work already handed off now; the pass's own claim is live and skipped. Headless ask_user Q2: that call also dispatches
+        // queued answers, since the turn holding the prompt may be waiting on one of them (contract §2: answers go ahead of blocked next-turn appends).
+        if (pass.CurrentCount == 0 && await ReconcileAsync(ct)) { await AnswersAsync(ct); }
         while (Volatile.Read(ref again) == 1 && await pass.WaitAsync(0, ct))
         {
             try
@@ -70,7 +71,8 @@ public sealed class KeeperDrain : IDisposable
                 // Retained claims the start could not reconcile (its negotiation or a query failed) are retried first; an unreachable runtime
                 // hands nothing off this pass, so a later pass retries both.
                 if (!await ReconcileAsync(ct)) { continue; }
-                foreach (var id in Queued())
+                await AnswersAsync(ct);
+                foreach (var id in Queued(answers: false))
                 {
                     ct.ThrowIfCancellationRequested();
                     if (Waiting((await host.DispatchAsync(id, ct)).Receipt)) { break; }
@@ -86,6 +88,26 @@ public sealed class KeeperDrain : IDisposable
         if (!await reconciling.WaitAsync(0, ct)) { return true; }
         try { return await host.ReconcileAsync(ct); }
         finally { reconciling.Release(); }
+    }
+
+    // The session's queued answers, outside the ordered pass: none waits behind mail or another answer's retry, and each is fenced to its own
+    // question. One sweep at a time; a call meanwhile marks it, so an answer admitted mid-sweep is still taken.
+    async Task AnswersAsync(CancellationToken ct)
+    {
+        Volatile.Write(ref answersAgain, 1);
+        while (Volatile.Read(ref answersAgain) == 1 && await answering.WaitAsync(0, ct))
+        {
+            try
+            {
+                Volatile.Write(ref answersAgain, 0);
+                foreach (var id in Queued(answers: true))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await host.DispatchAsync(id, ct);
+                }
+            }
+            finally { answering.Release(); }
+        }
     }
 
     // Mail still queued for a retry (a failed negotiation, a no-effect refusal, a sequence gap) holds back everything after it, so nothing
@@ -118,7 +140,7 @@ public sealed class KeeperDrain : IDisposable
         catch (Exception error) when (error is not OutOfMemoryException && !ct.IsCancellationRequested) { failed?.Invoke(error); }
     }
 
-    IEnumerable<Guid> Queued()
+    IEnumerable<Guid> Queued(bool answers)
     {
         var latest = new Dictionary<Guid, ReceiptState>();
         var order = new List<Guid>();
@@ -127,7 +149,8 @@ public sealed class KeeperDrain : IDisposable
             if (!latest.ContainsKey(op)) { order.Add(op); }
             latest[op] = state;
         }
-        return order.Where(op => latest[op] == ReceiptState.Queued && store.Load(op)?.Fields.Destination.LogicalSessionId == session).ToList();
+        return order.Where(op => latest[op] == ReceiptState.Queued && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session
+            && (env.Fields.Verb == Verb.Answer) == answers).ToList();
     }
 
     public void Dispose()
@@ -136,5 +159,6 @@ public sealed class KeeperDrain : IDisposable
         held.Dispose();
         pass.Dispose();
         reconciling.Dispose();
+        answering.Dispose();
     }
 }

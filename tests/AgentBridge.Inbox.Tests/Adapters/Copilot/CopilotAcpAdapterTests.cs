@@ -300,11 +300,16 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.Stale, true), await adapter.AnswerAsync(q, Answer(q, "reject_once"), default) is var again ? (again.Outcome, again.ProvenNoEffect) : default);
         Assert.Null(adapter.Question(q));
         Assert.True(await agent.Silent());
+        Assert.Equal((Outcome.Evidence, "allow_once", S.ProviderAdmitted), await adapter.QueryOutcomeAsync(answer.Fields.OperationId, default) is var admitted
+            ? (admitted.Outcome, admitted.NativeId, admitted.State) : default);
 
         // Resolution is the agent's own evidence: its tool call moving on after the response, never the write.
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_1","status":"in_progress"}}}""");
         var resolved = await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "question-resolved").AsTask().WaitAsync(HangGuard);
         Assert.Equal((q, answer.Fields.OperationId, S.AnswerResolved), (resolved.QuestionId!.Value, resolved.OperationId!.Value, resolved.State!.Value));
+        // The keeper's query sees the same evidence, with the NativeId its journal recorded at admission (headless ask_user Q2).
+        Assert.Equal((Outcome.Evidence, "allow_once", S.AnswerResolved), await adapter.QueryOutcomeAsync(answer.Fields.OperationId, default) is var settled
+            ? (settled.Outcome, settled.NativeId, settled.State) : default);
     }
 
     [Fact]
