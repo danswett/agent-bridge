@@ -46,8 +46,8 @@ public sealed class MergeRuleStaticCommandTests : GitRepoTestBase
     [InlineData("docs/notes.md", 10, 0, "OK: ")]
     [InlineData("docs/notes.md", 850, 0, "::notice title=merge rule (static)::size WHOLE=850 class=non-sensitive soft=800 hard=920 head=" + Head + ": over soft by 50")]
     [InlineData("docs/notes.md", 1000, 1, "::error title=merge rule (static)::Size WHOLE=1000 class=non-sensitive soft=800 hard=920 head=" + Head + "\n")]
-    [InlineData("AGENTS.md", 500, 0, "::notice title=merge rule (static)::size WHOLE=500 class=sensitive soft=400 hard=600")]
-    [InlineData("AGENTS.md", 700, 1, "::error title=merge rule (static)::Size WHOLE=700 class=sensitive soft=400 hard=600 head=" + Head + "\n")]
+    [InlineData("AGENTS.md", 500, 0, "::notice title=merge rule (static)::size WHOLE=500 class=sensitive soft=400 hard=520")]
+    [InlineData("AGENTS.md", 700, 1, "::error title=merge rule (static)::Size WHOLE=700 class=sensitive soft=400 hard=520 head=" + Head + "\n")]
     public void Size_cap_bands_give_merge_rules_verdict(string path, int lines, int code, string text)
     {
         var (actual, output) = Run(new FakeGitHub { Compare = Files((path, lines, null)) });
