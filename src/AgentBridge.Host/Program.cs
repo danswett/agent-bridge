@@ -1280,7 +1280,7 @@ async Task<int> ServeAsync(HostHandover handover)
         if (stops is StopService fleetStopper)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
-                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper);
+                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper, log: Log);
             var idleEligible = EndWhenIdleService.Eligible(session => FleetStopCommands.EndWhenIdleRequest(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)),
                 service.LaunchedBy, () => source.Held is not null, Log);
             var endWhenIdle = new EndWhenIdleService(source, session =>
