@@ -31,7 +31,14 @@ public sealed class AcpClient(IAcpLines lines)
         {
             while (await lines.ReadLineAsync(default) is { } line)
             {
-                using var doc = JsonDocument.Parse(line);
+                // #7800: the runtime's stdout can carry a line that is no message (a banner, a stray log line, a blank). Parsing it
+                // threw, the loop ended, and every later prompt read as transport-closed while the runtime ran on with nobody
+                // reading it. Such a line is passed over; a message that is JSON but wrongly shaped still ends the read as before.
+                JsonDocument doc;
+                try { doc = JsonDocument.Parse(line); }
+                catch (JsonException) { continue; }
+                using var parsed = doc;
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) { continue; }
                 var (m, hasId) = (doc.RootElement, doc.RootElement.TryGetProperty("id", out var id));
                 if (m.TryGetProperty("method", out var method))
                 {

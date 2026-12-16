@@ -50,6 +50,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     string? haRefused;
     Func<Uri, Action<string, string>, CancellationToken, Task<SignInResult>> signIn = (_, _, _) => Task.FromException<SignInResult>(new InvalidOperationException("no relay in these tests"));
     (SignInResult Account, Uri Relay)? saved;
+    object? rosterStats;
     RelayAccount? credential;
     string? probesFinishing;
     IReadOnlyList<JsonElement> crashes = [];
@@ -108,6 +109,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             HomeAssistant = () => Volatile.Read(ref haRefused),
             Relay = () => new Uri("https://relay.example/"),
             Credential = () => credential,
+            RosterStats = () => rosterStats,
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
             Stop = () => Interlocked.Increment(ref stops),
@@ -1096,6 +1098,19 @@ public sealed class LocalApiTests : IAsyncLifetime
         var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.SignIn, new { relay = "http://relay.example" }));
         Assert.Equal("the relay must be an https URL", refused.Message);
         Assert.Null(saved);
+    }
+
+    // Owner, Dec 15: roster stats are counts and fixed codes, so an agent session or the CLI may read them; other host ops stay the app's.
+    [Fact]
+    public async Task Any_local_caller_reads_the_roster_stats()
+    {
+        callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture agent"));
+        var ch = await ConnectAsync();
+        var none = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.RosterStats));
+        Assert.Equal("this host keeps no roster stats yet", none.Message);
+        rosterStats = new { reads = new { total = 3 } };
+        await ch.CallAsync(HostOps.RosterStats);
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Crashes));
     }
 
     [Fact]

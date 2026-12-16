@@ -53,6 +53,93 @@ public sealed class SlotPointer(string root)
         catch { held.Dispose(); throw; }
     }
 
+    // Launch reads (#7822): a slot that fails validation is extracted again from its digest-checked package, and an
+    // unusable active slot falls back to the previous one. The coordinator keeps the strict Read above.
+    internal Snapshot? Read(Action<string>? log)
+    {
+        var held = LoadState();
+        if (held is null) { return null; }
+        try
+        {
+            Snapshot snapshot;
+            try { snapshot = Restore(held.State.Current, log); }
+            catch (Exception e) when (Damaged(e) && held.State.Previous is { } previous)
+            {
+                log?.Invoke($"stable-entry fallback: active slot {held.State.Current.Slot.Version} is unusable "
+                    + $"({e.GetType().Name}: {e.Message}); starting previous slot {previous.Slot.Version}");
+                snapshot = Restore(previous, log);
+            }
+            snapshot.Held.Add(held);
+            snapshot.Generation = held.State.Generation;
+            return snapshot;
+        }
+        catch { held.Dispose(); throw; }
+    }
+
+    internal static bool Damaged(Exception e) => e is InvalidDataException or IOException or UnauthorizedAccessException;
+
+    // Pin, or once the slot fails validation, extract it again from its package and pin that. Repairs of one slot are
+    // serialized and hold it pinned before the lock is let go, so no later repair moves a healthy slot aside.
+    internal Snapshot Restore(Target target, Action<string>? log)
+    {
+        try { return Pin(target); }
+        catch (Exception e) when (Damaged(e))
+        {
+            using var owner = RepairLock(target);
+            try { return Pin(target); }
+            catch (Exception again) when (Damaged(again)) { }
+            log?.Invoke($"stable-entry repair: slot {target.Slot.Version} failed validation ({e.GetType().Name}: {e.Message}); extracting it again");
+            try { Repair(target); }
+            catch (Exception failure) when (Damaged(failure))
+            {
+                // Another launcher may have repaired the slot and now hold it, so the move aside fails against a healthy slot.
+                try { return Pin(target); }
+                catch (Exception again) when (Damaged(again)) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure); }
+            }
+            return Pin(target);
+        }
+    }
+
+    FileStream RepairLock(Target target)
+    {
+        var slots = Path.GetDirectoryName(Path.Combine(root, target.Slot.RelativePath))!;
+        var file = Path.Combine(slots, ".repair-" + Path.GetFileName(target.Slot.RelativePath) + ".lock");
+        NoLinks(file);
+        Directory.CreateDirectory(slots);
+        for (var tries = 0; ; tries++)
+        {
+            try { return new FileStream(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException && tries < 600) { Thread.Sleep(50); }
+        }
+    }
+
+    // The package must still match its release digest before the damaged folder is touched. The folder is moved aside
+    // first, which fails while any process holds one of its files, so a slot in use is never replaced.
+    void Repair(Target target)
+    {
+        CheckReference(target);
+        var slot = target.Slot;
+        var directory = Path.Combine(root, slot.RelativePath);
+        NoLinks(directory);
+        var package = Path.Combine(root, target.Package.Replace('/', Path.DirectorySeparatorChar));
+        NoLinks(package);
+        using (var held = DownloadMark.Hold(package, slot.Digest))
+        { if (held is null) { throw new PackageMismatchException("Slot package no longer matches its release digest."); } }
+        if (Directory.Exists(directory))
+        {
+            string? aside = Path.Combine(Path.GetDirectoryName(directory)!, ".damaged-" + Guid.NewGuid().ToString("N"));
+            try { Directory.Move(directory, aside); }
+            catch (DirectoryNotFoundException) { aside = null; }
+            if (aside is not null)
+            {
+                try { Directory.Delete(aside, recursive: true); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        if (SlotPreparation.Prepare(root, slot.Version, package, slot.Digest, UpdateVersions.Identity) != slot)
+        { throw new InvalidDataException("Slot receipt differs from the verified package."); }
+    }
+
     StateLease? LoadState()
     {
         NoLinks(Pointer);
