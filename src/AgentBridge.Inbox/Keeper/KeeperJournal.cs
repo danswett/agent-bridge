@@ -66,7 +66,7 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
             try { result = await call(); }
             catch (Exception error) when (error is not OutOfMemoryException) { return new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
             // This runtime's admission is known here before it is recorded, so evidence still settles it if the record fails.
-            if (result.Outcome == Outcome.Admitted) { Track(id, result.NativeId); }
+            if (result.Outcome is Outcome.Admitted or Outcome.Answered) { Track(id, result.NativeId); }
             Fault?.Invoke("after-call");
             // The runtime's answer is returned as is; if it cannot be recorded the row stays submitting, so a retry never resends.
             store.EndSubmit(id, attempt, result);
