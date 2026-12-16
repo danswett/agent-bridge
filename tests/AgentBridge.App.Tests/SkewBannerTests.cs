@@ -139,4 +139,35 @@ public sealed class SkewBannerTests
 
         Assert.False(bar.Shown);
     }
+
+    // #7990: startup files older than the updater are said, with the one action, until that action ends them.
+    [Fact]
+    public async Task Older_startup_files_offer_their_update_say_why_it_refused_and_yield_to_a_ready_release()
+    {
+        string? ready = null, refusal = "a bridge host (pid 7) runs from this installation. Stop the host in Settings, then try again.";
+        var older = true;
+        var presses = 0;
+        var bar = new AppUpdateViewModel(() => ready, _ => Task.FromResult<string?>(null), older: () => older,
+            rebootstrap: () => { presses++; if (refusal is null) { older = false; } return Task.FromResult(refusal); });
+
+        Assert.True(bar.Shown && bar.OffersRebootstrap && bar.CanRestart);
+        Assert.Equal(AppUpdateViewModel.OlderBootstrap, bar.Message);
+        Assert.Equal("Update startup files", bar.ActionLabel);
+
+        Assert.NotNull(await bar.RebootstrapAsync());
+        Assert.True(bar.Failed);
+        Assert.Equal("The startup files weren't updated because " + refusal, bar.Message);
+        Assert.Equal("Try again", bar.ActionLabel);
+
+        ready = "0.1.7700";
+        Assert.False(bar.OffersRebootstrap);
+        Assert.Equal(AppUpdateViewModel.Ready("0.1.7700"), bar.Message);
+        Assert.Null(await bar.RebootstrapAsync());
+        Assert.Equal(1, presses);
+
+        ready = refusal = null;
+        Assert.Null(await bar.RebootstrapAsync());
+        Assert.Equal(2, presses);
+        Assert.False(bar.Shown);
+    }
 }

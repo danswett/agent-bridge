@@ -83,7 +83,8 @@ departure edits the canonical document in the same pull request.
 CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
 - **C1** the hostw artifact becomes one single-file bundle for every machine, carrying the
   `[slot-apply-v1] [slot-entry-v1] [coordinator-v1]` FileDescription marker. The marker alone must
-  change nothing on the legacy path (see the wiring row).
+  change nothing on the legacy path (see the wiring row). Images with the stable entry's repair and
+  fallback (#7822) also lead with `[slot-repair-v1]` (#7990), which only the re-bootstrap (D3a) reads.
 - **C2** with the setting on, the app applies through the coordinator and slots, not `InPlaceHandoff`.
 - **C3** with the setting on, D3c preserves the hosts (no stop) and bypasses the legacy file-replacement and departure gates.
 - **C4** with the setting on, a running slot reports its own version, so app and host may differ until the host restarts onto the installed files.
@@ -128,7 +129,7 @@ an install.
 | Situation | Behaviour |
 |---|---|
 | App on a newer slot than the running host | Expected with the setting on (C4). Banner only; `VersionSkewHeal` restarts the host once quiet; never an install. |
-| Pointer damaged or missing a slot | Stable entry repairs, then falls back (#7822): a slot that fails validation is moved aside and extracted again from its digest-checked cached package (never while any of its files is held); if that fails, the previous slot, then legacy `current\`, starts, each logged `stable-entry repair` or `stable-entry fallback`. With none usable it fails closed, logs `stable-entry failed`, exits 1. The coordinator's own pointer reads stay strict. The root aliases come from the immutable first bootstrap (D3a), so an install activated with an older bootstrap keeps failing closed. |
+| Pointer damaged or missing a slot | Stable entry repairs, then falls back (#7822): a slot that fails validation is moved aside and extracted again from its digest-checked cached package (never while any of its files is held); if that fails, the previous slot, then legacy `current\`, starts, each logged `stable-entry repair` or `stable-entry fallback`. With none usable it fails closed, logs `stable-entry failed`, exits 1. The coordinator's own pointer reads stay strict. The root aliases come from the immutable first bootstrap (D3a), so an install activated with an older bootstrap fails closed until the person's **Update startup files** re-bootstraps it (D3a, #7990). |
 | Relay offers a release the host has halted | Refused at acceptance and at departure (Binding rules). |
 | `slot-apply-v1` fails before publication | Prior pointer and legacy payloads stay authoritative; the result keeps its step; held and visible; no automatic retry of the whole update. |
 | Apply fails | E only: at most three attempts, 1 s then 2 s backoff, only a known nonzero exit at `apply-completion` or a sharing or lock violation before publication; a repeated step, code or exit stops it. |
@@ -285,6 +286,23 @@ are checksum-bound copies, with repeat/interrupted preparation safe while legacy
 `current` stays intact. A missing pointer still routes to legacy. No pointer is
 published here; D3b/D3c must complete locator/coordinator and non-stopping handover
 before enabling activation. Existing ancestry/power-loss limitations remain.
+
+**Re-bootstrap (#7990).** An installation is *older* (`SlotMigration.Older`) when its running slot's hostw
+carries `[slot-repair-v1]` and a root alias is missing, lacks that marker, or differs from the ledger's image,
+or the ledger can't be read. The app's update banner then says "This installation's startup files predate the
+current updater" with one button, **Update startup files**, only while no release is ready (a ready
+release's press comes first); nothing re-bootstraps on a restart. The press (`SlotMigration.Rebootstrap`)
+proves, in order, or refuses naming the one action: a person, not an agent; no update installing
+(`.velopack_lock`) or migrating (`.migration.lock`); no update transaction recorded or unreadable; no
+state-holding host or launcher of this installation (`PackageProcesses.StateHolder`, the verbs of #7994;
+clients and apps don't block); a strict active pointer whose slot pins and matches its digest-checked
+cached package; a readable ledger; a closed, slot-apply-v1 image with `[slot-repair-v1]`; and root aliases
+that each match either that image or the ledger's (anything else: reinstall). Each alias is staged,
+checksum-verified, the old one renamed aside (running images can be renamed, not overwritten) and the
+new one moved in and verified again, restoring the old one on failure; the ledger is rewritten to the
+active target last. An interrupted press stays older and fails closed in preparation until pressed
+again, which finishes it; a current bootstrap is left as it is. Profiles, the store and sessions are
+never touched.
 
 ### D3b: slot-aware completion and installed identity, disabled
 

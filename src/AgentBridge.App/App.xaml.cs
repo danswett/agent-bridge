@@ -391,8 +391,22 @@ public partial class App : Application
             };
             _ = autoUpdater.WatchHostAsync();
             // The banner's Restart to update, and Settings' (#516): the updater's changes come on
-            // whichever thread made them.
-            var appUpdate = AppUpdateViewModel.For(autoUpdater);
+            // whichever thread made them. #7990: an installation running from a slot whose startup files predate the
+            // updater is looked at once in the background, and again after the person's Update startup files.
+            SlotMigration? startup = null;
+            string? slotRoot = null;
+            try { if (SlotInstall.RunsFromSlot(Environment.ProcessPath) && SlotEntry.RootForPayload(AppContext.BaseDirectory) is { } r) { slotRoot = r; startup = new(r, CoordinatorHandoff.RuntimeTarget); } }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { AppLog.Write($"startup files not looked at: {e.Message}"); }
+            var installedHostw = Path.Combine(AppContext.BaseDirectory, "agent-bridge-hostw.exe");
+            var olderBootstrap = false;
+            var appUpdate = AppUpdateViewModel.For(autoUpdater, () => olderBootstrap, startup is null ? null : async () =>
+            {
+                var why = await Task.Run(() => startup.Rebootstrap(() => PackageProcesses.StateHolder(slotRoot!)));
+                olderBootstrap = await Task.Run(() => startup.Older(installedHostw));
+                AppLog.Write(why is null ? "startup files updated from the active slot" : $"startup files not updated: {why}");
+                return why;
+            });
+            if (startup is not null) { _ = Task.Run(() => { olderBootstrap = startup.Older(installedHostw); ui.Post(appUpdate.Changed); }); }
             autoUpdater.StateChanged += () => ui.Post(appUpdate.Changed);
             updater.Changed += () => ui.Post(settings.UpdatesChanged);
             main.AppUpdate = appUpdate;

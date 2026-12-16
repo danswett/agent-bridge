@@ -1015,6 +1015,13 @@ controls consume that same contract; this extraction does not disable or remove 
     is missing, 0.0.0, a prerelease or not a release number is unknown, never skew); it is said once to a
     screen reader, and goes when the two agree. `AutoUpdater.Versions` is what it reads: the updater's
     installed release and the connected host's.
+  * **Older startup files** (#7990): an installation activated on slots by an older release keeps that release's
+    root `AgentBridge.exe` and `agent-bridge-hostw.exe`, which can't repair a damaged slot. With no release ready the
+    banner says "This installation's startup files predate the current updater. Update startup files to bring them
+    up to date; your profile and sessions stay as they are." and its button, **Update startup files**, installs the
+    current ones from the installed release's verified package (docs/design/update-coordinator.md, D3a). It waits
+    for no host to run (Stop the host in Settings) and refuses anything it can't prove, saying "The startup files
+    weren't updated because ..." with the one action to take, and Try again.
   * **Every package is checked against its release** (`DownloadMark`, Engineering's
     second-family review of #719, 6676612221): Velopack (1.2.161) takes a package already in its
     folder under the release's file name for the release without checking its bytes, so one
