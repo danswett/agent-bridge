@@ -39,7 +39,8 @@ public sealed partial class LaunchViewModel : Observable
         : OnWindows ? $"approve a folder at {Name}, in the {Product.Name} app's Settings" : $"at {Name}, run: agent-bridge-host workspace add <folder>";
     public bool ShowApproveFolder { get; private set; }
     public event Action? ApproveFolderRequested;
-    public void ApproveFolder() { if (ShowApproveFolder) { ApproveFolderRequested?.Invoke(); } }
+    // Rechecked at the press: Settings > Add folder edits this machine's list, never another's.
+    public void ApproveFolder() { if (ShowApproveFolder && ApprovesHere && !InspectOnly) { ApproveFolderRequested?.Invoke(); } }
     public const string ResumeIncompleteNotice = "Some sessions weren't checked in time. Reload choices to try again.";
     const string Key = "launch";
     const string AgentDefault = "";
@@ -616,6 +617,8 @@ public sealed partial class LaunchViewModel : Observable
     {
         var o = options;
         drawnInspect = InspectOnly;
+        // Set again by the drawing of a form with no folder to launch in, on this machine only (#7964).
+        ShowApproveFolder = false;
         filling = true;
         try
         {

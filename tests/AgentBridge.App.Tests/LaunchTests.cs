@@ -1619,6 +1619,28 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.DoesNotContain(launch.Resumes, r => r.Value.StartsWith('@'));
     }
     [Fact]
+    public async Task Approve_a_folder_goes_when_another_machine_is_picked_whose_choices_cannot_be_had()
+    {
+        localHost.On(LaunchProtocol.Options, _ => new LaunchOptions
+        {
+            Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
+            Defaults = new LaunchDefaults { Agent = "claude", Permissions = LaunchProtocol.Ask },
+        });
+        remoteHost.On(LaunchProtocol.Options, _ => throw new InvalidOperationException("the host could not list them"));
+        var asked = 0;
+        var launch = LaunchPage.Open(main, ui);
+        launch.ApproveFolderRequested += () => asked++;
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowApproveFolder, "this machine with no folder");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Note.StartsWith("Couldn't get the choices from Build server", StringComparison.Ordinal), "the other machine's failure");
+
+        Assert.False(launch.ShowApproveFolder);
+        TestUi.Read(() => { launch.ApproveFolder(); return true; });
+        Assert.Equal(0, asked);
+    }
+
+    [Fact]
     public async Task A_picked_machine_still_on_the_offline_roster_stays_picked_after_its_connection_is_let_go()
     {
         var launch = LaunchPage.Open(main, ui);
