@@ -3943,8 +3943,9 @@ only, the same fields and rules; the native form is that track's decision.
      it keeps focus on it. **Resume a session** moves focus to Resume.
    - A disabled machine says its reason in its accessible name; Account entries say their credits;
      the chosen machine is named with one machine too.
-   - Errors (fleet name, a fallback note) are tied to their control. A refusal or failure line is
-     assertive; "Getting choices…", "Session started." and progress are polite, said once.
+   - Errors and notes at a control (fleet name, a fallback note, First message's size) are its
+     description (`aria-describedby`; HelpText on Windows), never part of its name. A refusal or
+     failure line is assertive; "Getting choices…", "Session started." and progress are polite, said once.
    - Enter in a picker or the disclosure never launches; Enter in First message adds a line.
 
 ## 7. Platform shells

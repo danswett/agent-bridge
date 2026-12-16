@@ -355,7 +355,7 @@ static partial class SelfTest
             if (!Stage("launch")) { goto approve; }
             // Launch a session from the Launch page: it starts, its row appears, and Open goes to it.
             window.ShowPage("launch");
-            var ready = await Until(() => launch.ShowForm && launch.Machines.Count == 2 && ById<Button>(window.RootElement, "LaunchButton") is { IsEnabled: true }, TimeSpan.FromSeconds(10));
+            var ready = await Until(() => launch.ShowForm && launch.Machines.Count == 2 && launch.CanLaunch && ById<Button>(window.RootElement, "LaunchButton") is { IsEnabled: true }, TimeSpan.FromSeconds(10));
             Check(ready, "offers both machines on the Launch page");
             // Wider than a page's column, which is where they once spilled off the right edge.
             Resize(window, 1000, 900);
