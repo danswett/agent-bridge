@@ -137,9 +137,10 @@ run's `product-complete` queued 74 minutes while newer runs' shards ran. With th
 `AB_CI_MAIN_SPILL_AHEAD` set to a whole number (1-20), `plan` on a main push counts the earlier main-push `ci.yml`
 runs that still hold the pool (one page of 100 runs, read with `github.token`, then each unfinished run's latest jobs,
 newest first, stopping at the threshold). A run holds the pool until its `plan` finishes and while any job labelled
-`ab-ci-main` is unfinished. A run that didn't spill also holds it while any product shard is unfinished, since its
-`product-complete` runs there (`if: always()`, so a cancelled run's too) and isn't listed until the shards finish;
-plan's `Main spilled this run hosted` step, which runs only on a spill, is how a later run tells. A run whose plan
+`ab-ci-main` is unfinished. A run that didn't spill also holds it while its unfinished product shards have all started,
+since its `product-complete` runs there (`if: always()`, so a cancelled run's too) and isn't listed until the shards finish.
+A shard still waiting for a runner doesn't hold it: on Dec 16, with hosted runners saturated, such runs kept the count
+at the threshold, so every newer run spilled onto that same hosted queue while `ab-ci-main` sat idle. Plan's `Main spilled this run hosted` step, which runs only on a spill, is how a later run tells whether an earlier one spilled. A run whose plan
 ran hosted never counts. A run whose pool work is done doesn't count: a cancelled run draining its hosted
 `if: always()` jobs, or a run in its hosted tail. After one burst, 21 cancelled runs still read unfinished
 while their `quality-gate` jobs drained, and spilled the next run's shards to a 10-14 minute hosted queue while
