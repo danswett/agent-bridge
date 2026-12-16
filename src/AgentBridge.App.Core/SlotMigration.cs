@@ -24,6 +24,9 @@ public sealed class SlotMigration
         var gate = Path.Combine(packages, ".velopack_lock");
         SlotPreparation.NoLinks(gate);
         using var writer = File.Open(gate, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        // Under the install lock that turning slots off also holds (#7820): an apply admitted before that cannot then
+        // publish a slot over it.
+        if (!SlotActivation.IsOn(root)) { throw new InvalidOperationException("slots were turned off; no slot is activated"); }
         var target = Prepare(package, version, digest);
         new SlotPointer(root).Publish(target, () => { beforeCommit?.Invoke(); cancel.ThrowIfCancellationRequested(); });
         return target;

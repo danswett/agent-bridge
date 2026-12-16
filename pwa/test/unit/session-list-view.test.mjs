@@ -53,7 +53,7 @@ const source = readFileSync(new URL('../../js/ui/views.js', import.meta.url), 'u
 const SessionListView = vm.runInNewContext(`${source}\nSessionListView`, {
   h: () => new Element(), SessionCard: Card, RowMenu: class {}, SessionOrder, RecentOrder, ReadDwell, matchesSessionId, displayName,
   whileVisible() {}, document, queueMicrotask, AbortController,
-  flip: (_container, mutate) => mutate(),
+  flip: (_container, mutate) => mutate(), ease() {}, isPageHidden: () => false,
   setTimeout: (...args) => globalThis.setTimeout(...args),
   clearTimeout: (handle) => globalThis.clearTimeout(handle),
 }, { filename: 'views.js' });
