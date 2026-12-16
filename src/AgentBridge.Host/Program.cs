@@ -1310,7 +1310,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 observed => FleetStopCommands.IdleEndVeto(identity.Folder, observed),
                 () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: { Enabled: true, EndWhenIdleEnabled: true } },
                 (request, dispatch) => fleetStopper.StopAuditedAsync(request, dispatch, principal: EndWhenIdleService.Principal, personConfirmation: false),
-                agentAudit, TimeProvider.System, Log,
+                agentAudit, hostMeter.Time.For("EndWhenIdleService"), Log,
                 // As above: that agent launch request binds the current process (never a resume or a person's coordinator launch).
                 idleReviewer: session =>
                 {

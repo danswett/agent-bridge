@@ -56,6 +56,18 @@ public sealed class HostMeterTests : IDisposable
     }
 
     [Fact]
+    public void New_names_arriving_at_once_never_pass_the_bounds()
+    {
+        var meter = new HostMeter(new FakeTimeProvider());
+        Parallel.For(0, 4 * HostMeter.MaxVerbs, i => { meter.Call($"verb.{i}"); _ = meter.Time.For($"Owner{i}").CreateTimer(_ => { }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); });
+        var snapshot = meter.Snapshot();
+        Assert.Equal(HostMeter.MaxVerbs, snapshot.Calls.Count(c => c.Verb != HostMeter.Other));
+        Assert.Equal(HostMeter.MaxOwners, snapshot.Timers.Count(t => t.Owner != HostMeter.Other));
+        Assert.Equal(4L * HostMeter.MaxVerbs, snapshot.Calls.Sum(c => c.Count));
+        Assert.Equal(4L * HostMeter.MaxOwners, snapshot.Timers.Sum(t => t.Created));
+    }
+
+    [Fact]
     public async Task Host_diagnostics_report_timer_allocation_and_gc_counts_over_the_pipe()
     {
         var clock = new FakeTimeProvider();

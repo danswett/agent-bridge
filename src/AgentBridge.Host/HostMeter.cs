@@ -22,6 +22,8 @@ public sealed class HostMeter
     readonly ConcurrentDictionary<string, long> calls = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, TimerCounts> timers = new(StringComparer.Ordinal);
     readonly DateTimeOffset since;
+    // A new name is admitted under this, so the bounds hold however many arrive at once; a known one is counted without it.
+    readonly Lock admit = new();
 
     public CountingTimeProvider Time { get; }
 
@@ -35,12 +37,28 @@ public sealed class HostMeter
 
     public void Call(string op)
     {
-        var verb = IsVerb(op) && (calls.ContainsKey(op) || calls.Count < MaxVerbs) ? op : Other;
+        var verb = IsVerb(op) ? op : Other;
+        if (!calls.ContainsKey(verb))
+        {
+            lock (admit)
+            {
+                if (!calls.ContainsKey(verb) && verb != Other && calls.Count(static c => c.Key != Other) >= MaxVerbs) { verb = Other; }
+                calls.TryAdd(verb, 0);
+            }
+        }
         calls.AddOrUpdate(verb, 1, static (_, n) => n + 1);
     }
 
-    internal TimerCounts Owner(string owner) =>
-        timers.TryGetValue(owner, out var known) ? known : timers.Count < MaxOwners ? timers.GetOrAdd(owner, static _ => new()) : timers.GetOrAdd(Other, static _ => new());
+    internal TimerCounts Owner(string owner)
+    {
+        if (timers.TryGetValue(owner, out var known)) { return known; }
+        lock (admit)
+        {
+            if (timers.TryGetValue(owner, out known)) { return known; }
+            var name = owner != Other && timers.Count(static t => t.Key != Other) >= MaxOwners ? Other : owner;
+            return timers.GetOrAdd(name, static _ => new());
+        }
+    }
 
     static bool IsVerb(string op) => op.Length is > 0 and <= 64
         && op.All(static c => c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '.' or '_' or '-');
