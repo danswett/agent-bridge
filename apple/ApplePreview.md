@@ -27,3 +27,7 @@ When the connected session accepts replies, compose below the transcript. Each d
 ## Local Mac windows
 
 On Mac, New Local Agent opens a separate local chat. Select a trusted folder and an installed, supported command line client. File edits are opt-in. The local process belongs to that window. It is unavailable through a remote session or the relay. Demo and sample views cannot launch it.
+
+## Session names
+
+Right-click or touch and hold a session to rename it. Save asks the connected host to store a display name. Reset restores the original title. A stale editor cannot rename a replacement session. Notification previews keep the original title.

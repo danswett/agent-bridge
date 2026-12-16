@@ -15,11 +15,21 @@ private func noticeSession(id: String = "s", status: String = "waiting", questio
     let session = try noticeSession()
     let plan = BridgeNotificationPlanner.plan(machineID: "machine", machineName: "Private Mac", before: [], after: [session])
     let notice = try #require(plan.notices.first)
-    #expect(notice.title == "Agent Bridge")
+    #expect(notice.title == "Slipgates")
     #expect(!notice.body.contains("Secret"))
     #expect(!notice.body.contains("Private Mac"))
     #expect(!notice.id.contains("machine"))
     #expect(plan.waitingCount == 1)
+}
+
+@Test func sessionTitleOverridesStayOutOfNotificationPreviews() throws {
+    let session = try #require(BridgeSession(json: .object([
+        "id": .string("s"), "title": .string("Original"), "displayTitle": .string("New name"),
+        "status": .string("waiting"), "question": .object(["id": .string("q"), "message": .string("Ready?")]),
+    ])))
+    let plan = BridgeNotificationPlanner.plan(machineID: "m", machineName: "Mac", before: [], after: [session], showPreviews: true)
+    #expect(session.title == "New name")
+    #expect(plan.notices.first?.title == "Original")
 }
 
 @Test func unchangedQuestionsDoNotRepeatAndResolvedQuestionsAreRemoved() throws {
