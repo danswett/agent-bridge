@@ -50,3 +50,8 @@ One composer at a time can record on iOS and macOS 26. The analyzer uses
 on-device speech recognition and can request a language download. Tentative
 words replace the preview. Only finalized words reach the draft after Stop.
 Losing the active window during recording cancels the session.
+
+## Mac process isolation
+
+Local chats pass prompts through stdin. The client tracks one child per
+runner in memory and checks the session ID before accepting a resumed turn.
