@@ -38,7 +38,8 @@ struct AttachmentChips: View {
     let fraction: Double?
     let error: String?
     let remove: (UUID) -> Void
-    let cancel: (() -> Void)?
+    let canCancel: Bool
+    let cancel: () -> Void
 
     var body: some View {
         if expanded {
@@ -85,7 +86,7 @@ struct AttachmentChips: View {
             } else {
                 ProgressView(progress)
             }
-            if let cancel {
+            if canCancel {
                 Button("Cancel Upload", systemImage: "xmark.circle", action: cancel)
                     .buttonStyle(.borderless)
             }
@@ -183,7 +184,7 @@ struct InlineAttachments<Content: View>: View {
     var body: some View {
         let files = AttachmentChips(attachments: attachments, thumbnails: thumbnails, expanded: expanded, disabled: disabled || busy || !host.isLive,
                                     progress: busy ? message : nil, fraction: fraction, error: error, remove: remove,
-                                    cancel: phase.canCancel ? cancelUpload : nil)
+                                    canCancel: phase.canCancel, cancel: cancelUpload)
         let actions = AttachmentMenu(expanded: expanded, available: host.can("sessions.attach"),
                                      disabled: disabled || busy || attachments.count >= 10)
         { source in
