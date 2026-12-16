@@ -364,25 +364,29 @@ final class HostStore: Identifiable {
                         receiveReport(envelope)
                     }
                     if state.isSynchronized {
+                        discoveryHold = state.discoveryHold
+                        guard let latest = state.takePendingProjection() else { continue }
                         snapshotTimer?.cancel()
                         isConnecting = false
                         isLive = true
                         delay = 1
                         let previous = sessions
-                        let latest = state.orderedSessions
-                        if previous != latest {
+                        let changed = previous != latest
+                        if changed {
                             // Preserve a small, clearly ended group, never actionable.
                             let currentIDs = Set(latest.map(\.id))
                             let removed = previous.filter { !currentIDs.contains($0.id) }
                             endedSessions = Array((removed + endedSessions).filter { !currentIDs.contains($0.id) }.prefix(20))
                             sessions = latest
                         }
-                        if previous != latest || initialSnapshot {
+                        if changed || initialSnapshot {
                             onSessionsChanged?(previous, latest, initialSnapshot)
                         }
                         initialSnapshot = false
-                        discoveryHold = state.discoveryHold
-                        status = "Live · \(sessions.count) sessions"
+                        let liveStatus = "Live · \(sessions.count) sessions"
+                        if status != liveStatus {
+                            status = liveStatus
+                        }
                     }
                 }
                 throw RelayError.disconnected

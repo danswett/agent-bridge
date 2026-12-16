@@ -43,6 +43,14 @@ private actor LifecycleHost {
         requests.filter { $0.op == op }.count
     }
 
+    func publishReportsAndDiscovery() throws {
+        try reportEvent("usage.update", revision: 5)
+        try reportEvent("update.state", revision: 6)
+        sequence += 1
+        try messages.continuation.yield(envelope(["ev": .string("discovery.changed"), "seq": .number(Double(sequence)),
+                                                  "data": .object(["discoveryHeld": .object(["reason": .string("Checking")])])]))
+    }
+
     func skipEvent() throws {
         revision += 1
         sequence += 2
@@ -147,6 +155,23 @@ private actor DeferredProvider {
         host.isLive && host.sessions.first?.title == "Revision \(revision)"
             && host.sessions.first?.updatedAt == "reports-\(revision)"
     }
+}
+
+@MainActor @Test func reportAndDiscoveryEventsAdvanceWithoutPublishingSessionRows() async throws {
+    let fixture = LifecycleHost(instance: "run")
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await fixture.transport() }
+    defer { host.stop() }
+    var snapshots: [Bool] = []
+    host.onSessionsChanged = { _, _, initial in snapshots.append(initial) }
+    host.start()
+    try await awaitReportBarrier(host, revision: 1)
+    #expect(snapshots == [true, false])
+    try await fixture.publishReportsAndDiscovery()
+    try await awaitLifecycle { host.discoveryHold == "Checking" }
+    #expect(host.usage?["revision"] == .number(5))
+    #expect(host.update?["revision"] == .number(6))
+    #expect(snapshots == [true, false])
+    #expect(host.isLive)
 }
 
 @MainActor @Test func delayedOldProviderCannotReplaceTheNewConnection() async throws {

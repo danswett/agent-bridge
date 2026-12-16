@@ -88,3 +88,49 @@ private func subscribe(_ store: inout SessionStore, id: Int = 1) throws {
     #expect(store.discoveryHold == nil)
     #expect(store.orderedSessions.map(\.id) == ["b", "a"])
 }
+
+@Test func synchronizedReportsSkipRebuildingThreeHundredRows() throws {
+    var store = SessionStore()
+    try subscribe(&store)
+    for index in 1 ... 300 {
+        try store.receive(event("session.upsert", seq: index, data: #"{"id":"\#(index)"}"#))
+    }
+    #expect(store.takePendingProjection() == nil)
+    try store.receive(event("sessions.synced", seq: 301))
+    #expect(store.takePendingProjection()?.count == 300)
+    let reply = try envelope(#"{"re":42,"ok":true}"#)
+    var projections = 0
+    var seq = 301
+    for i in 0 ..< 1000 {
+        store.receive(reply)
+        if store.takePendingProjection() != nil { projections += 1 }
+        if i.isMultiple(of: 10) {
+            for name in ["usage.update", "update.state", "discovery.changed"] {
+                seq += 1
+                try store.receive(event(name, seq: seq, data: #"{"discoveryHeld":{"reason":"Checking"}}"#))
+                if store.takePendingProjection() != nil { projections += 1 }
+            }
+        }
+    }
+    #expect(projections == 0)
+    #expect(store.discoveryHold == "Checking")
+    #expect(store.lastSequence == seq)
+    try store.receive(event("session.remove", seq: seq + 1, data: #"{"id":"1"}"#))
+    #expect(store.takePendingProjection()?.count == 299)
+    #expect(store.takePendingProjection() == nil)
+}
+
+@Test func projectionWaitsForTheCompleteReplacementAfterAGap() throws {
+    var store = SessionStore()
+    try subscribe(&store)
+    try store.receive(event("sessions.synced", seq: 1))
+    #expect(store.takePendingProjection() == [])
+    try store.receive(event("session.upsert", seq: 2, data: #"{"id":"old"}"#))
+    #expect(try !store.receive(event("future.event", seq: 4)))
+    #expect(store.takePendingProjection() == nil)
+    try subscribe(&store, id: 2)
+    try store.receive(event("session.upsert", seq: 5, data: #"{"id":"replacement"}"#))
+    #expect(store.takePendingProjection() == nil)
+    try store.receive(event("sessions.synced", seq: 6))
+    #expect(store.takePendingProjection()?.map(\.id) == ["replacement"])
+}
