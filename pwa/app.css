@@ -1725,7 +1725,7 @@ summary {
 .launch-more-summary { margin: 0; font-weight: 400; color: var(--ab-text2); overflow-wrap: anywhere; }
 .launch-more-summary[hidden] { display: none; }
 .launch-more-body { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; }
-.launch-more-body > .launch-incomplete, .launch-more-body > .launch-headless { grid-column: 1 / -1; }
+.launch-more-body > .launch-incomplete, .launch-more-body > .launch-headless, .launch-more-body > .launch-may-start { grid-column: 1 / -1; }
 .launch-resume-link { grid-column: 1 / -1; justify-self: start; min-height: var(--tap); padding: 0; border: 0; background: none; color: var(--ab-bridge); font: inherit; text-decoration: underline; cursor: pointer; }
 .launch-resume-link[hidden] { display: none; }
 @media (max-width: 360px) { .launch-form, .launch-more-body { grid-template-columns: 1fr; } }

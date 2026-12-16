@@ -49,6 +49,9 @@ const TUNING = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,127}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // The host's fleet name rule (FleetNames.IsValidName): the host checks it, and duplicates, again.
 export const FLEET_NAME = /^[A-Za-z0-9 _.+()-]{1,64}$/;
+// The host's coordinator role rule (LaunchProtocol.RoleName), and the one agent scope a person's launch may ask for (May start agents, #2777).
+export const COORDINATOR_ROLE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+export const AGENT_SCOPE_LAUNCH = 'read+reply+launch';
 
 export const LaunchOutcomes = Object.freeze(['started', 'unconfirmed', 'busy', 'refused', 'failed']);
 // Something may have started: an outcome from a newer host is never read as refused.
@@ -62,6 +65,10 @@ const commandPart = (s, max) => typeof s === 'string' && s.length > 0 && s.lengt
 // Null when the launch can be sent; otherwise why not, in the host's words.
 export function checkLaunch(l) {
   if (l.fleetName != null && (l.resume != null || l.transfer != null)) { return 'fleetName is only for a new session'; }
+  if (l.coordinatorRole != null && !COORDINATOR_ROLE.test(l.coordinatorRole)) { return `'${cut(l.coordinatorRole)}' is not a coordinator role name; use letters, digits and hyphens, at most 64`; }
+  if (l.coordinatorRole != null && (l.resume != null || l.transfer != null)) { return 'a coordinator role is for a new session'; }
+  if (l.agentScope != null && l.agentScope !== AGENT_SCOPE_LAUNCH) { return `'${cut(l.agentScope)}' is not an agent scope a launch can ask for; the only one is "${AGENT_SCOPE_LAUNCH}"`; }
+  if (l.agentScope != null && (l.resume != null || l.transfer != null)) { return 'an agent scope is for a new session'; }
   if (l.agent != null && !LAUNCHERS.includes(l.agent)) { return `unknown agent '${cut(l.agent)}'; this protocol launches ${LAUNCHERS.join(', ')}`; }
   if (l.headless === true && (l.agent !== 'copilot' || l.resume != null || l.transfer != null || l.oneShot === true || (l.attachments?.length ?? 0) > 0)) {
     return 'headless is only for an explicit new copilot session, without oneShot or attachments';
@@ -157,6 +164,8 @@ export function readLaunchOptions(raw) {
     busy: str(o.busy),
     // The host admits a headless Copilot launch now (agents.headless.copilot on): the form may offer its Headless tick.
     headless: o.headless === true,
+    // The host's agent launch switch is on: the form may offer May start agents.
+    agentLaunch: o.agentLaunch === true,
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
   };
 }

@@ -22,7 +22,7 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, checkLaunch, classifyRefusal, suggestFleetName } from '../launch.js';
+import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, AGENT_SCOPE_LAUNCH, approveRoute, checkLaunch, classifyRefusal, suggestFleetName } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
 import { TUNING, goneNote, recall, remember } from '../launch-memory.js';
@@ -187,6 +187,8 @@ export class LaunchPanel {
   // Fleet name (ui.md 6.15 rule 5): whether the person has typed in the box since it was last suggested, and the names this page
   // launched sessions with, not suggested again though their sessions may not be listed yet.
   #nameEdited = false;
+  // May start agents (ui.md 6.15 rule 4): changed by the person since the last press, so a start does not tick it again.
+  #mayStartEdited = false;
   #launchedNames = new Set();
 
   // titles: every machine's listed live sessions' titles (a session launched with a fleet name is listed under it).
@@ -268,6 +270,12 @@ export class LaunchPanel {
     // default (owner decision, Dec 15: headless by default).
     e.headless = h('input', { type: 'checkbox', name: 'headless', onchange: () => this.#drawHeadless() });
     e.headless.checked = true;
+    // May start agents (#2777): the session gets the agent launch scope. Ticked by default (owner ruling, Dec 14).
+    e.mayStart = h('input', { type: 'checkbox', name: 'mayStart', onchange: () => { this.#mayStartEdited = true; this.#drawMore(); } });
+    e.mayStart.checked = true;
+    // The job a person gives a coordinator session they launch (#4318); blank for a worker.
+    e.role = h('input', { type: 'text', name: 'role', maxlength: 64, autocomplete: 'off', placeholder: 'Leave blank for a worker. A lead, Quality or SRE session: its role name',
+      oninput: () => this.#drawMore() });
     e.prompt = h('textarea', { name: 'prompt', rows: 4, placeholder: 'What should the session do first? (optional)', oninput: () => this.#drawCount() });
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
     // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
@@ -287,6 +295,8 @@ export class LaunchPanel {
       context: field('Context', e.context, e.gone.context),
       permissions: field('Permissions', e.permissions),
       headless: h('label', { class: 'check launch-headless', hidden: true }, e.headless, ' Headless (no console: messages go to its inbox)'),
+      mayStart: h('label', { class: 'check launch-may-start', hidden: true }, e.mayStart, ' May start agents (the session can start more sessions)'),
+      role: field('Role (coordinators only)', e.role),
       prompt: field('First message', e.prompt, e.count),
       fleetName: field('Fleet name', e.fleetName, e.nameError),
     };
@@ -305,7 +315,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'mayStart', 'role'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -597,6 +607,11 @@ export class LaunchPanel {
     // refuses them), so the form shows what the session gets; unticking shows them again with what was picked.
     const ticked = !e.fields.headless.hidden && e.headless.checked;
     for (const axis of ['effort', 'context']) { e.fields[axis].hidden = !e.fields[axis].dataset.offered || ticked; }
+    // A headless session takes no agent launch scope (the host refuses one): the tick hides while Headless is ticked, keeping its choice.
+    const resume = this.#resumable();
+    e.fields.mayStart.hidden = !(o?.agentLaunch && !resume && this.#agent(e.agent.value)?.kind !== 'codex' && !ticked);
+    e.fields.role.hidden = !o || !!resume;
+    this.#drawMore();
   }
 
   #agent(id) { return this.#options?.agents.find((a) => a.id === id) ?? null; }
@@ -632,6 +647,8 @@ export class LaunchPanel {
     }
     if (e.permissions.value !== ALLOW_ALL) { parts.push(label(e.permissions)); }
     if (!e.fields.headless.hidden && !e.headless.checked) { parts.push('Headless off'); }
+    if (!e.fields.mayStart.hidden && !e.mayStart.checked) { parts.push('May not start agents'); }
+    if (!e.fields.role.hidden && e.role.value.trim()) { parts.push(`Role ${e.role.value.trim()}`); }
     return parts;
   }
 
@@ -820,6 +837,8 @@ export class LaunchPanel {
     if (e.prompt.value.trim()) { launch.prompt = e.prompt.value; }
     if (!e.fields.fleetName.hidden && e.fleetName.value.trim()) { launch.fleetName = e.fleetName.value.trim(); }
     if (!e.fields.headless.hidden && e.headless.checked) { launch.headless = true; }
+    if (!e.fields.role.hidden && e.role.value.trim()) { launch.coordinatorRole = e.role.value.trim(); }
+    if (!e.fields.mayStart.hidden && e.mayStart.checked) { launch.agentScope = AGENT_SCOPE_LAUNCH; }
     return launch;
   }
 
@@ -845,6 +864,7 @@ export class LaunchPanel {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
       return;
     }
+    this.#mayStartEdited = false;
     if (launch.transfer) {
       // Signed once, for this press: a resend carries the same command, which the machine the
       // session is on acts on once.
@@ -1103,9 +1123,11 @@ export class LaunchPanel {
   #asked = new Map();
 
   // A first message sent, unchanged since, goes from the box.
+  // Its role goes with its prompt: a role typed for that launch is not sent with the next.
   #clearPrompt(sent) {
     if (!samePrompt(this.els.prompt.value, sent)) { return; }
     this.els.prompt.value = '';
+    this.els.role.value = '';
     this.#drawCount();
   }
 
@@ -1182,9 +1204,13 @@ export class LaunchPanel {
     // As on the desktop: off after a send that failed or a launch the machine refused, so the next press is a console session unless ticked again (Try again resends
     // the launch as it was); ticked again after a launch starts.
     if (entry?.state === 'failed' || (entry?.state === 'done' && entry.outcome === 'refused')) { this.els.headless.checked = false; this.#drawHeadless(); }
-    if (entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome)) { this.els.headless.checked = true; this.#drawHeadless(); }
+    if (entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome)) {
+      if (!this.#mayStartEdited) { this.els.mayStart.checked = true; }
+      this.els.headless.checked = true;
+      this.#drawHeadless();
+    }
     if (entry?.state !== 'done') { return; }
-    if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
+    if (entry.outcome === 'started') { this.els.prompt.value = ''; this.els.role.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the
     // choices shown from before may still list as not.

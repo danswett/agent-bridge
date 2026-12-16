@@ -487,3 +487,13 @@ test('a suggested fleet name keeps only the host\'s characters, leaves room for 
   assert.equal(suggestFleetName(undefined, 'app', () => false), '');
   assert.equal(suggestFleetName('Copilot', 'app', () => true), '');
 });
+
+test('a coordinator role and the agent scope are checked as the host does, for a new session only', () => {
+  assert.equal(checkLaunch({ agent: 'copilot', workspace: 'B', coordinatorRole: 'lead-2', agentScope: 'read+reply+launch' }), null);
+  assert.match(checkLaunch({ agent: 'copilot', workspace: 'B', coordinatorRole: '-lead' }), /is not a coordinator role name/);
+  assert.equal(checkLaunch({ agent: 'copilot', resume: 'r', coordinatorRole: 'lead' }), 'a coordinator role is for a new session');
+  assert.match(checkLaunch({ agent: 'copilot', workspace: 'B', agentScope: 'read' }), /the only one is "read\+reply\+launch"/);
+  assert.equal(checkLaunch({ agent: 'copilot', resume: 'r', agentScope: 'read+reply+launch' }), 'an agent scope is for a new session');
+  assert.equal(readLaunchOptions({ agentLaunch: true }).agentLaunch, true);
+  assert.equal(readLaunchOptions({ agentLaunch: 'yes' }).agentLaunch, false);
+});
