@@ -11,7 +11,7 @@ const SWITCHES = [
   ['allowAllLaunch', 'Allow-all launches', 'the allowAllLaunch opt-in'],
   ['endWhenIdle', 'End launched sessions when idle', 'agents.endWhenIdle.enabled'],
 ];
-const DEFAULTS = { enabled: true, launch: true, allowAllLaunch: true, endWhenIdle: false, chiefRole: 'chief', roles: '' };
+const DEFAULTS = { enabled: true, launch: true, allowAllLaunch: true, endWhenIdle: true, chiefRole: 'chief', roles: '' };
 
 function remembered(storage) {
   try {
