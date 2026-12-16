@@ -242,8 +242,11 @@ static partial class SelfTest
                 // (offset + that top), which only a change of height above it can move.
                 var (frames, backs, worstBack, worstRetreat, lineLow, lineHigh) = (0, 0, 0.0, 0.0, double.MaxValue, double.MinValue);
                 var (headerLow, headerHigh, rowsLow, rowsHigh) = (startHeader, startHeader, startRows, startRows);
-                var (lastTop, lastOffset) = (startTop, startOffset);
+                var (lastTop, lastOffset, lastHeader) = (startTop, startOffset, startHeader);
                 var jumps = new List<string>();
+                // Whether any move of the app's own was asked for meanwhile: the last three it asked for, as PinState names them.
+                static string Requests(string pin) => pin.IndexOf("requests=[", StringComparison.Ordinal) is >= 0 and var i ? pin[i..] : "";
+                var requestsBefore = Requests(view.PinState());
                 void Observe()
                 {
                     frames++;
@@ -257,10 +260,10 @@ static partial class SelfTest
                     {
                         backs++;
                         worstBack = Math.Max(worstBack, back);
-                        if (jumps.Count < 6) { jumps.Add($"{back:0.#} (offset {lastOffset:0.#}->{offset:0.#}, header {header:0.#}, rows {held})"); }
+                        if (jumps.Count < 6) { jumps.Add($"{back:0.#} (offset {offset - lastOffset:+0.#;-0.#;0}, header {header - lastHeader:+0.#;-0.#;0}, rows {held})"); }
                     }
                     worstRetreat = Math.Max(worstRetreat, lastOffset - offset);
-                    (lastTop, lastOffset) = (at, offset);
+                    (lastTop, lastOffset, lastHeader) = (at, offset, header);
                 }
                 EventHandler<object> observe = (_, _) => Observe();
                 CompositionTarget.Rendering += observe;
@@ -274,13 +277,17 @@ static partial class SelfTest
                     for (var n = 0; n < 30; n++) { await Frame(); }
                 }
                 finally { CompositionTarget.Rendering -= observe; }
+                var asked = Requests(view.PinState()) == requestsBefore ? "none" : "some";
+                // Left at the end and still, as the phase before left it for the checks after this one.
+                scroll.ChangeView(null, scroll.ScrollableHeight, null, disableAnimation: true);
+                for (var n = 0; n < 30; n++) { await Frame(); }
                 check(true, $"wheel down across the stored/live line, {(real ? "real notches" : "control notches")} (report-only): drawn moving back on {backs} of {frames} frames, by up to {worstBack:0.#}"
                     + $"; offset {startOffset:0.#} to {scroll.VerticalOffset:0.#}, moved back by up to {worstRetreat:0.#}; header height {headerLow:0.#} to {headerHigh:0.#} (was {startHeader:0.#})"
                     + $"; stored rows realised {rowsLow} to {rowsHigh} (was {startRows}); the line's place {(lineLow <= lineHigh ? $"{lineLow:0.#} to {lineHigh:0.#}" : "never seen")}"
-                    + $"; first {(jumps.Count == 0 ? "none" : string.Join("; ", jumps))}; pin {view.PinState()}");
+                    + $"; moves of the app's own asked for meanwhile: {asked}; first {(jumps.Count == 0 ? "none" : string.Join("; ", jumps))}; pin {view.PinState()}");
             }
+            // Control notches only: real ones sent last could still be arriving under the check that runs after this one.
             await AcrossHistoryLine(real: false);
-            if (RealWheelSkip() is null) { await AcrossHistoryLine(real: true); }
         }
         finally
         {
