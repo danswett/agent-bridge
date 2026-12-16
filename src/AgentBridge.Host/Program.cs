@@ -941,6 +941,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // Owner, Dec 15: every roster read and fleet.list/fleet.find call counted, with outcomes and latency (host.roster.stats).
     var rosterStats = new AgentBridge.Host.Fleet.RosterStats(TimeProvider.System);
     Func<object?> rosterStatsView = () => null;
+    Func<DateTimeOffset, RosterStatsSummary?> rosterStatsSummary = _ => null;
     // This host's discovery hold and when it began, for the roster (MachineHealth.DiscoveryHeld).
     HeldSince? HeldNow(DateTimeOffset now) => source.HeldSince is { } since ? new("held", since, now) : null;
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
@@ -956,6 +957,8 @@ async Task<int> ServeAsync(HostHandover handover)
             // The Fleet page (owner, Dec 15): why this host is view only, and since when its discovery is held, as fixed words.
             ViewOnly = ViewOnlyCode() is { } code ? new(code, now) : null,
             DiscoveryHeld = HeldNow(now),
+            // The roster's own performance on this host (host.roster.stats), for the Fleet page; not read while it is dark.
+            RosterStats = MachineHealth.PublishRosterStats ? rosterStatsSummary(now) : null,
         },
         // Cut 22: the lane's own fresh screen reads ride the row; each read that changes them wakes the publication.
         screen: (id, process) => laneComposition?.Screens.Proof(id, process),
@@ -1236,6 +1239,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var liteRegistry = new AgentBridge.Host.Fleet.RelayFleetRoster(accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId,
         verifiedHealth: fleetTrust.VerifiedRoster, checkpointPath: Path.Combine(identity.Folder, "fleet-reader-checkpoint.json")) { ReadMetrics = rosterReads };
     rosterStatsView = () => rosterStats.Read(rosterReads, liteRegistry.PublishedMachines);
+    rosterStatsSummary = now => AgentBridge.Host.Fleet.RosterStats.Summary(rosterStats.Read(rosterReads, liteRegistry.PublishedMachines), now);
     // One fixed-key line every 10 minutes for the fleet telemetry collector (RosterStats.Line).
     _ = Task.Run(async () =>
     {
@@ -1484,6 +1488,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 relaySupportsHostBuild: MachineHealth.PublishHostBuild && relay.Capabilities.Contains(MachineHealth.HostBuildCapability),
                 relaySupportsHostState: MachineHealth.PublishHostState && relay.Capabilities.Contains(MachineHealth.HostStateCapability),
+                relaySupportsRosterStats: MachineHealth.PublishRosterStats && relay.Capabilities.Contains(MachineHealth.RosterStatsCapability),
                 // Eng flip (#6397): every online roster reader runs #6947 or later (v0.1.13043; host floors met per the owner, Dec 12), so widened stamps break none.
                 relaySupportsFieldObservedAtV2: relay.Capabilities.Contains(RosterFieldObservedAt.WidenedCapability),
                 // Owner flip (#6397 slice 7): every host reads the wait axis (v0.1.13138 or later; all hosts at or above 0.1.13155, Dec 12).

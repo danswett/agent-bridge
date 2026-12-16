@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Fleet;
 
@@ -83,6 +84,15 @@ internal sealed class RosterStats(TimeProvider time)
                 new(findOutcomes.Values.Sum(), new Dictionary<string, long>(findOutcomes), findMs.Percentile(50), findMs.Percentile(95)),
                 new Dictionary<string, long>(refusals), new(published, publishMs.Percentile(50), publishMs.Percentile(95)), records);
         }
+    }
+
+    // The roster health member (rosterStatsV1): totals only, never a cause or outcome word.
+    public static RosterStatsSummary Summary(View v, DateTimeOffset now)
+    {
+        static long Cap(long n) => Math.Clamp(n, 0, RosterStatsSummary.Max);
+        static long? CapOrNull(long? n) => n is { } x ? Cap(x) : null;
+        return new(Cap(v.Reads.Total), Cap(v.Reads.Total - v.Reads.Ok), Cap(v.Refusals.Values.Sum()), now,
+            CapOrNull(v.FleetList.P95Ms), CapOrNull(v.FleetFind.P95Ms), CapOrNull(v.Publication.DelayP95Ms), CapOrNull(v.Records?.StaleMaxS));
     }
 
     // One host.log line of fixed keys; counts are since the host started.

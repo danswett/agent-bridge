@@ -70,6 +70,30 @@ public sealed class MachineHealthTests
         Assert.Null(health.Fresh(Start.AddSeconds(61)));
     }
 
+    // The roster's own performance rides health as non-negative integer counts, and nothing else (no cause words, no fractions).
+    [Theory]
+    [InlineData("""{"reads":120,"readMiss":3,"refused":1,"listP95Ms":40,"findP95Ms":90,"publishP95Ms":30,"staleMaxS":12,"observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"reads":0,"readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"reads":0,"readMiss":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":1.5,"readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":-1,"readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":"1","readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":9007199254740993,"readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":1,"readMiss":0,"refused":0,"miss_timeout":1,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":1,"reads":2,"readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    public void Roster_stats_ride_health_as_counts_only(string stats, bool accepted)
+    {
+        using var doc = JsonDocument.Parse($$"""{"rosterStats":{{stats}}}""");
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.NotNull(health!.RosterStats);
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+        var again = MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options));
+        Assert.Equal(health.RosterStats, again!.RosterStats);
+    }
+
     public MachineHealthTests()
     {
         world.Genesis("P");
