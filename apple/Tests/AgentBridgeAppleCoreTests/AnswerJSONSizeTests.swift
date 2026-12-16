@@ -7,7 +7,7 @@ private let answerSizeRequest = UUID(uuidString: "00000000-0000-0000-0000-000000
 
 private func sizeQuestion(_ fields: [String]) throws -> BridgeQuestion {
     try #require(BridgeQuestion(json: .object([
-        "id": .string("q"), "fields": .array(fields.map { .object(["name": .string($0), "type": .string("text")]) }),
+        "id": .string("q"), "kind": .string("form"), "message": .string("Continue?"), "fields": .array(fields.map { .object(["name": .string($0), "type": .string("text")]) }),
     ])))
 }
 

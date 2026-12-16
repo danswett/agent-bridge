@@ -31,13 +31,23 @@ public struct BridgeSession: Identifiable, Sendable, Equatable {
         model = json["model"]?.string
         updatedAt = json["updatedAt"]?.string
         driver = json["driver"]?.string == "agent" ? "agent" : "person"
-        activity = json["activity"]
-        question = json["question"] == .null ? nil : json["question"]
+        activity = json["activity"].flatMap(Self.readActivity)
+        question = json["question"].flatMap { BridgeQuestion(json: $0) == nil ? nil : $0 }
         var seen = Set<String>()
         delegates = (json["subagents"]?.array ?? []).compactMap(BridgeDelegate.init(json:)).filter { seen.insert($0.id).inserted }
         waitingOn = json["waitingOn"]?.string ?? question?["agent"]?.string
         let more = json["subagentsMore"]?.number ?? 0
         delegatesMore = more.isFinite ? Int(min(1_000_000, max(0, more))) : 0
+    }
+
+    private static func readActivity(_ activity: JSONValue) -> JSONValue? {
+        guard case .object = activity, activity.validIfPresent("userMessageFrom", { $0.string != nil }) else { return nil }
+        if let source = activity["source"], source != .null {
+            guard case .object = source,
+                  source.validIfPresent("response", { $0.string != nil }),
+                  source.validIfPresent("reasoning", { $0.string != nil }) else { return nil }
+        }
+        return activity
     }
 
     /// A delegate's latest text must never replace the main agent's conversation.

@@ -24,7 +24,7 @@ private func questionFixture(_ source: String) throws -> BridgeQuestion {
 }
 
 @Test func requiredChoicesAndOtherAnswersAreValidatedBeforeSending() throws {
-    let question = try questionFixture(#"{"id":"q","fields":[{"name":"choice","title":"Choose","type":"multi","required":true,"allowOther":true,"options":[{"value":"a"}]}]}"#)
+    let question = try questionFixture(#"{"id":"q","kind":"form","message":"Continue?","fields":[{"name":"choice","title":"Choose","type":"multi","required":true,"allowOther":true,"options":[{"value":"a"}]}]}"#)
     let invalid: [[String: JSONValue]] = [[:], ["extra": .string("a")], ["choice": .null], ["choice": .array([.string("unknown")])], ["choice": .array([.object(["other": .string(" ")])])], ["choice": .array([.object(["other": .string("a")]), .object(["other": .string("b")])])], ["choice": .array([.object(["other": .string("a"), "extra": .bool(true)])])]]
     for values in invalid {
         #expect(throws: BridgeOperationError.self) {
@@ -37,11 +37,11 @@ private func questionFixture(_ source: String) throws -> BridgeQuestion {
 }
 
 @Test func answerLimitsCountUTF8AndTheWholeEncodedPayload() throws {
-    let plain = try questionFixture(#"{"id":"q","fields":[]}"#)
+    let plain = try questionFixture(#"{"id":"q","kind":"form","message":"Continue?","fields":[]}"#)
     #expect(throws: BridgeOperationError.self) {
         try plain.answer(sessionID: "s", currentQuestionID: "q", text: String(repeating: "🦋", count: 1025), capabilities: ["sessions.answer"], sessionAgent: "copilot")
     }
-    let form = try questionFixture(#"{"id":"q","fields":[{"name":"a","type":"text"},{"name":"b","type":"text"},{"name":"c","type":"text"},{"name":"d","type":"text"}]}"#)
+    let form = try questionFixture(#"{"id":"q","kind":"form","message":"Continue?","fields":[{"name":"a","type":"text"},{"name":"b","type":"text"},{"name":"c","type":"text"},{"name":"d","type":"text"}]}"#)
     let values = Dictionary(uniqueKeysWithValues: ["a", "b", "c", "d"].map { ($0, JSONValue.string(String(repeating: "x", count: 4096))) })
     #expect(throws: BridgeOperationError.self) {
         try form.answer(sessionID: "s", currentQuestionID: "q", values: values, capabilities: ["sessions.answer"], sessionAgent: "copilot")
@@ -58,7 +58,7 @@ private func questionFixture(_ source: String) throws -> BridgeQuestion {
         try question.answer(sessionID: "s", currentQuestionID: question.id, values: ["decision": .string("always")], capabilities: capabilities, sessionAgent: "copilot")
     }
     for flag in ["truncated", "answerAtMachine"] {
-        let readOnly = try questionFixture("{\"id\":\"q\",\"\(flag)\":true,\"fields\":[]}")
+        let readOnly = try questionFixture("{\"id\":\"q\",\"kind\":\"form\",\"message\":\"Continue?\",\"\(flag)\":true,\"fields\":[]}")
         #expect(throws: BridgeOperationError.self) {
             try readOnly.answer(sessionID: "s", currentQuestionID: "q", text: "yes", capabilities: capabilities, sessionAgent: "copilot")
         }

@@ -97,3 +97,27 @@ public extension JSONValue {
         return nil
     }
 }
+
+extension JSONValue {
+    /// Protocol v1 treats null as absent. A present strict field must be
+    /// readable before optional accessors can safely collapse it to nil.
+    func validIfPresent(_ key: String, _ check: (JSONValue) -> Bool) -> Bool {
+        guard let value = self[key], value != .null else { return true }
+        return check(value)
+    }
+
+    func strictList<Element>(_ key: String, parse: (JSONValue) -> Element?) -> [Element]? {
+        guard let value = self[key], value != .null else { return [] }
+        guard let entries = value.array else { return nil }
+        var result: [Element] = []
+        for entry in entries {
+            guard let item = parse(entry) else { return nil }
+            result.append(item)
+        }
+        return result
+    }
+
+    var protocolInteger: Int32? {
+        number.flatMap(Int32.init(exactly:))
+    }
+}

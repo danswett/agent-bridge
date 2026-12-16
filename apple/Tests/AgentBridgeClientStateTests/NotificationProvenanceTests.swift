@@ -16,7 +16,7 @@ private func provenanceSession(_ status: String, response: String? = "Earlier ma
     }
     var json: [String: JSONValue] = ["id": .string(id), "status": .string(status), "activity": .object(activity)]
     if status == "waiting" {
-        var question: [String: JSONValue] = ["id": .string("question"), "message": .string("Continue?")]
+        var question: [String: JSONValue] = ["id": .string("question"), "kind": .string("form"), "message": .string("Continue?")]
         if let delegate {
             question["agent"] = .string(delegate)
         }
