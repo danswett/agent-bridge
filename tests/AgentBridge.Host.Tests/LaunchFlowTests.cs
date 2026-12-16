@@ -104,8 +104,10 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 
     private protected LaunchConfig Config(Func<LaunchConfig, LaunchConfig>? change = null)
     {
+        // Pinned to ask so argument lists stay plain; the allowAll default is checked where it is the subject.
         var config = LaunchConfig.Default with
         {
+            Permissions = LaunchProtocol.Ask,
             Workspaces = [new("App", app, false), new("API", api, false)],
             WorktreeRoot = Path.Combine(f.Root, "wt"),
         };
@@ -678,7 +680,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     [Fact]
     public async Task A_started_session_is_told_to_the_restore_record_with_what_it_was_launched_with()
     {
-        var launcher = Launcher(Config());
+        var launcher = Launcher(Config(c => c with { Permissions = LaunchConfig.Default.Permissions }));
         var told = new List<(string Id, LaunchedWith Launched)>();
         launcher.SessionStarted += (id, launched) => { lock (told) { told.Add((id, launched)); } };
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: launcher).HandleAsync;
@@ -688,7 +690,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
 
         Assert.Equal("started", o.Outcome_);
         var (id, launched) = Assert.Single(told);
-        Assert.Equal((o.Session, "copilot", "API", "ask"), (id, launched.Agent, launched.Workspace, launched.Permissions));
+        Assert.Equal((o.Session, "copilot", "API", "allowAll"), (id, launched.Agent, launched.Workspace, launched.Permissions));
     }
 
     // Session watch S1b (#4262): the owner is the AUTHENTICATED principal of the launch call, told once per session, never a request field.

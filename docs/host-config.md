@@ -419,7 +419,7 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `launch.workspaces` | `[]` | **The approved folders.** A new session starts only in one of these, and a session is resumed only if it ran in one of these folders itself (or in a worktree this host or agent-ha-bridge made for an isolated one, or in its `.agent-bridge-workspace` start folder, [host-launch.md](host-launch.md)), as agent-ha-bridge has it: not in a folder below one. Each is a path, or `{ "path", "label", "isolate" }`. `path` is absolute (`~` is the home folder); `label` defaults to the folder's name, and is what a client names; `isolate: true` starts each new session in a git worktree of its own ([host-launch.md](host-launch.md#isolation)). A folder that does not exist, or a system folder (Windows, Program Files, ProgramData, temp, a drive root), is not offered. At most 64 |
 | `launch.defaultWorkspace` | first | The label a launch gets when it names none |
 | `launch.defaultAgent` | `auto` | `auto` (the first installed of Agency, Copilot, Claude, Codex) or one of `agency`, `copilot`, `claude`, `codex` |
-| `launch.permissions` | `ask` | What a launch that does not say gets: `ask` keeps permission prompts; `allowAll` launches without them. A client may choose either per launch. The default becomes `allowAll` with #7711 (owner, Dec 15, Phase 1; [ui.md §6.15](design/ui.md#615-launch-7716) rule 4) |
+| `launch.permissions` | `allowAll` | What a launch that does not say gets: `allowAll` launches without permission prompts; `ask` keeps them. A client may choose either per launch, and its Launch form starts at Allow all unless Ask was picked there ([ui.md §6.15](design/ui.md#615-launch-7716) rule 4). Phase 1 default (#7711, owner, Dec 15): it changes only the prompt mode, not approved folders, capability checks or person-only checks. An agent's fleet launch that does not say still asks, and agent verification runs always do |
 | `launch.worktrees.root` | `~/repos/wt` | Where isolated sessions' worktrees go. Shared with agent-ha-bridge and every other session: this host only ever adds its own there |
 | `launch.worktrees.limit` | `10` | Worktrees this host made, per repository, before isolated launches there are refused, counted after finished ones are removed. `0` is no cap |
 | `launch.worktrees.idleHours` | `12` | How long after this host made a worktree it may be removed once finished: clean (no uncommitted, untracked or ignored files but two named build outputs), detached, nothing ahead of its base, unlocked, and no live session in it ([host-launch.md](host-launch.md#reclaiming-finished-worktrees)). `0` removes a finished one at the next isolated launch |
@@ -1009,7 +1009,7 @@ The rest of the file:
 ```
 agent-bridge-host config show
 agent-bridge-host config set launch.defaultAgent copilot
-agent-bridge-host config set launch.permissions allowAll
+agent-bridge-host config set launch.permissions ask
 agent-bridge-host config set launch.agents.copilot.models '["gpt-6.1-sol","claude-opus-5.5"]'
 agent-bridge-host config unset launch.permissions
 ```

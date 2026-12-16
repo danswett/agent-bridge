@@ -1602,13 +1602,18 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Fact]
-    public void Nothing_is_approved_and_permission_prompts_stay_on_until_a_person_says_otherwise()
+    public void Nothing_is_approved_and_a_launch_that_does_not_say_allows_all_unless_ask_is_set()
     {
         var (config, problems) = LaunchConfig.Read(null);
         Assert.Empty(config.Workspaces);
-        Assert.Equal(("ask", "auto", "~/repos/wt", 10, 12), (config.Permissions, config.DefaultAgent, config.WorktreeRoot, config.WorktreeLimit, config.ResumeCount));
+        // Phase 1 (#7711): only the prompt mode defaults to allowAll; no folder is approved by it.
+        Assert.Equal(("allowAll", "auto", "~/repos/wt", 10, 12), (config.Permissions, config.DefaultAgent, config.WorktreeRoot, config.WorktreeLimit, config.ResumeCount));
         Assert.True(config.Enabled);
         Assert.Empty(problems);
+
+        var (asked, none) = Config("""{ "permissions": "ask" }""");
+        Assert.Equal("ask", asked.Permissions);
+        Assert.Empty(none);
     }
 
     [Fact]
