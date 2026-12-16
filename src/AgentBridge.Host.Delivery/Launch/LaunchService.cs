@@ -341,7 +341,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         this.agency = agency;
         this.options = options;
         this.log = log ?? (_ => { });
-        provenance = new LaunchProvenance(options.ProvenanceFile, this.log, () => RegistryMetadataCommitted?.Invoke(), options.Time);
+        provenance = new LaunchProvenance(options.ProvenanceFile, this.log, () => RegistryMetadataCommitted?.Invoke(), options.Time,
+            ended: (session, process) => process.StartedAt is { } at && source.ProcessOf(session) != process && !starter.Running(new Started(process.Id, at)));
         statusLedger = new LaunchStatusLedger(options.StatusFolder, this.log);
         this.attachments = attachments;
         resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.Time);
