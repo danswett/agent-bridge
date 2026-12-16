@@ -10,12 +10,18 @@ public static class NativeHostProcesses
     public static bool IsMcpClient(string? image, DateTimeOffset? startedAt, string? commandLine) =>
         image is not null && startedAt is not null && PlainArguments(commandLine) is ["mcp"];
 
-    // A readable run of a command that only talks to a host (send, inbox read, fleet list or end, mcp) holds no
-    // profile, so an update neither holds nor refuses for it. Anything else (serve, a keeper holding a headless
-    // session, a migration mid-transaction) still blocks.
+    // Only a run that holds profile or package state blocks an update: a profile's host (serve), a keeper
+    // holding a headless session, a migration or rollback mid-transaction, and a session's console or a
+    // probe's custodian. Every other verb (send, inbox, fleet, status, mcp, ...) is a client of a host that
+    // holds no profile, whatever quoted paths or text follow it. One that cannot be read, or whose verb is
+    // not plain, still blocks: not knowing is not permission.
     public static bool IsClient(string? image, DateTimeOffset? startedAt, string? commandLine) =>
-        image is not null && startedAt is not null
-        && PlainArguments(commandLine) is ["mcp", ..] or ["send", ..] or ["inbox", "read", ..] or ["fleet", "list" or "end", ..];
+        image is not null && startedAt is not null && Verb(commandLine) is { } verb && !HoldsState.Contains(verb);
+
+    static readonly HashSet<string> HoldsState = new(StringComparer.Ordinal)
+    {
+        "serve", "keeper", "migrate", "rollback", "migration", "--session-console", "--probe-custodian",
+    };
 
     public static IEnumerable<Observed> Serving(string appFolder, IEnumerable<Observed> running)
     {
@@ -43,6 +49,24 @@ public static class NativeHostProcesses
                 yield return new(p.Id, image, SystemProcessInspector.ReadCommandLine(p.Id), started);
             }
         }
+    }
+
+    // The first argument alone, as Windows reads it, when it is a plain verb (lowercase letters, digits and
+    // hyphens) after the image; null when absent or written any other way. Whatever follows it is not read.
+    public static string? Verb(string? commandLine)
+    {
+        if (string.IsNullOrEmpty(commandLine) || commandLine[0] is ' ' or '\t') { return null; }
+        var quoted = commandLine[0] == '"';
+        var end = quoted ? commandLine.IndexOf('"', 1) + 1 : commandLine.IndexOfAny([' ', '\t']);
+        if (quoted && end == 0) { return null; }
+        if (end < 0 || (!quoted && commandLine.AsSpan(0, end).Contains('"'))) { return null; }
+        var i = end;
+        if (i >= commandLine.Length || commandLine[i] is not (' ' or '\t')) { return null; }
+        while (i < commandLine.Length && commandLine[i] is ' ' or '\t') { i++; }
+        var start = i;
+        while (i < commandLine.Length && commandLine[i] is (>= 'a' and <= 'z') or (>= '0' and <= '9') or '-') { i++; }
+        if (i == start || (i < commandLine.Length && commandLine[i] is not (' ' or '\t'))) { return null; }
+        return commandLine[start..i];
     }
 
     // Accept only the plain argument form our launches use; ambiguous Windows quoting is unknown.
