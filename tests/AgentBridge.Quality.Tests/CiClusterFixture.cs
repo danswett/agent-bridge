@@ -72,4 +72,36 @@ sealed class CiClusterFixture
     }
 
     public object Failed(int pr, string[] tests, double hoursAgo = 1) => Pr(pr, [Shard(pr, tests, hoursAgo)]);
+
+    internal static string Jobs(params (string Name, string Conclusion)[] jobs) =>
+        JsonSerializer.Serialize(new { total_count = jobs.Length, jobs = jobs.Select(j => new { name = j.Name, conclusion = j.Conclusion }) });
+
+    public string MainRuns { get; set; } = """{"workflow_runs":[]}""";
+
+    /// <summary>The clusters classified against main, and the session.</summary>
+    public (IReadOnlyList<CiClusterFinding> Findings, CiClusterSession Session) Classify()
+    {
+        Rest[$"repos/{Repo}/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page=10"] = MainRuns;
+        var (clusters, s) = Clusters();
+        return (CiClusterMain.Classify(clusters, s), s);
+    }
+
+    public void Runs(params (long Id, double HoursAgo, string Conclusion)[] runs) => MainRuns = JsonSerializer.Serialize(new
+    {
+        workflow_runs = runs.Select(r => new { id = r.Id, head_sha = $"m{r.Id}", conclusion = r.Conclusion, created_at = Now.AddHours(-r.HoursAgo).ToString("O") }),
+    });
+
+    /// <summary>Main runs with one coverage artifact each; a run with a result that isn't a pass failed, with its one product shard red.</summary>
+    public void Main(params (long Id, double HoursAgo, (string Test, string Outcome)[] Results)[] runs)
+    {
+        Runs([.. runs.Select(r => (r.Id, r.HoursAgo, r.Results.All(x => x.Outcome == "Passed") ? "success" : "failure"))]);
+        foreach (var (id, _, results) in runs)
+        {
+            Rest[$"repos/{Repo}/actions/runs/{id}/artifacts?per_page=100"] = Artifacts(("coverage-ubuntu-latest-1", id + 1));
+            Rest[$"repos/{Repo}/actions/runs/{id}/jobs?filter=latest&per_page=100"] = Jobs(("product (ubuntu-latest, 1/4)", "failure"));
+            Zips[$"repos/{Repo}/actions/artifacts/{id + 1}/zip"] = CiClusterTrxTests.Zip(results);
+        }
+    }
+
+    public IEnumerable<string> Compares => Calls.Select(c => c[1]).Where(p => p.Contains("/compare/", StringComparison.Ordinal));
 }
