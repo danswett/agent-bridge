@@ -56,7 +56,8 @@ public sealed class LaunchOptionsCache
     // The host's events gapped (HostConnection resubscribes), so a notice may have been lost: asked for again, at once if it is shown.
     public void Gap()
     {
-        lock (gate) { stale = true; generation++; }
+        // What the last notice named may be older than what was dropped: only notices after the gap are compared again.
+        lock (gate) { stale = true; announced = null; generation++; }
         Changed?.Invoke();
     }
 }
