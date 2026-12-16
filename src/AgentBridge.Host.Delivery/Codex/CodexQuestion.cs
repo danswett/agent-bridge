@@ -131,7 +131,7 @@ public static class CodexQuestionPlanner
 // function_call_output recorded (question id to what was answered), and whether the turn ended or was interrupted after it.
 public sealed record CodexCallState(JsonElement? Arguments, IReadOnlyDictionary<string, IReadOnlyList<string>>? Answers, bool Ended, long ScannedTo, bool Readable = true);
 
-public static class CodexRollout
+public static class CodexQuestionRollout
 {
     static readonly long[] Windows = [4L << 20, 64L << 20, long.MaxValue];
     public const string Tool = "request_user_input";

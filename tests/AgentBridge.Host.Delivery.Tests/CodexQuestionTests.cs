@@ -165,28 +165,28 @@ public class CodexQuestionTests
                 Line(new { type = "function_call_output", call_id = "call_other", output = """{"answers":{"other":{"answers":["A"]}}}""" }),
                 Line(new { type = "function_call", name = "request_user_input", arguments = Arguments, call_id = "call_size" }),
             ]);
-            var asked = CodexRollout.Find(path, "call_size");
+            var asked = CodexQuestionRollout.Find(path, "call_size");
             Assert.True(asked.Readable);
             Assert.Equal("size", CodexQuestionForm.Read(asked.Arguments!.Value).Ask!.Id);
             Assert.Null(asked.Answers);
             Assert.False(asked.Ended);
 
             File.AppendAllLines(path, [Line(new { type = "function_call_output", call_id = "call_size", output = """{"answers":{"size":{"answers":["None of the above","user_note: medium, please"]}}}""" })]);
-            var answered = CodexRollout.Since(path, "call_size", asked.ScannedTo);
+            var answered = CodexQuestionRollout.Since(path, "call_size", asked.ScannedTo);
             Assert.Equal(["None of the above", "user_note: medium, please"], answered.Answers!["size"]);
             // Never another call's record, and never the async tool of the similar name.
-            Assert.Null(CodexRollout.Find(path, "call_missing").Arguments);
+            Assert.Null(CodexQuestionRollout.Find(path, "call_missing").Arguments);
             File.AppendAllLines(path, [Line(new { type = "function_call", name = "request_user_input_async", arguments = Arguments, call_id = "call_async" })]);
-            Assert.Null(CodexRollout.Find(path, "call_async").Arguments);
+            Assert.Null(CodexQuestionRollout.Find(path, "call_async").Arguments);
 
             // Interrupted at the machine, with nothing recorded for it.
             File.AppendAllLines(path, [Line(new { type = "function_call", name = "request_user_input", arguments = Arguments, call_id = "call_two" })]);
-            var open = CodexRollout.Find(path, "call_two");
+            var open = CodexQuestionRollout.Find(path, "call_two");
             File.AppendAllLines(path, [Event(new { type = "turn_aborted", reason = "interrupted" })]);
-            var gone = CodexRollout.Since(path, "call_two", open.ScannedTo);
+            var gone = CodexQuestionRollout.Since(path, "call_two", open.ScannedTo);
             Assert.True(gone.Ended);
             Assert.Null(gone.Answers);
-            Assert.False(CodexRollout.Find(Path.Combine(Path.GetTempPath(), "ab-no-such-rollout.jsonl"), "call_size").Readable);
+            Assert.False(CodexQuestionRollout.Find(Path.Combine(Path.GetTempPath(), "ab-no-such-rollout.jsonl"), "call_size").Readable);
         }
         finally { File.Delete(path); }
     }
