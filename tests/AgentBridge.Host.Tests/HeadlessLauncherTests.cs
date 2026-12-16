@@ -161,7 +161,10 @@ public sealed class HeadlessLauncherTests : IDisposable
         // Its own request replayed is refused too, never waited on.
         Assert.StartsWith("resume-failed:", (await headless.LaunchAsync(Start(again) with
             { Request = new LaunchRequest { Request = again.ToString("D"), Agent = "copilot", Resume = session, Headless = true } }, CancellationToken.None)).Reason);
-        _ = resuming;
+        // The launch that was waiting is answered at once, with the same words.
+        var answered = await resuming.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(LaunchOutcome.Refused, answered.Outcome);
+        Assert.StartsWith("resume-failed:", answered.Reason);
     }
 
     // Self-review (Dec 15): a loading keeper gone before naming its session (a host restart in between, so nothing watched it) is marked

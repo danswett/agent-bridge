@@ -213,7 +213,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         // A resumed keeper that cannot load its session exits before naming it: watched from the start, so the row is marked failed at once.
         if (start.Request.Resume is not null) { _ = WatchAsync(start.Key, waiting); }
-        try { return new(LaunchOutcome.Started) { Session = await waiting.Session.Task.WaitAsync(CommitWait, ct) }; }
+        try
+        {
+            var loaded = await waiting.Session.Task.WaitAsync(CommitWait, ct);
+            // A resumed keeper that could not load its session ends the launch at once, in named words (WatchAsync).
+            return waiting.Refusal is { } failed ? new(LaunchOutcome.Refused, failed) : new(LaunchOutcome.Started) { Session = loaded };
+        }
         catch (TimeoutException)
         {
             log($"launch {start.Key.ToString("D")[..8]}: headless keeper named no session within {CommitWait.TotalSeconds:0} s");
@@ -319,7 +324,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             {
                 log($"launch {request.ToString("D")[..8]}: the headless keeper ended without naming a session");
                 if (waiting.Start.Request.Resume is not null && exited?.Invoke(keeper) == true && Existing()?.FailLoading(request, keeper.Identity) == true)
-                { log($"launch {request.ToString("D")[..8]}: its session could not be loaded, so it is marked resume-failed"); }
+                {
+                    log($"launch {request.ToString("D")[..8]}: its session could not be loaded, so it is marked resume-failed");
+                    waiting.Refusal = ResumeRefusal(LaunchRow.ResumeFailedCode);
+                    waiting.Session.TrySetResult("");
+                }
                 try { waiting.Start.Ended?.Invoke(); }
                 catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told: {e.GetType().Name}"); }
                 return;
