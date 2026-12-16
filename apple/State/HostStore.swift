@@ -73,7 +73,7 @@ final class HostStore: Identifiable {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored var now: @MainActor () -> ContinuousClock.Instant = { .now }
     @ObservationIgnored var sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
-    @ObservationIgnored private var snapshotDeadline = ContinuousClock.now
+    @ObservationIgnored private var snapshotProgress: SnapshotProgress?
     @ObservationIgnored private var snapshotTimer: Task<Void, Never>?
     @ObservationIgnored private var transport: HostTransport?
     @ObservationIgnored private var generation = UUID()
@@ -190,11 +190,12 @@ final class HostStore: Identifiable {
         replyDrafts[sessionID] = String(remaining.drop(while: \.isWhitespace))
     }
 
-    func start() {
+    func start(waitToRetry: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         stop()
         let token = generation
         isConnecting = true
-        task = Task { await run(generation: token) }
+        status = isLocal ? "Checking local host…" : "Connecting…"
+        task = Task { await run(generation: token, waitToRetry: waitToRetry) }
     }
 
     func stop() {
@@ -205,6 +206,7 @@ final class HostStore: Identifiable {
         task = nil
         refreshTask?.cancel()
         snapshotTimer?.cancel()
+        snapshotProgress = nil
         let old = transport
         transport = nil
         reportRequests.removeAll()
@@ -293,17 +295,27 @@ final class HostStore: Identifiable {
         }
     }
 
-    private func run(generation token: UUID) async {
+    private func run(generation token: UUID, waitToRetry: @Sendable (Duration) async throws -> Void) async {
         var delay = 1
         while !Task.isCancelled, token == generation {
             var opened: HostTransport?
             do {
-                isConnecting = true
-                status = "Connecting…"
+                // A missing Unix socket can spend most of each retry waiting for its
+                // deadline. Keep the last failure visible until the socket actually opens.
+                if !isLocal {
+                    isConnecting = true
+                    status = "Opening secure channel…"
+                }
                 let current = try await provider()
                 opened = current
                 try Task.checkCancellation()
                 guard token == generation else { await current.close(); return }
+                if isLocal {
+                    isConnecting = true
+                    status = "Waiting for local host…"
+                } else {
+                    status = "Waiting for machine…"
+                }
                 transport = current
                 connectionID = UUID()
                 let attempt = connectionID
@@ -329,6 +341,8 @@ final class HostStore: Identifiable {
                         while !Task.isCancelled {
                             try await sleep(.seconds(10))
                             guard !Task.isCancelled, token == generation, attempt == connectionID else { return }
+                            // Snapshot progress has its own inactivity deadline.
+                            guard isLive else { missed = false; continue }
                             let refreshed: JSONValue
                             do {
                                 refreshed = try await send("hello", transport: current)
@@ -354,24 +368,29 @@ final class HostStore: Identifiable {
                 for try await envelope in current.messages {
                     try Task.checkCancellation()
                     guard token == generation, attempt == connectionID else { break }
-                    let previousCount = state.snapshotSessionCount
+                    let wasSynchronized = state.isSynchronized
                     if !state.receive(envelope) {
                         isLive = false
-                        status = "Resynchronizing…"
+                        isConnecting = true
                         // The old feed can still have responses and events in the stream.
                         // They must not restore a report if the new subscription times out.
                         reportRequests.removeAll()
                         try await subscribe(&state, transport: current, generation: token)
                     } else {
-                        if state.snapshotSessionCount > previousCount {
-                            snapshotDeadline = now() + .seconds(15)
+                        if var progress = snapshotProgress, state.snapshotSessionCount > progress.count {
+                            progress.received(state.snapshotSessionCount, at: now())
+                            snapshotProgress = progress
+                            status = progress.status
                         }
                         if !state.waitingForSnapshot {
                             receiveReport(envelope)
                         }
                     }
                     if state.isSynchronized {
-                        snapshotTimer?.cancel()
+                        if !wasSynchronized {
+                            snapshotTimer?.cancel()
+                            snapshotProgress = nil
+                        }
                         isConnecting = false
                         isLive = true
                         delay = 1
@@ -389,7 +408,7 @@ final class HostStore: Identifiable {
                         }
                         initialSnapshot = false
                         discoveryHold = state.discoveryHold
-                        status = "Live · \(sessions.count) sessions"
+                        status = "Live · \(sessions.count) \(sessions.count == 1 ? "session" : "sessions")"
                     }
                 }
                 throw RelayError.disconnected
@@ -402,13 +421,14 @@ final class HostStore: Identifiable {
                 reportRequests.removeAll()
                 refreshTask?.cancel()
                 snapshotTimer?.cancel()
+                snapshotProgress = nil
                 isLive = false
                 isConnecting = false
                 onDisconnected?()
                 status = Task.isCancelled ? "Disconnected" : BridgeShownError.reconnectingStatus(for: error)
                 connectionID = UUID()
             }
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            do { try await waitToRetry(.seconds(delay)) } catch { return }
             delay = min(delay * 2, 15)
         }
     }
@@ -422,6 +442,8 @@ final class HostStore: Identifiable {
 
     private func subscribe(_ state: inout SessionStore, transport: HostTransport, generation token: UUID) async throws {
         snapshotTimer?.cancel()
+        snapshotProgress = nil
+        status = "Requesting sessions…"
         let id = allocate()
         state.expectSubscription(id)
         let response = try await transport.send(.init(id: id, op: "sessions.subscribe"), .seconds(15))
@@ -442,10 +464,13 @@ final class HostStore: Identifiable {
 
         // The reader can only consume buffered snapshot rows after report setup.
         // Move one deadline as rows arrive instead of spawning a task per row.
-        snapshotDeadline = now() + .seconds(15)
+        let progress = SnapshotProgress(start: now(), expected: response.result?["count"]?.number.flatMap { Int(exactly: $0) })
+        snapshotProgress = progress
+        status = progress.status
+        let original = connectionID
         snapshotTimer = Task {
-            while !Task.isCancelled, token == generation {
-                let remaining = now().duration(to: snapshotDeadline)
+            while !Task.isCancelled, token == generation, original == connectionID, let current = snapshotProgress {
+                let remaining = now().duration(to: current.deadline)
                 if remaining <= .zero {
                     await transport.close()
                     return

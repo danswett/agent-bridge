@@ -92,6 +92,50 @@ private actor FixtureHost {
     #expect(host.hello?["machine"]?["id"]?.string == "this-mac")
 }
 
+#if os(macOS)
+    @MainActor private final class LocalRetry {
+        var attempts = 0
+        let ready = AsyncStream<Void>.makeStream()
+        let fixture = FixtureHost()
+
+        func open() async throws -> HostTransport {
+            attempts += 1
+            if attempts == 1 {
+                throw LocalBridge.Failure.timeout
+            }
+            for await _ in ready.stream {
+                break
+            }
+            return await fixture.connection()
+        }
+    }
+
+    @MainActor @Test func aLocalTimeoutStaysVisibleWhileTheNextSocketIsStillOpening() async throws {
+        let retry = LocalRetry()
+        let host = HostStore(id: "local", name: "This Mac", isLocal: true) { try await retry.open() }
+        defer { host.stop(); retry.ready.continuation.finish() }
+        host.start { delay in #expect(delay == .seconds(1)) }
+        #expect(host.isConnecting && host.status == "Checking local host…")
+        try await until { retry.attempts == 2 }
+        #expect(!host.isConnecting && !host.isLive && host.isRunning)
+        #expect(host.status == BridgeShownError.reconnectingStatus(for: LocalBridge.Failure.timeout))
+        retry.ready.continuation.yield(())
+        try await until { host.isLive }
+        #expect(!host.isConnecting && host.status == "Live · 1 session")
+    }
+
+    @MainActor @Test func stoppingALocalRetryClearsThePendingConnectionStatus() async throws {
+        let host = HostStore(id: "local", name: "This Mac", isLocal: true) { throw LocalBridge.Failure.connection }
+        defer { host.stop() }
+        host.start()
+        try await until { !host.isConnecting }
+        #expect(host.status == BridgeShownError.reconnectingStatus(for: LocalBridge.Failure.connection))
+        host.stop()
+        #expect(!host.isRunning && !host.isConnecting)
+        #expect(host.status == "Not connected")
+    }
+#endif
+
 @MainActor @Test func uncertainReplyKeepsItsIdentityWhenTheSameHostReconnects() async throws {
     let first = FixtureHost(loseReply: true)
     let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await first.connection() }
