@@ -226,7 +226,10 @@ public sealed partial class SessionView
     // the end if pinned, else the stored turn's screen position through a prepend (#1593).
     // Without a visible stored turn, keep the previous offset if the layout moved it up (#1635).
     // Skipped if another session was opened, or the person took the view, meanwhile.
-    void KeepPlace(bool atEnd, double offset, (string Id, double Top)? reading = null, double? earlierExtent = null, bool opening = false)
+    // arrived: a new reply came whole under a view following the end. One too tall for the view is shown from its start
+    // and the end let go (ConversationKeep.ArrivalStart; owner, Dec 16): the reader reads down from there, and scrolling
+    // to the end follows it again. One that fits, and a reply growing as it streams, follow the end as before.
+    void KeepPlace(bool atEnd, double offset, (string Id, double Top)? reading = null, double? earlierExtent = null, bool opening = false, bool arrived = false)
     {
         if (navigationPending is not null || scrollbarPointers.Count > 0 || panning || ReaderScrolling && anchoring is null || keyTarget is not null) { return; }
         var (session, releases, anchors) = (shownHistory, pinReleases, responseAnchors);
@@ -252,6 +255,19 @@ public sealed partial class SessionView
             if (!LayoutReady()) { return; }
             if (!Current()) { return; }
             if (!atEnd && !pinEnd && reading is null && anchors != responseAnchors) { return; }
+            if (arrived && (atEnd || pinEnd) && blocks.Count > 0)
+            {
+                // Its first block is laid out unless the reply is taller than the list keeps realised, which is taller than the view.
+                var start = ConversationList.ContainerFromIndex(0) is FrameworkElement first
+                    ? ConversationKeep.ArrivalStart(scroll.VerticalOffset, Top(first, scroll), scroll.ScrollableHeight, scroll.ViewportHeight) : double.NaN;
+                if (start is { } to)
+                {
+                    ReleasePin();
+                    if (double.IsNaN(to)) { ScrollProgrammatically(() => ConversationList.ScrollIntoView(blocks[0], ScrollIntoViewAlignment.Leading)); }
+                    else if (Math.Abs(scroll.VerticalOffset - to) > 0.5) { Anchoring(scroll, to); }
+                    return;
+                }
+            }
             var target = atEnd || pinEnd ? scroll.ScrollableHeight : Math.Min(offset + (earlierExtent is { } extent ? scroll.ScrollableHeight - extent : 0), scroll.ScrollableHeight);
             if (!atEnd && !pinEnd && reading is { } kept)
             {

@@ -24,6 +24,8 @@ public sealed partial class SessionView
     // What the list was last made from, so a card's every change doesn't parse its response again.
     SessionCardViewModel? blocksOf;
     string? blocksFrom;
+    // The turn of the reply last shown, to tell a new reply from the shown one growing.
+    string? replyTurn;
     int responseAnchors;
 
     ScrollViewer? ConversationScroll { get; set; }
@@ -59,6 +61,7 @@ public sealed partial class SessionView
         var card = Card;
         var from = card is { HasVoice: true } ? card.Response : null;
         if (!reset && card == blocksOf && from == blocksFrom) { return; }
+        var sameCard = card == blocksOf;
         blocksOf = card;
         blocksFrom = from;
         IReadOnlyList<MdBlock> next = from is null ? [] : MarkdownModel.Parse(from);
@@ -86,10 +89,14 @@ public sealed partial class SessionView
         if (!reset && retained && !ReferenceEquals(leading, blocks.FirstOrDefault()) && !atEnd && !pinEnd && reading is null) { responseAnchors++; }
         anchor = null;
         DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, TakeAnchor);
+        // A new reply, not the one shown growing: another turn's, or with no turn to go by, one that kept nothing of the last.
+        var turn = card?.Session.Activity.ResponseTurn ?? card?.Session.Activity.Turn;
+        var arrived = !reset && sameCard && atEnd && next.Count > 0 && (turn is null ? !retained && leading is not null : turn != replyTurn);
+        replyTurn = turn;
         // A reply arriving or growing under a view still at the end (#1646); a view a key or focus moved away is left.
         // Retained blocks keep the list's own item anchoring when no stored turn is in view: restoring the
         // pre-trim offset would move the reader on in the response, even if queued before this update (#3576).
-        if (!reset && (atEnd || pinEnd || reading is not null || !retained)) { KeepPlace(atEnd, offset, reading); }
+        if (!reset && (atEnd || pinEnd || reading is not null || !retained)) { KeepPlace(atEnd, offset, reading, arrived: arrived); }
         else if (pinEnd && follow.AtEnd) { KeepPlace(true, 0); }
         // The response's empty view held 8 under its label, as its first block does.
         FooterLead.Height = card is { HasVoice: true } && blocks.Count == 0 ? 8 : 0;

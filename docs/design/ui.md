@@ -1819,6 +1819,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   implemented or declared complete by C1; these rules supersede the older H3 wording for C2.
   It opens at the end, on the latest reply, and stays there as replies arrive until the person
   scrolls; once they scroll, a new reply never moves the view (#1635, #1646).
+  In the Windows app a new reply that arrives whole and does not fit the view, from its first
+  block to the end of the conversation, is shown from its start, and the end is let go there:
+  following it to its end showed it from somewhere inside (owner, Dec 16, #1756). The reader
+  reads down, and scrolling to the end follows again. A reply that fits, and one growing as it
+  streams, are followed to the end as before.
   Returning within 8 px of the Windows conversation's measured end re-engages following
   on the next reply or history update, including after a screen-reader retreat.
   This end-entry tolerance is separate from the 1 px movement tolerance; it does not

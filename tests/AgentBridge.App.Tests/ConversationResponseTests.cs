@@ -24,6 +24,9 @@ public sealed class ConversationResponseTests
     [Fact]
     public void A_width_pass_blocked_by_an_earlier_scroll_remains_pending_until_it_can_run() => RunProbe("WidthPending");
 
+    [Fact]
+    public void Only_another_turns_reply_under_a_followed_end_is_an_arrival_and_the_shown_reply_growing_is_not() => RunProbe("Arrival");
+
     static void RunProbe(string run, string? anchor = null)
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
@@ -36,7 +39,7 @@ public sealed class ConversationResponseTests
         var preserve = run == "QueuedUpdate"
             ? CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.History.cs")))
                 .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "KeepPlace").ToString()
-            : "void KeepPlace(bool atEnd, double offset, (string Id, double Top)? reading = null) { kept++; }";
+            : "void KeepPlace(bool atEnd, double offset, (string Id, double Top)? reading = null, bool arrived = false) { kept++; arrivals.Add(arrived); }";
         var source = $$"""
             #nullable enable
             using System;
@@ -44,10 +47,17 @@ public sealed class ConversationResponseTests
             using System.Linq;
             using AgentBridge.App.Core;
             using Microsoft.UI.Xaml;
+            using Microsoft.UI.Xaml.Controls;
             namespace Microsoft.UI.Xaml { public class FrameworkElement { public void UpdateLayout() { } } }
+            namespace Microsoft.UI.Xaml.Controls { public enum ScrollIntoViewAlignment { Default, Leading } }
             namespace Microsoft.UI.Dispatching { public enum DispatcherQueuePriority { Low } }
-            public sealed class Node { public object? ItemsSource; public double Height; public bool IsLoaded = true; }
-            public sealed class CardData { public bool HasVoice => true; public string Response = "First response."; }
+            public sealed class Node { public object? ItemsSource; public double Height; public bool IsLoaded = true;
+                // The reply's first block, laid out: these probes' replies are short ones that fit the view (Top below).
+                public object? ContainerFromIndex(int index) => new Block(); public void ScrollIntoView(object item, ScrollIntoViewAlignment alignment) { } }
+            public sealed class Block : FrameworkElement { }
+            public sealed class TurnData { public string? ResponseTurn, Turn; }
+            public sealed class SessionData { public TurnData Activity = new(); }
+            public sealed class CardData { public bool HasVoice => true; public string Response = "First response."; public SessionData Session = new(); }
             public sealed class Queue {
                 readonly Queue<Action> pending = new();
                 public bool TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority priority, Action action) { pending.Enqueue(action); return true; }
@@ -56,13 +66,15 @@ public sealed class ConversationResponseTests
             }
             public sealed class Follow { public bool AtEnd; public bool Held; public bool Gripped; }
             public sealed class DrawTimer { public void Stop() { } }
-            public sealed class Scroll { public double VerticalOffset; public double ScrollableHeight = 200; public List<double> Targets = []; }
+            public sealed class Scroll { public double VerticalOffset; public double ScrollableHeight = 200; public double ViewportHeight = 100; public List<double> Targets = []; }
             public sealed record Row(string Id);
             public sealed class Rows { public object GetOrCreateElement(int index) => new FrameworkElement(); }
             public sealed class Probe {
                 ConversationItems blocks = [];
                 CardData? blocksOf;
                 string? blocksFrom;
+                string? replyTurn;
+                readonly List<bool> arrivals = [];
                 readonly CardData Card = new();
                 readonly Node ConversationList = new(), FooterLead = new();
                 readonly Queue DispatcherQueue = new();
@@ -89,9 +101,11 @@ public sealed class ConversationResponseTests
                 bool UpdateConversationLayout(FrameworkElement content) { content.UpdateLayout(); return true; }
                 bool HistoryAtEnd() => atEnd;
                 (string Id, double Top)? ReadingHistory() => reading;
-                double Top(FrameworkElement row, Scroll scroll) => 0;
+                double Top(FrameworkElement row, Scroll scroll) => row is Block ? scroll.ScrollableHeight - scroll.VerticalOffset : 0;
                 void Anchoring(Scroll scroll, double target) { anchoring = target; scroll.Targets.Add(target); }
                 void TakeAnchor() { }
+                void ReleasePin() => pinReleases++;
+                void ScrollProgrammatically(Action scroll) => scroll();
                 bool RestoreReading() => false;
                 void FollowPinnedEnd() { }
                 bool KeepAnchoredBlock(bool widthChanged = false) {
@@ -116,6 +130,19 @@ public sealed class ConversationResponseTests
                     pane.CorrectAfterLayout();
                     if (!pane.conversationWidthChanged)
                         throw new InvalidOperationException("The correction lost a new reentrant width change.");
+                }
+                // #1756: only a reply arriving whole under a followed end is an arrival; the shown reply growing is not.
+                public static void Arrival() {
+                    var pane = new Probe { atEnd = true };
+                    void Show(string response, string? turn) { pane.arrivals.Clear(); (pane.Card.Response, pane.Card.Session.Activity.ResponseTurn) = (response, turn); pane.ShowResponse(reset: false); }
+                    void Expect(bool arrived, string what) { if (!pane.arrivals.SequenceEqual(new[] { arrived })) throw new InvalidOperationException($"{what}: arrived {string.Join(",", pane.arrivals)}."); }
+                    Show("First reply.", "t1"); Expect(false, "the first reply shown for a card");
+                    Show("A wholly different second reply.", "t2"); Expect(true, "another turn's reply");
+                    Show("A wholly different second reply.\n\nAnd a line more.", "t2"); Expect(false, "the same turn growing");
+                    Show("A third.", null); Expect(true, "no turn to go by, nothing kept");
+                    Show("A third.\n\nGrowing.", null); Expect(false, "no turn to go by, the reply growing");
+                    pane.atEnd = false; pane.reading = ("row", 10);
+                    Show("A fourth, while the reader is back.", "t4"); Expect(false, "a reader not at the end");
                 }
                 public static void Run() {
                     var pane = new Probe();
