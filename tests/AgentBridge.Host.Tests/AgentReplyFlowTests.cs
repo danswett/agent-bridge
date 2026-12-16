@@ -771,6 +771,99 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(1, reserved);
         Assert.Single(console.Plans.SelectMany(p => p.Plan.Sends), s => s.Submit != SubmitKey.None);
     }
+
+    // Claude Code 2.1.340's window once a turn has filled it (captured live, Dec 16, 120x45): the box sits on the last rows,
+    // its bottom rule, the mode line and a blank row under it never move, and each further line of input moves its TOP rule
+    // up a row. Wrapped as Claude wraps: at a space, which it drops, when the next word does not fit in the rule's width less four.
+    static List<string> ClaudeFull(string typed, bool shifted = false)
+    {
+        var wide = new string('─', 120);
+        var lines = new List<string> { "" };
+        foreach (var word in typed.Split(' '))
+        {
+            if (lines[^1].Length > 0 && lines[^1].Length + 1 + word.Length > 116) { lines.Add(word); }
+            else { lines[^1] += (lines[^1].Length > 0 ? " " : "") + word; }
+        }
+        List<string> box = [wide, .. lines.Select((l, i) => (i == 0 ? "> " : "  ") + l), wide, "  ⏵⏵ auto mode on (shift+tab to cycle)", .. shifted ? new string[0] : [""]];
+        return [.. Enumerable.Range(0, 45 - box.Count).Select(n => $"  line {n} of the reply before it"), .. box];
+    }
+
+    // The owner's report (Dec 16): an agent's message into a Claude session stopped part way ("Chief S54: welcom"), the lane parked
+    // "composer-unverified", and the words went only when the owner typed, merged into theirs. Every such message opens with a
+    // frame near 190 characters, so every one wraps; the readback held the box to the row its top rule was on, and in a full
+    // window that rule moves up as the box takes a second line, so the box "no longer proved the reserved text" after 200 characters.
+    [Fact]
+    public async Task A_lane_handoff_that_wraps_in_a_full_Claude_window_is_typed_whole_though_the_boxs_top_rule_moves_up()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var frame = "[Slipgates · from an agent on 00000000000000000000000000000000 · session 00000000-0000-4000-8000-000000000000 · request 00000000-0000-4000-8000-000000000001 · "
+            + "not typed by your user] Nobody touches the keyboard this time. Please reply with the single word ok and do nothing else.";
+        console.Rows = ClaudeFull("");
+        var typed = "";
+        console.OnInject = plan =>
+        {
+            typed += Typed(plan);
+            console.Rows = ClaudeFull(typed.TrimEnd(' '));
+            if (plan.Sends.Any(s => s.Submit != SubmitKey.None)) { Fixture.Append(claude, ClaudePrompt(frame)); }
+        };
+
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(),
+            Text = "not reserved", RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(frame, typed);
+        // Three lines of input by the end (the first on row 39, from 41 when empty): the top rule stood on three different rows, the bottom one on one.
+        Assert.Equal(39, console.Rows.FindIndex(r => r.StartsWith("> ", StringComparison.Ordinal)));
+        Assert.Single(console.Plans.SelectMany(p => p.Plan.Sends), s => s.Submit != SubmitKey.None);
+    }
+
+    // Still the same box only while it is where it was: with BOTH its rules on other rows than before, what is read is not
+    // proved to be the box the words went into (the window scrolled, or something was drawn in), and no more keys go.
+    [Fact]
+    public async Task A_lane_handoff_stops_when_neither_rule_of_the_Claude_box_is_where_it_was()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var frame = string.Join(' ', Enumerable.Repeat("word", 50));
+        console.Rows = ClaudeFull("");
+        var typed = "";
+        console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeFull(typed.TrimEnd(' '), shifted: true); };
+
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(),
+            Text = "not reserved", RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains("no longer proves the reserved text", result.Reason);
+        Assert.DoesNotContain(console.Plans.SelectMany(p => p.Plan.Sends), s => s.Submit != SubmitKey.None);
+    }
+
+    // Only Claude's box was seen to grow upward. Codex's is still held to the row it starts on: one found a row higher, with its
+    // footer where it was, has not been captured, so it is not taken for the same box.
+    [Fact]
+    public async Task A_Codex_lane_handoff_is_still_held_to_the_row_its_box_starts_on()
+    {
+        Fixture.Append(rollout, Codex.Event(new { type = "task_complete" }, second++));
+        await source.RefreshAsync();
+        var frame = string.Join(' ', Enumerable.Repeat("word", 50));
+        console.Rows = CodexIdle();
+        var typed = "";
+        console.OnInject = plan =>
+        {
+            typed += Typed(plan);
+            var words = typed.TrimEnd(' ');
+            var rows = CodexIdle(words[..60]);
+            rows.Insert(5, words[60..].TrimStart(' '));
+            rows.RemoveAt(0);
+            console.Rows = rows;
+        };
+
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(),
+            Text = "not reserved", RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains("no longer proves the reserved text", result.Reason);
+    }
     [Theory]
     [InlineData(ClaudeId, false)]
     [InlineData(CodexId, false)]

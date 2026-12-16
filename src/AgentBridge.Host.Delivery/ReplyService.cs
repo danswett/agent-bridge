@@ -1097,7 +1097,7 @@ public sealed partial class ReplyService : ISessionReplier
                 var send = sends[next];
                 if (send.After is { } after)
                 {
-                    try { box = await AwaitBoxAsync(agent, pid, after, handoff is not null, requireIdle, box.Rows[0].Row); }
+                    try { box = await AwaitBoxAsync(agent, pid, after, handoff is not null, requireIdle, box.Rows[0].Row, box.Rows[^1].Row); }
                     catch (Exception e)
                     {
                         // Keys have gone: the staged files must stay for the agent.
@@ -1188,14 +1188,22 @@ public sealed partial class ReplyService : ISessionReplier
 
     // The input box once it shows exactly what the sends so far put in it, or null if it does
     // not within ImageWait.
-    async Task<Composer?> AwaitBoxAsync(AgentKind agent, int pid, string shows, bool handoff = false, bool requireIdle = false, int? firstRow = null)
+    //
+    // A handoff's box must also be the one the words went into, told by where it stands. Codex's starts on the same row. Claude's
+    // is held by either rule: the top one, while the window has room under the box and it grows down, or the bottom one, once a
+    // turn has filled the window and each further line of input moves the top rule UP a row (Claude Code 2.1.340, seen live
+    // Dec 16). Held to the top rule alone, every agent message into a session with a full window stopped after its first 200
+    // characters: its frame alone wraps, the box "no longer proved the reserved text", the words stayed in it, the lane parked
+    // "composer-unverified", and they went only when the owner next typed, merged into theirs. With both rules moved it is not
+    // proved to be that box, and nothing more is typed.
+    async Task<Composer?> AwaitBoxAsync(AgentKind agent, int pid, string shows, bool handoff = false, bool requireIdle = false, int? firstRow = null, int? lastRow = null)
     {
         var started = options.Time.GetTimestamp();
         while (true)
         {
             var screen = await injector.ReadScreenAsync(pid);
             if (screen.Rows is { } rows && Find(agent, rows, handoff ? rows.Count : null, handoff ? shows : null) is { } box && box.Holds(shows)
-                && (!handoff || box.Rows[0].Row == firstRow && box.HoldsExactly(agent, shows)))
+                && (!handoff || (box.Rows[0].Row == firstRow || agent == AgentKind.Claude && box.Rows[^1].Row == lastRow) && box.HoldsExactly(agent, shows)))
             { return handoff ? box.ForHandoff(agent, rows, requireIdle) : box; }
             if (options.Time.GetElapsedTime(started) >= options.ImageWait) { return null; }
             await Task.Delay(options.PollInterval, options.Time);
