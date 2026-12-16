@@ -1227,6 +1227,25 @@ public sealed class ConversationEndPinTests
         Assert.False(back.Pinned, back.PinState());
     }
 
+    // Review P1 on #7929: the end a downward notch was aimed at outlived a reset of the view's input (a detach and
+    // rewatch before that notch finished or lapsed). A later view change at the old end then re-pinned a reader who
+    // had let go, 12,000 short of the end as it had become. Without the reset the same notch, finishing at the end
+    // it was aimed at, is still the reader asking for the end.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_notch_toward_the_end_that_a_reset_cut_short_does_not_take_the_end_later(bool reset)
+    {
+        var view = new SessionView();
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47700);
+        view.Scroller.Wheel(-120);
+        if (reset) { view.ResetSessionForProbe(); }
+        view.Scroller.ScrollableHeight = 60000;
+        view.Moved(48000);
+        Assert.Equal(!reset, view.Pinned);
+    }
     [Fact]
     public void Follow_does_not_correct_the_end_while_the_person_is_scrolling()
     {

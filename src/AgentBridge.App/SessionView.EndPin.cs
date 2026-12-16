@@ -208,6 +208,9 @@ public sealed partial class SessionView
         stationaryFromEnd = false;
         endLost = false;
         wheelAtEnd = false;
+        // An unfinished notch belongs to the input that was reset: kept, a later view change at the old end re-pinned a
+        // reader who had let go, far short of the end as it is now (review P1 on #7929).
+        wheelEnd = null;
     }
 
     (double Offset, double Extent)? seen;
