@@ -102,4 +102,39 @@ public sealed class HostMeterTests : IDisposable
         Assert.Equal(6, await HostMeterCommands.RunAsync(["meter"], root, new StringWriter(), error, _ => throw new IOException("no host")));
         Assert.Equal(2, await HostMeterCommands.RunAsync(["meter", "--json"], root, new StringWriter(), new StringWriter()));
     }
+
+    // B1 (#7696): a window's before and after give rates, each name's growth only, over the window the host's own clock measured.
+    [Fact]
+    public async Task The_meter_window_prints_rates_over_the_window_and_none_across_a_host_restart()
+    {
+        var clock = new FakeTimeProvider();
+        var meter = new HostMeter(clock);
+        meter.Call("launch.options");
+        using var timer = meter.Time.For("Tick").CreateTimer(_ => { }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+        var calls = 0;
+        Task<JsonElement> Read(LocalEndpoint _) { calls++; return Task.FromResult(JsonSerializer.SerializeToElement(meter.Snapshot(), ProtocolJson.Options)); }
+        Task Wait(TimeSpan span)
+        {
+            for (var i = 0; i < span.TotalSeconds; i++) { clock.Advance(TimeSpan.FromSeconds(1)); }
+            for (var i = 0; i < 6; i++) { meter.Call("launch.options"); }
+            meter.Call("fleet.find");
+            return Task.CompletedTask;
+        }
+        var output = new StringWriter();
+        Assert.Equal(0, await HostMeterCommands.RunAsync(["meter", "--window", "60", "--profile", "default"], root, output, new StringWriter(), Read, Wait));
+        var rates = JsonSerializer.Deserialize<HostMeterRates>(output.ToString().Trim(), ProtocolJson.Options)!;
+        Assert.Equal((2, 60.0), (calls, rates.WindowSeconds));
+        Assert.Equal([new HostMeterCallRate("launch.options", 360), new HostMeterCallRate("fleet.find", 60)], rates.Calls);
+        Assert.Equal(new HostMeterTimerRate("Tick", 0, 60), Assert.Single(rates.Timers));
+        Assert.Equal(3, rates.CollectionsPerMinute.Length);
+
+        var restarted = 0;
+        Task<JsonElement> Restarting(LocalEndpoint _) =>
+            Task.FromResult(JsonSerializer.SerializeToElement((restarted++ == 0 ? meter : new HostMeter(new FakeTimeProvider(clock.GetUtcNow().AddSeconds(1)))).Snapshot(), ProtocolJson.Options));
+        var error = new StringWriter();
+        Assert.Equal(6, await HostMeterCommands.RunAsync(["meter", "--window", "5"], root, new StringWriter(), error, Restarting, _ => Task.CompletedTask));
+        Assert.Contains("restarted", error.ToString());
+        foreach (var bad in new[] { new[] { "meter", "--window", "0" }, ["meter", "--window", "86401"], ["meter", "--window"], ["meter", "--window", "5", "--window", "6"], ["meter", "--profile", "a", "--profile", "b"] })
+        { Assert.Equal(2, await HostMeterCommands.RunAsync(bad, root, new StringWriter(), new StringWriter(), Read, Wait)); }
+    }
 }

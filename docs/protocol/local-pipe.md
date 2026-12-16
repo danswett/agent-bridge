@@ -173,7 +173,11 @@ never offered over the relay. The result is counts since this host run started, 
 the relay by its name; a name that is not an op's shape, or past 256 distinct names, counts as `other`. `timers` counts the timers
 made on the clocks the host composition hands out (more components are moved onto it as efficiency slices land), by the owner
 name the composition gives. `agent-bridge-host meter [--profile <name>]` prints it as one JSON line (exit 6 when the host does not
-answer), for quality's `efficiency-baseline` and by-hand before and after numbers.
+answer). With `--window <seconds>` (1-86400) it reads it at the start and end of the window and prints rates instead:
+`{ "schema": 1, "from", "to", "windowSeconds", "calls": [{ "verb", "perHour" }], "timers": [{ "owner", "createdPerMinute",
+"firedPerMinute" }], "allocatedBytesPerSecond", "collectionsPerMinute": [gen0, gen1, gen2] }`, each over the host's own clock and
+only names that grew; a host restart during the window gives no rates (exit 6). Run it beside quality's `efficiency-baseline` over
+the same window for a slice's before and after numbers.
 
 `host.workspace.fleetWorkers` reads or changes the stored fleet-worker tick for one
 approved workspace. Its data is `{ "workspace": "<approved absolute path>" }`, with

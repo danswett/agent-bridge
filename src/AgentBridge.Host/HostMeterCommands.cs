@@ -5,21 +5,33 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-// `agent-bridge-host meter [--profile <name>]`: the running host's meter (HostMeter, host.meter) as one JSON line, for quality's
-// efficiency-baseline and a person measuring by hand. Read-only; numbers, owner type names and op names only.
+// `agent-bridge-host meter [--profile <name>] [--window <seconds>]`: the running host's meter (HostMeter, host.meter) as one JSON line,
+// for a person or a tool measuring by hand. With --window it reads the meter at the start and the end of the window and prints rates
+// (B1, #7696): calls per hour by verb, timers created and fired per minute by owner, bytes allocated per second and collections per
+// minute, so a slice's before and after are two runs of the same window beside quality's efficiency-baseline. Read-only; numbers,
+// owner names and op names only.
 public static class HostMeterCommands
 {
-    public const string Usage = "usage: agent-bridge-host meter [--profile <name>]";
+    public const string Usage = "usage: agent-bridge-host meter [--profile <name>] [--window <seconds 1-86400>]";
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, null);
 
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
-        Func<LocalEndpoint, Task<JsonElement>>? call)
+        Func<LocalEndpoint, Task<JsonElement>>? call, Func<TimeSpan, Task>? wait = null)
     {
-        var profile = "default";
-        if (args.Count is not (1 or 3) || args[0] != "meter" || args.Count == 3 && args[1] != "--profile") { error.WriteLine(Usage); return 2; }
-        if (args.Count == 3) { profile = args[2]; }
+        string? profile = null;
+        int? window = null;
+        if (args.Count == 0 || args[0] != "meter") { error.WriteLine(Usage); return 2; }
+        for (var i = 1; i < args.Count; i += 2)
+        {
+            if (i + 1 >= args.Count) { error.WriteLine(Usage); return 2; }
+            if (args[i] == "--profile" && profile is null) { profile = args[i + 1]; }
+            else if (args[i] == "--window" && window is null && int.TryParse(args[i + 1], System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var seconds) && seconds is >= 1 and <= 86400) { window = seconds; }
+            else { error.WriteLine(Usage); return 2; }
+        }
+        profile ??= "default";
         if (!Identity.IsValidProfile(profile)) { error.WriteLine(Usage); return 2; }
         call ??= async where =>
         {
@@ -27,16 +39,48 @@ public static class HostMeterCommands
             await channel.HelloAsync();
             return await channel.CallAsync(HostMeter.Op, new { });
         };
+        wait ??= span => Task.Delay(span);
+        var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
+        async Task<HostMeterSnapshot> Read()
+        {
+            var snapshot = (await call(endpoint)).Deserialize<HostMeterSnapshot>(ProtocolJson.Options) ?? throw new JsonException("no meter");
+            return snapshot.Schema == HostMeter.Schema ? snapshot : throw new JsonException("another meter schema");
+        }
         try
         {
-            var snapshot = (await call(LocalEndpoint.For(Path.Combine(root, profile)))).Deserialize<HostMeterSnapshot>(ProtocolJson.Options)
-                ?? throw new JsonException("no meter");
-            if (snapshot.Schema != HostMeter.Schema) { throw new JsonException("another meter schema"); }
-            output.WriteLine(JsonSerializer.Serialize(snapshot, ProtocolJson.Options));
+            var first = await Read();
+            if (window is not { } span) { output.WriteLine(JsonSerializer.Serialize(first, ProtocolJson.Options)); return 0; }
+            await wait(TimeSpan.FromSeconds(span));
+            var last = await Read();
+            // Another host run in between has counts of its own from zero: a rate across the two would be wrong, so none is given.
+            if (last.Since != first.Since) { error.WriteLine("meter unavailable: the host restarted during the window"); return 6; }
+            output.WriteLine(JsonSerializer.Serialize(Rates(first, last), ProtocolJson.Options));
             return 0;
         }
         catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException
             or InvalidOperationException or UnauthorizedAccessException)
         { error.WriteLine($"meter unavailable: {e.GetType().Name}: {e.Message}"); return 6; }
     }
+
+    // Over the window the two snapshots measured (their own clock), each count's growth only: a name first seen in the window grew from 0.
+    internal static HostMeterRates Rates(HostMeterSnapshot first, HostMeterSnapshot last)
+    {
+        var seconds = Math.Max((last.At - first.At).TotalSeconds, 0.001);
+        var calls = first.Calls.ToDictionary(c => c.Verb, c => c.Count, StringComparer.Ordinal);
+        var timers = first.Timers.ToDictionary(t => t.Owner, StringComparer.Ordinal);
+        return new(HostMeter.Schema, first.At, last.At, Math.Round(seconds, 3),
+            [.. last.Calls.Select(c => new HostMeterCallRate(c.Verb, Math.Round((c.Count - calls.GetValueOrDefault(c.Verb)) * 3600 / seconds, 2)))
+                .Where(c => c.PerHour > 0).OrderByDescending(c => c.PerHour).ThenBy(c => c.Verb, StringComparer.Ordinal)],
+            [.. last.Timers.Select(t => new HostMeterTimerRate(t.Owner,
+                    Math.Round((t.Created - (timers.TryGetValue(t.Owner, out var was) ? was.Created : 0)) * 60 / seconds, 3),
+                    Math.Round((t.Fired - (timers.TryGetValue(t.Owner, out var had) ? had.Fired : 0)) * 60 / seconds, 3)))
+                .Where(t => t.CreatedPerMinute > 0 || t.FiredPerMinute > 0).OrderByDescending(t => t.FiredPerMinute).ThenBy(t => t.Owner, StringComparer.Ordinal)],
+            Math.Round((last.AllocatedBytes - first.AllocatedBytes) / seconds, 1),
+            [.. last.Collections.Zip(first.Collections, (b, a) => Math.Round((b - a) * 60 / seconds, 3))]);
+    }
 }
+
+public sealed record HostMeterRates(int Schema, DateTimeOffset From, DateTimeOffset To, double WindowSeconds, HostMeterCallRate[] Calls,
+    HostMeterTimerRate[] Timers, double AllocatedBytesPerSecond, double[] CollectionsPerMinute);
+public sealed record HostMeterCallRate(string Verb, double PerHour);
+public sealed record HostMeterTimerRate(string Owner, double CreatedPerMinute, double FiredPerMinute);
