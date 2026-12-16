@@ -4,7 +4,8 @@
 import { h } from './dom.js';
 import { MAX_ROLES, switchLine } from '../agent-switches.js';
 
-const KEY = 'agent-switches';
+// -2 (Dec 16): forms saved before the idle end defaulted on hold endWhenIdle false, which every later press would state on each host.
+const KEY = 'agent-switches-2';
 const SWITCHES = [
   ['enabled', 'Agents on', 'agents.enabled'],
   ['launch', 'Agents may launch sessions', 'agents.launch.enabled'],
