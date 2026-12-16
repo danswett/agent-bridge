@@ -126,7 +126,11 @@ struct SessionActions: View {
 
     private func questionSection(_ question: BridgeQuestion) -> some View {
         Section("Question") {
-            Text(question.message).textSelection(.enabled)
+            if question.isApproval {
+                ApprovalMessage(question.message)
+            } else {
+                Text(question.message).textSelection(.enabled)
+            }
             if let reason = host.readOnlyReason ?? question.readOnlyReason(capabilities: host.capabilities, sessionAgent: session?.agent ?? "unknown") {
                 Text(reason).foregroundStyle(.secondary)
             } else {
