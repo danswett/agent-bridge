@@ -88,19 +88,20 @@ public class CiRunnerPoolTests
 
     // While a release of main is queued or running, a pull request's Windows shards all wait for ab-ci-pr instead of taking the
     // hosted runners the release's hosted jobs need: only with at least 3 ab-ci-pr runners online, and a failed read holds nothing.
-    // A push never holds.
+    // A push never holds, nor does a pull request whose idle ab-ci-pr runners the per-VM cap held back.
     [Theory]
     [InlineData("pull_request", "4242", 0, 3, "[7,5,6,8,9,3,4,1,2]", "none (a release is in flight: every Windows shard waits for ab-ci-pr)")]
+    [InlineData("pull_request", "4242", 0, 4, "[]", "per-VM cap (3)", "vm03")]
     [InlineData("pull_request", "", 0, 3, "[7]", "insufficient eligible runners")]
     [InlineData("pull_request", "4242", 1, 3, "[7]", "insufficient eligible runners")]
     [InlineData("pull_request", "not-an-id", 0, 3, "[7]", "insufficient eligible runners")]
     [InlineData("pull_request", "4242", 0, 2, "[7]", "insufficient eligible runners")]
     [InlineData("push", "4242", 0, 3, "[]", "no eligible runners")]
-    public void A_release_in_flight_holds_a_pull_requests_windows_shards_for_ab_ci_pr(string eventName, string releases, int fail, int online, string expected, string reason)
+    public void A_release_in_flight_holds_a_pull_requests_windows_shards_for_ab_ci_pr(string eventName, string releases, int fail, int online, string expected, string reason, string busyVm = "vm04")
     {
-        // One idle ab-ci-pr runner and the rest busy, plus an offline one that doesn't count as online.
+        // One idle ab-ci-pr runner and the rest busy (on vm03, its VM, they leave the cap no room), plus an offline one.
         var runners = new[] { Runner("ab-ci-pr", name: "ab-ci-vm03-1"), Runner("ab-ci-pr", status: "offline", name: "ab-ci-vm03-9") }
-            .Concat(Enumerable.Range(2, online - 1).Select(i => Runner("ab-ci-pr", busy: true, name: $"ab-ci-vm04-{i}"))).ToArray();
+            .Concat(Enumerable.Range(2, online - 1).Select(i => Runner("ab-ci-pr", busy: true, name: $"ab-ci-{busyVm}-{i}"))).ToArray();
         var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
         var result = RunPool(eventName, pages, scenario: new Dictionary<string, string> { ["RELEASES"] = releases, ["RELEASES_FAIL"] = $"{fail}" });
         Assert.Equal(expected, result.Shards);

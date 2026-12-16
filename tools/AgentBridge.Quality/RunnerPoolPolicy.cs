@@ -130,7 +130,8 @@ static class RunnerPoolPolicy
                 # While a release of main (a ci.yml dispatch) is queued or running, a pull request's Windows shards all wait for ab-ci-pr
                 # rather than take the hosted runners the release's own hosted jobs need. Only with at least 3 ab-ci-pr runners online,
                 # and only for a dispatch started in the last 3 hours (a stuck one doesn't hold every PR); a failed read holds nothing.
-                if ($env:EVENT -eq 'pull_request' -and $shards.Count -lt $eligible.Count) {
+                # Only when the cap admitted every idle ab-ci-pr runner: one it held back would take a waiting shard at once.
+                if ($env:EVENT -eq 'pull_request' -and $shards.Count -lt $eligible.Count -and $admitted -ge $counts[$pool]) {
                   $online = @($pages.runners | Where-Object {
                     $labels = @($_.labels.name)
                     $_.status -eq 'online' -and @('self-hosted', 'windows', 'x64', 'ab-ci', 'ab-ci-pr').Where({ $_ -notin $labels }).Count -eq 0
