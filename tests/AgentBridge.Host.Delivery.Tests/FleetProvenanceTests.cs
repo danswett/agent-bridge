@@ -333,4 +333,40 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.Equal("read+reply+launch", Open().ScopeOf(Session));
         Assert.Throws<InvalidOperationException>(() => Open().Preparing(request, Session));
     }
+
+    [Fact]
+    public void Past_its_prune_size_a_save_drops_only_whole_ended_sessions_the_oldest_first()
+    {
+        // Processes from 900 up are ended; below 900 still run.
+        var store = new LaunchProvenance(Path, _ => { }, ended: (_, p) => p.Id >= 900) { PruneAbove = 6000 };
+        var at = Process.StartedAt!.Value;
+        void Launch(string session, SessionProcess process, bool hold = false)
+        {
+            var request = Guid.NewGuid();
+            store.Preparing(request, session, "fleet");
+            store.Bound(request, session, process);
+            if (hold) { Assert.True(store.HoldRecoveryTree(session, process, true)); }
+        }
+        const string Live = "11111111-1111-4111-8111-111111111111", Mixed = "22222222-2222-4222-8222-222222222222", Held = "33333333-3333-4333-8333-333333333333";
+        Launch(Live, new(10, at.AddDays(-30)));
+        Launch(Mixed, new(901, at.AddDays(-29)));
+        var resumed = Guid.NewGuid();
+        store.Preparing(resumed, Mixed, "fleet");
+        store.Bound(resumed, Mixed, new(11, at.AddDays(-28)));
+        Launch(Held, new(902, at.AddDays(-27)), hold: true);
+        var unbound = Guid.NewGuid();
+        store.Preparing(unbound, "44444444-4444-4444-8444-444444444444", "fleet");
+        var ended = Enumerable.Range(0, 60).Select(i => Guid.NewGuid().ToString()).ToArray();
+        for (var i = 0; i < ended.Length; i++) { Launch(ended[i], new(1000 + i, at.AddMinutes(i))); }
+
+        Assert.True(new FileInfo(Path).Length <= 6000);
+        var reopened = Open();
+        Assert.False(reopened.WasFleetLaunched(ended[0]));
+        Assert.True(reopened.WasFleetLaunched(ended[^1]));
+        Assert.True(reopened.IsFleetWorker(Live, new(10, at.AddDays(-30))));
+        Assert.True(reopened.WasFleetLaunched(Mixed));
+        Assert.False(reopened.IsFleetWorker(Mixed, new(11, at.AddDays(-28))));    // its ended row stays, so it never reads as all-fleet
+        Assert.True(reopened.RecoveryHeld(Held, new(902, at.AddDays(-27))));
+        Assert.True(reopened.Unfinished(unbound));
+    }
 }
