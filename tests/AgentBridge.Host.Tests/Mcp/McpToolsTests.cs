@@ -261,6 +261,22 @@ public sealed class McpToolsTests
         if (watched == "watch-refused") { Assert.Contains("did not answer", (string?)answer["reason"]); }
     }
 
+    // Owner (Dec 15): end_agent_session ends any session, here or on another of the account's machines (the host's remote route), and a
+    // working one only with force; the host decides, the tool passes the pin and the flag through.
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("0123456789abcdef0123456789abcdef", true)]
+    public async Task An_end_passes_the_machine_pin_and_force_through_to_the_hosts_fleet_end(string? machine, bool force)
+    {
+        var host = new FakeHost { Answer = (_, d) => new JsonObject { ["request"] = d!["request"]!.DeepClone(), ["grant"] = Guid.Empty.ToString("D"),
+            ["generation"] = 0, ["outcome"] = "refused", ["reason"] = "working" } };
+        var answer = await McpTools.EndAsync(host, "11111111-1111-4111-8111-111111111111", null, default, machine, force);
+        var (op, data) = host.Calls.Single();
+        Assert.Equal(("fleet.end", machine, force ? true : null), (op, (string?)data!["target"], (bool?)data["force"]));
+        Assert.Equal(("refused", "working", machine), ((string?)answer["outcome"], (string?)answer["reason"], (string?)answer["machine"]));
+        Assert.Equal(machine is null ? null : TimeSpan.FromSeconds(45), host.Timeouts[0]);
+    }
+
     [Fact]
     public async Task The_launch_ledger_keeps_the_last_two_hundred()
     {

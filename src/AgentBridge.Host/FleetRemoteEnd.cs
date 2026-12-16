@@ -23,7 +23,10 @@ public sealed class FleetRemoteEnd(FleetStopCommands stop, GrantStore grants, IL
     {
         // The lite kill (ILiteMode.On, the same switch as lite messaging) turns remote end off, before any parse or side effect, like FleetRemoteLaunch.
         if (!gate.On) { return Refuse("kill-switch"); }
-        if (channel.Untrusted is not null || !rates.Allow(channel.PeerId, Op)) { return Refuse("policy"); }
+        if (channel.Untrusted is not null) { return Refuse("policy"); }
+        // As for remote launch, only rejects are metered: the Chief ending many idle workers is not throttled.
+        FleetStopReceipt Reject(string reason, FleetStopInput? rejected = null, string? peer = null) =>
+            Refuse(rates.Allow(channel.PeerId, Op) ? reason : "policy", rejected, peer);
         FleetActionSigned signed; FleetStopInput input; JsonElement end; byte[] point = [];
         try
         {
@@ -31,21 +34,32 @@ public sealed class FleetRemoteEnd(FleetStopCommands stop, GrantStore grants, IL
                 || !e.TryGetProperty("body", out var body) || !e.TryGetProperty("signature", out var sig)
                 || !data.TryGetProperty("end", out end) || !data.TryGetProperty("signPoint", out var p)
                 || body.GetString() is not { } b || sig.GetString() is not { } s || !Codec.TryBase64Url(p.GetString() ?? "", out point))
-            { return Refuse("bad-argument"); }
+            { return Reject("bad-argument"); }
             signed = new(b, s);
             input = end.Deserialize<FleetStopInput>(ProtocolJson.Options) ?? throw new JsonException();
-            if (input.Version != 1 || input.Request == Guid.Empty || input.Grant == Guid.Empty) { return Refuse("bad-argument"); }
+            if (input.Version != 1 || input.Request == Guid.Empty) { return Reject("bad-argument"); }
         }
         catch (Exception x) when (x is InvalidOperationException or JsonException)
-        { return Refuse("bad-argument"); }
+        { return Reject("bad-argument"); }
 
         var now = time.GetUtcNow();
         FleetActionBody action;
         try { action = FleetActionEnvelope.Verify(signed, point, channel.Account, channel.PeerId, channel.Self, now, FleetActionEnvelope.EndAction); }
-        catch (InvalidDataException) { return Refuse("policy", input); }  // not verified: nothing is written for an unauthenticated peer
+        catch (InvalidDataException) { return Reject("policy", input); }  // not verified: nothing is written for an unauthenticated peer
         if (action.GrantId != input.Grant.ToString("D") || action.Request != input.Request
-            || action.PayloadSha256 != FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options))
-            || !replays.TryAdd(action, now)) { return Refuse("policy", input, channel.PeerId); }
+            || action.PayloadSha256 != FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)))
+        { return Reject("policy", input, channel.PeerId); }
+        if (!replays.TryAdd(action, now)) { return Reject("policy", input, channel.PeerId); }
+        // Phase 1 (owner, Dec 13): no grant names the subject, so the sender states it beside the envelope, believed only when it hashes to
+        // the subject digest the sender's own device key signed, for this account and the authenticated peer device (as for remote launch).
+        if (input.Grant == Guid.Empty)
+        {
+            return FleetGrantLaunch.Stated(data) is { Account: { } a, SourceHost: { } h, Session: { } se, Credential: { } c, ProcessInstance: { } pi } stated
+                && a == action.Account && h == action.SourceDevice && h == channel.PeerId
+                && FleetActionEnvelope.SubjectDigest(a, h, se, c, pi.Pid, pi.StartedAt.UtcTicks) == action.Subject
+                ? await stop.HandleRemoteAsync(stated, end) : Reject("scope", input, channel.PeerId);
+        }
+        if (!rates.Allow(channel.PeerId, Op)) { return Refuse("policy", input, channel.PeerId); }
 
         var found = grants.TryGetUsable(input.Grant);
         if (!found.Usable) { return Refuse(FleetGrantLaunch.StoreReason(found.Problem), input, channel.PeerId); }

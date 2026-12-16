@@ -892,7 +892,7 @@ to `session.get`, `launch_agent_session` to `session.launch` (in the .NET server
 exact device-id `machine` becomes the launch `target`, the grantless remote route of
 `fleet launch --target`), `read_launch_result` reads
 the server's launch ledger, and `get_launch_options` maps to `launch.options`;
-`end_agent_session` maps to `fleet.end` with no grant (mcp/README.md). The .NET
+`end_agent_session` maps to `fleet.end` with no grant (mcp/README.md), its optional `machine` as `target` and `force` as `force` (owner, Dec 15). The .NET
 server no longer lists or dispatches `reply_to_agent_session` (#6401): agents message only through
 `send_to_agent_session` below; only the legacy Node server still maps `reply_to_agent_session`
 to `session.reply`. Each server finds the host from `AGENT_BRIDGE_PIPE` (the rule that follows is the .NET MCP server's (`McpEndpoint`); the Node server `mcp/src/server.mjs`, until it is retired, still accepts any name or path; on Windows one local pipe name, or `\\.\pipe\` plus one, with no separator, colon, `..` or trailing dot; elsewhere an absolute socket path with no `..` or control character) or, on
