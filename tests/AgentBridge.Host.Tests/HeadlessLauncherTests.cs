@@ -32,10 +32,33 @@ public sealed class HeadlessLauncherTests : IDisposable
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Prompt, string Peer)> held = new();
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Session)> delivered = new();
 
+    bool holds = true;
+
+    // #7803: the launch went on to start a keeper and answer Started though its first prompt was held nowhere.
+    [Fact]
+    public async Task A_launch_whose_first_prompt_could_not_be_held_is_refused_before_a_keeper_is_started_and_can_be_asked_again()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var key = Guid.NewGuid();
+        holds = false;
+
+        var refused = await headless.LaunchAsync(Start(key), CancellationToken.None);
+
+        Assert.Equal((LaunchOutcome.Refused, HeadlessLauncher.NotHeld), (refused.Outcome, refused.Reason));
+        Assert.Empty(spawned);
+
+        // The refusal leaves nothing behind: the same request starts normally once the prompt can be held.
+        holds = true;
+        var launching = headless.LaunchAsync(Start(key), CancellationToken.None);
+        Assert.Single(spawned);
+        Assert.False(launching.IsCompleted);
+    }
+
     HeadlessLauncher Watch(HeadlessLauncher headless, bool bind = true)
     {
         if (!bind) { return headless; }
-        headless.HoldFirstPrompt = (request, prompt, peer) => held.Enqueue((request, prompt, peer));
+        headless.HoldFirstPrompt = (request, prompt, peer) => { held.Enqueue((request, prompt, peer)); return holds; };
         headless.DeliverFirstPrompt = (request, session, _) => { delivered.Enqueue((request, session)); return Task.CompletedTask; };
         return headless;
     }

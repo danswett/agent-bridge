@@ -104,7 +104,12 @@ public sealed class HostInboxDeliveryTests : IDisposable
         delivery.Hold(refused, "never started", "phone");
         now += HostInboxDelivery.HeldFor + TimeSpan.FromSeconds(1);
         var launches = Enumerable.Range(0, HostInboxDelivery.MaxHeld + 1).Select(_ => Guid.NewGuid()).ToList();
-        foreach (var launch in launches) { delivery.Hold(launch, "go", "phone"); }
+        // #7803: the launcher is told which launch was not held, so it refuses that one instead of starting it without its prompt.
+        Assert.Equal(launches.Select((_, i) => i < HostInboxDelivery.MaxHeld), launches.Select(launch => delivery.Hold(launch, "go", "phone")).ToList());
+        Assert.True(delivery.Hold(launches[0], "a replay's prompt", "phone"));
+        account = null;
+        Assert.False(delivery.Hold(Guid.NewGuid(), "go", "phone"));
+        account = "acct";
 
         Assert.Null(await delivery.DeliverFirstPromptAsync(refused, "s1", default));
         Assert.Null(await delivery.DeliverFirstPromptAsync(launches[^1], "s1", default));
