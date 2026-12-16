@@ -1069,7 +1069,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return new LaunchResult(LaunchOutcome.Busy, HeldReason(held));
             }
-            if (request.Resume is { } restoreId && (restoring || !fleet && !peer.StartsWith("agent:", StringComparison.Ordinal)))
+            // Any resume is looked up among every stored session (owner, Dec 15: an agent's fleet resume as a person's).
+            if (request.Resume is { } restoreId)
             {
                 // Found among every stored session, not only the newest resumeCount; Settle and
                 // StartAsync still check its folder and that it is not running.
