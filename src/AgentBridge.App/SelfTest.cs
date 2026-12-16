@@ -350,6 +350,7 @@ static partial class SelfTest
             await CheckHistoryYourMessages(window, main, Check);
             await CheckMessageTimes(window, main, Check);
             await CheckHistoryScrollBudget(window, main, demo, Check, result);
+            await CheckHistoryLine(window, main, demo, Check);
 
         launch:
             if (!Stage("launch")) { goto approve; }
