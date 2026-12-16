@@ -47,3 +47,9 @@ Search across machines with Command-K. The sidebar separates pinned, other activ
 ## Mac fixture checks
 
 The Mac UI tests use a debug fixture with simulated dictation. They check a compact window with a multiline draft, the rename menu, and inserting words without sending. Fixture uploads and queued messages stay in memory. The fixture never opens a host connection or runs a local agent.
+
+## iPhone and iPad fixture checks
+
+The simulator UI tests cover the widget destinations, a count-only Live Activity, renaming, dictation, and switching sessions with an unsent draft. Queue and dictation responses can be simulated. Permission checks are separate from simulated transcription.
+
+The queue fixture declines usage reports. The session must stay connected when the host refuses an optional report subscription.
