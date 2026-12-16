@@ -11,10 +11,7 @@ struct BridgeMarkdown: View {
 
     var body: some View {
         MarkdownDocumentView(source: source).equatable()
-        #if os(macOS)
-            .font(.system(size: 15))
-        #endif
-            .lineSpacing(4)
+            .transcriptStyle()
     }
 }
 

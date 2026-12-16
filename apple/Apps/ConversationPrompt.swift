@@ -6,10 +6,7 @@ struct ConversationPrompt: View {
 
     var body: some View {
         Text(verbatim: message)
-        #if os(macOS)
-            .font(.system(size: 15))
-        #endif
-            .lineSpacing(4)
+            .transcriptStyle()
             .textSelection(.enabled)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("You, \(message)")

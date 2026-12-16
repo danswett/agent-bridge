@@ -16,7 +16,6 @@ struct ConnectionView: View {
     @State private var profile: String
     @State private var copiedCode = false
     @AppStorage(AppAppearance.preference) private var appearance = AppAppearance.system.rawValue
-    @AppStorage("bridge.reading.showDetails") private var showDetails = true
 
     init(store: BridgeStore) {
         self.store = store
@@ -105,9 +104,7 @@ struct ConnectionView: View {
                     }
                 #endif
                 AppearanceSettings()
-                Section("Reading") {
-                    Toggle("Show reasoning and tool history", isOn: $showDetails)
-                }
+                ReadingSettings()
                 #if os(macOS)
                     MacLoginItemView().disabled(store.isFixture)
                 #endif

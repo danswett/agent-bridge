@@ -71,23 +71,66 @@ struct AppearanceSettings: View {
 #if os(macOS)
     struct DesktopSettings: View {
         let store: BridgeStore
-        @AppStorage("bridge.reading.showDetails") private var showDetails = true
 
         var body: some View {
             TabView {
                 Tab("General", systemImage: "gearshape") {
                     Form {
                         AppearanceSettings()
-                        Section("Reading") {
-                            Toggle("Show reasoning and tool history", isOn: $showDetails)
-                        }
+                        ReadingSettings()
                     }.formStyle(.grouped)
                 }
                 Tab("Notifications", systemImage: "bell") {
                     SettingsNotificationsView(notifications: store.notifications)
                 }
             }
-            .frame(width: 500, height: 380)
+            .frame(width: 500, height: 490)
         }
     }
 #endif
+
+struct ReadingSettings: View {
+    @AppStorage("bridge.reading.showDetails") private var showDetails = true
+    @AppStorage(TranscriptStyle.faceKey) private var face = TranscriptStyle.Face.system.rawValue
+    @AppStorage(TranscriptStyle.spacingKey) private var extraSpacing = false
+
+    var body: some View {
+        Section("Reading") {
+            Picker("Conversation font", selection: Binding(
+                get: { TranscriptStyle.Face(rawValue: face) ?? .system },
+                set: { face = $0.rawValue }
+            )) {
+                Text("System").tag(TranscriptStyle.Face.system)
+                Text("Rounded").tag(TranscriptStyle.Face.rounded)
+                Text("Serif").tag(TranscriptStyle.Face.serif)
+            }
+            .accessibilityIdentifier("reading.typeface")
+            Toggle("Extra line spacing", isOn: $extraSpacing)
+                .accessibilityIdentifier("reading.spacing")
+            Text("The build is ready.\nYou can pick up where you left off.")
+                .transcriptStyle()
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+                .accessibilityLabel("Conversation preview. The build is ready. You can pick up where you left off.")
+            Toggle("Show reasoning and tool history", isOn: $showDetails)
+        }
+    }
+}
+
+private struct TranscriptModifier: ViewModifier {
+    @AppStorage(TranscriptStyle.faceKey) private var face = TranscriptStyle.Face.system.rawValue
+    @AppStorage(TranscriptStyle.spacingKey) private var extraSpacing = false
+
+    func body(content: Content) -> some View {
+        let style = TranscriptStyle(savedFace: face, extraSpacing: extraSpacing)
+        content.font(style.prose).lineSpacing(style.lineSpacing)
+    }
+}
+
+extension View {
+    func transcriptStyle() -> some View {
+        modifier(TranscriptModifier())
+    }
+}

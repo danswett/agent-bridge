@@ -63,3 +63,7 @@ In Connection Settings, scroll to About and choose Slipgates Privacy Notice. You
 On Mac, press **Command-,** or use **Settings** in the menu bar. General contains Appearance and Reading. Notifications uses the same controls as Connection Settings. On iPhone and iPad, choose **Connection Settings → Appearance**.
 
 **System** follows the device. **Light** and **Dark** apply to all windows in this installation. Changing the appearance keeps the current session and draft in place.
+
+## Reading
+
+In **Reading**, choose System, Rounded or Serif. Use the preview to check **Extra line spacing**. Both settings apply to conversation text across current replies, earlier messages and local chats. Code blocks stay monospaced. Approval disclosures use their own literal formatting.
