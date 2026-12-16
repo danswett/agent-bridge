@@ -1016,8 +1016,8 @@ controls consume that same contract; this extraction does not disable or remove 
     screen reader, and goes when the two agree. `AutoUpdater.Versions` is what it reads: the updater's
     installed release and the connected host's.
   * **Older startup files** (#7990): an installation activated on slots by an older release keeps that release's
-    root `AgentBridge.exe` and `agent-bridge-hostw.exe`, which can't repair a damaged slot. With no release ready the
-    banner says "This installation's startup files predate the current updater. Update startup files to bring them
+    root `AgentBridge.exe` and `agent-bridge-hostw.exe`, which can't repair a damaged slot. Ahead of anything else (a
+    ready release's offer, or an update that did not install, follows once they are up to date) the banner says "This installation's startup files predate the current updater. Update startup files to bring them
     up to date; your profile and sessions stay as they are." and its button, **Update startup files**, installs the
     current ones from the installed release's verified package (docs/design/update-coordinator.md, D3a). It waits
     for no host to run (Stop the host in Settings) and refuses anything it can't prove, saying "The startup files

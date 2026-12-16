@@ -290,16 +290,21 @@ before enabling activation. Existing ancestry/power-loss limitations remain.
 **Re-bootstrap (#7990).** An installation is *older* (`SlotMigration.Older`) when its running slot's hostw
 carries `[slot-repair-v1]` and a root alias is missing, lacks that marker, or differs from the ledger's image,
 or the ledger can't be read. The app's update banner then says "This installation's startup files predate the
-current updater" with one button, **Update startup files**, only while no release is ready (a ready
-release's press comes first); nothing re-bootstraps on a restart. The press (`SlotMigration.Rebootstrap`)
+current updater" with one button, **Update startup files**, over a ready release and over an update that
+did not install (an interrupted press keeps updates refusing, so nothing may hide it); nothing
+re-bootstraps on a restart. The press (`SlotMigration.Rebootstrap`)
 proves, in order, or refuses naming the one action: a person, not an agent; no update installing
 (`.velopack_lock`) or migrating (`.migration.lock`); no update transaction recorded or unreadable; no
 state-holding host or launcher of this installation (`PackageProcesses.StateHolder`, the verbs of #7994;
 clients and apps don't block); a strict active pointer whose slot pins and matches its digest-checked
 cached package; a readable ledger; a closed, slot-apply-v1 image with `[slot-repair-v1]`; and root aliases
-that each match either that image or the ledger's (anything else: reinstall). Each alias is staged,
-checksum-verified, the old one renamed aside (running images can be renamed, not overwritten) and the
-new one moved in and verified again, restoring the old one on failure; the ledger is rewritten to the
+that each match either that image or the ledger's (anything else: reinstall). Each alias is staged as
+`<alias>.rebootstrap-new` and checksum-verified, then `File.Replace` moves the old image, running or
+not, to `<alias>.rebootstrap-old` and the copy into the alias in one step, so the alias is always the
+old or the verified new image; a copy that does not verify in place is replaced by the old image, never
+deleted first, a replace that lost the alias puts the backup back, and sharing violations are retried.
+Should the alias still go missing, the root stable entry (`SlotMigration.RestoreAliases`) puts it back
+from what was left beside it when that is the ledger's image or its own. The ledger is rewritten to the
 active target last. An interrupted press stays older and fails closed in preparation until pressed
 again, which finishes it; a current bootstrap is left as it is. Profiles, the store and sessions are
 never touched.

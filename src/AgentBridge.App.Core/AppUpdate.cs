@@ -157,9 +157,10 @@ public sealed class AppUpdateViewModel : Observable
     public string? Version => ready();
     // Said only when nothing else is: one banner at a time, a ready release's first (its press is the same).
     string? Skew => Version is null ? SkewNote.For(versions().App, versions().Host) : null;
-    // #7990: startup files older than the updater, said and offered only while no release is ready (a ready one's press
-    // comes first) and nothing else is said; its button is Update startup files, never Restart to update.
-    public bool OffersRebootstrap => rebootstrap is not null && Version is null && !waiting() && problem is null && couldNot is null && older();
+    // #7990: startup files older than the updater come first whenever they are, over a ready release and an update that
+    // did not install: a re-bootstrap that was interrupted keeps every update refusing until it is pressed again, so
+    // nothing may hide it. Its button is Update startup files, never Restart to update; a ready release's comes after.
+    public bool OffersRebootstrap => rebootstrap is not null && !waiting() && (rebootstrapping || !restarting) && older();
     string? bootstrapProblem;
     bool rebootstrapping;
     public bool Shown => restarting || Version is not null || problem is not null || couldNot is not null || OffersRebootstrap || Skew is not null;
@@ -169,17 +170,18 @@ public sealed class AppUpdateViewModel : Observable
     public bool Offered => restarting || Version is not null || OffersRebootstrap;
     public string Message => waiting() ? "Waiting for delivery to finish before retrying the update. You can cancel this restart."
         : restarting ? (rebootstrapping ? "Updating startup files\u2026" : "Restarting to update\u2026")
+        : OffersRebootstrap ? (bootstrapProblem is { } b ? $"The startup files weren't updated because {b}" : OlderBootstrap)
+            + (Version is { } after ? $" Version {after} installs once they are." : "")
         : problem is { } p ? DidNotInstall(p, Version is not null)
         : couldNot is { } c ? c
         : Version is { } v ? Ready(v)
-        : OffersRebootstrap ? (bootstrapProblem is { } b ? $"The startup files weren't updated because {b}" : OlderBootstrap)
         : Skew ?? "";
     public const string OlderBootstrap = "This installation's startup files predate the current updater. Update startup files to bring them up to date; your profile and sessions stay as they are.";
     // The bar's state, for its severity and its button (Creative on #719, 6675195544): a failed
     // install is a warning, and its button is Try again; while restarting, the button shows its
     // progress ring and says so to a screen reader, ignores presses, and keeps focus.
     public bool Restarting => restarting;
-    public bool Failed => !restarting && (problem is not null || couldNot is not null || OffersRebootstrap && bootstrapProblem is not null);
+    public bool Failed => !restarting && (OffersRebootstrap ? bootstrapProblem is not null : problem is not null || couldNot is not null);
     public string ActionLabel => waiting() ? "Cancel restart" : Failed && (Version is not null || OffersRebootstrap) ? "Try again"
         : OffersRebootstrap ? "Update startup files" : "Restart to update";
     public string ActionStatus => waiting() ? "Waiting for delivery" : rebootstrapping ? "Updating startup files\u2026" : restarting ? "Restarting\u2026" : "";

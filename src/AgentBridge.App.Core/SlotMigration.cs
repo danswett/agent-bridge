@@ -185,7 +185,9 @@ public sealed class SlotMigration
                         using var existing = new FileStream(alias, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                         if (digest.Matches(existing)) { continue; }
                         existing.Position = 0;
-                        if (!previous.Matches(existing)) { return Refused("this installation's startup files differ from their record", Reinstall); }
+                        // A swap whose rollback failed left its old image beside the alias; that proves what the alias was.
+                        if (!previous.Matches(existing) && !(File.Exists(alias + ".rebootstrap-old") && previous.Matches(alias + ".rebootstrap-old")))
+                        { return Refused("this installation's startup files differ from their record", Reinstall); }
                     }
                     Swap(image, alias, digest);
                     checkpoint?.Invoke(name);
@@ -211,38 +213,93 @@ public sealed class SlotMigration
         { return Refused($"a startup file couldn't be checked or replaced ({e.Message})", "Restart Windows, then try again"); }
     }
 
-    // A running image cannot be overwritten but can be renamed: the verified copy is staged beside the alias first, the
-    // alias set aside, the copy moved in and checked again, and the old alias put back if that fails. Only once the new
-    // alias verifies are its aside copies removed, except one something still runs, which a later re-bootstrap removes.
-    static void Swap(Stream source, string alias, PackageDigest digest)
+    // A running image cannot be overwritten but can be renamed, and File.Replace (ReplaceFile) renames it to its backup
+    // and the verified copy into its name in one step, so the alias is always the old image or the verified new one. The
+    // names beside it are fixed (<alias>.rebootstrap-new, <alias>.rebootstrap-old) so a later press or the stable entry
+    // (RestoreAliases) can find what an interrupted swap left. A copy that does not verify once in place is replaced by
+    // the old image again, never deleted first; a replace that lost the alias (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) puts
+    // the backup back. Sharing violations (a scanner) are retried a few times. The old image is removed once the new one
+    // verifies, unless it still runs.
+    internal Action<string, string, string> replace = (staged, alias, backup) => File.Replace(staged, alias, backup, ignoreMetadataErrors: true);
+    internal Action<string, string> move = (from, to) => File.Move(from, to);
+
+    void Swap(Stream source, string alias, PackageDigest digest)
     {
-        var folder = Path.GetDirectoryName(alias)!;
-        var staging = Path.Combine(folder, ".bootstrap-" + Guid.NewGuid().ToString("N") + ".tmp");
-        var prefix = $".bootstrap-previous-{Path.GetFileName(alias)}-";
-        var aside = Path.Combine(folder, prefix + Guid.NewGuid().ToString("N") + ".tmp");
+        var staging = alias + ".rebootstrap-new";
+        var aside = alias + ".rebootstrap-old";
+        SlotPreparation.NoLinks(staging);
+        SlotPreparation.NoLinks(aside);
+        Retry(() => File.Delete(staging), () => File.Exists(staging));
+        // One that still runs from an earlier press cannot be a backup again; it is renamed out of the way.
+        if (File.Exists(aside))
+        {
+            try { File.Delete(aside); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { File.Move(aside, aside + "-" + Guid.NewGuid().ToString("N") + ".tmp"); }
+        }
         try
         {
             source.Position = 0;
             using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { source.CopyTo(output); output.Flush(flushToDisk: true); }
             if (!digest.Matches(staging)) { throw new PackageMismatchException("Bootstrap copy differs from its verified source."); }
-            var had = File.Exists(alias);
-            if (had) { File.Move(alias, aside); }
-            try
+            if (!File.Exists(alias)) { Retry(() => move(staging, alias), () => File.Exists(staging) && !File.Exists(alias)); }
+            else
             {
-                File.Move(staging, alias);
-                if (!digest.Matches(alias)) { throw new PackageMismatchException("Bootstrap alias differs from its verified source."); }
+                try { Retry(() => replace(staging, alias, aside), () => File.Exists(staging) && File.Exists(alias)); }
+                catch when (!File.Exists(alias) && File.Exists(aside)) { Retry(() => move(aside, alias), () => File.Exists(aside) && !File.Exists(alias)); throw; }
             }
-            catch
+            if (!digest.Matches(alias))
             {
-                if (had) { File.Delete(alias); File.Move(aside, alias); }
-                throw;
+                if (File.Exists(aside)) { Retry(() => replace(aside, alias, staging), () => File.Exists(aside) && File.Exists(alias)); }
+                throw new PackageMismatchException("Bootstrap alias differs from its verified source.");
             }
         }
-        finally { File.Delete(staging); }
-        foreach (var old in Directory.EnumerateFiles(folder, prefix + "*.tmp"))
+        finally { Quietly(() => File.Delete(staging)); }
+        Quietly(() => File.Delete(aside));
+        foreach (var old in Directory.EnumerateFiles(Path.GetDirectoryName(alias)!, Path.GetFileName(aside) + "-*.tmp")) { Quietly(() => File.Delete(old)); }
+    }
+
+    static void Retry(Action act, Func<bool> unchanged)
+    {
+        for (var attempt = 1; ; attempt++)
         {
-            try { File.Delete(old); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            try { act(); return; }
+            catch (IOException e) when (e is not (FileNotFoundException or DirectoryNotFoundException) && attempt < 5 && unchanged()) { Thread.Sleep(100 * attempt); }
+        }
+    }
+
+    static void Quietly(Action act)
+    {
+        try { act(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    // #7990: from the root stable entry, before anything else. An alias that an interrupted swap left missing is put back
+    // from what it left beside it, only when that is the image the ledger records or the running root launcher's own
+    // (both aliases are copies of one image); anything else is left for the person's Update startup files.
+    public static void RestoreAliases(string root, string runningImage, Action<string>? log = null)
+    {
+        var missing = Aliases.Where(name => !File.Exists(Path.Combine(root, name))).ToList();
+        if (missing.Count == 0 || !File.Exists(Path.Combine(root, "stable-entry.json"))) { return; }
+        var known = new List<PackageDigest>();
+        foreach (var image in new[] { Path.Combine(root, Ledger(Path.Combine(root, "stable-entry.json")).Slot.RelativePath, "agent-bridge-hostw.exe"), runningImage })
+        {
+            if (!File.Exists(image)) { continue; }
+            using var file = new FileStream(image, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            known.Add(new(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(file))));
+        }
+        foreach (var name in missing)
+        {
+            var alias = Path.Combine(root, name);
+            var left = new[] { alias + ".rebootstrap-old", alias + ".rebootstrap-new" }
+                .Concat(Directory.EnumerateFiles(root, name + ".rebootstrap-old-*.tmp"));
+            foreach (var candidate in left)
+            {
+                SlotPreparation.NoLinks(candidate);
+                if (!File.Exists(candidate) || !known.Any(d => d.Matches(candidate))) { continue; }
+                File.Move(candidate, alias);
+                log?.Invoke($"stable-entry restored {name} from {Path.GetFileName(candidate)}");
+                break;
+            }
         }
     }
 

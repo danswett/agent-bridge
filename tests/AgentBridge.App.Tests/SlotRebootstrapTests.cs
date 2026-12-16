@@ -67,7 +67,7 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(target, JsonSerializer.Deserialize<SlotPointer.Target>(File.ReadAllText(Ledger)));
         Assert.False(startup.Older(Installed(target)));
         Assert.Equal(before, Files(bootstrap: false));
-        Assert.Empty(Directory.GetFiles(Root, ".bootstrap-*"));
+        Assert.Empty(Directory.GetFiles(Root, "*.rebootstrap-*"));
         // Pressing again changes nothing, and a later update keeps the new bootstrap as it kept the old one.
         var after = Files();
         Assert.Null(startup.Rebootstrap(() => null, () => null));
@@ -144,6 +144,104 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(image, File.ReadAllBytes(Path.Combine(Root, "agent-bridge-hostw.exe")));
         Assert.Equal(image, File.ReadAllBytes(Path.Combine(Root, "AgentBridge.exe")));
         Assert.False(startup.Older(Installed(target)));
-        Assert.Empty(Directory.GetFiles(Root, ".bootstrap-*"));
+        Assert.Empty(Directory.GetFiles(Root, "*.rebootstrap-*"));
+    }
+
+    byte[] Alias(string name) => File.ReadAllBytes(Path.Combine(Root, name));
+
+    // ReplaceFile can rename the alias to its backup and then fail to move the copy in (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2).
+    static void LosesTheAlias(string staged, string alias, string backup)
+    {
+        File.Move(alias, backup);
+        throw new IOException("The replacement file could not be moved.");
+    }
+
+    [Fact]
+    public void A_replace_that_loses_the_alias_puts_the_old_one_back_and_a_later_press_finishes()
+    {
+        var target = ActivatedInstall();
+        var startup = Startup();
+        startup.replace = (s, a, b) => { if (a.EndsWith("AgentBridge.exe", StringComparison.Ordinal)) { LosesTheAlias(s, a, b); } File.Replace(s, a, b, true); };
+
+        Assert.Contains("couldn't be checked or replaced", startup.Rebootstrap(() => null, () => null), StringComparison.Ordinal);
+
+        Assert.Equal(olderImage, Alias("AgentBridge.exe"));
+        Assert.True(startup.Older(Installed(target)));
+        Assert.Null(Startup().Rebootstrap(() => null, () => null));
+        Assert.Equal(File.ReadAllBytes(Installed(target)), Alias("AgentBridge.exe"));
+    }
+
+    [Fact]
+    public void An_alias_a_failed_restore_left_missing_is_put_back_by_the_stable_entry_only_from_a_known_image()
+    {
+        var target = ActivatedInstall();
+        var startup = Startup();
+        startup.replace = (s, a, b) => { if (a.EndsWith("AgentBridge.exe", StringComparison.Ordinal)) { LosesTheAlias(s, a, b); } File.Replace(s, a, b, true); };
+        var restores = 0;
+        startup.move = (from, to) => { if (from.EndsWith(".rebootstrap-old", StringComparison.Ordinal)) { restores++; throw new IOException("in use"); } File.Move(from, to); };
+
+        Assert.NotNull(startup.Rebootstrap(() => null, () => null));
+        Assert.Equal(5, restores);
+        var alias = Path.Combine(Root, "AgentBridge.exe");
+        Assert.False(File.Exists(alias));
+        File.WriteAllText(Path.Combine(Root, "AgentBridge.exe.rebootstrap-old-stray.tmp"), "not a known image");
+
+        var said = new List<string>();
+        SlotMigration.RestoreAliases(Root, Path.Combine(Root, "agent-bridge-hostw.exe"), said.Add);
+
+        Assert.Equal(olderImage, Alias("AgentBridge.exe"));
+        Assert.Equal(["stable-entry restored AgentBridge.exe from AgentBridge.exe.rebootstrap-old"], said);
+        Assert.Null(Startup().Rebootstrap(() => null, () => null));
+        Assert.Equal(File.ReadAllBytes(Installed(target)), Alias("AgentBridge.exe"));
+        Assert.Empty(Directory.GetFiles(Root, "*.rebootstrap-*"));
+    }
+
+    [Fact]
+    public void A_copy_that_does_not_verify_in_place_is_replaced_by_the_old_image_never_deleted_first()
+    {
+        var target = ActivatedInstall();
+        var startup = Startup();
+        var calls = 0;
+        startup.replace = (s, a, b) =>
+        {
+            if (!a.EndsWith("AgentBridge.exe", StringComparison.Ordinal)) { File.Replace(s, a, b, true); return; }
+            calls++;
+            if (calls == 1) { File.Replace(s, a, b, true); File.WriteAllText(a, "damaged in place"); return; }
+            // The rollback cannot replace either: the damaged copy stays as the alias, never a missing one.
+            throw new IOException("in use");
+        };
+
+        Assert.Contains("couldn't be checked or replaced", startup.Rebootstrap(() => null, () => null), StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(Root, "AgentBridge.exe")));
+        Assert.Equal(olderImage, Alias("AgentBridge.exe.rebootstrap-old"));
+        Assert.True(startup.Older(Installed(target)));
+
+        // Its old image beside it proves what it was, so pressing again finishes.
+        Assert.Null(Startup().Rebootstrap(() => null, () => null));
+        Assert.Equal(File.ReadAllBytes(Installed(target)), Alias("AgentBridge.exe"));
+    }
+
+    [Fact]
+    public void A_copy_that_does_not_verify_in_place_is_rolled_back_by_replacing_it_with_the_old_image()
+    {
+        var rolled = ActivatedInstall();
+        var back = Startup();
+        var first = true;
+        back.replace = (s, a, b) => { File.Replace(s, a, b, true); if (first && a.EndsWith("AgentBridge.exe", StringComparison.Ordinal)) { first = false; File.WriteAllText(a, "damaged in place"); } };
+        Assert.NotNull(back.Rebootstrap(() => null, () => null));
+        Assert.Equal(olderImage, Alias("AgentBridge.exe"));
+        Assert.True(back.Older(Installed(rolled)));
+    }
+
+    [Fact]
+    public void A_sharing_violation_while_replacing_is_retried()
+    {
+        var target = ActivatedInstall();
+        var startup = Startup();
+        var refused = 0;
+        startup.replace = (s, a, b) => { if (refused++ < 2) { throw new IOException("being scanned"); } File.Replace(s, a, b, true); };
+
+        Assert.Null(startup.Rebootstrap(() => null, () => null));
+        Assert.Equal(File.ReadAllBytes(Installed(target)), Alias("AgentBridge.exe"));
     }
 }
