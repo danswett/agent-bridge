@@ -15,6 +15,9 @@ public static class FleetLaunchCommands
     // An ungranted launch the host answered unconfirmed (or whose answer was lost) is followed by its request id for this long: a watch never
     // launches, and a late registration (a host just restarted, a headless keeper warming up) settles the record as started (Chief, Dec 15).
     internal static readonly TimeSpan FollowWait = TimeSpan.FromSeconds(90);
+    // #7799: how long a launch its target still calls starting is followed, in FollowWait rounds: the target's 10-minute start queue,
+    // then its fetch (60 s), worktree (5 min), trust (120 s) and registration (60 s) waits, with margin.
+    internal static readonly TimeSpan StartingFollow = TimeSpan.FromMinutes(20);
     sealed record Remaining(int Hour, int Day, int Live);
     sealed record View(Guid? Request = null, Guid? Grant = null, long? Generation = null, string? Target = null,
         string Outcome = "refused", string? Session = null, string? SessionId = null, string? Permissions = null,
@@ -32,7 +35,7 @@ public static class FleetLaunchCommands
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
         "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
-        "caller-ended", "workspace", "roster-unavailable", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed",
+        "caller-ended", "workspace", "roster-unavailable", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed", LaunchService.StartingCode,
         LaunchService.BusyCode, LaunchService.StartFailedCode, LaunchService.CredentialCode];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
@@ -116,19 +119,32 @@ public static class FleetLaunchCommands
                     // Without --wait an ungranted launch is followed for FollowWait; a granted one's record is read as it is now. Each has
                     // its own reply budget from then.
                     var until = wait is not null ? deadline : ungranted ? time.GetUtcNow() + FollowWait : time.GetUtcNow();
+                    var following = time.GetUtcNow() + StartingFollow;
                     var selected = launch with { Target = launch.Target is null ? null : view.Target, WatchUntil = until };
-                    var watching = ungranted ? exchange(WatchOp, selected)
-                        : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline = until });
-                    var status = await LaunchWatch.UntilAsync(watching, until + (wait is null
-                        ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : LaunchWatch.ReplyMargin), time);
+                    JsonElement status;
+                    while (true)
+                    {
+                        var watching = ungranted ? exchange(WatchOp, selected)
+                            : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline = until });
+                        status = await LaunchWatch.UntilAsync(watching, until + (wait is null
+                            ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait : LaunchWatch.ReplyMargin), time);
+                        // #7799: a launch the target says is still starting is followed again (a watch never launches), up to StartingFollow.
+                        if (!ungranted || wait is not null || time.GetUtcNow() >= following
+                            || ReadReceipt(status)?.Reason != LaunchService.StartingCode) { break; }
+                        until = time.GetUtcNow() + FollowWait;
+                        selected = selected with { WatchUntil = until };
+                    }
                     // Keep the first receipt's machine and placement; a refusal with no reason code is the launch's recorded (terminal) outcome.
                     var placed = view.PlacementReason;
                     (view, exit) = ungranted ? Received(selected, status) : Watched(launch, view, status);
                     if (ungranted) { view = view with { PlacementReason = view.PlacementReason ?? placed }; }
                     if (ungranted && (view.Outcome == "unconfirmed" || (view.Outcome == "refused" && ReadReceipt(status)?.Reason is not null)))
                     { view = view with { Outcome = wait is null ? "unconfirmed" : "pending", Uncertain = true }; exit = 7; }
-                    if (lost && exit == 7) { view = view with { Outcome = wait is null ? "unconfirmed" : "pending", Reason = "unconfirmed", Uncertain = true }; }
+                    if (lost && exit == 7) { view = view with { Outcome = wait is null ? "unconfirmed" : "pending",
+                        Reason = view.Reason == LaunchService.StartingCode ? view.Reason : "unconfirmed", Uncertain = true }; }
                     else if (ungranted && view.Outcome == "failed") { exit = 9; }
+                    if (exit == 7 && view.Reason == LaunchService.StartingCode)
+                    { error.WriteLine("fleet launch: still starting on the target; send the same request id again to follow it, never a new one"); }
                 }
                 else if (wait is not null && view.Outcome == "failed") { exit = 9; }
                 stage = "complete";

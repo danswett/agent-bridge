@@ -133,6 +133,33 @@ public sealed class FleetLaunchCommandsTests
             (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("registered").GetBoolean()));
     }
 
+    // #7799: a launch its target still calls starting is followed again by its id until it settles, up to StartingFollow; one still
+    // starting then says so, so the caller follows the same id instead of launching under a new one.
+    [Theory]
+    [InlineData(2)]
+    [InlineData(int.MaxValue)]
+    public async Task Without_wait_a_launch_still_starting_is_followed_until_it_settles_or_the_follow_ends(int startingRounds)
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        string[] flags = [.. Flags, "--permissions", "ask"];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var watches = 0;
+        var result = await Run(flags, (op, data) =>
+        {
+            if (op == FleetLaunchCommands.WatchOp) { watches++; time.Advance(FleetLaunchCommands.FollowWait); }
+            var started = op == FleetLaunchCommands.WatchOp && watches > startingRounds;
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0,
+                new(started ? LaunchOutcome.Started : LaunchOutcome.Unconfirmed) { Session = started ? Session.ToString("D") : null },
+                started ? "ask" : null, started, null, null, op == FleetLaunchCommands.WatchOp && !started ? "starting" : null);
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        }, time: time);
+        var settles = startingRounds == 2;
+        var rounds = (int)Math.Ceiling(FleetLaunchCommands.StartingFollow / FleetLaunchCommands.FollowWait);
+        Assert.Equal(settles ? (3, 0, "started", null) : (rounds, 7, "unconfirmed", "starting"),
+            (watches, result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.TryGetProperty("reason", out var reason) ? reason.GetString() : null));
+        Assert.Equal(!settles, result.Error.Contains("still starting", StringComparison.Ordinal));
+    }
+
     // The follow's pipe call outlasts its own deadline (now + FollowWait) by the reply budget, so a reply at the deadline is read.
     [Fact]
     public async Task Without_wait_the_follow_watch_pipe_call_is_held_past_its_deadline()
