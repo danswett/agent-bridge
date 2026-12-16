@@ -20,6 +20,8 @@ public sealed record LiteSendInput(string Machine, string Session, string Text, 
     public RoleSeatPut? Seat { get; init; }
     // agent.send expectsReply: a receiver's refusal is reported unconfirmed (keys may have gone), so the sender keeps it for agent.receipt.
     public bool ExpectsReply { get; init; }
+    // Agent attachments (S1, LiteAttachments): full paths of files to send with the text, to a session on this machine only.
+    public IReadOnlyList<string> Files { get; init; } = [];
 }
 // Holder: the seat holder's full session id, which the relay admits against; the put still routes to its node.
 public sealed record RoleSeatPut(string RoleId, int Epoch, string Holder);
@@ -33,14 +35,26 @@ public sealed record LiteDelivery(bool Typed, string? Code)
     public DateTimeOffset? At { get; init; }
     // Set only by the lane's queued, which follows its protected payload and journal flush; Claude's own queue is memory only.
     public bool Durable { get; init; }
+    // The lane's Offer took this attempt's body against its journal record (HMAC), so the durable record answers for this body (#7458).
+    // Never an inbox, legacy typed or refused path: their pending or queued says nothing about the body the lane holds.
+    public bool LaneBody { get; init; }
 }
 internal interface ILiteReplayQuery
 {
     Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct);
+    // With the files the message named (LiteAttachments); a query that takes none refuses them.
+    Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct) =>
+        files.Count == 0 ? QueryAsync(envelope, text, ct) : Task.FromResult(new LiteDelivery(false, LiteAttachments.Unsupported));
 }
 // What a receiver adds to a delivery acknowledgement when its host stopped lane delivery: "lane delivery stopped: <reason> since <t>".
 internal interface ILiteAttention { string? Attention { get; } }
-public interface ILiteDeliver { Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct); } // L5 implements; L4 default stub returns (false, "notReplyTarget")
+public interface ILiteDeliver // L5 implements; L4 default stub returns (false, "notReplyTarget")
+{
+    Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct);
+    // With the files the message named (LiteAttachments): already in this host's store under the sender. A deliverer that takes none refuses them.
+    Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct) =>
+        files.Count == 0 ? DeliverAsync(envelope, text, ct) : Task.FromResult(new LiteDelivery(false, LiteAttachments.Unsupported));
+}
 public interface ILiteSender { Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct); }
 // A receipt lookup's answer (docs/protocol/agent-lite.md "Receipt lookup", #3875): the receiver's recorded outcome of the first attempt, or `unknown`
 // (no record, or the lookup itself failed: Code then starts "lookup:"). Only an answered receipt can say `refused`.

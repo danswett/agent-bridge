@@ -99,7 +99,7 @@ public static partial class FleetListCommands
                 }
                 else
                 {
-                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}\t{build.HostVersion ?? "unknown"}\t{build.Status}\tminimum={minimum}");
+                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}\t{build.HostVersion ?? "unknown"}\t{build.Status}\tminimum={minimum}{Build(health)}");
                     foreach (var row in sessions) { WriteSession(row, output); }
                 }
             }
@@ -109,10 +109,23 @@ public static partial class FleetListCommands
         { return SessionsFindCommands.Report(stage, e, args.Contains("--json"), output, error, "fleet list"); }
     }
 
+    // The host's channel and architecture from its roster health (MachineHealth.HostChannel, HostArch), as a trailing column; none when
+    // the roster has neither, so the columns before it keep their meaning.
+    static string Build(JsonElement health)
+    {
+        var h = health.ValueKind == JsonValueKind.Object ? MachineHealth.Read(health)?.Fresh(DateTimeOffset.UtcNow) : null;
+        return h?.HostChannel is null && h?.HostArch is null ? "" : $"\t{h?.HostChannel?.Value ?? "unknown"}/{h?.HostArch?.Value ?? "unknown"}";
+    }
+
     internal static string Label(JsonElement row) => row.TryGetProperty("machineName", out var name) && name.ValueKind == JsonValueKind.String ? name.GetString()! : "";
     internal static string? Name(JsonElement row) => row.TryGetProperty("name", out var name) ? name.GetString() : null;
     internal static void WriteSession(JsonElement row, TextWriter output) =>
-        output.WriteLine($"{SessionsFindCommands.Text(row, "node")}\t{SessionsFindCommands.Text(row, "machine")}\t{Label(row)}\t{Name(row)}\t{SessionsFindCommands.Text(row, "state")}");
+        output.WriteLine($"{SessionsFindCommands.Text(row, "node")}\t{SessionsFindCommands.Text(row, "machine")}\t{Label(row)}\t{Name(row)}\t{SessionsFindCommands.Text(row, "state")}{Held(row)}");
+
+    // A trailing column only on a lane held by a draft, so the five columns before it keep their meaning.
+    static string Held(JsonElement row) => row.TryGetProperty(RosterLaneHold.Member, out var hold) && hold.ValueKind == JsonValueKind.Object
+        && hold.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String && kind.GetString() == RosterLaneHold.Draft
+        ? "\theld: input box not empty" : "";
 
     internal static async Task<Snapshot> ReadAsync(Func<string, object?, Task<JsonElement>> request)
     {

@@ -267,6 +267,7 @@ export class SessionsPage {
         return client ? client.getSubagent(id, agent) : Promise.reject(new Error('not connected'));
       },
       machine: (hostId) => ({ name: hosts.nameOf(hostId) ?? 'another machine', show: this.#several() }),
+      machineNameOf: (id) => hosts.nameOf(id),
       answering: (hostId) => this.answering(hostId),
       order: this.order,
       shows: (hostId) => hosts.shows(hostId),
@@ -547,6 +548,11 @@ export class SessionsPage {
         const route = this.hosts.route(hostId);
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
         return route.client.request('session.window.show', { id }, { timeoutMs: 15000 });
+      },
+      clearInput: (id, confirm) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request('session.input.clear', confirm ? { id, confirm } : { id }, { timeoutMs: 15000 });
       },
       // #5868's person verbs for one session's inbox (#5891), offered with inbox.person.
       inbox: (verb, session) => {

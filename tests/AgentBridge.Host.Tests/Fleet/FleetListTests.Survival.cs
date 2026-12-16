@@ -59,7 +59,7 @@ public sealed partial class FleetListTests
         Session Full(int i) => FleetPublisherTests.NewSession(i) with
         {
             Id = $"{i:x8}-0000-4000-8000-000000000000", Status = SessionStatus.Working, StatusSince = Started, Model = "gpt-6.1-sol", Effort = "high", Context = "long",
-            ContextUse = new(200000, 50000, 25, "complete"), Activity = new Activity { Compactions = 2 }, WaitingOn = "helper",
+            ContextUse = new(200000, 50000, 25, "complete"), TurnStartedAt = Started, Activity = new Activity { Compactions = 2, Turn = "AbCdEfGhIjKlMn_-", CurrentTool = new() { Id = "t1", Name = "powershell", Status = ToolStatus.Done, StartedAt = Started, EndedAt = Started.AddSeconds(3) } }, WaitingOn = "helper",
             QueueDeferral = new("lane-parked", Started, Started, 0, false) { LaneError = "composer-unverified" },
             Owner = new() { State = SessionEvidenceState.Known, Principal = "owner@fixture" },
             Pr = new() { State = SessionEvidenceState.Known, Number = 42 },
@@ -69,7 +69,8 @@ public sealed partial class FleetListTests
         var source = new FleetPublisherTests.Source
         {
             Sessions = [Full(1) with { TranscriptBytes = 10 }, Full(2) with { TranscriptBytesUnavailable = "not-found" },
-                Full(3) with { Question = FleetPublisherTests.Ask(QuestionKind.Form) with { AskedAt = Started } }],
+                Full(3) with { Question = FleetPublisherTests.Ask(QuestionKind.Form) with { AskedAt = Started } },
+                Full(4) with { QueueDeferral = new("composerNotEmpty", Started, Started, 0, true) { LaneError = "composer-unverified" } }],
             Binding = _ => new SessionProcess(42, Started),
         };
         var offer = new FleetLaunchOffer(1, true, [new("copilot", ["gpt-6.1-sol"], ["high"], [])], [new("repo")]);
@@ -80,7 +81,7 @@ public sealed partial class FleetListTests
         Assert.True(await publisher.PublishAsync((r, _) => { sent.Add(r); return Task.CompletedTask; }, relaySupportsSessionId: true, relaySupportsEvidence: true,
             relaySupportsSessionRole: true, relaySupportsLaunchOffers: true, relaySupportsDisplayRole: true, relaySupportsHealth: true, relaySupportsLaneErrors: true,
             relaySupportsFieldObservedAt: true, relaySupportsLaneDelivery: true, relaySupportsAwaitingAnswer: true, relaySupportsModelContext: true,
-            relaySupportsDevBoxKeepAwake: true, relaySupportsScreenProof: true, relaySupportsSessionHealth: true, relaySupportsPages: true, relaySupportsWait: true));
+            relaySupportsDevBoxKeepAwake: true, relaySupportsScreenProof: true, relaySupportsSessionHealth: true, relaySupportsPages: true, relaySupportsWait: true, relaySupportsLaneHold: true, relaySupportsLastTool: true, relaySupportsTurn: true));
         var record = Assert.Single(sent);
         Assert.Null(RosterFields.Check(record, Device, out _, out _, out _));
 

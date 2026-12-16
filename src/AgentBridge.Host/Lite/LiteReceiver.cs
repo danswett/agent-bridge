@@ -83,12 +83,14 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             || !data.TryGetProperty("signPoint", out var p) || p.ValueKind != JsonValueKind.String
             || (text = t.GetString()) is null || text.Length > MaxText
             || !Codec.TryBase64Url(e.GetString()!, out var bytes) || !Codec.TryBase64Url(p.GetString()!, out var signPoint)) { return Refuse(Malformed); }
+        // Agent attachments (S1): the files the message names, bound into what the envelope signs.
+        if (LiteAttachments.Read(data) is not { } files) { return Refuse(Malformed); }
         try { envelope = Envelope.Parse(bytes); }
         catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
 
         var probe = envelope.Body.Action == LiteProfile.ReceiptAction;
-        if (probe && text.Length != 0) { return Refuse(Malformed, envelope.Body.Request); }
-        VerifiedEnvelope verified; try { verified = probe ? LiteProfile.CheckReceipt(envelope, signPoint, channel.Account, time.GetUtcNow().ToUnixTimeSeconds()) : LiteProfile.Check(envelope, signPoint, channel.Account, Encoding.UTF8.GetBytes(text), time.GetUtcNow().ToUnixTimeSeconds()); }
+        if (probe && (text.Length != 0 || files.Count != 0)) { return Refuse(Malformed, envelope.Body.Request); }
+        VerifiedEnvelope verified; try { verified = probe ? LiteProfile.CheckReceipt(envelope, signPoint, channel.Account, time.GetUtcNow().ToUnixTimeSeconds()) : LiteProfile.Check(envelope, signPoint, channel.Account, LiteAttachments.Bind(text, files), time.GetUtcNow().ToUnixTimeSeconds()); }
         catch (EnvelopeException x) { return Refuse(x.Code, cause: LiteRefusalCause.Envelope); }
         // When the sender first asked to send (#4435): additive, optional and unsigned, so it only orders and prints, never authorizes, expires or
         // dedupes. Believed within two minutes after and a day before the envelope's own issuedAt, else ignored and said so.
@@ -113,11 +115,17 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (probe)
         {
             if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Stopped(Refuse(Rate, body.Request)); }
-            // The durable record (Eng, Dec 14) outlives the 150 s replay memory and a restart; a confirmed delivery in memory still wins.
+            // The durable record (Eng, Dec 14) outlives the 150 s replay memory; a confirmed delivery in memory still wins.
+            // The record binds its body only by HMAC, so its answer carries a digest only from an attempt whose body the lane itself took
+            // against that record (LaneBody: a lane Offer that was not refused). An inbox, refused, rate-limited or forgotten attempt lends
+            // none, so the sender learns the state but cannot take it as proof for its text.
             var remembered = Replays.Peek(key, owner);
             if (remembered is not { State: "delivered" }
                 && (deliver as ILiteReceiptRecord)?.Recorded(verified) is { Outcome: LiteKind.Delivered or LiteKind.Queued or LiteKind.Pending or LiteKind.Unconfirmed } held)
-            { return new LiteAck("receipt", held.Outcome.ToString()!.ToLowerInvariant(), body.Request, mode.KillEpoch) { DataSha256 = remembered?.DataSha256 }; }
+            {
+                return new LiteAck("receipt", held.Outcome.ToString()!.ToLowerInvariant(), body.Request, mode.KillEpoch)
+                { DataSha256 = remembered is { LaneBody: true } taken ? taken.DataSha256 : null };
+            }
             // A refusal that could not have typed answers its own status (#3891); older receivers said `receipt` + `refused:<code>` even when it may have.
             return remembered is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)
                 : new LiteAck(o.State == "refused" ? "receipt-refused" : "receipt", o.State == "refused" ? o.Code : o.State, body.Request, mode.KillEpoch) { DataSha256 = o.DataSha256 };
@@ -151,7 +159,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         {
             if (replyTo is { } marker && (ClaimReply is { } claim ? claim(verified, marker, replay) : "replyUnavailable") is { } refused)
             { if (!replay) { Replays.Record(key, generation, "unconfirmed", refused); } return Refuse(refused, body.Request); }
-            result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct);
+            result = replay ? await query!.QueryAsync(verified, text, files, ct) : await deliver.DeliverAsync(verified, text, files, ct);
         }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
@@ -162,7 +170,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         var attention = (deliver as ILiteAttention)?.Attention;
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
         { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention, ReplyTo: replyTo,
-            Durable: result is { Outcome: LiteKind.Queued, Durable: true } ? true : null)); }
+            Durable: result is { Outcome: LiteKind.Queued, Durable: true } ? true : null), result.LaneBody); }
         var ack = (result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime(), ReplyTo: replyTo)
             : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery)) with { Attention = attention };
@@ -180,7 +188,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     }
 
     // What this id's first attempt became, for a later receipt lookup.
-    LiteAck Done(string key, long generation, LiteAck ack) { Replays.Record(key, generation, ack.Status, ack.Code); return ack; }
+    LiteAck Done(string key, long generation, LiteAck ack, bool laneBody = false) { Replays.Record(key, generation, ack.Status, ack.Code, laneBody); return ack; }
 }
 
 // Verified request ids, in memory (a restart forgets them; the 120 s envelope lifetime bounds that; durable store is R6).
@@ -192,7 +200,7 @@ public sealed class ReplayStore(TimeProvider time)
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(150);
 
     // What the first attempt became (docs/protocol/agent-lite.md "Receipt lookup", #3875): a state and nothing else, never the text.
-    public readonly record struct Outcome(string State, string? Code, string? DataSha256 = null);
+    public readonly record struct Outcome(string State, string? Code, string? DataSha256 = null, bool LaneBody = false);
     // The signed principal of the original request (a session, or a script's identity) keeps one sender from reading another's outcome on the same host.
     readonly record struct Entry(DateTimeOffset Until, Outcome Outcome, string Principal, long Generation);
     readonly Dictionary<string, Entry> ids = new(StringComparer.Ordinal);
@@ -221,10 +229,11 @@ public sealed class ReplayStore(TimeProvider time)
         }
     }
 
-    // Fence expired attempts from a replacement entry; delivered stays terminal within its own generation.
-    public void Record(string key, long generation, string state, string? code)
+    // Fence expired attempts from a replacement entry; delivered stays terminal within its own generation. laneBody, once an attempt of this
+    // entry's digest had its body taken by the lane, stays: a later answer of the same entry cannot unprove it.
+    public void Record(string key, long generation, string state, string? code, bool laneBody = false)
     {
-        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Generation == generation && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = e.Outcome with { State = state, Code = code } }; } }
+        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Generation == generation && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = e.Outcome with { State = state, Code = code, LaneBody = e.Outcome.LaneBody || laneBody } }; } }
     }
 
     // Looks an id up without adding it: null when it is unknown, expired, or was made by another principal.

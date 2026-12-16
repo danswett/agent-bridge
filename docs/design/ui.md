@@ -1446,6 +1446,9 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     reads "From: <session>" in that same agent-colour line, live and in history (#2928).
     `PromptOrigin.Fact` cleans the untrusted name and caps it at 64 UTF-8 bytes; an empty cleaned
     name keeps "Sent by an agent". The sender is not inferred from `driverPrincipal`.
+    The host's label names the sending machine by its 32-hex id ("<session> on <id>"); where the
+    host's envelope on the prompt names a machine the PWA knows (connected or in presence), the
+    PWA draws its name instead ("<session> on DESK"). Any other label stays as the host gave it.
     The host captures `Limits.KeepStart(agentPrincipal, Limits.UserMessageLabel)` at arm time,
     then binds that agent-principal snapshot to the prompt and keeps it in the turn's history
     metadata, so a later driver never renames an earlier sender. The snapshot is display-only,

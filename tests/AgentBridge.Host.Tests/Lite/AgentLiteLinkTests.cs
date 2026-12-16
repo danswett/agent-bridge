@@ -1,3 +1,4 @@
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Lite;
 using Xunit;
 
@@ -64,6 +65,87 @@ public partial class AgentLiteSenderTests
         probeOpening.TrySetResult(42);
         await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(0, probesSent);
+    }
+
+    // P1 (#7458): a reused id with edited text whose refusal was lost must not borrow the earlier message's outcome. A receipt is
+    // believed only when it carries this text's digest; another body's, or none, leaves the send unconfirmed.
+    [Theory]
+    [InlineData("same", LiteKind.Delivered)]
+    [InlineData("other", LiteKind.Unconfirmed)]
+    [InlineData("none", LiteKind.Unconfirmed)]
+    public async Task A_lookup_believes_a_receipt_only_for_this_texts_digest(string digest, LiteKind expected)
+    {
+        using var r = new Rig();
+        const string request = "7458aaaa-0000-4000-8000-000000000001";
+        var calls = 0;
+        r.Link.Reply = (_, _) => Interlocked.Increment(ref calls) == 1 ? throw new IOException("channel lost")
+            : Task.FromResult(new LiteAck("receipt", "delivered", request, 0)
+            { DataSha256 = digest switch { "same" => EnvelopeBody.HashOf("edited"u8), "other" => EnvelopeBody.HashOf("hello"u8), _ => null } });
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1))
+        { LookupGap = TimeSpan.FromMilliseconds(10) };
+        var result = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "edited", Request: request), default).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(expected, result.Kind);
+        Assert.Equal(2, calls);
+    }
+
+    // agent.receipt asks later under the same rule (#7468 on #7458's P1): delivered or queued is told only with the digest of the text
+    // that send sealed. Another body's, or none, is neither proved nor denied; what claims no success (unconfirmed) needs no digest.
+    [Theory]
+    [InlineData("delivered", "same", "delivered", null)]
+    [InlineData("queued", "same", "queued", null)]
+    [InlineData("delivered", "other", "unknown", "lookup:unproven")]
+    [InlineData("queued", "none", "unknown", "lookup:unproven")]
+    [InlineData("unconfirmed", "none", "unconfirmed", null)]
+    public async Task A_later_receipt_tells_success_only_for_the_text_that_send_sealed(string held, string digest, string outcome, string? code)
+    {
+        using var r = new Rig();
+        const string request = "7468aaaa-0000-4000-8000-000000000001";
+        var calls = 0;
+        r.Link.Reply = (_, _) => Interlocked.Increment(ref calls) <= 4 ? throw new IOException("channel lost")
+            : Task.FromResult(new LiteAck("receipt", held, request, 0)
+            { DataSha256 = digest switch { "same" => EnvelopeBody.HashOf("edited"u8), "other" => EnvelopeBody.HashOf("hello"u8), _ => null } });
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1))
+        { LookupGap = TimeSpan.FromMilliseconds(10) };
+        // The send and its three lookups all lose the channel: told unconfirmed, and remembered without its text.
+        Assert.Equal(LiteKind.Unconfirmed, (await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "edited", Request: request), default).WaitAsync(TimeSpan.FromSeconds(5))).Kind);
+
+        var reply = await sender.ReceiptAsync(Caller, request, default).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal((outcome, code, request), (reply!.Outcome, reply.Code, reply.Request));
+        Assert.Equal(5, calls);
+    }
+
+    // A reply send's receipt carries no reply marker, so even a matching digest proves nothing of it: asked later, it is unproven.
+    [Fact]
+    public async Task A_later_receipt_for_a_reply_send_is_never_told_delivered()
+    {
+        using var r = new Rig();
+        const string request = "7468aaaa-0000-4000-8000-000000000002";
+        var calls = 0;
+        r.Link.Reply = (_, _) => Interlocked.Increment(ref calls) == 1 ? throw new IOException("channel lost")
+            : Task.FromResult(new LiteAck("receipt", "delivered", request, 0) { DataSha256 = EnvelopeBody.HashOf("hello"u8) });
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1));
+        var caller = Caller with { Kind = "session", Session = "11111111-2222-4333-8444-555555555555" };
+        Assert.Equal(LiteKind.Unconfirmed, (await sender.SendAsync(caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request, ReplyTo: Guid.NewGuid()), default).WaitAsync(TimeSpan.FromSeconds(5))).Kind);
+
+        var reply = await sender.ReceiptAsync(caller, request, default).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(("unknown", "lookup:unproven"), (reply!.Outcome, reply.Code));
+    }
+
+    // A receipt carries no reply marker, so a lost reply ack is not looked up: it stays unconfirmed and nothing more is sent.
+    [Fact]
+    public async Task A_lost_reply_ack_is_not_looked_up()
+    {
+        using var r = new Rig();
+        var calls = 0;
+        r.Link.Reply = (_, _) => { Interlocked.Increment(ref calls); throw new IOException("channel lost"); };
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1))
+        { LookupGap = TimeSpan.FromMilliseconds(10) };
+        var caller = Caller with { Kind = "session", Session = "11111111-2222-4333-8444-555555555555" };
+        var result = await sender.SendAsync(caller, new LiteSendInput(Other, "agent-b2", "hello", ReplyTo: Guid.NewGuid()), default).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(LiteKind.Unconfirmed, result.Kind);
+        Assert.Equal(1, calls);
     }
 
     [Theory]
@@ -148,25 +230,66 @@ public partial class AgentLiteSenderTests
             if (failOpen) { opening.SetException(failure); }
             else { opening.SetResult(42); }
             var error = await observed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Same(failure, Assert.Single(error.InnerExceptions));
+            var seen = Assert.Single(error.InnerExceptions);
+            // A failed open is the offline it means (#7502), carrying the open's own failure.
+            if (failOpen) { Assert.Equal(failure.Message, Assert.IsType<LitePeerOfflineException>(seen).Message); }
+            else { Assert.Same(failure, seen); }
             Assert.Equal(0, sends);
             Assert.Equal(failOpen ? 0 : 1, closes);
         }
         finally { opening.TrySetResult(42); }
     }
 
-    [Fact]
-    public async Task An_open_io_failure_remains_offline_and_never_sends_or_closes()
+    // #7502: whatever ends the open (IO, a refused or failed handshake, a closed relay socket, no answer), nothing was sent: offline.
+    [Theory]
+    [InlineData("io")]
+    [InlineData("refused")]
+    [InlineData("crypto")]
+    [InlineData("socket")]
+    [InlineData("disposed")]
+    [InlineData("aborted")]
+    [InlineData("timeout")]
+    public async Task An_open_failure_remains_offline_and_never_sends_or_closes(string why)
     {
         var sends = 0;
         var closes = 0;
+        Exception open = why switch
+        {
+            "io" => new IOException("gone"),
+            "refused" => new InvalidOperationException("gone"),
+            "crypto" => new System.Security.Cryptography.CryptographicException("gone"),
+            "socket" => new System.Net.WebSockets.WebSocketException("gone"),
+            "disposed" => new ObjectDisposedException("gone", "gone"),
+            // A relay socket abort surfaces as a cancellation the caller never asked for.
+            "aborted" => new OperationCanceledException("gone"),
+            _ => new TimeoutException("gone"),
+        };
         var failure = await Assert.ThrowsAsync<LitePeerOfflineException>(() => RelayLiteLink.SendAfterOpenAsync(
-            Task.FromException<int>(new IOException("gone")), _ =>
+            Task.FromException<int>(open), _ =>
             {
                 sends++;
                 return Task.FromResult(new LiteAck("delivered", null, "", 0));
             }, _ => { closes++; return Task.CompletedTask; }, default));
-        Assert.Equal("gone", failure.Message);
+        Assert.Equal(open.Message, failure.Message);
         Assert.Equal((0, 0), (sends, closes));
+    }
+
+    // #7502 (HOME -> Chief, Dec 14): a send whose channel never opened was answered unconfirmed "channel lost" and kept as possibly
+    // left, so nothing ever sent it. It is held and answered pending, and goes once the channel opens.
+    [Fact]
+    public async Task A_send_whose_channel_never_opened_is_held_and_resent_not_left_unconfirmed()
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        var request = Guid.NewGuid();
+        var sender = Custodial(rig, custody);
+        var sends = 0;
+        rig.Link.Reply = (_, ct) => RelayLiteLink.SendAfterOpenAsync(Task.FromException<int>(new InvalidOperationException("the peer is not authorized")),
+            _ => { sends++; return Task.FromResult(new LiteAck("delivered", null, request.ToString("D"), 0)); }, _ => Task.CompletedTask, ct);
+        var held = await sender.SendAsync(Caller, Held(request), default);
+        Assert.Equal((LiteKind.Pending, AgentLiteSender.HeldText, 0, true), (held.Kind, held.Code, sends, custody.IsIdle(request)));
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("delivered", null, request.ToString("D"), 0));
+        Assert.Equal(1, await new LiteSenderResend(sender, () => [.. custody.Held.Values]).RunOnceAsync(default));
+        Assert.Empty(custody.Held);
     }
 }

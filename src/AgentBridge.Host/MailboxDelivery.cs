@@ -34,12 +34,20 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // A probe (a route lookup, not an offer) asks the store without trimming it (#6335 review).
     internal Choice Choose(DeliveryQueueItem item, bool probe = false)
     {
-        var incarnation = new DoorbellTarget(item.Target, item.Process.Id, item.Process.StartedAt?.UtcTicks ?? 0);
-        var setting = mode(); var kind = agent(item.Target);
-        var route = MailboxRouting.Decide(setting, kind, Fleet(item.Target, setting, kind), Health, readers, incarnation, new(0, 1, 1, 1, item.Target)).Route;
+        var (route, incarnation, setting) = Decide(item);
         var sender = MailboxSenderClass.Name(MailboxSenderClass.Of(item.Sender));
         var code = route == MessageRoute.Refused || setting == MessageDeliverySettings.Off ? null : probe ? store.Fits(item, sender) : store.Shared(item, sender);
         return new(code is null ? route : MessageRoute.Refused, incarnation, code);
+    }
+
+    // The route alone, before the shared store's check: a store that refuses refuses the offer, and one that trims files it, either way unsized.
+    internal MessageRoute Route(DeliveryQueueItem item) => Decide(item).Route;
+
+    (MessageRoute Route, DoorbellTarget Incarnation, string Setting) Decide(DeliveryQueueItem item)
+    {
+        var incarnation = new DoorbellTarget(item.Target, item.Process.Id, item.Process.StartedAt?.UtcTicks ?? 0);
+        var setting = mode(); var kind = agent(item.Target);
+        return (MailboxRouting.Decide(setting, kind, Fleet(item.Target, setting, kind), Health, readers, incarnation, new(0, 1, 1, 1, item.Target)).Route, incarnation, setting);
     }
 
     // A ring whose keys are unconfirmed fences every typed handoff into that composer until it settles.
@@ -118,7 +126,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
         if (current is not null && current != rung)
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
-        if (current is null && !ended) { clearSince.TryRemove(session, out _); return Parked("binding-unknown"); } // #6191: unknown breaks the window
+        // #6191: unknown breaks the window. Chief S54: but it holds the ring no longer than the park bound.
+        if (current is null && !ended)
+        {
+            clearSince.TryRemove(session, out _);
+            if (ringer.Unbound(rung) is var unbound and not "doorbell-parked") { parkedBlockers.TryRemove(session, out _); return unbound; }
+            return Parked("binding-unknown");
+        }
         var (target, seen) = (rung, Seen?.Invoke(rung));
         if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position))
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return "ring-settled"; }

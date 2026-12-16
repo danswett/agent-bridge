@@ -7,6 +7,10 @@ public static class AgentProtocol
 {
     public const string Hello = "agent.hello";
 
+    // agent.hello without a token (#7427): the host attributes the caller by its process ancestry to the one Copilot session it runs in.
+    // Advertised in plain hello to agent callers by a host that does; an older host never sees a tokenless hello.
+    public const string AncestryHelloCapability = "agent.hello.ancestry";
+
     // Adopting a session someone started by hand (§3.5). Adopt and Revoke are for the person at
     // the machine; Credential is the adopted session asking for what it was adopted for. All pipe
     // only.
@@ -42,12 +46,19 @@ public static class AgentProtocol
     public static string Principal(string machine, string session) => $"agent:{machine}/{session}";
 }
 
+// Token null: attribution by ancestry, only to a host that advertises AncestryHelloCapability.
 public sealed record AgentHelloRequest
 {
-    public required string Token { get; init; }
+    public string? Token { get; init; }
 }
 
 public sealed record AgentHelloResult(string Principal, string Scope, DateTimeOffset? ExpiresAt = null);
+
+// A tokenless hello from inside a Copilot CLI whose session the host has not discovered yet: nothing is granted; ask again after RetryAfterMs.
+public sealed record AgentHelloPending(int RetryAfterMs)
+{
+    public bool Pending => true;
+}
 
 // agent.renew carries no data: it extends the credential this connection said hello with. Never a token.
 public sealed record AgentRenewResult(string Principal, string Scope, DateTimeOffset ExpiresAt, bool Renewed);

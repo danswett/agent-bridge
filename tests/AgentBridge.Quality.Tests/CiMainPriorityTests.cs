@@ -13,28 +13,32 @@ public class CiMainPriorityTests
     }
 
     static YamlMappingNode Job(string file, string name) => (YamlMappingNode)((YamlMappingNode)Workflow(file)["jobs"])[name];
-    static string Route(YamlMappingNode job, string eventName, string branch, string enabled = "true")
+    static string Route(YamlMappingNode job, string eventName, string branch, string enabled = "true", string? useAbCi = null)
     {
         var route = job["runs-on"].ToString();
         if (!route.StartsWith("${{", StringComparison.Ordinal)) return route;
         route = route[3..^2]
-            .Replace("fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]')", "'ab-ci-main'", StringComparison.Ordinal);
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'", "'ab-ci-main'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]'", "'ab-ci-release'", StringComparison.Ordinal)
+            .Replace("fromJSON(", "(", StringComparison.Ordinal);
         return Assert.IsType<string>(MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
         {
             ["github.event_name"] = eventName, ["github.ref"] = branch,
             ["github.repository"] = "owner/repo", ["vars.AB_CI_SELF_HOSTED"] = enabled,
-            ["github.event.pull_request.head.repo.full_name"] = "owner/repo",
+            ["github.event.pull_request.head.repo.full_name"] = "owner/repo", ["inputs.use_ab_ci"] = useAbCi,
         }));
     }
 
     [Theory]
     [InlineData("plan")]
+    [InlineData("quality-gate")]
     public void Main_control_jobs_do_not_wait_for_hosted_PR_capacity(string name)
     {
         var job = Job("ci.yml", name);
         Assert.Equal("ab-ci-main", Route(job, "push", "refs/heads/main"));
         Assert.Equal("ubuntu-latest", Route(job, "pull_request", "refs/pull/42/merge"));
         Assert.Equal("ubuntu-latest", Route(job, "workflow_dispatch", "refs/heads/main"));
+        Assert.Equal("ab-ci-release", Route(job, "workflow_dispatch", "refs/heads/main", useAbCi: "true"));
         Assert.Equal("ubuntu-latest", Route(job, "pull_request", "refs/heads/main"));
         Assert.Equal("ubuntu-latest", Route(job, "push", "refs/heads/topic"));
         Assert.Equal("ubuntu-latest", Route(job, "push", "refs/heads/main", "false"));
@@ -93,13 +97,15 @@ public class CiMainPriorityTests
 
     [Theory]
     [InlineData("ci.yml", "plan")]
+    [InlineData("ci.yml", "quality-gate")]
     [InlineData("merge-rule.yml", "backstop")]
     public void Reused_control_runners_isolate_state_without_stopping_other_jobs_build_servers(string file, string name)
     {
         var steps = ((YamlSequenceNode)Job(file, name)["steps"]).Children.Cast<YamlMappingNode>().ToList();
         var init = steps.FindIndex(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("NUGET_PACKAGES=", StringComparison.Ordinal));
         Assert.True(init >= 0);
-        Assert.Equal("runner.environment == 'self-hosted'", steps[init]["if"].ToString());
+        // The gate checks out, and so builds, only to explain a failure.
+        Assert.Equal((name == "quality-gate" ? "contains(needs.*.result, 'failure') && " : "") + "runner.environment == 'self-hosted'", steps[init]["if"].ToString());
         Assert.Equal("pwsh", steps[init]["shell"].ToString());
         foreach (var setting in new[] { "RUNNER_TEMP", "NUGET_HTTP_CACHE_PATH=", "NUGET_PLUGINS_CACHE_PATH=", "DOTNET_CLI_HOME=", "MSBUILDDISABLENODEREUSE=1",
             "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1", "git clean -ffdx" })

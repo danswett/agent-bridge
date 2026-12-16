@@ -136,12 +136,14 @@ public sealed class FeedbackSender(IFeedbackUplink uplink, FeedbackRecipient? re
     {
         foreach (var property in root.EnumerateObject())
         {
-            if (property.Name is "journal" or "crashes" && property.Value.ValueKind == JsonValueKind.Array)
+            if (property.Name is "journal" or "crashes" or "additionalLog" && property.Value.ValueKind == JsonValueKind.Array)
             {
                 var joined = new StringBuilder();
                 foreach (var item in property.Value.EnumerateArray())
                 {
                     if (item.ValueKind != JsonValueKind.String) { return true; }
+                    // A line the gatherer left out is its fixed notice; the lines on either side are still joined.
+                    if (item.GetString() is FeedbackBundleSource.TextOmitted) { continue; }
                     joined.Append(item.GetString());
                 }
                 if (FeedbackRedactor.MentionsSensitiveField(joined.ToString().Replace(FeedbackRedactor.EscapedMark, "", StringComparison.Ordinal))) { return true; }

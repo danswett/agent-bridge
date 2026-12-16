@@ -57,18 +57,19 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         AssertAudit(audited);
     }
 
-    // The receiver restarted after it held the message durably (its replay memory is gone): its durable record answers, so the send
-    // is accepted (exit 6), with exactly one copy, never resent and never unknown.
+    // The receiver restarted after it held the message durably (its replay memory is gone): its durable record says queued, but it
+    // binds its body only by HMAC, so the answer carries no digest for this text (P1, #7458) and the send stays uncertain, never resent.
     [Fact]
-    public async Task A_lookup_after_the_receiver_restarted_answers_from_its_durable_record()
+    public async Task A_lookup_after_the_receiver_restarted_cannot_bind_its_durable_record_and_stays_uncertain()
     {
         ReceiveThen("channel-loss", restartAfter: true);
         var result = await RunAsync();
 
-        Assert.Equal(6, result.Exit);
-        Assert.Equal("queued", result.Reply.Outcome);
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("unconfirmed", result.Reply.Outcome);
+        Assert.Equal("channel lost", result.Reply.Code);
         AssertSingleDelivery(probes: 1);
-        AssertAudit("queued");
+        AssertAudit("unconfirmed");
     }
 
     // agent.receipt (ILiteReceipts): the sender keeps its own unconfirmed send and asks the receiver's durable record again later; another
@@ -85,7 +86,8 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
             JsonSerializer.SerializeToElement(new { request }), windows: true, appendAttempt: audit.Append);
         Assert.Equal(("unknown", (string?)null), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
         delivery.Durable = true;
-        Assert.Equal(("queued", (string?)null), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
+        // The restarted receiver holds the request durably but can no longer show it to be this text (P1, #7458): not proved, not denied.
+        Assert.Equal(("unknown", "lookup:unproven"), Shape(Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request))));
         Assert.Contains("unknownRequest", (await Assert.ThrowsAsync<ArgumentException>(() => Ask(Guid.NewGuid().ToString("D")))).Message);
         // A receiver refusing before it reads the envelope (messaging off there) names no request: its refusal code is still the reason.
         var answering = link.Reply;

@@ -39,20 +39,17 @@ public sealed class HaConnectionControlTests
         Assert.All(new[] { "status", "inventory", "shadow" }, read => Assert.False(HaCommands.Writes(["ha", read])));
     }
 
-    // The ha command refuses to run inside an agent session only because Program.cs asks (Refused). Program's top-level code cannot be
-    // called from a test, so this pins the call itself, before the command runs: removing it, or moving it after Run, goes red (#4472).
+    // Serve removes the retired section and token before it reads the settings (#7684). Program's top-level code cannot be called from
+    // a test, so this pins the call itself.
     [Fact]
-    public void The_host_command_line_refuses_the_ha_writes_inside_an_agent_session_before_running_them()
+    public void Serve_migrates_the_retired_section_before_reading_its_settings()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")).ReplaceLineEndings("\n");
-        var start = program.IndexOf("    case \"ha\":\n", StringComparison.Ordinal);
-        Assert.True(start >= 0);
-        var block = program[start..program.IndexOf("    case \"shadow\":", start, StringComparison.Ordinal)];
-        var guard = System.Text.RegularExpressions.Regex.Match(block, @"if \(HaCommands\.Writes\(rest\) && Refused\(""[^""]+""\)\) \{ return 4; \}");
-        Assert.True(guard.Success);
-        Assert.True(guard.Index < block.IndexOf("HaCommands.Run(rest", StringComparison.Ordinal));
+        var migrate = program.IndexOf("\nif (command == \"serve\") { RetiredConnector.Migrate(serveFolder!, Log); }\n", StringComparison.Ordinal);
+        Assert.True(migrate >= 0);
+        Assert.True(migrate < program.IndexOf("HostSettings.Load(serveFolder)", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -111,6 +108,82 @@ public sealed class HaConnectionControlTests
             Path.Combine(fixture.Root, AgentAuditLog.FolderName), "*.jsonl").SelectMany(File.ReadLines)));
     }
 
+    // Retired (#7684): a config that turns the connector on, with everything it once needed, starts nothing.
+    [Fact]
+    public async Task An_enabled_config_with_a_token_starts_no_connector()
+    {
+        using var fixture = new Fixture();
+        Configure(fixture.Root);
+        await using var source = fixture.Source();
+        var settings = HostSettings.Load(fixture.Root).Settings;
+        Assert.Null(HaGate.WhyNot(settings.HomeAssistant, true, HaTokenStore.Exists(fixture.Root), true));
+        var log = new List<string>();
+        Assert.Null(HaRunning.Start(settings, fixture.Root, source, null, () => null, true, "fixture", log.Add));
+        Assert.Equal(["the Home Assistant connector is off: it is retired and never starts"], log);
+    }
+
+    [Fact]
+    public void Serve_removes_the_retired_section_and_token_once_and_keeps_everything_else()
+    {
+        using var fixture = new Fixture();
+        var path = Configure(fixture.Root);
+        var expected = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        expected.Remove(RetiredConnector.Section);
+        var log = new List<string>();
+        Assert.True(RetiredConnector.Migrate(fixture.Root, log.Add));
+        Assert.Equal([RetiredConnector.Removed], log);
+        Assert.True(JsonNode.DeepEquals(expected, JsonNode.Parse(File.ReadAllText(path))));
+        Assert.False(HaTokenStore.Exists(fixture.Root));
+        Assert.Null(HostSettings.Load(fixture.Root).Problem);
+        Assert.DoesNotContain("fixture-token-retained", string.Join("\n", log));
+        var after = File.ReadAllBytes(path);
+        Assert.False(RetiredConnector.Migrate(fixture.Root, log.Add));
+        Assert.Single(log);
+        Assert.Equal(after, File.ReadAllBytes(path));
+        Assert.Empty(Directory.GetFiles(fixture.Root, "*.tmp"));
+    }
+
+    [Theory]
+    [InlineData("""{"version":1,"launch":{"enabled":true}}"""), InlineData("""{"homeAssistant": """), InlineData("[1]"), InlineData(null),
+     InlineData("""{"version":1,"future":1,"future":2,"homeAssistant":{"enabled":true}}"""), InlineData("""{"version":1,"future":"\uD800","homeAssistant":{}}""")]
+    public void A_config_with_no_section_or_one_it_cannot_rewrite_safely_is_untouched(string? text)
+    {
+        using var fixture = new Fixture();
+        var path = Path.Combine(fixture.Root, HostSettings.FileName);
+        if (text is not null) { File.WriteAllText(path, text); }
+        var log = new List<string>();
+        Assert.False(RetiredConnector.Migrate(fixture.Root, log.Add));
+        Assert.Empty(log);
+        Assert.Equal(text, File.Exists(path) ? File.ReadAllText(path) : null);
+    }
+
+    [Fact]
+    public void A_config_held_by_another_writer_is_left_for_the_next_start()
+    {
+        using var fixture = new Fixture();
+        var path = Configure(fixture.Root);
+        var before = File.ReadAllBytes(path);
+        var log = new List<string>();
+        using (HostConfigFile.Lock(fixture.Root)) { Assert.False(RetiredConnector.Migrate(fixture.Root, log.Add)); }
+        Assert.Equal([RetiredConnector.Failed], log);
+        Assert.Equal(before, File.ReadAllBytes(path));
+        Assert.False(HaTokenStore.Exists(fixture.Root));
+        Assert.True(RetiredConnector.Migrate(fixture.Root, log.Add));
+        Assert.Equal(RetiredConnector.Removed, log[^1]);
+    }
+
+    [Fact]
+    public void A_token_left_without_its_section_is_still_removed()
+    {
+        using var fixture = new Fixture();
+        HaTokenStore.Save(fixture.Root, "fixture-token-retained");
+        var log = new List<string>();
+        Assert.True(RetiredConnector.Migrate(fixture.Root, log.Add));
+        Assert.Equal([RetiredConnector.Removed], log);
+        Assert.False(HaTokenStore.Exists(fixture.Root));
+        Assert.False(File.Exists(Path.Combine(fixture.Root, HostSettings.FileName)));
+    }
+
     [Theory]
     [InlineData("off"), InlineData("on")]
     public void An_unwritable_audit_refuses_the_change_before_touching_configuration(string state)
@@ -160,22 +233,6 @@ public sealed class HaConnectionControlTests
         Assert.True(complete);
         Assert.Equal(["requested", "refused"], rows.Select(row => row.Outcome));
         Assert.Equal(rows[0].Request, rows[1].Request);
-    }
-
-    [Theory]
-    [InlineData("set", "true", false), InlineData("set", "false", true), InlineData("unset", null, true)]
-    public void Generic_config_changes_cannot_bypass_the_audited_connection_control(string verb, string? value, bool enabled)
-    {
-        using var fixture = new Fixture();
-        var path = Configure(fixture.Root, enabled);
-        var before = File.ReadAllBytes(path);
-        var error = new StringWriter();
-        Assert.Equal(2, ConfigCommands.Run(value is null ? ["config", verb, "homeAssistant.enabled"]
-            : ["config", verb, "homeAssistant.enabled", value], fixture.Root, new StringWriter(), error));
-        Assert.Contains("ha off", error.ToString());
-        Assert.Contains("ha on", error.ToString());
-        Assert.Equal(before, File.ReadAllBytes(path));
-        Assert.False(Directory.Exists(Path.Combine(fixture.Root, AgentAuditLog.FolderName)));
     }
 
     [Fact]
