@@ -113,6 +113,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("stays", "console-did-not-exit")]
     [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine")]
     [InlineData("resume-fails", "its keeper ended without loading the session")]
+    [InlineData("held-at-load", "its console exited but another process may hold it (other-holder); resume it at the machine")]
     public async Task A_typed_session_converts_to_headless_through_its_console_exit_and_a_resume(string how, string? expected)
     {
         const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
@@ -130,7 +131,11 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var result = await launcher.ToHeadlessAsync(Typed, allowAll: false, (key, adopt) =>
         {
             exits.Add(key);
-            return Task.FromResult(how == "stays" ? new HeadlessExit(false, "console-did-not-exit") : new HeadlessExit(true, adopt()));
+            if (how == "stays") { return Task.FromResult(new HeadlessExit(false, "console-did-not-exit")); }
+            f.Processes.Exit(AgentKind.Copilot, 7200);
+            // A runtime that resumed it after the exit check is fenced off from the keeper's load.
+            if (how == "held-at-load") { f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Typed}", DateTimeOffset.UtcNow); }
+            return Task.FromResult(new HeadlessExit(true, adopt()));
         }, CancellationToken.None);
 
         Assert.Equal(expected, result);

@@ -1353,7 +1353,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : null;
 
     // Null once the keeper loaded the session; otherwise why not, and the launch was given up.
-    async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct)
+    // held, when given, is the last fence before the keeper loads it (ACP's load takes no lock): read after every wait the host makes, so a
+    // runtime that resumed it since is left alone and the launch given up rather than loaded beside it. The keeper's own spawn and ACP
+    // initialize still come after it.
+    const string HeldPrefix = "held: ";
+    async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
     {
         var account = await CheckAccount(s.Key, ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
@@ -1374,6 +1378,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
             Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
         };
+        if (held?.Invoke() is { } holder)
+        {
+            DropCredential(s.Key, holder, provisional);
+            log($"launch {Short(s.Key)}: not resumed, {holder}");
+            headless.GiveUpResume(s.Key, s.Session, holder);
+            return HeldPrefix + holder;
+        }
         log($"launch {Short(s.Key)}: resuming its headless session {why}");
         string? failed = "its resume stopped";
         try { failed = await headless.ResumeAsync(start, s.Session, ct); }
@@ -1401,7 +1412,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var exited = await exit(key, () => headless.Adopt(settings));
         if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
         if (exited.Refusal is { } notAdopted) { return $"its console exited but it was not adopted ({notAdopted}); resume it at the machine"; }
-        return await ResumeOneAsync(headless, settings, "converted from its console", ct);
+        var console = new HashSet<SessionProcess>(exited.Console ?? new HashSet<SessionProcess>());
+        var resumed = await ResumeOneAsync(headless, settings, "converted from its console", ct, () => source.OtherHolder(sessionId, console));
+        return resumed is { } r && r.StartsWith(HeldPrefix, StringComparison.Ordinal)
+            ? $"its console exited but another process may hold it ({r[HeldPrefix.Length..]}); resume it at the machine" : resumed;
     }
 
     bool KeeperAlive(IHeadlessLauncher headless, Guid key)

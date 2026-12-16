@@ -1,4 +1,4 @@
-using System.Runtime.ExceptionServices;
+﻿using System.Runtime.ExceptionServices;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Discovery;
 using AgentBridge.Host.Core.Intake;
@@ -934,6 +934,8 @@ public class DiscoveryTests
 
         Assert.Equal([9456, 3796, 4000, 5100, 5000, 6100, 6000, 7100, 7000], observation.Processes.Select(p => p.Id));
         Assert.True(observation.Known);
+        Assert.Equal([(9456, 9992), (3796, 1600)], observation.CopilotLoaderOf.Select(l => (l.Key, l.Value.Id)).OrderBy(l => l.Key == 3796));
+        Assert.Empty(observation.CopilotLauncherOf);
 
         var codex = new SystemProcessInspector.ListedProcess[]
         {
@@ -1190,4 +1192,61 @@ public class DiscoveryTests
         if (!OperatingSystem.IsWindows()) { return; }
         Assert.False(ProcessOwnership.AnotherUsers(Environment.ProcessId));
     }
+
+    // Convert to headless: the npm loader behind the console's Copilot is left out while its child runs and listed again as it exits,
+    // forwarding the same --session-id; seen behind the console before the exit, it is the console still, not another holder.
+    [Fact]
+    public void A_console_launcher_left_exiting_is_not_another_holder()
+    {
+        using var f = new Fixture();
+        const string Id = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
+        var t = DateTimeOffset.UtcNow.AddMinutes(-5);
+        const string Native = @"C:\Users\u\AppData\Roaming\npm\node_modules\@github\copilot\node_modules\@github\copilot-win32-x64\copilot.exe";
+        SystemProcessInspector.ListedProcess loader = new("node", 9100, t, $@"node C:\Users\u\AppData\Roaming\npm\node_modules\@github\copilot\npm-loader.js --session-id {Id}");
+        SystemProcessInspector.ListedProcess child = new("copilot", 9200, t.AddMilliseconds(300), $"{Native} --session-id {Id}", Parent: 9100);
+        AgentProcessObservation Observe(params SystemProcessInspector.ListedProcess[] listing) =>
+            SystemProcessInspector.Classify(AgentKind.Copilot, "copilot", listing, listed: true, windows: true, _ => false).Observation;
+        var console = new HashSet<SessionProcess> { new(9200, child.StartedAt) };
+
+        Assert.Null(CopilotDiscovery.OtherHolder(f.CopilotHome, Id, Observe(child, loader), console));
+        Assert.Null(CopilotDiscovery.OtherHolder(f.CopilotHome, Id, Observe(loader), console));
+        Assert.Equal("other-holder", CopilotDiscovery.OtherHolder(f.CopilotHome, Id, Observe(loader), new HashSet<SessionProcess> { new(9200, child.StartedAt) }));
+    }
+
+    [Fact]
+    public void A_shim_pid_a_later_loader_reuses_is_not_the_console()
+    {
+        using var f = new Fixture();
+        const string Id = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
+        var t = DateTimeOffset.UtcNow.AddMinutes(-30);
+        const string Shim = @"C:\Users\u\AppData\Roaming\npm\node_modules\@github\copilot\copilot-shim\copilot.exe";
+        const string Native = @"C:\Users\u\AppData\Roaming\npm\node_modules\@github\copilot\node_modules\@github\copilot-win32-x64\copilot.exe";
+        static SystemProcessInspector.ListedProcess Loader(int pid, DateTimeOffset at) =>
+            new("node", pid, at, $@"node C:\Users\u\AppData\Roaming\npm\node_modules\@github\copilot\npm-loader.js --session-id {Id}");
+        AgentProcessObservation Observe(params SystemProcessInspector.ListedProcess[] listing) =>
+            SystemProcessInspector.Classify(AgentKind.Copilot, "copilot", listing, listed: true, windows: true, _ => false).Observation;
+        var cli = new SystemProcessInspector.ListedProcess("copilot", 9200, t.AddMilliseconds(300), $"{Native} --session-id {Id}", Parent: 9150);
+        var console = new HashSet<SessionProcess> { new(9200, cli.StartedAt) };
+
+        Assert.Null(CopilotDiscovery.OtherHolder(f.CopilotHome, Id, Observe(Loader(9100, t), new("copilot", 9150, t.AddMilliseconds(100), $"{Shim} --session-id {Id}", Parent: 9100), cli), console));
+        Assert.Contains(console, c => c.Id == 9100);
+
+        var later = t.AddMinutes(10);
+        var shim2 = new SystemProcessInspector.ListedProcess("copilot", 9150, later.AddMilliseconds(100), $"{Shim} --session-id {Id}", Parent: 9300);
+        var cli2 = new SystemProcessInspector.ListedProcess("copilot", 9400, later.AddMilliseconds(300), $"{Native} --session-id {Id}", Parent: 9150);
+        Assert.Equal("other-holder", CopilotDiscovery.OtherHolder(f.CopilotHome, Id, Observe(Loader(9300, later), shim2, cli2), console));
+        Assert.DoesNotContain(console, c => c.Id == 9300);
+        Assert.Equal("other-holder", CopilotDiscovery.OtherHolder(f.CopilotHome, Id, Observe(Loader(9300, later)), console));
+    }
+
+    [Theory]
+    [InlineData("copilot --resume 5B6C7D8E-9F0A-4B1C-8D2E-3F4A5B6C7D8E", "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e")]
+    [InlineData("copilot --resume=5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e --model x", "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e")]
+    [InlineData("copilot --resume", "")]
+    [InlineData("copilot --resume --model x", "")]
+    [InlineData("copilot --continue", "")]
+    [InlineData("copilot --resume 5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e --resume 11111111-1111-4111-8111-111111111111", "")]
+    [InlineData("copilot --model x", null)]
+    public void A_resume_names_its_session_or_reads_as_unknown(string commandLine, string? target) =>
+        Assert.Equal(target, CopilotDiscovery.ResumeTarget(commandLine));
 }

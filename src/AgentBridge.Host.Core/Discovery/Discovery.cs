@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Core.Processes;
@@ -223,6 +223,91 @@ internal static class CopilotDiscovery
         }
         return [.. live.Values];
     }
+
+    // Convert to headless (session-adoption.md section 3): a Copilot runtime other than the console being converted that holds session id, by
+    // a lock of its own run in the session's folder or by naming it (--session-id, --resume). ACP's session/load takes no lock, so a keeper loading
+    // it beside such a runtime would split one conversation into two contexts; discovery shows one process per session, so it cannot say.
+    // console is the converted console's process, grown here with what a self-relaunch put above or below it (#7432) and the launcher (an
+    // npm loader, a shim) behind it, so one that outlives its child by a moment is not mistaken for another holder. Grown while the console
+    // is listed, so the caller keeps the same set for the checks after it exits. Null when there is none; "other-holder" when there is one;
+    // "holders-unknown" when the processes, the folder or a lock's runtime cannot be read, or another runtime resumes a session it does not
+    // name (--continue, a bare --resume): which one it is cannot be read, and a lock it holds elsewhere may be one it has since left.
+    internal static string? OtherHolder(string copilotHome, string id, AgentProcessObservation observed, ISet<SessionProcess> console)
+    {
+        if (!observed.Listed || !observed.Known || id.Length == 0 || id is "." or ".." || id.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) { return "holders-unknown"; }
+        bool Of(AgentProcess p) => p.StartedAt is { } at
+            && console.Any(c => c.Id == p.Id && c.StartedAt is { } known && Math.Abs((known - at).Ticks) <= TimeSpan.TicksPerMillisecond);
+        AgentProcess? Listed(int pid) => observed.Processes.FirstOrDefault(p => p.Id == pid);
+        for (var more = true; more;)
+        {
+            more = false;
+            foreach (var (childPid, launcher) in observed.CopilotLauncherOf.Concat(observed.CopilotLoaderOf))
+            {
+                // A shim's child is listed; a loader's child may be a shim, left out but counted by its own run: a pid
+                // alone may be one a later shim has taken under another loader.
+                var under = Listed(childPid) is { } child ? Of(child)
+                    : observed.CopilotLauncherOf.Values.FirstOrDefault(l => l.Id == childPid) is { } shim && Of(shim);
+                if (under && launcher.StartedAt is { } launcherAt && !Of(launcher)) { console.Add(new(launcher.Id, launcherAt)); more = true; }
+            }
+            foreach (var (childPid, wrapperPid) in observed.CopilotRelaunchOf)
+            {
+                if (Listed(childPid) is not { StartedAt: { } childAt } child || Listed(wrapperPid) is not { StartedAt: { } wrapperAt } wrapper) { continue; }
+                if (Of(child) && !Of(wrapper)) { console.Add(new(wrapper.Id, wrapperAt)); more = true; }
+                if (Of(wrapper) && !Of(child)) { console.Add(new(child.Id, childAt)); more = true; }
+            }
+        }
+        var dir = Path.Combine(copilotHome, "session-state", id);
+        switch (ProbeFolder(dir))
+        {
+            case Folder.Link or Folder.Unreadable: return "holders-unknown";
+            case Folder.Present:
+                if (!TryEnumerateFiles(dir, "inuse.*.lock", out var locks)) { return "holders-unknown"; }
+                foreach (var lockFile in locks)
+                {
+                    var name = Path.GetFileName(lockFile);
+                    var digits = name.AsSpan("inuse.".Length, name.Length - "inuse.".Length - ".lock".Length);
+                    if (!int.TryParse(digits, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var pid)) { continue; }
+                    var lockWrite = LastWrite(lockFile);
+                    if (Listed(pid) is { } holder) { if (OfGeneration(lockWrite, holder) && !Of(holder)) { return "other-holder"; } continue; }
+                    if (observed.Unidentified.FirstOrDefault(u => u.Id == pid) is { } unread && OfGeneration(lockWrite, unread)) { return "holders-unknown"; }
+                }
+                break;
+        }
+        // Any runtime whose command line cannot be read may be in it.
+        if (observed.Unidentified.Any(u => !Of(u)) || observed.Processes.Any(p => !Of(p) && p.CommandLine is null)) { return "holders-unknown"; }
+        // Resuming onto an id that already has history writes no lock, so a runtime naming it counts too.
+        string? unknown = null;
+        foreach (var p in observed.Processes)
+        {
+            if (Of(p) || CommandLine.IsNonSessionInvocation(AgentKind.Copilot, p.CommandLine)) { continue; }
+            if (string.Equals(CommandLine.CopilotSessionId(p.CommandLine), id, StringComparison.OrdinalIgnoreCase)) { return "other-holder"; }
+            switch (ResumeTarget(p.CommandLine))
+            {
+                case { } target when string.Equals(target, id, StringComparison.OrdinalIgnoreCase): return "other-holder";
+                case "": unknown = "holders-unknown"; break;
+            }
+        }
+        return unknown;
+    }
+
+    // What a Copilot command line resumes: the id it names, "" when it resumes one it does not name (--continue, --resume with no id or
+    // an unreadable one), null when it resumes nothing.
+    internal static string? ResumeTarget(string? commandLine)
+    {
+        var options = CommandLine.Split(commandLine);
+        string? found = null;
+        for (var i = 0; i < options.Count; i++)
+        {
+            var value = options[i] == "--resume" ? (i + 1 < options.Count && Guid.TryParseExact(options[i + 1], "D", out _) ? options[++i] : "")
+                : options[i].StartsWith("--resume=", StringComparison.Ordinal) ? (Guid.TryParseExact(options[i]["--resume=".Length..], "D", out _) ? options[i]["--resume=".Length..] : "")
+                : options[i] == "--continue" ? "" : null;
+            if (value is null) { continue; }
+            if (found is not null && !string.Equals(found, value, StringComparison.OrdinalIgnoreCase)) { return ""; }
+            found = value;
+        }
+        return found?.ToLowerInvariant();
+    }
+
 
     // The session a process is really in when its command line still names one it has
     // since left: /resume inside the CLI switches sessions without rewriting
