@@ -585,14 +585,12 @@ public sealed class ManageFlowTests : IAsyncLifetime
     [InlineData(ManageProtocol.Stop)]
     [InlineData(ManageProtocol.ConfigGet)]
     [InlineData(ManageProtocol.ConfigSet)]
-    [InlineData(ManageProtocol.HaTokenSet)]
-    public async Task Stop_config_and_the_token_are_refused_until_the_signed_roster(string op)
+    public async Task Stop_and_config_are_refused_until_the_signed_roster(string op)
     {
         var (phone, ch) = await OpenAsync();
         var capabilities = await CapabilitiesAsync(ch);
         Assert.DoesNotContain(ManageProtocol.StopCapability, capabilities);
         Assert.DoesNotContain(ManageProtocol.ConfigCapability, capabilities);
-        Assert.DoesNotContain(ManageProtocol.HaTokenCapability, capabilities);
 
         var response = await ch.RequestAsync(op, new { command = Sign(phone.Key, op), secret = "not-a-real-token-value" });
         var result = response.GetProperty("result").Deserialize<ManageResult>(ProtocolJson.Options)!;
@@ -600,6 +598,21 @@ public sealed class ManageFlowTests : IAsyncLifetime
         Assert.Equal((ManageOutcome.Refused, ManageReason.NeedsRoster), (result.Outcome, result.Reason));
         Assert.Null(result.Request);
         Assert.Null(result.State);
+        Assert.DoesNotContain(log, l => l.Contains("not-a-real-token-value"));
+    }
+
+    [Fact]
+    public async Task The_retired_home_assistant_token_op_is_not_a_manage_op_and_never_reads_its_secret()
+    {
+        const string retired = "manage.haToken.set";
+        Assert.DoesNotContain(retired, ManageProtocol.Ops);
+        var (phone, ch) = await OpenAsync();
+        Assert.DoesNotContain(await CapabilitiesAsync(ch), c => c.StartsWith("manage.haToken", StringComparison.Ordinal));
+
+        var response = await ch.RequestAsync(retired, new { command = Sign(phone.Key, retired), secret = "not-a-real-token-value" });
+
+        Assert.False(response.GetProperty("ok").GetBoolean());
+        Assert.False(response.TryGetProperty("result", out _));
         Assert.DoesNotContain(log, l => l.Contains("not-a-real-token-value"));
     }
 

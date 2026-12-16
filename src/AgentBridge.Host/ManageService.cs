@@ -169,7 +169,7 @@ public sealed class ManageService
     public async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data)
     {
         if (channel is not SecureChannel secure) { throw new InvalidOperationException(ThroughTheRelay); }
-        // Held until #55, refused before the data is read: a token sent anyway is never parsed.
+        // Held until #55, refused before the data is read.
         if (ManageProtocol.HeldUntilRoster.Contains(op))
         {
             return Refuse(secure.PeerId, op, null, ManageReason.NeedsRoster, "this needs the account's signed device roster (#55), which this machine does not have yet");

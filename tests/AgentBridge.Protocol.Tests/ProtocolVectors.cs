@@ -1139,7 +1139,6 @@ public static class ProtocolVectors
         f.Record<ManageCommand>(Client).Valid("a-press", new ManageCommand { Command = Signed });
         f.Record<ManageRepairArgs>(Client).Valid("copilot", new ManageRepairArgs("copilot"));
         f.Record<ManageConfigArgs>(Client).Valid("held-until-the-roster", new ManageConfigArgs("push.enabled", JsonSerializer.SerializeToElement(false), JsonSerializer.SerializeToElement(true), "r-1"));
-        f.Record<ManageHaTokenRequest>(Client).Valid("held-until-the-roster", new ManageHaTokenRequest { Command = Signed, Secret = "not-a-token" });
         var revision = Repeat('a', 64);
         f.Record<RemoteConfigChange>("local")
             .Valid("set-enabled", new(RemoteConfigProtocol.LaneDelivery, revision, true))
