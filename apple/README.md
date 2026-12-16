@@ -57,6 +57,9 @@ the connected host offers them, such as a capable remote Windows host.
   Typed drafts survive. The sheet prompts you to reattach affected files.
   Cancel Upload stops an import or upload in a reply or launch sheet. The
   composer remains locked while the current request settles and cleans up.
+  The compact attachment menu supports files, photos and Mac image paste.
+  Its image previews use at most 200 pixels on their longest edge and stay
+  in memory while the attachment is displayed. Other files use their names.
 - Host-provided launch/resume choices, signed full-disclosure folder-trust answers,
   and signed copy-and-resume between remote machines. Local targets use an
   authenticated relay connection for signed operations.
