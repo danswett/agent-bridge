@@ -429,6 +429,106 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(q, Answer(q, "allow_once"), default)).Outcome);
     }
 
+    // Live-shaped (CLI 1.0.127, ask_user once forms are offered): an enum field and the ask_user call's own id.
+    void AskForm(string id = "9", string rest = ""","mode":"form","toolCallId":"toolu_9","message":"Tea or coffee?","requestedSchema":{"type":"object","properties":{"drink":{"type":"string","enum":["tea","coffee"]}}}""") =>
+        agent.Say($$$"""{"jsonrpc":"2.0","id":{{{id}}},"method":"elicitation/create","params":{"sessionId":"sess_1"{{{rest}}}}}""");
+
+    // Copilot gives its model ask_user only to a client offering forms. Offered, ask_user's elicitation is an open question named by its
+    // session and tool call (as the host names it from the events), answered with the form's own fields; anything else has no effect.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Forms_are_offered_only_when_asked_and_a_form_is_a_question_answered_with_its_fields(bool forms)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", forms: forms);
+        var negotiate = adapter.NegotiateAsync(default);
+        var init = await agent.Next();
+        var caps = init.GetProperty("params").GetProperty("clientCapabilities");
+        Assert.Equal(forms, caps.TryGetProperty("elicitation", out var e) && e.GetProperty("form").ValueKind == JsonValueKind.Object);
+        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
+        await negotiate;
+        await adapter.SendAsync(Env("ask me"), default);
+        await Prompted("ask me");
+        AskForm();
+        if (!forms)
+        {
+            var refused = await agent.Next();
+            Assert.Equal((9, -32601), (refused.GetProperty("id").GetInt32(), refused.GetProperty("error").GetProperty("code").GetInt32()));
+            Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+            return;
+        }
+        var q = await Asked();
+        Assert.Equal(CopilotAcpAdapter.FormQuestionId("sess_1", "toolu_9"), q);
+        var shown = adapter.Question(q)!;
+        Assert.Equal(("Tea or coffee?", "form", 0), (shown.Title, shown.Kind, shown.Options.Count));
+        Assert.Equal<string>(["drink"], shown.Fields!);
+
+        foreach (var wrong in new[] { "tea", """{"food":"cake"}""", "[]" })
+        {
+            var no = await adapter.AnswerAsync(q, Answer(q, wrong), default);
+            Assert.Equal((Outcome.Refused, true), (no.Outcome, no.ProvenNoEffect));
+        }
+        Assert.True(await agent.Silent());
+        var answer = Answer(q, """{"drink":"tea"}""");
+        Assert.Equal((Outcome.Answered, S.ProviderAdmitted), await adapter.AnswerAsync(q, answer, default) is var r ? (r.Outcome, r.State) : default);
+        var response = await agent.Next();
+        Assert.Equal((9, "accept", "tea"), (response.GetProperty("id").GetInt32(), response.GetProperty("result").GetProperty("action").GetString(),
+            response.GetProperty("result").GetProperty("content").GetProperty("drink").GetString()));
+        Assert.Null(adapter.Question(q));
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"toolu_9","status":"completed"}}}""");
+        var resolved = await adapter.SubscribeAsync(0, default).FirstAsync(x => x.Kind == "question-resolved").AsTask().WaitAsync(HangGuard);
+        Assert.Equal((q, answer.Fields.OperationId), (resolved.QuestionId!.Value, resolved.OperationId!.Value));
+    }
+
+    // No form is ever left unanswered: one the host could not name or show is cancelled, a mode not offered is invalid, and one its turn
+    // outlived is cancelled when the turn ends.
+    [Theory]
+    [InlineData("no-tool-call", ""","mode":"form","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"string"}}}""")]
+    [InlineData("no-fields", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{}}""")]
+    [InlineData("no-message", ""","mode":"form","toolCallId":"toolu_9","requestedSchema":{"type":"object","properties":{"drink":{"type":"string"}}}""")]
+    [InlineData("url", ""","mode":"url","elicitationId":"e1","url":"https://example.invalid/","message":"Sign in","n":1""")]
+    [InlineData("turn-end", null)]
+    [InlineData("request-scoped", null)]
+    public async Task A_form_that_cannot_be_asked_or_that_its_turn_outlived_is_still_answered(string how, string? rest)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", forms: true);
+        var prompt = await Working();
+        if (how == "request-scoped")
+        {
+            agent.Say("""{"jsonrpc":"2.0","id":9,"method":"elicitation/create","params":{"requestId":1,"mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"string"}}}}}""");
+        }
+        else if (rest is null) { AskForm(); await Asked(); agent.Reply(prompt, """{"stopReason":"end_turn"}"""); }
+        else { AskForm("9", rest); }
+        var response = await agent.Next();
+        Assert.Equal(9, response.GetProperty("id").GetInt32());
+        if (how == "url") { Assert.Equal(-32602, response.GetProperty("error").GetProperty("code").GetInt32()); }
+        else { Assert.Equal("cancel", response.GetProperty("result").GetProperty("action").GetString()); }
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+    }
+
+    // A duplicate of the open request keeps it; another request for the same tool call, open or answered, is one the host could not tell
+    // apart from it, so it is cancelled rather than left waiting.
+    [Fact]
+    public async Task Another_form_for_the_same_tool_call_is_cancelled_and_a_duplicate_keeps_the_open_one()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", forms: true);
+        await Working();
+        AskForm();
+        var q = await Asked();
+        AskForm();
+        Assert.True(await agent.Silent());
+        AskForm("10");
+        var second = await agent.Next();
+        Assert.Equal((10, "cancel"), (second.GetProperty("id").GetInt32(), second.GetProperty("result").GetProperty("action").GetString()));
+        Assert.Equal(q, Assert.Single((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions));
+        Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(q, Answer(q, """{"drink":"tea"}"""), default)).Outcome);
+        Assert.Equal(9, (await agent.Next()).GetProperty("id").GetInt32());
+        AskForm("11");
+        Assert.Equal(11, (await agent.Next()).GetProperty("id").GetInt32());
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+    }
+
     // ACP's permission toolCall is a ToolCallUpdate: only its id is required. What the turn's tool_call said fills in what it would allow.
     [Fact]
     public async Task An_id_only_permission_request_shows_what_the_tool_call_reported()
