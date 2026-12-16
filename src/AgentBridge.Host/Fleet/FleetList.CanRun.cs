@@ -36,8 +36,9 @@ public sealed partial class FleetList
         var page = new List<FleetCanRun>();
         foreach (var machine in all)
         {
-            // Room kept for next, which a cut page carries.
-            if (page.Count > 0 && ProtocolJson.ByteCount(new { re = long.MaxValue, ok = true, result = new { machines = page.Append(machine), next = machine.Machine } })
+            // Room kept for next, which a cut page carries, and for the longest request id (long.MinValue), as a script's read is
+            // measured again before it is answered (AgentCredentials.CompleteFleetRead).
+            if (page.Count > 0 && ProtocolJson.ByteCount(new { re = long.MinValue, ok = true, result = new { machines = page.Append(machine), next = machine.Machine } })
                 > AgentBridge.Transport.SecureChannel.MaxMessageBytes) { break; }
             page.Add(machine);
         }

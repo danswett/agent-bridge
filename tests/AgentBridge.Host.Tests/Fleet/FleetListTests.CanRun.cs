@@ -48,12 +48,15 @@ public sealed partial class FleetListTests
         roster.Machines = [.. ids.Select(id => Offering() with { Id = id, Launch = offer })];
         var seen = new List<string>();
         string? cursor = null;
+        // A script's read is measured again, with the longest request id, before it is answered: every page must pass that too.
+        var script = new Chan();
+        store.Accept(script, store.MintScript("can-run").Credential);
         for (var pages = 0; ; pages++)
         {
             Assert.True(pages < 24);
-            var reply = JsonSerializer.SerializeToElement(await OptionsOp().HandleAsync(Hello(AgentProtocol.ScopeRead),
+            var reply = JsonSerializer.SerializeToElement(await OptionsOp().HandleAsync(script,
                 Body(cursor is null ? """{"canRun":true}""" : $$"""{"canRun":true,"cursor":"{{cursor}}"}""")), ProtocolJson.Options);
-            Assert.True(ProtocolJson.ByteCount(new { re = long.MaxValue, ok = true, result = reply }) <= AgentBridge.Transport.SecureChannel.MaxMessageBytes);
+            Assert.True(ProtocolJson.ByteCount(new { re = long.MinValue, ok = true, result = reply }) <= AgentBridge.Transport.SecureChannel.MaxMessageBytes);
             seen.AddRange(reply.GetProperty("machines").EnumerateArray().Select(m => m.GetProperty("machine").GetString()!));
             if (!reply.TryGetProperty("next", out var next)) { Assert.True(pages > 0); break; }
             cursor = next.GetString();
