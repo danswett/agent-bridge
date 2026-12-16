@@ -926,8 +926,9 @@ jobs:
           exit $LASTEXITCODE
         # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
         # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
-        # Windows runs nine shards of quality/test-shards-windows.json, generated Dec 12 from main run 49075774981:
-        # 844/833/807/829/1048/805/891/875/807 s serial per shard (Linux keeps quality/test-shards.json's four).
+        # Windows runs nine shards of quality/test-shards-windows.json, regenerated Dec 15 from main runs 49695853555
+        # and 49692295258: 796/781/764/749/923/761/772/739/842 s serial per shard, the two runs' mean (Dec 12's plan
+        # gave 683-1067 s on the same runs). Linux keeps quality/test-shards.json's four.
         # Keep the per-test 5m hang timeout.
         timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 20 }}
         env:
