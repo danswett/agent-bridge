@@ -48,6 +48,20 @@ import Testing
     }
 }
 
+@Test func onlyAnExplicitQueuedReplyIsAcceptedAndInboxQueuesRemainDistinct() {
+    let queued: JSONValue = .object(["outcome": .string("queued"), "reason": .string("accepted")])
+    let delivery = BridgeDeliveryResult(json: queued, isReply: true)
+    #expect(delivery.outcome == .queued)
+    #expect(!delivery.allowsNewAttempt)
+    #expect(delivery.queueStatus == "Queued · Waiting for the session")
+    #expect(BridgeDeliveryResult(json: queued).outcome == .unconfirmed)
+    let inbox: JSONValue = .object(["outcome": .string("queued"), "reason": .string("inbox:provider-admitted")])
+    #expect(BridgeDeliveryResult(json: inbox, isReply: true).queueStatus == "Queued · Delivered to the session inbox")
+    let uncertain: JSONValue = .object(["outcome": .string("unconfirmed"), "stage": .string("queued")])
+    #expect(BridgeDeliveryResult(json: uncertain, isReply: true).queueStatus == nil)
+    #expect(BridgeDeliveryResult(json: uncertain, isReply: true).outcome == .unconfirmed)
+}
+
 @Test func unknownDeliveryAndStopOutcomesNeverClaimSuccess() throws {
     let unknown = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"outcome":"new-host-outcome","reason":"uncertain"}"#.utf8))
     let delivery = BridgeDeliveryResult(json: unknown)
