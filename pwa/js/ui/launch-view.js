@@ -22,7 +22,7 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, checkLaunch } from '../launch.js';
+import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, checkLaunch, classifyRefusal } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
 import { TUNING, goneNote, recall, remember } from '../launch-memory.js';
@@ -60,8 +60,9 @@ export const launchPending = (entry) => !!entry && (entry.state === 'sending' ||
 // What a launch's progress or outcome says. tone: progress | ok | warn | bad. session: the id of
 // the session it started, when known; a start without one has no card to open, so it says where
 // to find it.
-export function describeLaunch(entry, { machineName, session = entry?.detail?.session } = {}) {
+export function describeLaunch(entry, { machineName, session = entry?.detail?.session, agentLabel } = {}) {
   const on = machineName ? ` on ${machineName}` : '';
+  const name = machineName || 'The machine';
   switch (entry.state) {
     case 'sending':
       return entry.answer?.transfer
@@ -80,7 +81,7 @@ export function describeLaunch(entry, { machineName, session = entry?.detail?.se
     case 'started':
       return { text: d.launched?.transfer ? `Session brought over and started${how}. The original is still on its machine.` : `Session started${how}.${session ? '' : ' Open it from the list.'}`, tone: 'ok' };
     case 'unconfirmed':
-      return { text: `Launched${how}, but not confirmed${entry.reason ? `: ${sentence(entry.reason)}` : '. Check at the machine.'}`, tone: 'warn' };
+      return { text: `Not confirmed whether the session started${how}${entry.reason ? `: ${sentence(entry.reason)}` : '.'} Check ${machineName || 'at the machine'} before launching again.`, tone: 'warn' };
     case 'busy': {
       // A resume the host holds back while its discovery is held (#1064): the waiting form, not a refusal.
       if (entry.answer?.resume && /^Held:/.test(entry.reason ?? '')) { return { text: `${machineName || 'The machine'} is still finding its sessions. Try Launch again in a moment.`, tone: 'progress' }; }
@@ -89,10 +90,19 @@ export function describeLaunch(entry, { machineName, session = entry?.detail?.se
       const retry = /try again/i.test(reason) ? '' : ' Try again in a moment.';
       return { text: `${prefix}${sentence(reason)}${retry}`, tone: 'warn' };
     }
-    case 'refused':
-      return { text: `Not launched: ${sentence(entry.reason ?? 'the machine refused it')}`, tone: 'bad' };
-    default:
-      return { text: `Couldn't launch${entry.reason ? `: ${sentence(entry.reason)}` : '. Check at the machine.'}`, tone: 'bad' };
+    case 'refused': {
+      const r = classifyRefusal(entry.reason, d.code);
+      const text = r.kind === 'noFolder' ? `Not launched: no approved folder on ${machineName || 'this machine'}.`
+        : r.kind === 'notOffered' ? `Not launched: ${name} doesn't offer ${r.value ?? `that ${r.control}`}.`
+        : r.kind === 'off' ? `${name} isn't taking launches: ${sentence(entry.reason || 'launching is off there')}`
+        : entry.reason ? `Not launched: ${sentence(entry.reason)}` : `Not launched: ${name} gave no reason. Nothing was started.`;
+      return { text, tone: 'bad' };
+    }
+    default: {
+      const agent = agentLabel ?? entry.answer?.agent ?? 'the agent';
+      if (d.code === 'executableNotFound') { return { text: `Couldn't start ${agent}: it isn't installed where ${machineName || 'the machine'} looks.`, tone: 'bad' }; }
+      return { text: `Couldn't start ${agent}${entry.reason ? `: ${sentence(entry.reason)}` : '. Check at the machine.'}`, tone: 'bad' };
+    }
   }
 }
 
@@ -1141,6 +1151,16 @@ export class LaunchPanel {
     // choices shown from before may still list as not.
     // A refusal or failure may be the host saying the form shown, perhaps from the cache, is out of date.
     if (['started', 'unconfirmed', 'refused', 'failed'].includes(entry.outcome) || (entry.outcome === 'busy' && entry.detail?.trust)) { this.refresh(); }
+    // A value no longer offered: its picker takes focus, More options opened for it.
+    const refusal = entry.outcome === 'refused' ? classifyRefusal(entry.reason, entry.detail?.code) : null;
+    if (refusal?.kind === 'notOffered' && this.#open && hostId === this.#target?.hostId) { this.#focusPicker(refusal.control); }
+  }
+
+  #focusPicker(control) {
+    const e = this.els;
+    if (['profile', 'model', 'effort', 'context'].includes(control) && !e.more.open) { e.more.open = true; this.#moreToggled(); }
+    e[control]?.focus();
+    e[control]?.scrollIntoView?.({ block: 'nearest' });
   }
 
   // Jumps to the new session's card, which may arrive (session.upsert) after the outcome.
@@ -1198,7 +1218,7 @@ export class LaunchPanel {
       entry = { ...entry, outcome: 'started', reason: null };
     }
     const gone = entry?.state === 'done' && entry.request === this.#busyEnded;
-    let shown = entry && !gone ? describeLaunch(entry, { machineName: this.#target?.machineName, session }) : { text: '', tone: '' };
+    let shown = entry && !gone ? describeLaunch(entry, { machineName: this.#target?.machineName, session, agentLabel: this.#agent(entry.answer?.agent)?.label }) : { text: '', tone: '' };
     // "Try again in a moment" is over once the moment is (LAUNCH_BUSY_PAUSE_MS); a resume held back
     // while discovery runs is the waiting form (progress), which the machine's own list ends.
     if (entry?.state === 'done' && entry.outcome === 'busy' && shown.tone === 'warn' && this.#busyFor !== entry.request) {

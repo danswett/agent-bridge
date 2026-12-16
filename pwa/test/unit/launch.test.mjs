@@ -9,7 +9,7 @@ import { ago } from '../../js/ui/time.js';
 import { LINGER_READ_MS } from '../../js/ui/receipt.js';
 import { LaunchService } from '../../js/launch-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
-import { approveRoute, checkLaunch, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, MAX_PROMPT } from '../../js/launch.js';
+import { approveRoute, checkLaunch, classifyRefusal, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, MAX_PROMPT } from '../../js/launch.js';
 import { describeLaunch, describeTrust, launchPending, RESUMABLE_INCOMPLETE_NOTE } from '../../js/ui/launch-view.js';
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -223,8 +223,26 @@ test('what a launch says matches its outcome, and a started session says where i
   assert.equal(describeLaunch(done('started'), { session: 's1' }).text, 'Session started.');
   assert.equal(describeLaunch(done('unconfirmed', { reason: 'it is asking whether to trust its folder; answer that at the machine' })).tone, 'warn');
   assert.match(describeLaunch(done('busy', { reason: 'a session is waiting at its trust prompt' })).text, /^Not launched: a session is waiting at its trust prompt\. Try again/);
-  assert.equal(describeLaunch(done('refused', { reason: 'no workspace is approved' })).text, 'Not launched: no workspace is approved.');
   assert.equal(describeLaunch(done('failed', { reason: 'it exited' })).tone, 'bad');
+});
+
+// #7712: a refusal in the person's words, read from the host's code or its fixed phrasing.
+test('a refusal or failure says what it was and what to do next', () => {
+  const done = (outcome, reason, code) => ({ state: 'done', outcome, reason, detail: code ? { code } : {}, answer: { agent: 'copilot' } });
+  const on = { machineName: 'Desk' };
+  for (const [reason, code, text] of [
+    ['no workspace is approved on this machine yet; approve one at the machine', null, 'Not launched: no approved folder on Desk.'],
+    ["model not offered by Desk: 'gpt-x' for Copilot; it offers a, b", null, "Not launched: Desk doesn't offer gpt-x."],
+    ['workspace not offered by Desk; it offers a', null, "Not launched: Desk doesn't offer that workspace."],
+    ["Unknown effort 'max' for Copilot; it offers low", null, "Not launched: Desk doesn't offer max."],
+    ['launching is turned off on this machine', 'kill-switch', "Desk isn't taking launches: launching is turned off on this machine."],
+    ['the prompt names a file', 'bad-argument', 'Not launched: the prompt names a file.'],
+    [null, null, 'Not launched: Desk gave no reason. Nothing was started.'],
+  ]) { assert.deepEqual(describeLaunch(done('refused', reason, code), on), { text, tone: 'bad' }); }
+  assert.deepEqual(classifyRefusal("profile not offered by Desk: 'p' for Copilot; it offers q"), { kind: 'notOffered', control: 'profile', value: 'p' });
+  assert.equal(describeLaunch(done('failed', 'not found', 'executableNotFound'), { ...on, agentLabel: 'Copilot' }).text, "Couldn't start Copilot: it isn't installed where Desk looks.");
+  assert.equal(describeLaunch(done('failed', 'it exited'), on).text, "Couldn't start copilot: it exited.");
+  assert.equal(describeLaunch(done('unconfirmed', null), on).text, 'Not confirmed whether the session started. Check Desk before launching again.');
   assert.equal(describeLaunch({ state: 'waiting' }, { machineName: 'Desk' }).tone, 'progress');
   assert.match(describeLaunch({ state: 'sending' }, { machineName: 'Desk' }).text, /on Desk/);
 });
