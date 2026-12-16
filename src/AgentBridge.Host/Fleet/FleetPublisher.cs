@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
-using AgentBridge.HomeAssistant;
 using AgentBridge.Host.Core;
 using AgentBridge.Protocol;
 
@@ -58,7 +57,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                 // A form is waiting with a form wait under rosterWaitV1 (Decision 4); else the legacy alias, else plain waiting.
                 var state = form is not null ? (!relaySupportsWait && relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
                     : JsonNamingPolicy.CamelCase.ConvertName((s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status).ToString());
-                return (Session: s, Node: HaContract.NodeId(s.Id), Form: form, State: state, Since: form?.AskedAt ?? s.StatusSince);
+                return (Session: s, Node: SessionNodeId.For(s.Id), Form: form, State: state, Since: form?.AskedAt ?? s.StatusSince);
             }).Where(entry =>
                 entry.Node["agent_bridge_".Length..] is { Length: 16 } id
                 && id.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))).ToArray();

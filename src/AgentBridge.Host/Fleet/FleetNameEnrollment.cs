@@ -1,5 +1,4 @@
 using System.Text.Json;
-using AgentBridge.HomeAssistant;
 using AgentBridge.Host.Core;
 
 namespace AgentBridge.Host.Fleet;
@@ -50,7 +49,7 @@ internal sealed class FleetNameEnrollment(ISessionSource source, FleetNames name
                 return "unknown";
             }
             // Registry ids are the host-derived 16-hex form, not the full native session id.
-            var self = HaContract.NodeId(id)["agent_bridge_".Length..];
+            var self = SessionNodeId.For(id)["agent_bridge_".Length..];
             var live = snapshot.Machines.Where(m => m.Online).ToArray();
             if (name.Length > 0 && live.Any(m => FleetSessionIndex.FindName(m.Sessions, name).Any(s =>
                 !(m.Id == machine && (s.Id == id || s.Id == self))))) { return "present"; }

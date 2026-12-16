@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text;
 using AgentBridge.AgentEnvelope;
-using AgentBridge.HomeAssistant;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.AgentReplies;
@@ -155,7 +154,7 @@ public sealed class LiteDeliver(
         if (lane is { } history)
         {
             // A known UUID's authenticated target is history, not renewed node routing.
-            if (history.BoundTarget(request, sender) is { } bound && HaContract.NodeId(bound) == target) { id = bound; }
+            if (history.BoundTarget(request, sender) is { } bound && SessionNodeId.For(bound) == target) { id = bound; }
             var prior = history.Query(request, id, sender);
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
             if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
@@ -494,7 +493,7 @@ public sealed class LiteDeliver(
         Session? found = null;
         foreach (var s in source.Snapshot())
         {
-            if (!string.Equals(HaContract.NodeId(s.Id), target, StringComparison.Ordinal)) { continue; }
+            if (!string.Equals(SessionNodeId.For(s.Id), target, StringComparison.Ordinal)) { continue; }
             if (found is not null && !string.Equals(found.Id, s.Id, StringComparison.Ordinal)) { return null; }
             found = s;
         }
