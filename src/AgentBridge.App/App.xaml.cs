@@ -144,12 +144,18 @@ public partial class App : Application
         IAppAtSignIn atSignIn = installed ? new RunKey(Paths.Exe) : new NoRunKey();
         var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
 
+        Action? setUp = null;
         if (installed)
         {
-            FirstRun(Prefs, SavePrefs, atSignIn);
-            // After a first commit, sign-in starts go through the root aliases (U3); before it, nothing changes.
-            try { StableEntryRoutes.Route(manager!, atSignIn, AppLog.Write); }
-            catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes not changed: {e.Message}"); }
+            // Task Scheduler COM and slot reads, run off the UI thread once the window is under way (StartupChores).
+            var setUpBefore = prefs.SetUp;
+            setUp = () =>
+            {
+                FirstRun(setUpBefore, atSignIn, () => ui.Post(() => SavePrefs(prefs with { SetUp = true })));
+                // After a first commit, sign-in starts go through the root aliases (U3); before it, nothing changes.
+                try { StableEntryRoutes.Route(manager!, atSignIn, AppLog.Write); }
+                catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes not changed: {e.Message}"); }
+            };
             try { ToastActivator.Register(Paths.Exe, Path.Combine(AppContext.BaseDirectory, AppAssets.Logo)); }
             catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException) { AppLog.Write($"toasts not registered: {e.Message}"); }
         }
@@ -320,6 +326,7 @@ public partial class App : Application
 
         if (options.SelfTest is not null)
         {
+            _ = StartupChores.RunAsync(setUp, null, AppLog.Write);
             window.Activate();
             Action<int> finished = code => { ExitCode = code; Quit(); };
             if (options.BadSelfTestShard is { } bad)
@@ -368,7 +375,7 @@ public partial class App : Application
         }
 
         if (!options.Background && !options.ToastActivated) { window.Activate(); }
-        if (!options.Demo) { _ = StartHostAsync(); }
+        _ = StartupChores.RunAsync(setUp, options.Demo ? null : StartHostAsync, AppLog.Write);
 
         // Updates without being asked (AutoUpdater): any installed copy of the real app, whatever
         // its profile, never the demo or a development copy. The first start after one says what
@@ -458,17 +465,18 @@ public partial class App : Application
 
     // The installed app's first run: start at sign-in, both the host and the app, which is what
     // makes it a background service at all. Once; turning either off afterwards sticks.
-    void FirstRun(Func<AppPreferences> prefs, Action<AppPreferences> save, IAppAtSignIn atSignIn)
+    // Off the UI thread: saved is posted back to it.
+    void FirstRun(bool setUp, IAppAtSignIn atSignIn, Action saved)
     {
-        if (prefs().SetUp) { return; }
+        if (setUp) { return; }
         try
         {
             if (manager!.HostInstalled && !manager.StartsAtSignIn) { manager.SetStartAtSignIn(true); }
             atSignIn.Set(true);
-            save(prefs() with { SetUp = true });
+            saved();
         }
-        // Any failure: COM maps HRESULTs onto many exception types, and this runs during launch,
-        // where an escape ends the app before its window opens.
+        // Any failure: COM maps HRESULTs onto many exception types, and an escape would skip the
+        // stable-entry routes after it.
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             AppLog.Write($"first run: start at sign-in not set up: {e.Message}");
