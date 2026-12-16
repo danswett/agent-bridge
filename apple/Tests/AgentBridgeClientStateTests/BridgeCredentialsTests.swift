@@ -14,6 +14,31 @@
             RelayAccount(token: UUID().uuidString, accountId: id, login: "example")
         }
 
+        @Test func savedSignInReadsOnceButAChangedRelayAndReconnectReadFreshAccounts() throws {
+            var reads = 0
+            var saved = account("first")
+            let other = account("second")
+            let store = BridgeCredentials(storage: .keychain, loadAccount: { name, _ in
+                reads += 1
+                return try JSONEncoder().encode(name == "account:\(first)" ? saved : other)
+            })
+            let lookup = try #require(try store.signInLookup(at: first))
+            #expect(try store.account(at: first, reusing: lookup) == saved)
+            #expect(reads == 1)
+            #expect(try store.account(at: second, reusing: lookup) == other)
+            #expect(reads == 2)
+            saved = account("replacement")
+            #expect(try store.account(at: first) == saved)
+            #expect(reads == 3)
+        }
+
+        @Test func aDeniedKeychainReadCannotBecomeAMissingLogin() throws {
+            let absent = BridgeCredentials(storage: .keychain, loadAccount: { _, _ in nil })
+            #expect(try absent.signInLookup(at: first) == nil)
+            let denied = BridgeCredentials(storage: .keychain, loadAccount: { _, _ in throw RelayError.disconnected })
+            #expect(throws: RelayError.disconnected) { try denied.signInLookup(at: first) }
+        }
+
         @Test func ordinaryBuildsSelectTheLoginKeychainOnlyForExplicitAdHocSignatures() {
             typealias Storage = BridgeCredentials.Storage
             #expect(Storage.forMacSignature(nil) == .keychain)

@@ -35,6 +35,9 @@ allow it on **Reconnect**. **Disconnect** keeps the login. **Sign Out**
 removes the login for that relay and keeps the device key for the next sign-in
 with the same account.
 
+When **Sign In** finds a saved login, the app uses that lookup for the
+immediate connection to the same relay. **Reconnect** checks the Keychain again.
+
 Opening GitHub can interrupt sign-in. The app retries a temporary network
 failure with the original device code until it expires. On iPhone and iPad,
 a sign-in completed in the background waits for the app to return before
