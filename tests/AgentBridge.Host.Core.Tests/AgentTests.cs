@@ -376,7 +376,7 @@ public class CodexTests
     const string SizeAsk = """{"questions":[{"header":"Size","id":"size","question":"Which size should the banner be?","options":[{"label":"Small","description":"compact"},{"label":"Large","description":"roomy"}]}]}""";
 
     [Fact]
-    public async Task A_Codex_question_waits_as_a_form_to_answer_at_the_machine_until_its_call_returns()
+    public async Task A_Codex_question_waits_as_a_form_until_its_call_returns()
     {
         using var f = new Fixture();
         var rollout = f.CodexTranscript(Id);
@@ -390,7 +390,8 @@ public class CodexTests
         var waiting = source.Get(Id)!;
         Assert.Equal(SessionStatus.Waiting, waiting.Status);
         var question = waiting.Question!;
-        Assert.Equal(("call9", QuestionKind.Form, true), (question.Id, question.Kind, question.AnswerAtMachine));
+        // One question of distinct options: answered from here (Delivery holds every key to the screen).
+        Assert.Equal(("call9", QuestionKind.Form, (bool?)null), (question.Id, question.Kind, question.AnswerAtMachine));
         // Named by the question's own id, which is what Codex records the answer under; its header as the title.
         var field = Assert.Single(question.Fields);
         Assert.Equal(("size", "Size", FieldType.Choice), (field.Name, field.Title, field.Type));
@@ -402,6 +403,26 @@ public class CodexTests
         Fixture.Append(rollout, Codex.Item(new { type = "function_call_output", call_id = "call9", output = """{"answers":{"size":{"answers":["Large"]}}}""" }, 3));
         await source.RefreshAsync();
         Assert.Null(source.Get(Id)!.Question);
+    }
+
+    // Several questions in one call, a label given twice, or one that reads as Codex's own last row: listed, for the machine.
+    [Theory]
+    [InlineData("""{"questions":[{"id":"a","question":"One?","options":["S","L"]},{"id":"b","question":"Two?","options":["X","Y"]}]}""")]
+    [InlineData("""{"questions":[{"id":"a","question":"One?","options":["S","S"]}]}""")]
+    [InlineData("""{"questions":[{"id":"a","question":"One?","options":["S","None of the above"]}]}""")]
+    public async Task A_Codex_question_the_host_does_not_answer_is_listed_for_the_machine(string arguments)
+    {
+        using var f = new Fixture();
+        var rollout = f.CodexTranscript(Id);
+        f.CodexRegistration(Id, 950, rollout);
+        f.Processes.Run(AgentKind.Codex, 950);
+        Fixture.Append(rollout, Codex.Event(new { type = "task_started" }, 1),
+            Codex.Item(new { type = "function_call", name = "request_user_input", arguments, call_id = "call9" }, 2));
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.True(source.Get(Id)!.Question!.AnswerAtMachine);
     }
 
     // The other question tool, request_user_input_async, is no prompt: it returns at once, prints the question as text and ends

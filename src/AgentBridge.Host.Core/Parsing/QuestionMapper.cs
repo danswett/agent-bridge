@@ -582,10 +582,11 @@ internal static class QuestionMapper
     // message, each question's under its own text, as Claude's do. Codex adds a last row of its own, "None of the above", with
     // notes behind Tab: that is its free text, and it is not offered here yet.
     //
-    // Listed to be answered at the machine, always, for now. Nothing types into this prompt yet, and two things seen at the
-    // keyboard say why it must not be typed into blind: a digit selects that option and submits at once, with no Enter, and
-    // the list wraps, so no number of Ups reaches a known row. Null when it cannot be read as such a question: nothing is
-    // listed for a call the host cannot describe.
+    // One question of distinct options is answered from here (Delivery's CodexQuestion: every key held to the screen, since a
+    // digit selects its option and submits at once, with no Enter, and the list wraps, so no number of Ups reaches a known
+    // row). Anything else is listed to be answered at the machine: several questions at once (how the list moves between them
+    // was not captured), a label given twice, or one reading as Codex's own last row. Null when it cannot be read as such a
+    // question: nothing is listed for a call the host cannot describe.
     public static Question? FromCodexRequestUserInput(string id, JsonElement input, DateTimeOffset askedAt)
     {
         if (Json.Arr(input, "questions") is not { } list) { return null; }
@@ -632,7 +633,8 @@ internal static class QuestionMapper
             Truncated = IsCut(message),
             Fields = fields,
             AskedAt = askedAt,
-            AnswerAtMachine = true,
+            AnswerAtMachine = fields is [{ Options: { } only }] && only.Select(o => o.Value).Distinct(StringComparer.Ordinal).Count() == only.Count
+                && only.All(o => o.Value != "None of the above") ? null : true,
         };
     }
 }
