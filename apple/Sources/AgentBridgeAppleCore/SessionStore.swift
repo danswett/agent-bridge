@@ -19,7 +19,7 @@ public struct SessionStore: Sendable {
         isSynchronized = false
     }
 
-    /// Returns false if a sequence gap requires resubscription.
+    /// Returns false if a sequence gap or invalid snapshot requires resubscription.
     @discardableResult
     public mutating func receive(_ envelope: BridgeEnvelope) -> Bool {
         if let id = envelope.re, id == subscriptionID {
@@ -36,12 +36,7 @@ public struct SessionStore: Sendable {
             let contiguous = lastSequence.map { $0 < Int.max && seq == $0 + 1 } ?? true
             lastSequence = seq
             if !contiguous {
-                snapshot = nil
-                snapshotOrder = []
-                isSynchronized = false
-                let needsRequest = !waitingForSnapshot && subscriptionID == nil
-                waitingForSnapshot = true
-                return !needsRequest
+                return discardSnapshot()
             }
         }
         guard !waitingForSnapshot else { return true }
@@ -70,19 +65,46 @@ public struct SessionStore: Sendable {
             }
         case "sessions.synced":
             guard let snapshot else { return true }
+            guard let data = envelope.data, Self.validDiscovery(data),
+                  data.validIfPresent("live", { $0.array?.allSatisfy { $0.string != nil } == true }),
+                  data.validIfPresent("handles", Self.validHandles) else { return discardSnapshot() }
             // Updates and refreshes preserve the person's place in the list.
             order = order.filter { snapshot[$0] != nil } + snapshotOrder.filter { !order.contains($0) }
             sessions = snapshot
             self.snapshot = nil
             snapshotOrder = []
             isSynchronized = true
-            discoveryHold = envelope.data?["discoveryHeld"]?["reason"]?.string
+            discoveryHold = data["discoveryHeld"]?["reason"]?.string
         case "discovery.changed":
-            discoveryHold = envelope.data?["discoveryHeld"]?["reason"]?.string
+            guard let data = envelope.data, Self.validDiscovery(data) else { return true }
+            discoveryHold = data["discoveryHeld"]?["reason"]?.string
         default:
             break
         }
         return true
+    }
+
+    /// A later event cannot repair a partial list. Keep the last complete
+    /// snapshot and its discovery hold until a new subscription succeeds.
+    private mutating func discardSnapshot() -> Bool {
+        snapshot = nil
+        snapshotOrder = []
+        isSynchronized = false
+        let needsRequest = !waitingForSnapshot && subscriptionID == nil
+        waitingForSnapshot = true
+        return !needsRequest
+    }
+
+    private static func validDiscovery(_ data: JSONValue) -> Bool {
+        guard case .object = data else { return false }
+        return data.validIfPresent("discoveryHeld") { hold in
+            hold["reason"]?.string != nil && hold["agents"]?.array?.allSatisfy { $0.string != nil } == true
+        }
+    }
+
+    private static func validHandles(_ value: JSONValue) -> Bool {
+        guard case let .object(handles) = value else { return false }
+        return handles.values.allSatisfy { $0.protocolInteger != nil }
     }
 
     public var orderedSessions: [BridgeSession] {
