@@ -151,6 +151,25 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(FleetLaunchCommands.FollowWait + AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait, channel.Timeouts[FleetLaunchCommands.WatchOp]);
     }
 
+    // Owner (Dec 15): --resume reopens a stored session in its own folder: no --workspace, and --name is optional (never a fleet name).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Resume_sends_the_session_with_no_workspace_and_refuses_one_given(bool withWorkspace)
+    {
+        var resumed = Guid.NewGuid().ToString("D");
+        string[] flags = ["fleet", "launch", "--request", Request.ToString(), "--agent", "claude", "--permissions", "ask", "--resume", resumed,
+            .. withWorkspace ? new[] { "--workspace", "repo" } : []];
+        FleetLaunchInput? sent = null;
+        var result = await Run(flags, (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty, Generation = 0, Caps = null, Usage = null }) : new { }, ProtocolJson.Options));
+        });
+        if (withWorkspace) { Assert.Equal((2, (FleetLaunchInput?)null), (result.Exit, sent)); return; }
+        Assert.Equal((resumed, "", "resume " + resumed), (sent!.Resume, sent.Workspace, sent.Name));
+    }
+
     [Theory]
     [InlineData(true, 7)]
     [InlineData(false, 7)]

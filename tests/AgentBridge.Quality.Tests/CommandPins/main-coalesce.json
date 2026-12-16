@@ -1,0 +1,6 @@
+{"Order":100,"Args":["--repository","not a repo"],"Code":1,"Text":"Give --repository OWNER/REPO","Usage":[
+  "  main-coalesce [--repository OWNER/REPO]",
+  "      Write the plan job's coalesce output: the earlier main-push ci.yml runs that",
+  "      this run's diff from PLAN_BASE covers, whose product shards haven't started",
+  "      and that no run left running relied on, for the coalesce job to cancel."
+]}

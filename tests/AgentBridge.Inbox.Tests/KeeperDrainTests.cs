@@ -23,16 +23,55 @@ public sealed class KeeperDrainTests : IDisposable
     KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
         KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
 
-    Envelope E(string session = "ls")
+    Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary)
     {
         var bytes = Encoding.UTF8.GetBytes("hi " + ++seq);
         return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, Verb.Append, MessageClass.Normal,
-            Schedule.NextEligibleBoundary, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            schedule, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
             new(OriginKind.Agent, "pc", "s1"));
     }
 
     // Host-side admission: an append to the account store, nothing else.
     static Guid Admit(InboxStore store, Envelope e) { Assert.Equal(S.Queued, store.Admit(e).Receipt!.State); return e.Fields.OperationId; }
+
+    readonly Guid answers = Guid.NewGuid();
+    long answerSeq;
+
+    // A person's answer to question q in turn t1, on the person's own stream.
+    Envelope Answer(Guid q, string session = "ls")
+    {
+        var bytes = Encoding.UTF8.GetBytes("""{"choice":"yes"}""");
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), answers, 1, ++answerSeq, Verb.Answer, MessageClass.Normal,
+            Schedule.NextEligibleBoundary, "t1", 0, q, "application/json", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(OriginKind.Person, "pc", null));
+    }
+
+    // Headless ask_user Q2 (contract §2): the turn holding the next prompt may be waiting on its ask_user form, so a queued answer is dispatched
+    // while the pass waits on that prompt's admission, and an answer to a question no longer open is stale with no effect.
+    [Fact]
+    public async Task An_answer_is_dispatched_while_the_pass_waits_on_a_held_append_and_a_closed_question_is_stale()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var q = Guid.NewGuid();
+        (runtime.Boundary, runtime.Query) = (false, true); // as ACP: prompts are next-turn only; an answer has no schedule capability to need
+        runtime.Open.Add(q);
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var a = Admit(host, E(schedule: Schedule.NextTurn));
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var (answer, closed) = (Admit(host, Answer(q)), Admit(host, Answer(Guid.NewGuid())));
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5)); // the wake while a waits: the answer goes now, not behind a
+        Assert.False(pass.IsCompleted);
+        Assert.Equal([answer], runtime.Answered);
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(answer)!.Value.Receipt.State);
+        Assert.Equal((S.RejectedStale, "stale:question"), (host.Outcome(closed)!.Value.Receipt.State, host.Outcome(closed)!.Value.Receipt.Reason));
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(a)!.Value.Receipt.State);
+        Assert.Equal([answer], runtime.Answered); // never sent twice
+    }
 
     [Fact]
     public async Task A_keeper_drains_only_its_own_session_and_never_marks_another_keepers_live_claim()
@@ -435,12 +474,15 @@ public sealed class KeeperDrainTests : IDisposable
         public TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int FailNegotiations;
         public bool Query;
+        public bool Boundary = true; // off: next-eligible-boundary unsupported, as ACP declares it
         public int FailQueries;
         public int Sends(Guid id) { lock (sends) { return sends.GetValueOrDefault(id); } }
+        public readonly HashSet<Guid> Open = [];
+        public readonly List<Guid> Answered = [];
         public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Interlocked.Decrement(ref FailNegotiations) >= 0
             ? Task.FromException<Negotiation>(new IOException("runtime not ready"))
             : Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
-            .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
+            .Where(c => (Query || c != Cap.DurableIngestionQuery) && (Boundary || c != Cap.NextEligibleBoundary)).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>(Open))));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
             lock (sends) { sends[e.Fields.OperationId] = sends.GetValueOrDefault(e.Fields.OperationId) + 1; Order.Add(e.Fields.OperationId); }
@@ -456,7 +498,11 @@ public sealed class KeeperDrainTests : IDisposable
             : Task.FromResult(Sends(id) == 0 ? new AdapterResult(Outcome.Evidence, ProvenNoEffect: true) : new AdapterResult(Outcome.Unknown));
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
-        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct)
+        {
+            lock (sends) { Answered.Add(e.Fields.OperationId); }
+            return Task.FromResult(new AdapterResult(Outcome.Answered, "accept", State: S.ProviderAdmitted));
+        }
         public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
         public Task QuiesceAsync(CancellationToken ct) => Task.CompletedTask;
         public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => Task.CompletedTask;
