@@ -17,8 +17,8 @@ static class MachineNameScan
               Fail when a line the change adds names a fleet machine (MachineNameScanTests'
               and NeutralMachineNameTests' rules), with a GitHub error per file:line.
         """;
-    /// <summary>MachineNameScanTests' shapes: a numbered VM (also inside an underscore slug) or the owner's name as a prefix.</summary>
-    internal static readonly Regex RepoNames = new(@"(?<![a-z0-9])vm[1-9]\d*(?![a-z0-9])|\bdswett-[a-z0-9]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    /// <summary>MachineNameScanTests' shapes: a numbered VM (also inside an underscore slug), the owner's name as a prefix, or the desktop's full hostname (Chief m285: full hostnames only, so the bracket keeps this line from naming it).</summary>
+    internal static readonly Regex RepoNames = new(@"(?<![a-z0-9])vm[1-9]\d*(?![a-z0-9])|\bdswett-[a-z0-9]|\bdasdes[k]\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     /// <summary>Areas a later #2643 slice still has to clean; the list only shrinks (MachineNameScanTests).</summary>
     internal static readonly string[] NotYetCleaned = ["design/", "docs/design/", "pwa/", "tools/ha-contract/"];
     /// <summary>NeutralMachineNameTests' pattern, spelled as it is there.</summary>

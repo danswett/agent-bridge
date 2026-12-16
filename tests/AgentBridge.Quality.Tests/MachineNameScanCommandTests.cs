@@ -3,7 +3,7 @@ namespace AgentBridge.Quality.Tests;
 public sealed class MachineNameScanCommandTests
 {
     // Built at run time, so this file names no machine itself (MachineNameScanTests scans it too).
-    static readonly string Vm = "V" + "M5", Owner = "dswett" + "-box", Cloud = "C" + "PC-x";
+    static readonly string Vm = "V" + "M5", Owner = "dswett" + "-box", Cloud = "C" + "PC-x", Desk = "DAS" + "DESK";
 
     static string Diff(string path, int start, params string[] added) =>
         $"diff --git a/{path} b/{path}\nindex 1..2 100644\n--- a/{path}\n+++ b/{path}\n@@ -{start},0 +{start},{added.Length} @@\n"
@@ -37,6 +37,10 @@ public sealed class MachineNameScanCommandTests
         Assert.True(MachineNameScan.Names("docs/x.md", Vm));
         // Synthetic vm0X ids and a VM inside a longer word are fine for the repository rule...
         Assert.False(MachineNameScan.Names("src/a.cs", "vm0" + "2 and avm5x"));
+        // The desktop is caught by its full hostname in any case, never by a bare word or inside a longer one.
+        Assert.True(MachineNameScan.Names("docs/x.md", $"moved to {Desk.ToLowerInvariant()}."));
+        Assert.True(MachineNameScan.Names("src/a.cs", Desk));
+        Assert.False(MachineNameScan.Names("src/a.cs", $"home and {Desk}s and x{Desk}"));
         // ...but the neutral-name rule (app, host, core and protocol tests) is wider, fixtures included.
         Assert.True(MachineNameScan.Names("tests/AgentBridge.Host.Tests/Fixtures/a.cs", Cloud));
         Assert.True(MachineNameScan.Names("tests/AgentBridge.App.Tests/a.cs", "avm5x".ToUpperInvariant()));
