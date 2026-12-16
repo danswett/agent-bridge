@@ -123,6 +123,9 @@ jobs:
       main-spill: ${{ steps.main-spill.outputs.main-spill }}
       # Earlier main-push run ids the coalesce job cancels (main-coalesce step); empty elsewhere.
       coalesce: ${{ steps.main-coalesce.outputs.coalesce }}
+      # 'true' on a pull request, or a main push with AB_CI_COMPLETE_ON_RELEASE true, while a release of main is in flight, 'false'
+      # while none is (release-in-flight step); empty elsewhere or when the read failed.
+      release: ${{ steps.release-in-flight.outputs.release }}
     steps:
       # On the release pool's Windows runners, bash must be Git's, not WSL's launcher in System32 (as in product-complete).
       - name: Git's bash for the release check
@@ -446,6 +449,36 @@ jobs:
         if: steps.main-spill.outputs.main-spill == 'true'
         timeout-minutes: 1
         run: echo "main-spill=true"
+      # While a release of main is in flight, a pull request runs fewer product shards at once (AB_CI_PR_RELEASE_MAX_PARALLEL), so
+      # the release's hosted jobs aren't queued behind it (Dec 16: release 49731133829's hosted shards waited 35+ minutes behind a
+      # PR burst). On a main push with AB_CI_COMPLETE_ON_RELEASE true, product-complete takes the release pool while none is (Dec 16:
+      # ab-ci-main's shards held product-complete 8-33 min while ab-ci-release sat idle); nothing checks that pool is online, so
+      # clearing the variable is the remedy while it isn't. The same test as runner-pool's release hold: a Release dev, train or
+      # critical dispatch of main, not completed, started or re-run in the last 3 hours. Run data only (actions: read); a failed
+      # read writes nothing, so nothing changes.
+      - name: Release of main in flight
+        id: release-in-flight
+        if: github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_COMPLETE_ON_RELEASE == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          $runs = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&per_page=100")
+          if ($LASTEXITCODE -ne 0) { throw 'dispatch runs unreadable' }
+          $since = [DateTimeOffset]::UtcNow.AddHours(-3)
+          $releases = @((($runs -join "`n") | ConvertFrom-Json).workflow_runs | Where-Object {
+            $_.status -ne 'completed' -and "$($_.display_title)" -match '^Release (dev|train|critical) ' -and
+              [DateTimeOffset]$(if ($_.run_started_at) { $_.run_started_at } else { $_.created_at }) -gt $since
+          })
+          "release=$(if ($releases.Count) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
+      # Records it where a later run's main-spill reads it, like the spill marker: this run's product-complete doesn't use ab-ci-main.
+      - name: Product-complete on the release pool
+        if: github.event_name == 'push' && steps.release-in-flight.outputs.release == 'false'
+        timeout-minutes: 1
+        run: echo "release=false"
       # Merge-burst coalescing (docs/design/ci-runners.md, "Burst coalescing"): with AB_CI_COALESCE true, list the earlier main-push
       # runs this run's diff covers whose product shards haven't started and that no run left running relied on. Plan's token stays
       # read-only; the coalesce job cancels them. A failed read lists none.
@@ -769,7 +802,8 @@ jobs:
       fail-fast: false
       # Leave hosted capacity for main and app jobs; every selected shard still runs. AB_CI_PR_MAX_PARALLEL (1-13, unset 7)
       # sheds a burst: Dec 15, 41 hosted jobs (the cap of 40) starved Merge rule's hosted evaluate (docs/design/ci-runners.md).
-      max-parallel: ${{ github.event_name == 'pull_request' && fromJSON(vars.AB_CI_PR_MAX_PARALLEL || '7') || 13 }}
+      # While a release of main is in flight (plan's release output), AB_CI_PR_RELEASE_MAX_PARALLEL (1-13, unset 3) replaces it.
+      max-parallel: ${{ github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.release == 'true' && (vars.AB_CI_PR_RELEASE_MAX_PARALLEL || '3') || vars.AB_CI_PR_MAX_PARALLEL || '7') || 13 }}
       matrix:
         os: ${{ fromJSON(needs.plan.outputs.product-os) }}
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
@@ -1108,9 +1142,11 @@ jobs:
     needs: [plan, product]
     if: always()
     # main_green waits on this job, a minute of work that queued 8-14 min for a hosted runner behind the shards and app jobs
-    # (Dec 14). A push to main runs it on main's own pool, as plan does, unless plan spilled the run (main-spill); a release dispatch
-    # of main with use_ab_ci takes the release pool (ab-ci-release) while AB_CI_SELF_HOSTED is on; everything else stays hosted.
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && needs.plan.outputs.main-spill != 'true' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    # (Dec 14). A push to main runs it on the release pool (ab-ci-release) while plan read no release of main in flight
+    # (AB_CI_COMPLETE_ON_RELEASE true), spilled or not (Dec 16: it queued 8-33 min behind ab-ci-main's shards while the release pool sat idle); otherwise on main's own pool, as
+    # plan does, unless plan spilled the run (main-spill). A release dispatch of main with use_ab_ci takes the release pool while
+    # AB_CI_SELF_HOSTED is on; everything else stays hosted.
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && (needs.plan.outputs.main-spill != 'true' || needs.plan.outputs.release == 'false') && fromJSON((github.event_name == 'workflow_dispatch' || needs.plan.outputs.release == 'false') && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
       PLAN_RESULT: ${{ needs.plan.result }}

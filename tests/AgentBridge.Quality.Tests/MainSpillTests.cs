@@ -27,14 +27,20 @@ public sealed class MainSpillTests
 
     static string Jobs(params (string Name, string Status, string Label)[] jobs) => Jobs(false, jobs);
 
-    static string Jobs(bool spilled, params (string Name, string Status, string Label)[] jobs) => JsonSerializer.Serialize(new
+    static string Jobs(bool spilled, params (string Name, string Status, string Label)[] jobs) => Jobs(spilled, false, jobs);
+
+    static string Jobs(bool spilled, bool releasePool, params (string Name, string Status, string Label)[] jobs) => JsonSerializer.Serialize(new
     {
         total_count = jobs.Length,
         jobs = jobs.Select(j => new
         {
             name = j.Name, status = j.Status, labels = new[] { j.Label },
             steps = j.Name == "plan"
-                ? new[] { new { name = MainSpill.Marker, conclusion = spilled ? "success" : "skipped" } }
+                ? new[]
+                {
+                    new { name = MainSpill.Marker, conclusion = spilled ? "success" : "skipped" },
+                    new { name = MainSpill.ReleaseMarker, conclusion = releasePool ? "success" : "skipped" },
+                }
                 : [],
         }),
     });
@@ -80,6 +86,16 @@ public sealed class MainSpillTests
         Assert.False(MainSpill.HoldsPool(Jobs(true, ("plan", "completed", Main), (Shard7, "in_progress", "windows-latest"),
             ("quality-gate", "queued", Hosted))));
         Assert.False(MainSpill.HoldsPool(Jobs(("plan", "in_progress", Hosted), (Shard7, "in_progress", "windows-latest"))));
+    }
+
+    [Fact]
+    public void A_run_whose_product_complete_takes_the_release_pool_holds_it_only_through_pool_jobs()
+    {
+        Assert.False(MainSpill.HoldsPool(Jobs(false, true, ("plan", "completed", Main), (Shard7, "completed", Main),
+            (Shard2, "in_progress", "windows-latest"))));
+        Assert.True(MainSpill.HoldsPool(Jobs(false, true, ("plan", "completed", Main), (Shard7, "in_progress", Main),
+            (Shard2, "in_progress", "windows-latest"))));
+        Assert.True(MainSpill.HoldsPool(Jobs(false, true, ("plan", "in_progress", Main))));
     }
 
     [Fact]
@@ -203,6 +219,10 @@ public sealed class MainSpillTests
         var marker = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>()
             .Single(s => s.Children.TryGetValue("name", out var name) && name.ToString() == MainSpill.Marker);
         Assert.Equal("steps.main-spill.outputs.main-spill == 'true'", marker["if"].ToString());
+        var releaseMarker = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>()
+            .Single(s => s.Children.TryGetValue("name", out var name) && name.ToString() == MainSpill.ReleaseMarker);
+        // Exactly when product-complete's runs-on picks ab-ci-release on a push (RunnerRouting.CompletePools).
+        Assert.Equal("github.event_name == 'push' && steps.release-in-flight.outputs.release == 'false'", releaseMarker["if"].ToString());
         Assert.StartsWith("(needs.plan.outputs.main-spill != 'true' && (", RunnerRouting.ProductCapacity, StringComparison.Ordinal);
     }
 

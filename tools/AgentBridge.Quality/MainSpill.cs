@@ -32,6 +32,8 @@ static class MainSpill
     const string Pool = "ab-ci-main";
     /// <summary>The ci.yml plan step that runs only when main-spill wrote true.</summary>
     internal const string Marker = "Main spilled this run hosted";
+    /// <summary>The ci.yml plan step that runs only when this run's product-complete takes the release pool, not this one.</summary>
+    internal const string ReleaseMarker = "Product-complete on the release pool";
 
     [QualityCommand("main-spill", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
@@ -101,7 +103,9 @@ static class MainSpill
     /// every shard finishes. A shard still waiting for a runner puts that product-complete far off, so the run
     /// doesn't count (Dec 16: such runs held the count at the threshold while hosted runners were saturated, every newer
     /// run spilled onto that same hosted queue and ab-ci-main sat idle).
-    /// Plan's <see cref="Marker"/> step succeeds only in a run that spilled, whose remaining hosted jobs don't hold the pool.
+    /// Plan's <see cref="Marker"/> step succeeds only in a run that spilled, whose remaining hosted jobs don't hold the pool, and
+    /// its <see cref="ReleaseMarker"/> step only in one whose product-complete runs on ab-ci-release, which then holds it only
+    /// through jobs labelled ab-ci-main.
     /// A run whose plan ran hosted (self-hosted CI off) never holds it.
     /// </summary>
     internal static bool HoldsPool(string json)
@@ -117,9 +121,10 @@ static class MainSpill
         // A main push's plan is on the pool exactly when self-hosted CI is on; a hosted plan means nothing in the run uses it.
         if (!OnPool(plan)) return false;
         if (!Done(plan) || all.Any(j => !Done(j) && OnPool(j))) return true;
-        var spilled = plan.TryGetProperty("steps", out var steps) && steps.ValueKind == JsonValueKind.Array
-            && steps.EnumerateArray().Any(s => s.GetProperty("name").GetString() == Marker && s.GetProperty("conclusion").GetString() == "success");
+        var steps = plan.TryGetProperty("steps", out var list) && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray().ToList() : [];
+        bool Succeeded(string name) => steps.Any(s => s.GetProperty("name").GetString() == name && s.GetProperty("conclusion").GetString() == "success");
+        if (Succeeded(Marker) || Succeeded(ReleaseMarker)) return false;
         var shards = all.Where(j => j.GetProperty("name").GetString()?.StartsWith("product (", StringComparison.Ordinal) == true && !Done(j)).ToList();
-        return !spilled && shards.Count > 0 && shards.All(j => j.GetProperty("status").GetString() == "in_progress");
+        return shards.Count > 0 && shards.All(j => j.GetProperty("status").GetString() == "in_progress");
     }
 }
