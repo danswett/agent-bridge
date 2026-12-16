@@ -164,6 +164,16 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         }
     }
 
+    // A Submitted ring whose keys are done and whose proof window is still open: the pump reads its transcript on a session change.
+    internal bool AwaitingSighting(string session)
+    {
+        lock (store.SessionLock(session))
+        {
+            return journal.Rings(session).FirstOrDefault(r => r.Pending) is { } ring && submitted.ContainsKey(ring.Id) &&
+                lastKey.TryGetValue(ring.Id, out var key) && key != DateTimeOffset.MaxValue && time.GetUtcNow() - key < SubmitProof;
+        }
+    }
+
     // A consumed user message: it settles at most one ring and changes no message state.
     internal bool Sighted(DoorbellTarget target, string consumed, long position)
     {

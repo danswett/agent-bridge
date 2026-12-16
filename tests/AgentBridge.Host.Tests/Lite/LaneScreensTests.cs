@@ -109,6 +109,22 @@ public sealed class LaneScreensTests
         }
     }
 
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_failed_console_read_logs_its_closed_cause_never_the_injectors_words(bool threw)
+    {
+        var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1) with { ProcessId = 100 }] };
+        source.Binding = _ => new(100, clock.GetUtcNow());
+        var lines = new List<string>();
+        var screens = LaneScreens.Create(source, new Screen(() => threw ? throw new IOException("C:\\Users\\someone\\pipe")
+            : Task.FromResult(new ConsoleScreen(null, AgentBridge.Host.Delivery.Windows.WorkerInjector.Explain("output", 1450)))), clock, lines.Add);
+        await screens.RefreshAsync(source.Sessions[0].Id);
+        var line = Assert.Single(lines);
+        Assert.EndsWith(threw ? "footer=unreadable error=IOException" : "footer=unreadable problem=screen-failed code=1450", line);
+        Assert.DoesNotContain("someone", line);
+        Assert.Equal(" problem=inbox-owned", LaneScreens.Problem(AgentBridge.Host.InboxOwnedConsoleFence.Refusal));
+        Assert.Equal(" problem=other", LaneScreens.Problem("words no one wrote here"));
+    }
+
     sealed class Screen(Func<Task<ConsoleScreen>> read) : IConsoleInjector
     {
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => read();

@@ -101,6 +101,20 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         };
     }
 
+    internal bool AwaitingSighting(string session) => ringer.AwaitingSighting(session);
+
+    // Chief S54: keyless. Only the rung incarnation's transcript is read and only the ring's own words settle it; anything else
+    // (another prompt, an unknown read, a new incarnation) is left to Settle at the next pass.
+    internal bool Sight(string session)
+    {
+        if (journal.Rings(session).FirstOrDefault(r => r.Pending) is not { } ring) { return false; }
+        var rung = new DoorbellTarget(session, ring.Pid, ring.StartedAt);
+        if (Current is not null && Current(session) != rung) { return false; }
+        if (Seen?.Invoke(rung) is not { Text: { } text } seen || !ringer.Sighted(rung, text, seen.Position)) { return false; }
+        clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _);
+        return true;
+    }
+
     // Called under dispatch admission and the scheduler's settings fence, before typed expiry or reservation.
     // True defers this pass after a TTL batch; the move must wait for another journal millisecond. The store's own
     // refusal decides it, not a fresh clock read, so a clock tick during expiry persistence cannot let typed expiry run.

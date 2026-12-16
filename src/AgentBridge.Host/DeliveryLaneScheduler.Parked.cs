@@ -16,6 +16,15 @@ internal sealed partial class DeliveryLaneScheduler
     // #6858: a lingering watch is not pending work; the pump looks for it, keyless and with no console refresh, when its session changes.
     internal bool Lingering(string session) { lock (sync) { return watched.Exists(w => w.Session == session); } }
     internal Task ObserveLingeringAsync(string session) => ObserveAsync(session);
+    // Chief S54: a Submitted ring inside its proof window is not pending work either, but a session change looks for its sighting the
+    // same way (its transcript only, no key and no console refresh), so a prompt the agent took at once does not park the lane.
+    internal bool Sighting(string session) => Mailbox?.AwaitingSighting(session) == true;
+    internal void ObserveSighting(string session)
+    {
+        if (Mailbox is not { } mail) { return; }
+        try { mail.Sight(session); }
+        finally { lock (sync) { LatchJournalUncertainty(); } }
+    }
     internal bool CanResume(string session) { lock (sync) { return parked.ContainsKey(session); } }
     const string TypedUnconfirmed = "typed-unconfirmed";
     // Audit item 3: a typed send with no resume of its own waits for a positive empty composer read that began after the

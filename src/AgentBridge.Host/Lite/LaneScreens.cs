@@ -101,8 +101,8 @@ internal sealed class LaneScreens
         if (source.GetForDelivery(session) is not { } found || source.ProcessOf(session) is not { } process) { return (null, null, "unknown"); }
         ConsoleScreen screen;
         try { screen = await injector.ReadScreenAsync(process.Id, cancellationToken); }
-        catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return (null, null, "unreadable"); }
-        if (screen.Rows is not { } rows) { return (null, null, "unreadable"); }
+        catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return (null, null, $"unreadable error={e.GetType().Name}"); }
+        if (screen.Rows is not { } rows) { return (null, null, "unreadable" + Problem(screen.Problem)); }
         var readings = Map(found, rows);
         var footer = found.Agent == AgentKind.Copilot ? CopilotFooter(rows) : "unknown";
         // #6307 requirement 3: a Copilot box the host could not check keeps a redacted sample; a box read as a draft, shell or vim does not.
@@ -113,6 +113,24 @@ internal sealed class LaneScreens
     // #6307: an idle box with an unknown footer names which row kept it from reading as Copilot's own.
     internal static string CopilotFooter(IReadOnlyList<string> rows) => SubmitGuard.ReadCopilot(rows) is var screen
         && screen.State is { Main: false } state ? $"unknown anchor={CopilotInputBoxReader.Unanchored(rows, state)}" : screen.Footer;
+
+    // Chief S54: a console read that failed outright has no rows to sample, so its cause is the evidence. Like the rest of the
+    // deferral line it is a closed reading: the injector's problem is named by its kind and error number, never its words.
+    static readonly (string Sign, string Kind)[] Problems =
+    [
+        ("inputOwner = inbox", "inbox-owned"), ("injector could not start", "injector-not-started"), ("injector is missing", "injector-missing"),
+        ("garbled", "garbled"), ("stopped responding", "injector-timeout"), ("stopped before reading", "injector-exited"),
+        ("administrator", "elevated"), ("no console", "no-console"), ("reach the session's console", "attach-failed"),
+        ("console input", "input-failed"), ("cannot read", "unsupported"), ("screen changed", "screen-changed"), ("read the session's screen", "screen-failed"),
+    ];
+    internal static string Problem(string? problem)
+    {
+        if (problem is null) { return ""; }
+        var kind = Problems.FirstOrDefault(p => problem.Contains(p.Sign, StringComparison.Ordinal)).Kind ?? "other";
+        var at = problem.IndexOf("(error ", StringComparison.Ordinal);
+        var code = at < 0 ? "" : string.Concat(problem.Skip(at + 7).TakeWhile(char.IsAsciiDigit).Take(10));
+        return $" problem={kind}{(code.Length > 0 ? $" code={code}" : "")}";
+    }
 
     // Unsafe/unreadable is unknown, never evidence of a person's draft.
     internal static (bool? Idle, bool? Empty) Map(Session session, IReadOnlyList<string> rows)

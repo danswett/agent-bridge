@@ -338,6 +338,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal string[] PendingTargets() => Built?.PendingTargets() ?? [];
     internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);
     internal bool Lingering(string session) => Built?.Lingering(session) == true;
+    internal bool Sighting(string session) => Built?.Sighting(session) == true;
 
     internal QueueDeferral? ReadDeferral(string session)
     {
