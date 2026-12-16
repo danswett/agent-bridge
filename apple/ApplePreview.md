@@ -19,3 +19,7 @@ Load older turns from the connected host in pages. A pending message can show th
 ## Reading a conversation
 
 Open a session to see its prompt, response and earlier messages in one scrolling view. Host capabilities determine which details can load. Approval cards continue to show their literal source. The reading preference controls reasoning and tools.
+
+## Inline replies
+
+When the connected session accepts replies, compose below the transcript. Each draft stays with its session. A reconnect clears staged files and calls out the need to attach them again. Open Session actions to check receipts, answer questions or end the session. Repeat prompts apply to the inline field too.

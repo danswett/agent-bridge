@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SessionWorkbench: View {
     @Bindable var store: BridgeStore
+    @State private var focusRequest = UUID()
     @State private var search = ""
     @State private var showingConnection = false
     @State private var showingMachines = false
@@ -168,30 +169,42 @@ struct SessionWorkbench: View {
 
     private func detail(_ entry: SessionEntry) -> some View {
         let answerAvailable = canAnswer(entry)
-        return SessionDetail(session: entry.session, readOnlyReason: entry.host?.readOnlyReason,
-                             machineName: entry.machineName, canAnswer: answerAvailable,
-                             onLoadHistory: entry.host.map { host in
-                                 { @MainActor @Sendable id in
-                                     // Leaving the detail must not cancel the shared transport.
-                                     try await Task { try await host.call("session.get", data: ["id": .string(id)]) }.value
-                                 }
-                             }, onLoadDelegate: delegateLoader(for: entry), onAskMainToStop: delegateStopDraft(for: entry),
-                             historyHost: entry.ended ? nil : entry.host.flatMap { $0.can("sessions.history") ? $0 : nil },
-                             queueHost: entry.host, ended: entry.ended)
-            .id(entry.id)
-            .toolbar {
-                if let host = entry.host, !entry.ended {
-                    ToolbarItem {
-                        Button(entry.session.question == nil ? "Reply / Actions" : answerAvailable ? "Answer" : "View Question", systemImage: entry.session.question == nil ? "paperplane" : "questionmark.bubble") { showingActions = true }
-                            .disabled(!host.isLive)
-                    }
+        return VStack(spacing: 0) {
+            SessionDetail(session: entry.session, readOnlyReason: entry.host?.readOnlyReason,
+                          machineName: entry.machineName, canAnswer: answerAvailable,
+                          onLoadHistory: entry.host.map { host in
+                              { @MainActor @Sendable id in
+                                  // Leaving the detail must not cancel the shared transport.
+                                  try await Task { try await host.call("session.get", data: ["id": .string(id)]) }.value
+                              }
+                          }, onLoadDelegate: delegateLoader(for: entry), onAskMainToStop: delegateStopDraft(for: entry),
+                          historyHost: entry.ended ? nil : entry.host.flatMap { $0.can("sessions.history") ? $0 : nil },
+                          queueHost: entry.host, ended: entry.ended)
+            if let host = entry.host, !entry.ended {
+                SessionComposer(store: store, host: host, session: entry.session, connection: host.connectionID,
+                                focusRequest: focusRequest, canAnswer: answerAvailable, showActions: { showingActions = true })
+                    .id(host.connectionID)
+            }
+        }
+        #if os(macOS)
+        .background(Color(nsColor: .textBackgroundColor))
+        #endif
+        .id(entry.id)
+        .toolbar {
+            if let host = entry.host, !entry.ended,
+               entry.session.question != nil || host.can("sessions.stop") || host.attempts["session:\(entry.session.id)"] != nil || host.attempts["stop:\(entry.session.id)"] != nil
+            {
+                ToolbarItem {
+                    Button("Session actions", systemImage: "ellipsis") { showingActions = true }
+                        .labelStyle(.iconOnly).help("Session actions")
                 }
             }
-            .sheet(isPresented: $showingActions) {
-                if let host = entry.host {
-                    SessionActions(sessionID: entry.session.id, store: store, host: host).id(entry.id)
-                }
+        }
+        .sheet(isPresented: $showingActions) {
+            if let host = entry.host {
+                SessionActions(sessionID: entry.session.id, host: host).id(entry.id)
             }
+        }
     }
 
     private func canAnswer(_ entry: SessionEntry) -> Bool {
