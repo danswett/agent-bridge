@@ -114,19 +114,36 @@ public struct BridgeStopResult: Sendable, Equatable {
     }
 }
 
+/// Keep this in step with AgentBridge.Protocol/Invisible.cs. Input handlers can
+/// discard an entire prefix, including marks that Swift groups into a Character.
+enum Invisible {
+    static func first(_ text: String) -> Unicode.Scalar? {
+        text.unicodeScalars.first { scalar in
+            let properties = scalar.properties
+            guard !properties.isWhitespace, !properties.isDefaultIgnorableCodePoint, scalar.value != 0x2800 else { return false }
+            switch properties.generalCategory {
+            case .control, .format, .unassigned, .nonspacingMark, .spacingMark, .enclosingMark:
+                return false
+            default:
+                return true
+            }
+        }
+    }
+}
+
 enum BridgeOperationValidation {
     static func require(_ capability: String, in capabilities: Set<String>) throws {
         guard capabilities.contains(capability) else { throw BridgeOperationError("This machine does not offer that action.") }
     }
 
     static func blank(_ text: String) -> Bool {
-        text.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }
+        Invisible.first(text) == nil
     }
 
     static func prompt(_ text: String, allowEmpty: Bool) throws {
-        guard allowEmpty || !blank(text) else { throw BridgeOperationError("Enter a message or attach a file.") }
+        let first = Invisible.first(text)
+        guard allowEmpty || first != nil else { throw BridgeOperationError("Enter a message or attach a file.") }
         guard text.utf8.count <= 16 * 1024 else { throw BridgeOperationError("The message is longer than 16 KiB.") }
-        let first = text.unicodeScalars.first { !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.controlCharacters.contains($0) }
         guard first != "/", first != "!" else { throw BridgeOperationError("Messages cannot begin with / or !. Type commands at the machine.") }
     }
 
