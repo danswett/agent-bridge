@@ -477,8 +477,9 @@ public sealed partial class LaunchViewModel : Observable
         {
             try
             {
+                var asked = cache.Generation;
                 var read = await m.Host.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: OptionsTimeout);
-                cache.Offer(read);
+                cache.Offer(read, asked);
                 got = Known(read);
             }
             catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException) { failed = e.Message; }

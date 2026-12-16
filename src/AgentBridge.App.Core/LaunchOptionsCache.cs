@@ -13,6 +13,8 @@ public sealed class LaunchOptionsCache
     int? answered;
     int? announced;
     bool stale = true;
+    // Turned over by each drop and each gap in the host's events: a read asked before one is drawn, never trusted as fresh.
+    int generation;
 
     // A notice that made what is held stale; raised on the thread the notice was handed to (the UI thread, by HostConnection).
     public event Action? Changed;
@@ -21,14 +23,18 @@ public sealed class LaunchOptionsCache
 
     public bool Fresh(bool announces) { lock (gate) { return announces && options is not null && !stale; } }
 
-    // An answer read now: fresh unless a notice since named another version (a read already on its way when the change came).
-    public void Offer(LaunchOptions got)
+    // What a read takes before it asks, and hands back to Offer.
+    public int Generation { get { lock (gate) { return generation; } } }
+
+    // An answer read now (asked at that generation): fresh unless a notice since named another version (a read already on its way when
+    // the change came), or the link dropped or the events gapped after it was asked.
+    public void Offer(LaunchOptions got, int asked)
     {
         lock (gate)
         {
             options = got;
             answered = got.Version;
-            stale = announced is { } version && got.Version != version;
+            stale = asked != generation || announced is { } version && got.Version != version;
         }
     }
 
@@ -45,5 +51,12 @@ public sealed class LaunchOptionsCache
     }
 
     // The link dropped: what is held is still drawn, but asked for again before it is trusted.
-    public void Lost() { lock (gate) { stale = true; announced = null; } }
+    public void Lost() { lock (gate) { stale = true; announced = null; generation++; } }
+
+    // The host's events gapped (HostConnection resubscribes), so a notice may have been lost: asked for again, at once if it is shown.
+    public void Gap()
+    {
+        lock (gate) { stale = true; generation++; }
+        Changed?.Invoke();
+    }
 }
