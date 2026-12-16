@@ -199,7 +199,7 @@ public static class FleetLaunchCommands
                 if (value.Length == 0 || value.Contains('\0')) { Invalid(); }
                 promptFile = value;
             }
-            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent"
+            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent" or "--resume"
                 or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role" or "--claim")
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
             else { Invalid(); }
@@ -208,6 +208,13 @@ public static class FleetLaunchCommands
         {
             // Phase 1 is grantless (#6381): no --grant is the all-zero grant. A missing required flag is named, not a bare JsonException.
             values.TryAdd("grant", Guid.Empty);
+            // --resume (owner, Dec 15) reopens a stored session in its own folder: no --workspace, and --name is optional (never a fleet name).
+            if (values.GetValueOrDefault("resume") is string resumed)
+            {
+                if (values.ContainsKey("workspace")) { throw new ArgumentRefused("--resume reopens the session in its own folder; leave out --workspace"); }
+                values["workspace"] = "";
+                values.TryAdd("name", "resume " + resumed);
+            }
             if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}"); }
         }        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null)
             || promptFile is not null && values.ContainsKey("prompt")) { Invalid(); }

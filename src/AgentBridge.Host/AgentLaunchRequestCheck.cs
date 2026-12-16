@@ -16,7 +16,8 @@ public static class AgentLaunchRequestCheck
             if (!names.Add(field.Name)) { return "The agent launch request contains a duplicate field."; }
             switch (field.Name)
             {
-                case "resume": return "An agent launch cannot set resume.";
+                // Owner (Dec 15): an ungranted fleet launch reopens a stored session; the launch service refuses one that is live.
+                case "resume": if (!fleet) { return "An agent launch cannot set resume; an ungranted fleet launch can."; } break;
                 case "transfer": return "An agent launch cannot set transfer.";
                 case "attachments": return "An agent launch cannot set attachments.";
                 case "extraArgs": return "An agent launch cannot set extraArgs.";

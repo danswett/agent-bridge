@@ -261,6 +261,17 @@ public sealed class McpToolsTests
         if (watched == "watch-refused") { Assert.Contains("did not answer", (string?)answer["reason"]); }
     }
 
+    // Owner (Dec 15): launch_agent_session resumes a stored session by its id, with no workspace, as fleet launch --resume.
+    [Fact]
+    public async Task A_launch_resumes_a_stored_session_with_no_workspace()
+    {
+        var host = new FakeHost { Answer = (op, d) => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(
+            Guid.Parse((string)d!["request"]!), Guid.Empty, 0, new(LaunchOutcome.Started) { Session = "s9" }, "ask", true, null, null), ProtocolJson.Options) };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), new JsonObject { ["agent"] = "copilot", ["resume"] = "s9" });
+        var data = host.Calls.Single().Data!;
+        Assert.Equal(("s9", "", "started"), ((string?)data["resume"], (string?)data["workspace"], (string?)answer["outcome"]));
+    }
+
     [Fact]
     public async Task The_launch_ledger_keeps_the_last_two_hundred()
     {
