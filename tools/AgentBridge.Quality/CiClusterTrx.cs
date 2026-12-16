@@ -23,12 +23,12 @@ static partial class CiClusterTrx
     const string Trx = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
 
     /// <summary>An artifact's outcomes: refused when it lists or downloads over <see cref="MaxArtifactBytes"/>.</summary>
-    internal static Dictionary<string, string> Read(long listedBytes, Func<byte[]> download, StrongBox<long> inflated)
+    internal static Dictionary<string, string> Read(long listedBytes, Func<byte[]> download, StrongBox<long> inflated, Dictionary<string, string>? firstLines = null)
     {
         if (listedBytes > MaxArtifactBytes) throw new InvalidDataException($"it lists {listedBytes} bytes, over {MaxArtifactBytes}");
         var zip = download();
         if (zip.LongLength > MaxArtifactBytes) throw new InvalidDataException($"the download is over {MaxArtifactBytes} bytes");
-        return Outcomes(zip, inflated);
+        return Outcomes(zip, inflated, firstLines);
     }
 
     static int Rank(string? outcome) => outcome switch { null => 0, "Passed" => 1, "Failed" => 3, _ => 2 };
@@ -38,9 +38,10 @@ static partial class CiClusterTrx
 
     /// <summary>
     /// Each test's worst outcome across a zip's .trx entries: Passed, Failed, or another non-green outcome (Timeout,
-    /// Error, Aborted...); NotExecuted is ignored. Too many entries, or too many inflated bytes, throws.
+    /// Error, Aborted...); NotExecuted is ignored. Too many entries, or too many inflated bytes, throws. With
+    /// <paramref name="firstLines"/>, each failed test's first non-blank error message line too.
     /// </summary>
-    internal static Dictionary<string, string> Outcomes(byte[] zip, StrongBox<long> inflated)
+    internal static Dictionary<string, string> Outcomes(byte[] zip, StrongBox<long> inflated, Dictionary<string, string>? firstLines = null)
     {
         var outcomes = new Dictionary<string, string>(StringComparer.Ordinal);
         using var archive = new ZipArchive(new MemoryStream(zip, writable: false), ZipArchiveMode.Read);
@@ -54,6 +55,14 @@ static partial class CiClusterTrx
                 if (reader.NodeType != XmlNodeType.Element || reader.LocalName != "UnitTestResult" || reader.NamespaceURI != Trx) continue;
                 var (name, outcome) = (reader.GetAttribute("testName") ?? "", reader.GetAttribute("outcome") ?? "");
                 if (name.Length > 0 && outcome is not ("" or "NotExecuted")) outcomes[name] = Worse(outcomes.GetValueOrDefault(name), outcome);
+                if (outcome != "Failed" || name.Length == 0 || firstLines is null || firstLines.ContainsKey(name) || reader.IsEmptyElement) continue;
+                using var result = reader.ReadSubtree();
+                while (result.Read())
+                    if (result.NodeType == XmlNodeType.Element && result.LocalName == "Message" && result.NamespaceURI == Trx)
+                    {
+                        if (result.ReadElementContentAsString().Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) is { } line) firstLines[name] = line;
+                        break;
+                    }
             }
         }
         return outcomes;

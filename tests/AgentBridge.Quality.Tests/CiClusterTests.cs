@@ -13,7 +13,7 @@ public sealed class CiClusterTests
         f.Prs(f.Failed(1, ["T.X"]), f.Failed(2, ["T.X"], hoursAgo: 2));
         f.Main((900, 3, [("T.X", "Passed")]));
         var output = f.Run();
-        Assert.Equal("ci-cluster: PR-LOCAL T.X on PRs #2, #1; main run 900; first seen 2026-12-15 10:00 UTC.", output.Trim());
+        Assert.Equal("ci-cluster: PR-LOCAL T.X on PRs #2, #1; main run 900; first seen 2026-12-15 10:00 UTC.", output.Split('\n')[0].Trim());
         Assert.Contains("| T.X | PR-LOCAL | [#2](https://github.com/o/r/pull/2), [#1](https://github.com/o/r/pull/1) | [run 900](https://github.com/o/r/actions/runs/900) | 2026-12-15 10:00 UTC |",
             f.Summary, StringComparison.Ordinal);
         using var json = JsonDocument.Parse(f.Json);
@@ -34,7 +34,7 @@ public sealed class CiClusterTests
         Assert.DoesNotContain(output.Split('\n'), line => line.StartsWith("::", StringComparison.Ordinal));
         Assert.DoesNotMatch(@"(?i)##(vso)?\[", output);
         Assert.Contains("UNKNOWN Evil|`x`<b>@team\\ : :error: :pwn [a](b) # #[error]x on PRs #1, #2", output, StringComparison.Ordinal);
-        var row = f.Summary.Split('\n').Single(l => l.Contains("Evil", StringComparison.Ordinal));
+        var row = f.Summary.Split('\n').Single(l => l.StartsWith("| Evil", StringComparison.Ordinal));
         Assert.StartsWith("| Evil&#124;&#96;x&#96;&lt;b&gt;&#64;team&#92; : :error: :pwn &#91;a&#93;(b) # #&#91;error&#93;x | UNKNOWN |", row, StringComparison.Ordinal);
     }
 
@@ -89,7 +89,7 @@ public sealed class CiClusterTests
         var job = (YamlMappingNode)root["jobs"]["cluster"];
         Assert.Equal("github.repository == 'danswett/agent-bridge' && (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'failure'))",
             job["if"].ToString());
-        Assert.Equal([("contents", "read"), ("actions", "read"), ("pull-requests", "read")],
+        Assert.Equal([("contents", "read"), ("actions", "read"), ("pull-requests", "write"), ("issues", "write")],
             ((YamlMappingNode)job["permissions"]).Children.Select(p => (p.Key.ToString(), p.Value.ToString())));
         var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
         Assert.Equal("main", steps[0]["with"]["ref"].ToString());

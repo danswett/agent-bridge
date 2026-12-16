@@ -1,9 +1,10 @@
 name: CI cluster
 
-# The shared-failure detector, slice C1a (quality/README.md §5, "CI clusters"): a test failing on two or more
+# The shared-failure detector, slices C1a and C1b (quality/README.md §5, "CI clusters"): a test failing on two or more
 # auto-merge-armed pull requests' product shards within 3 hours is a cluster, classified against main's newest CI push
-# runs as MAIN-RED, PR-LOCAL or UNKNOWN. This slice only reads and writes the job summary; issues, comments and the one
-# rerun come later. A pull request's CI failing wakes it; the schedule is the backstop for GitHub's dropped wakes.
+# runs as MAIN-RED, PR-LOCAL or UNKNOWN. Each cluster gets one "CI cluster: TEST" issue (labelled ci-cluster and
+# pr-local, needs-triage or fixes-main, which watchers route on) and one comment on each of its pull requests; an issue
+# quiet for 3 hours closes. It sends no messages; the one rerun comes later. A pull request's CI failing wakes it; the schedule is the backstop for GitHub's dropped wakes.
 on:
   # Only for a failed pull_request run (the job's if:); it checks out main and reads runs and artifacts through the API,
   # never the triggering run's code.
@@ -29,7 +30,8 @@ jobs:
     permissions:
       contents: read
       actions: read # runs and their artifacts
-      pull-requests: read # the armed pull requests and their checks
+      pull-requests: write # the armed pull requests and their checks; one marked comment on each clustered one
+      issues: write # one CI cluster issue per cluster, opened, updated and closed
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,7 +41,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - run: dotnet build tools/AgentBridge.Quality -c Release -m:1
-      - name: Report tests failing on two or more armed pull requests
+      - name: Report and file tests failing on two or more armed pull requests
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

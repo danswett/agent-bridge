@@ -19,7 +19,7 @@ sealed class CiClusterFixture
 
     internal static object Pr(int number, object[] checks, bool draft = false, bool armed = true, string? contextsNext = null) => new
     {
-        number, isDraft = draft, autoMergeRequest = armed ? new { enabledAt = "2026-12-15T00:00:00Z" } : null, headRefOid = $"h{number}",
+        number, isDraft = draft, autoMergeRequest = armed ? new { enabledAt = "2026-12-15T00:00:00Z" } : null, headRefOid = $"h{number}", headRefName = $"b{number}",
         commits = new { nodes = new[] { new { commit = new { oid = $"h{number}", statusCheckRollup = new { id = $"r{number}", contexts = Contexts(checks, contextsNext) } } } } },
     };
 
@@ -34,16 +34,21 @@ sealed class CiClusterFixture
     public Dictionary<string, byte[]> Zips { get; } = new(StringComparer.Ordinal);
     public List<IReadOnlyList<string>> Calls { get; } = [];
     public List<string> Downloads { get; } = [];
+    /// <summary>Every write (a gh call with -X), joined by spaces; each answers <see cref="Created"/>.</summary>
+    public List<IReadOnlyList<string>> Writes { get; } = [];
+    public string Created { get; set; } = "77\n";
 
     public void Prs(params object[] prs) => Graphs[""] = Graph(prs);
 
     internal string Gh(IReadOnlyList<string> args)
     {
+        if (args.Contains("-X")) { Writes.Add(args); return Created; }
         Calls.Add(args);
         string Var(string name) => args.FirstOrDefault(a => a.StartsWith(name + "=", StringComparison.Ordinal))?[(name.Length + 1)..] ?? "";
         if (args[1] == "graphql")
             return Graphs[args.Any(a => a.Contains("node(id", StringComparison.Ordinal)) ? $"ctx:{Var("id")}:{Var("after")}" : Var("after")];
         if (Rest.TryGetValue(args[1], out var answer)) return answer;
+        if (args.Contains("--paginate")) return ""; // no open ci-cluster issue, no marked comment
         return args[1].Contains("/compare/", StringComparison.Ordinal) ? "ahead\n" : throw new InvalidOperationException($"no answer for {args[1]}");
     }
 

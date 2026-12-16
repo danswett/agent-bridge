@@ -18,7 +18,7 @@ public sealed class CiClusterPrsTests
         var cluster = Assert.Single(clusters);
         Assert.Equal("A.Shared", cluster.Test);
         Assert.Equal([1, 2], cluster.Failures.Select(x => x.Pr));
-        Assert.Equal(new CiClusterFailure(1, "h1", "ubuntu-latest", 1, 100, 1000, Now.AddHours(-1)), cluster.Failures[0]);
+        Assert.Equal(new CiClusterFailure(1, "h1", "ubuntu-latest", 1, 100, 1000, Now.AddHours(-1), "b1"), cluster.Failures[0]);
         Assert.DoesNotContain(f.Calls, c => c[1] == $"repos/{Repo}/actions/runs/300/artifacts?per_page=100");
         Assert.Empty(s.Warnings);
         Assert.Empty(s.Incomplete);
