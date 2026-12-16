@@ -2268,6 +2268,29 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   run the Linux shards once as before; `rerun-known-flakes.yml` stays the fallback. Windows legs keep
   their own retry, above. Command: `agent-bridge-quality known-flakes [--repository OWNER/REPO]`
   (writes `known-flakes=` to `GITHUB_OUTPUT`), with `RerunKnownFlakesTests`, `ProductTestRetryTests` and `ProductTestShardsTests`.
+- **CI clusters: a test failing on several armed pull requests, slice C1a (summary only)**
+  ([ci-cluster.yml](../.github/workflows/ci-cluster.yml), CI cluster design, Dec 15). A failed pull_request run of CI
+  wakes it, with a 30-minute schedule as the backstop; it checks out main, never the run's code, and only reads
+  (`contents`, `actions` and `pull-requests: read`). The native `ci-cluster` command reads the open pull requests and
+  their head's checks in GraphQL pages (most recently updated first, at most 5 of 100 pull requests, and 5 of 100 checks each), keeps the non-draft,
+  auto-merge-armed ones' failed `product (OS, K/N)` checks completed in the last 3 hours, and names each shard's failed
+  tests from its `test-hang-OS-K` artifact (a missing or expired artifact names none). A test failing on 2 or more of
+  those pull requests is a cluster, classified against main's newest 10 completed ci.yml push runs, newest first. In each
+  run a test's outcome is its worst across every shard: every `coverage-OS-K` TRX is read (`test-hang-OS-K` where a shard has
+  no coverage), a failure kept beside a passing retry in a green run counts as non-green, and the run counts as
+  incomplete when a read is capped, too large or fails, or a failed product shard left no artifact. **MAIN-RED**: main's newest run with the test failed it. **PR-LOCAL**: main
+  passed it in a run created before the cluster's newest pull request failure whose commit is an ancestor of every
+  clustered pull request's head (the compare API's `ahead` or `identical`, once per commit and head), with no newer
+  non-green result. **UNKNOWN**: anything else, including a newer timeout, error or incomplete run, which is never walked
+  past to an older pass. Every read is bounded: 150 API calls, 40 downloads a side, an artifact listed or downloaded over
+  25 MB skipped, at most 200 zip entries, 50 MB inflated a TRX entry and 100 MB a run, and only `.trx` entries, streamed
+  through `XmlReader` in memory (no DTDs, nothing extracted). What goes unread is warned about and listed as "coverage
+  incomplete". It writes a table to the job summary (test, class, pull requests, main's evidence run, first seen), one
+  line per cluster, and with `--out FILE` a JSON file; test names and other read text are escaped for markdown and
+  stripped of line breaks, `::`, `##[` and `##vso[`, so they can't start a workflow command. Read failures warn and exit 0. Issues
+  (`ci-cluster`, `fixes-main`, `pr-local`), pull request comments and the one rerun come in later slices. Command:
+  `agent-bridge-quality ci-cluster [--repository OWNER/REPO] [--hours 3] [--out FILE]`, with offline `CiClusterTrxTests`,
+  `CiClusterPrsTests`, `CiClusterMainTests` and `CiClusterTests` (catalog suite `ci-cluster`).
 - **Native Merge rule sweep, wired Dec 15** (#4956, slices 1 to 3 of 3): `merge-rule-sweep.yml` runs it, not the script,
   on its cron and on CI's push run on main finishing (GitHub drops the cron under load). With `--holder-file` (the
   workflow passes one, cached like the ghost file), the Dec 15 rules apply: a judge seen queued for a runner, so holding

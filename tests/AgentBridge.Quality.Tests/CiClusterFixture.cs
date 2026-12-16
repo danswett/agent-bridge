@@ -104,4 +104,26 @@ sealed class CiClusterFixture
     }
 
     public IEnumerable<string> Compares => Calls.Select(c => c[1]).Where(p => p.Contains("/compare/", StringComparison.Ordinal));
+
+    public string Summary { get; private set; } = "";
+    public string Json { get; private set; } = "";
+
+    /// <summary>Runs the ci-cluster command against these stand-ins; it must exit 0.</summary>
+    public string Run(params string[] extra)
+    {
+        Rest[$"repos/{Repo}/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page=10"] = MainRuns;
+        var dir = Directory.CreateTempSubdirectory("ci-cluster-");
+        try
+        {
+            var summary = Path.Combine(dir.FullName, "summary.md");
+            var json = Path.Combine(dir.FullName, "out.json");
+            var output = new StringWriter();
+            Assert.Equal(0, CiCluster.Run(["--repository", Repo, "--out", json, .. extra], output, Gh, Download,
+                name => name == "GITHUB_STEP_SUMMARY" ? summary : null, () => Now));
+            Summary = File.Exists(summary) ? File.ReadAllText(summary) : "";
+            Json = File.ReadAllText(json);
+            return output.ToString();
+        }
+        finally { dir.Delete(recursive: true); }
+    }
 }
