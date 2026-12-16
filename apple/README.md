@@ -41,9 +41,13 @@ the connected host offers them, such as a capable remote Windows host.
   Hidden characters and right-to-left text appear as escapes. A CRLF still
   triggers the hidden-character warning. PowerShell look-alikes stay visible.
 - Structured questions/approvals, replies and two-step stop. An uncertain action
-  remains bound to its original UUID and host process; reconnect never silently
-  sends a fresh press. A delivered composer reply removes only its sent prefix
-  from the saved draft once, preserving text appended while delivery was pending.
+  stays bound to its original UUID and host process. Reconnect never resends it.
+  If a session or launch request can no longer be retried safely, check what
+  happened before choosing Dismiss Receipt. This unlocks new actions without
+  cancelling or repeating the original one. End Session has a separate receipt.
+  Queued replies report acceptance by the host or inbox. A queued or delivered
+  composer reply removes only its sent prefix once, preserving later edits.
+  Unconfirmed replies keep the draft and ask before repeating the same text.
   Question answers and notification replies have separate draft state. Replies
   check the complete encoded 48 KiB request budget before delivery; answers also
   check the host's 16 KiB budget using its pinned .NET 10 JSON escaping rules.

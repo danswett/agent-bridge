@@ -212,6 +212,24 @@ private actor NoticeHost {
     #expect(await fixture.operations.filter { $0.op == "session.answer" }.isEmpty)
 }
 
+@MainActor @Test func notificationDeliveryReportsNotSentWhenAStopIntervenesDuringTheFreshRead() async throws {
+    let fixture = NoticeHost(holdGet: true)
+    let host = HostStore(id: "m", name: "Mac", isLocal: false) { await fixture.connection() }
+    defer { host.stop() }; host.start()
+    try await awaitNotice { host.isLive }
+    let request = try actionRequest(actionNotice())
+    let stop = try BridgeSessionOperations.stop(sessionID: "s", capabilities: ["sessions.stop"])
+    let sending = Task { await BridgeNotificationDelivery.perform(request, host: host, scope: "account-one") { true } }
+    try await awaitNotice { await fixture.operations.contains { $0.op == "session.get" } }
+    // The fixture returns an empty stop result, leaving its outcome unknown.
+    await host.perform(stop, slot: "stop:s")
+    await fixture.release()
+    #expect(await sending.value.hasPrefix("Not sent"))
+    #expect(host.attempts["stop:s"]?.uncertain == true)
+    #expect(host.attempts["session:s"] == nil)
+    #expect(await fixture.operations.allSatisfy { $0.op != "session.answer" })
+}
+
 @MainActor @Test func notificationDeliveryNeverOverridesAnUncertainPressOrSendsWhileOffline() async throws {
     let fixture = NoticeHost(outcome: "unconfirmed")
     let host = HostStore(id: "m", name: "Mac", isLocal: false) { await fixture.connection() }
@@ -254,6 +272,19 @@ private actor NoticeHost {
     try await awaitNotice { host.isLive }
     let result = try await BridgeNotificationDelivery.perform(actionRequest(actionNotice()), host: host, scope: "account-one") { true }
     #expect(result == "Sent, but not confirmed. Check the conversation.")
+}
+
+@MainActor @Test func notificationQueuedReplyReportsAcceptanceAndPreservesTheComposer() async throws {
+    let session = actionSession(questionID: nil)
+    let fixture = NoticeHost(fresh: session, initial: session, outcome: "queued")
+    let host = HostStore(id: "m", name: "Mac", isLocal: false) { await fixture.connection() }
+    defer { host.stop() }; host.start()
+    try await awaitNotice { host.isLive }
+    host.replyDrafts["s"] = "Continue"
+    let result = try await BridgeNotificationDelivery.perform(actionRequest(actionNotice(session), text: "Continue"), host: host, scope: "account-one") { true }
+    #expect(result == "Queued, will type when the session is ready.")
+    #expect(host.replyDrafts["s"] == "Continue")
+    #expect(host.attempts["session:s"]?.uncertain == false)
 }
 
 @MainActor @Test func notificationReplyNotConfirmedSaysCheckTheConversationBeforeSendingItAgain() async throws {

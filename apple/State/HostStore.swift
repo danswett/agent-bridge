@@ -19,15 +19,43 @@ struct MutationAttempt {
     var isSending = true
     var result: JSONValue?
     var error: String?
-    var canRetry: Bool {
+    var retryDeadline: ContinuousClock.Instant {
         let limit: Duration = operation.op == "launch.trust.answer" ? .seconds(4 * 60) : operation.data["transfer"] == nil ? .seconds(9 * 60) : .seconds(20 * 60)
-        return uncertain && result == nil && firstSentAt.duration(to: .now) < limit
+        return firstSentAt.advanced(by: limit)
+    }
+
+    var canRetry: Bool {
+        uncertain && result == nil && ContinuousClock.now < retryDeadline
+    }
+
+    func canDismiss(liveInstance: String?, at now: ContinuousClock.Instant = .now) -> Bool {
+        guard uncertain, ["session.reply", "session.answer", "session.stop", "session.launch"].contains(operation.op) else { return false }
+        // An offline machine may still come back with the same request memory.
+        return result != nil || now >= retryDeadline || (liveInstance != nil && liveInstance != hostInstance)
+    }
+
+    var queuedReplyMessage: String? {
+        guard operation.op == "session.reply", result?["outcome"]?.string == "queued" else { return nil }
+        return result?["reason"]?.string?.hasPrefix("inbox:") == true
+            ? "Queued, delivered to its inbox."
+            : "Queued, will type when the session is ready."
+    }
+
+    var submittedFiles: Set<UUID> {
+        Set(operation.data["attachments"]?.array?.compactMap { $0["id"]?.string.flatMap(UUID.init(uuidString:)) } ?? [])
+    }
+
+    func repeatsUnconfirmedReply(_ text: String) -> Bool {
+        guard consumesReplyDraft, operation.op == "session.reply", result?["outcome"]?.string == "unconfirmed",
+              let sent = operation.data["text"]?.string, !sent.isEmpty else { return false }
+        return text.utf8.starts(with: sent.utf8)
     }
 
     var uncertain: Bool {
         guard !isSending else { return false }
         let known: Set<String> = switch operation.op {
-        case "session.answer", "session.reply": ["delivered", "stale", "busy", "refused"]
+        case "session.answer": ["delivered", "stale", "busy", "refused"]
+        case "session.reply": ["delivered", "queued", "unconfirmed", "stale", "busy", "refused"]
         case "session.stop": ["ended", "confirm", "stale", "busy", "refused", "failed"]
         case "session.launch": ["started", "failed", "busy", "refused"]
         case "launch.trust.answer": ["started", "declined", "refused"]
@@ -128,23 +156,44 @@ final class HostStore: Identifiable {
         start()
     }
 
+    /// Keep stop receipts separate so ending a session never loses a reply's retry identity.
+    /// An in-flight action still serializes both slots, even for a notification or another window.
+    func blockedByOtherAction(_ operation: BridgeOperation) -> Bool {
+        guard let id = operation.data["id"]?.string else { return false }
+        switch operation.op {
+        case "session.stop": return attempts["session:\(id)"]?.isSending == true
+        case "session.reply", "session.answer":
+            let stop = attempts["stop:\(id)"]
+            return stop?.isSending == true || stop?.uncertain == true
+        default: return false
+        }
+    }
+
     func perform(_ operation: BridgeOperation, slot: String, consumesReplyDraft: Bool = false) async {
-        guard isLive, readOnlyReason == nil, attempts[slot]?.isSending != true, attempts[slot]?.uncertain != true else { return }
+        if operation.op == "session.stop" {
+            guard let id = operation.data["id"]?.string, slot == "stop:\(id)" else { return }
+        }
+        guard isLive, readOnlyReason == nil, attempts[slot]?.isSending != true, attempts[slot]?.uncertain != true,
+              !blockedByOtherAction(operation) else { return }
         attempts[slot] = MutationAttempt(operation: operation, hostInstance: instance, consumesReplyDraft: consumesReplyDraft)
         await deliver(slot)
     }
 
-    func retry(_ slot: String) async {
+    func retry(_ slot: String, matching receipt: MutationAttempt? = nil) async {
         guard let attempt = attempts[slot], attempt.canRetry, !attempt.isSending,
+              receipt == nil || receipt?.firstSentAt == attempt.firstSentAt, !blockedByOtherAction(attempt.operation),
               attempt.hostInstance == instance, isLive, readOnlyReason == nil else { return }
         attempts[slot]?.isSending = true
         attempts[slot]?.error = nil
         await deliver(slot)
     }
 
-    func clearAttempt(_ slot: String) {
-        guard attempts[slot]?.isSending != true, attempts[slot]?.uncertain != true else { return }
+    func clearAttempt(_ slot: String, matching receipt: MutationAttempt) -> Bool {
+        guard let current = attempts[slot], current.firstSentAt == receipt.firstSentAt,
+              current.operation.requestID == receipt.operation.requestID,
+              current.canDismiss(liveInstance: isLive ? instance : nil) else { return false }
         attempts.removeValue(forKey: slot)
+        return true
     }
 
     func reconcileLaunchTrust(questionID: String, result: JSONValue) {
@@ -165,20 +214,23 @@ final class HostStore: Identifiable {
                                         timeout: timeout, onlyTo: attempt.hostInstance)
             attempts[slot]?.result = result
             if attempt.consumesReplyDraft {
-                cleanDeliveredReplyDraft(attempt.operation, result: result)
+                cleanReplyDraft(attempt, result: result)
             }
             onMutationResult?(attempt.operation, result)
         } catch { attempts[slot]?.error = "Delivery was not confirmed. Check the session before trying again." }
         attempts[slot]?.isSending = false
     }
 
-    private func cleanDeliveredReplyDraft(_ operation: BridgeOperation, result: JSONValue) {
-        guard operation.op == "session.reply", result["outcome"]?.string == "delivered",
+    private func cleanReplyDraft(_ attempt: MutationAttempt, result: JSONValue) {
+        let operation = attempt.operation
+        guard operation.op == "session.reply", let outcome = result["outcome"]?.string,
+              ["delivered", "queued", "unconfirmed"].contains(outcome),
               let request = operation.requestID,
               operation.data["request"]?.string.flatMap(UUID.init(uuidString:)) == request,
-              let sessionID = operation.data["id"]?.string,
-              let sent = operation.data["text"]?.string,
-              cleanedReplyRequests[sessionID] != request else { return }
+              let sessionID = operation.data["id"]?.string else { return }
+        let files = attempt.submittedFiles
+        attachmentDrafts[sessionID]?.removeAll { files.contains($0.0) }
+        guard outcome != "unconfirmed", let sent = operation.data["text"]?.string, cleanedReplyRequests[sessionID] != request else { return }
         cleanedReplyRequests[sessionID] = request
         // Keep everything appended while this request was pending. Compare the exact wire
         // prefix; Swift's canonically equivalent String comparison is too broad here.

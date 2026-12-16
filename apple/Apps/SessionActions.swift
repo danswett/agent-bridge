@@ -12,6 +12,7 @@ struct SessionActions: View {
     @State private var loadedQuestionID: String?
     @State private var stopConfirmation: BridgeStopConfirmation?
     @State private var stopConnection: UUID?
+    @State private var confirmResend = false
     @State private var uploading = false
     @State private var attachments: [(UUID, String)] = []
 
@@ -35,8 +36,15 @@ struct SessionActions: View {
         host.attempts[slot]
     }
 
+    private var stopSlot: String { "stop:\(sessionID)" }
+    private var stopAttempt: MutationAttempt? { host.attempts[stopSlot] }
+
     private var busy: Bool {
-        attempt?.isSending == true || uploading
+        attempt?.isSending == true || stopAttempt?.isSending == true || uploading
+    }
+
+    private var deliveryBlocked: Bool {
+        attempt?.uncertain == true || stopAttempt?.uncertain == true
     }
 
     var body: some View {
@@ -53,7 +61,10 @@ struct SessionActions: View {
                     }
                 }
                 if let attempt {
-                    receipt(attempt)
+                    receipt(attempt, slot: slot)
+                }
+                if let stopAttempt {
+                    receipt(stopAttempt, slot: stopSlot)
                 }
                 if let question {
                     questionSection(question)
@@ -62,10 +73,21 @@ struct SessionActions: View {
                         TextField("Message", text: replyText, axis: .vertical).lineLimit(3 ... 12)
                             .disabled(busy)
                         AttachmentComposer(store: store, host: host, attachments: $attachments,
-                                           disabled: attempt?.isSending == true || attempt?.uncertain == true) { uploading = $0 }
-                        Button("Send Reply", systemImage: "paperplane", action: sendReply)
-                            .keyboardShortcut(.return, modifiers: .command)
-                            .disabled(busy || attempt?.uncertain == true || !host.isLive || replyText.wrappedValue.isEmpty && attachments.isEmpty)
+                                           disabled: attempt?.isSending == true || stopAttempt?.isSending == true || deliveryBlocked) { uploading = $0 }
+                        Button("Send Reply", systemImage: "paperplane") {
+                            if attempt?.repeatsUnconfirmedReply(replyText.wrappedValue) == true {
+                                confirmResend = true
+                            } else {
+                                sendReply()
+                            }
+                        }
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(busy || deliveryBlocked || !host.isLive || replyText.wrappedValue.isEmpty && attachments.isEmpty)
+                        .confirmationDialog("Send this reply again?", isPresented: $confirmResend, titleVisibility: .visible) {
+                            Button("Send Again") { sendReply() }
+                        } message: {
+                            Text("Your previous reply may already be in the conversation.")
+                        }
                     }
                 } else if question == nil, session != nil {
                     Section { Text("This machine does not offer remote replies.").foregroundStyle(.secondary) }
@@ -74,9 +96,9 @@ struct SessionActions: View {
                     Section("End session") {
                         if let confirmation = stopConfirmation, confirmation.expiresAt > Date(), stopConnection == host.connectionID {
                             Text("The session is still running. Press Force End to confirm stopping it.")
-                            Button("Force End", role: .destructive) { stop(confirmation) }.disabled(busy || attempt?.uncertain == true)
+                            Button("Force End", role: .destructive) { stop(confirmation) }.disabled(busy || stopAttempt?.uncertain == true)
                         } else {
-                            Button("End Session", role: .destructive) { stop(nil) }.disabled(busy || attempt?.uncertain == true)
+                            Button("End Session", role: .destructive) { stop(nil) }.disabled(busy || stopAttempt?.uncertain == true)
                         }
                     }
                 }
@@ -92,20 +114,25 @@ struct SessionActions: View {
             .onChange(of: attachments.map(\.0)) { host.attachmentDrafts[sessionID] = attachments }
             .onChange(of: attempt?.result) { removeSubmittedReplyAttachments() }
             .onChange(of: question?.id) { resetQuestion() }
-            .onChange(of: host.connectionID) { stopConfirmation = nil; attachments = [] }
+            .onChange(of: host.connectionID) { stopConfirmation = nil; confirmResend = false; attachments = [] }
         }
         #if os(macOS)
         .frame(minWidth: 480, idealWidth: 600, minHeight: 480, idealHeight: 680)
         #endif
     }
 
-    private func receipt(_ attempt: MutationAttempt) -> some View {
-        Section("Last action") {
+    private func receipt(_ attempt: MutationAttempt, slot: String) -> some View {
+        Section(slot == stopSlot ? "End session result" : "Last reply or answer") {
             if attempt.isSending {
                 ProgressView("Waiting for the machine…")
             }
-            if let result = attempt.result {
+            if let queued = attempt.queuedReplyMessage {
+                Text(queued).font(.headline)
+            } else if let result = attempt.result {
                 Text(result["outcome"]?.string?.capitalized ?? "Result received").font(.headline)
+                if attempt.operation.op == "session.reply", result["outcome"]?.string == "unconfirmed" {
+                    Text("Sent, but not confirmed. Check the conversation before sending it again.")
+                }
                 if let reason = result["reason"]?.string {
                     Text(reason)
                 }
@@ -114,12 +141,9 @@ struct SessionActions: View {
                 Text(error)
             }
             if attempt.uncertain {
-                Text("Retry uses the same action identity and will not create a second press. It is available only while the same host process is running.").font(.caption)
-                Button("Check Delivery Again") { Task { await host.retry(slot) } }
-                    .disabled(!host.isLive || host.instance != attempt.hostInstance || !attempt.canRetry)
-                if !attempt.canRetry {
-                    Text("The safe retry window expired. Check this session at the machine.").font(.caption)
-                }
+                MutationRecovery(host: host, slot: slot, attempt: attempt) {
+                    removeFiles(attempt.submittedFiles)
+                }.disabled(busy)
             }
         }
     }
@@ -141,7 +165,7 @@ struct SessionActions: View {
                 }
                 Button("Send Answer", systemImage: "paperplane", action: answer)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(busy || !host.isLive || attempt?.uncertain == true || loadedQuestionID != question.id || attempt?.operation.data["question"]?.string == question.id && attempt?.result?["outcome"]?.string == "delivered")
+                    .disabled(busy || !host.isLive || deliveryBlocked || loadedQuestionID != question.id || attempt?.operation.data["question"]?.string == question.id && attempt?.result?["outcome"]?.string == "delivered")
             }
         }
     }
@@ -174,9 +198,12 @@ struct SessionActions: View {
 
     private func sendReply() {
         do {
+            guard !busy, !deliveryBlocked, host.can("sessions.reply"), let session else { return }
             let operation = try BridgeSessionOperations.reply(sessionID: sessionID, text: replyText.wrappedValue, attachments: attachments.map(\.0),
-                                                              hasQuestion: session?.question != nil, capabilities: host.capabilities)
+                                                              hasQuestion: session.question != nil, capabilities: host.capabilities)
+            let connection = host.connectionID
             Task {
+                guard host.connectionID == connection else { return }
                 await host.perform(operation, slot: slot, consumesReplyDraft: true)
                 guard host.attempts[slot]?.operation.requestID == operation.requestID else { return }
                 removeSubmittedReplyAttachments()
@@ -186,8 +213,12 @@ struct SessionActions: View {
 
     private func removeSubmittedReplyAttachments() {
         guard let attempt, attempt.operation.op == "session.reply", let result = attempt.result,
-              ["delivered", "unconfirmed"].contains(result["outcome"]?.string ?? "") else { return }
-        let used = Set(attempt.operation.data["attachments"]?.array?.compactMap { $0["id"]?.string.flatMap(UUID.init(uuidString:)) } ?? [])
+              ["delivered", "queued", "unconfirmed"].contains(result["outcome"]?.string ?? "") else { return }
+        removeFiles(attempt.submittedFiles)
+    }
+
+    private func removeFiles(_ used: Set<UUID>) {
+        guard !used.isEmpty else { return }
         attachments.removeAll { used.contains($0.0) }
         host.attachmentDrafts[sessionID]?.removeAll { used.contains($0.0) }
     }
@@ -196,14 +227,46 @@ struct SessionActions: View {
         do {
             let operation = try BridgeSessionOperations.stop(sessionID: sessionID, confirmation: confirmation, capabilities: host.capabilities)
             let connection = host.connectionID
+            stopConfirmation = nil
             Task {
-                await host.perform(operation, slot: slot)
-                if let result = host.attempts[slot]?.result {
+                guard host.connectionID == connection, host.can("sessions.stop"), session != nil else { return }
+                await host.perform(operation, slot: stopSlot)
+                if let receipt = host.attempts[stopSlot], receipt.operation.requestID == operation.requestID, let result = receipt.result {
                     stopConfirmation = BridgeStopResult(json: result, sessionID: sessionID).confirmation
                     stopConnection = connection
                 }
             }
         } catch { self.error = BridgeShownError.sentence(for: error) }
+    }
+}
+
+struct MutationRecovery: View {
+    let host: HostStore
+    let slot: String
+    let attempt: MutationAttempt
+    let onDismiss: () -> Void
+    @State private var checkedAt = ContinuousClock.now
+
+    var body: some View {
+        if attempt.canDismiss(liveInstance: host.isLive ? host.instance : nil, at: checkedAt) {
+            Text("Check the session first. Dismissing this receipt does not cancel the request. Sending again can duplicate it.").font(.caption)
+            Button("Dismiss Receipt") {
+                if host.clearAttempt(slot, matching: attempt) { onDismiss() }
+            }
+        } else {
+            Text("Checking again uses the same request and requires the original host process.").font(.caption)
+            Button(slot == "launch" ? "Check Launch Again" : "Check Delivery Again") {
+                Task { await host.retry(slot, matching: attempt) }
+            }
+            .disabled(!host.isLive || host.readOnlyReason != nil || host.instance != attempt.hostInstance || host.blockedByOtherAction(attempt.operation))
+            .task(id: attempt.firstSentAt) {
+                // A quiet session may not deliver another event to refresh the sheet at expiry.
+                do {
+                    try await Task.sleep(until: attempt.retryDeadline, clock: .continuous)
+                    checkedAt = .now
+                } catch {}
+            }
+        }
     }
 }
 
