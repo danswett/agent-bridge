@@ -403,6 +403,11 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q --disable-build-servers
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
+      # Fleet machine names in the lines this change adds (Chief rule, Dec 15): a minute in, with each file:line, not in a
+      # product shard 20 minutes later; a main push doesn't select the machine-name tests at all. Those tests stay the backstop.
+      - name: No fleet machine names in this change
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll machine-name-scan --base HEAD^1 --head HEAD
       # Read once here, so the shards need no token. A failed read only means no known-flake retry on
       # this run; rerun-known-flakes.yml stays the fallback (quality/README.md §5).
       - name: Open flaky issues for the known-flake retry
@@ -672,6 +677,23 @@ jobs:
             $ubuntu = @(2..4 | Select-Object -First $linux)
             $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
             $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
+            # While a release of main (a ci.yml dispatch) is queued or running, a pull request's Windows shards all wait for ab-ci-pr
+            # rather than take the hosted runners the release's own hosted jobs need. Only with at least 3 ab-ci-pr runners online,
+            # and only for a dispatch started in the last 3 hours (a stuck one doesn't hold every PR); a failed read holds nothing.
+            # Only when the cap admitted every idle ab-ci-pr runner: one it held back would take a waiting shard at once.
+            if ($env:EVENT -eq 'pull_request' -and $shards.Count -lt $eligible.Count -and $admitted -ge $counts[$pool]) {
+              $online = @($pages.runners | Where-Object {
+                $labels = @($_.labels.name)
+                $_.status -eq 'online' -and @('self-hosted', 'windows', 'x64', 'ab-ci', 'ab-ci-pr').Where({ $_ -notin $labels }).Count -eq 0
+              }).Count
+              if ($online -ge 3) {
+                try {
+                  $env:GH_TOKEN = $env:RUN_TOKEN
+                  $releases = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&per_page=20" --jq '.workflow_runs[] | select(.status != "completed" and ((.run_started_at // .created_at) | fromdateiso8601) > now - 10800) | .id')
+                  if ($LASTEXITCODE -eq 0 -and @($releases | Where-Object { "$_" -match '^\d+$' }).Count) { $shards = $eligible; $reason = 'none (a release is in flight: every Windows shard waits for ab-ci-pr)' }
+                } catch { }
+              }
+            }
           } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
           "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT
@@ -904,8 +926,9 @@ jobs:
           exit $LASTEXITCODE
         # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
         # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
-        # Windows runs nine shards of quality/test-shards-windows.json, generated Dec 12 from main run 49075774981:
-        # 844/833/807/829/1048/805/891/875/807 s serial per shard (Linux keeps quality/test-shards.json's four).
+        # Windows runs nine shards of quality/test-shards-windows.json, regenerated Dec 15 from main runs 49695853555
+        # and 49692295258: 796/781/764/749/923/761/772/739/842 s serial per shard, the two runs' mean (Dec 12's plan
+        # gave 683-1067 s on the same runs). Linux keeps quality/test-shards.json's four.
         # Keep the per-test 5m hang timeout.
         timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 20 }}
         env:

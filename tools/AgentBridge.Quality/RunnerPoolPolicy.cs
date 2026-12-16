@@ -127,6 +127,23 @@ static class RunnerPoolPolicy
                 $ubuntu = @(2..4 | Select-Object -First $linux)
                 $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
                 $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
+                # While a release of main (a ci.yml dispatch) is queued or running, a pull request's Windows shards all wait for ab-ci-pr
+                # rather than take the hosted runners the release's own hosted jobs need. Only with at least 3 ab-ci-pr runners online,
+                # and only for a dispatch started in the last 3 hours (a stuck one doesn't hold every PR); a failed read holds nothing.
+                # Only when the cap admitted every idle ab-ci-pr runner: one it held back would take a waiting shard at once.
+                if ($env:EVENT -eq 'pull_request' -and $shards.Count -lt $eligible.Count -and $admitted -ge $counts[$pool]) {
+                  $online = @($pages.runners | Where-Object {
+                    $labels = @($_.labels.name)
+                    $_.status -eq 'online' -and @('self-hosted', 'windows', 'x64', 'ab-ci', 'ab-ci-pr').Where({ $_ -notin $labels }).Count -eq 0
+                  }).Count
+                  if ($online -ge 3) {
+                    try {
+                      $env:GH_TOKEN = $env:RUN_TOKEN
+                      $releases = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&per_page=20" --jq '.workflow_runs[] | select(.status != "completed" and ((.run_started_at // .created_at) | fromdateiso8601) > now - 10800) | .id')
+                      if ($LASTEXITCODE -eq 0 -and @($releases | Where-Object { "$_" -match '^\d+$' }).Count) { $shards = $eligible; $reason = 'none (a release is in flight: every Windows shard waits for ab-ci-pr)' }
+                    } catch { }
+                  }
+                }
               } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
               "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
               "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT
