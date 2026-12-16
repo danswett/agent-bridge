@@ -19,13 +19,17 @@ internal sealed class CiClusterSession(string repository, Func<IReadOnlyList<str
     readonly StrongBox<long> inflated = new();
     int calls, prLeft = MaxDownloads, mainLeft = MaxDownloads;
 
+    /// <summary>Takes one call from the budget before any gh request, metadata or artifact download alike.</summary>
+    void Reserve()
+    {
+        if (++calls <= MaxCalls) return;
+        if (calls == MaxCalls + 1) Incomplete.Add($"the {MaxCalls}-call budget was spent");
+        throw new InvalidOperationException($"the {MaxCalls}-call budget is spent");
+    }
+
     public string Gh(params string[] args)
     {
-        if (++calls > MaxCalls)
-        {
-            if (calls == MaxCalls + 1) Incomplete.Add($"the {MaxCalls}-call budget was spent");
-            throw new InvalidOperationException($"the {MaxCalls}-call budget is spent");
-        }
+        Reserve();
         return gh(args);
     }
 
@@ -45,6 +49,7 @@ internal sealed class CiClusterSession(string repository, Func<IReadOnlyList<str
         {
             return CiClusterTrx.Read(artifact.Size, () =>
             {
+                Reserve();
                 if (main) mainLeft--; else prLeft--;
                 return download($"repos/{Repository}/actions/artifacts/{artifact.Id}/zip");
             }, inflated);
@@ -74,7 +79,7 @@ static partial class CiClusterPrs
     const string ContextQuery = "query($id:ID!,$after:String){node(id:$id){... on StatusCheckRollup{contexts(first:100,after:$after){" + Checks + "}}}}";
 
     internal static bool IsReadFailure(Exception e) => e is InvalidOperationException or JsonException or IOException or InvalidDataException
-        or KeyNotFoundException or FormatException or XmlException or System.ComponentModel.Win32Exception;
+        or KeyNotFoundException or FormatException or XmlException or TimeoutException or System.ComponentModel.Win32Exception;
 
     /// <summary>Each test failing on two or more armed PRs' product shards completed since <paramref name="since"/>, with its failures.</summary>
     internal static IReadOnlyList<(string Test, IReadOnlyList<CiClusterFailure> Failures)> Clusters(CiClusterSession s, DateTimeOffset since) =>
@@ -106,7 +111,7 @@ static partial class CiClusterPrs
                     var contexts = rollup.GetProperty("contexts");
                     for (var cp = 1; ; cp++)
                     {
-                        Collect(contexts, number, head, since, list);
+                        Collect(contexts, s.Repository, number, head, since, list);
                         if (!More(contexts, out var next)) break;
                         if (cp == MaxContextPages) { s.Incomplete.Add($"PR #{number}'s checks past {MaxContextPages * 100}"); break; }
                         contexts = s.Graph(ContextQuery, "-f", $"id={rollup.GetProperty("id").GetString()}", "-f", $"after={next}").GetProperty("node").GetProperty("contexts");
@@ -119,14 +124,16 @@ static partial class CiClusterPrs
         return list;
     }
 
-    static void Collect(JsonElement contexts, int pr, string head, DateTimeOffset since, List<CiClusterFailure> list)
+    static void Collect(JsonElement contexts, string repository, int pr, string head, DateTimeOffset since, List<CiClusterFailure> list)
     {
         foreach (var check in contexts.GetProperty("nodes").EnumerateArray())
         {
             if (!check.TryGetProperty("name", out var name) || check.GetProperty("conclusion").GetString() != "FAILURE") continue;
             var shard = ShardPattern().Match(name.GetString() ?? "");
             var url = RunUrlPattern().Match(check.GetProperty("detailsUrl").GetString() ?? "");
-            if (!shard.Success || !url.Success || check.GetProperty("completedAt").GetString() is not { } done) continue;
+            // The run must be this repository's, so a check's URL can't point the reads at another repository.
+            if (!shard.Success || !url.Success || !string.Equals(url.Groups["repo"].Value, repository, StringComparison.OrdinalIgnoreCase)
+                || check.GetProperty("completedAt").GetString() is not { } done) continue;
             var completed = DateTimeOffset.Parse(done, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
             if (completed >= since)
                 list.Add(new(pr, head, shard.Groups["os"].Value, int.Parse(shard.Groups["k"].Value, CultureInfo.InvariantCulture),
@@ -167,5 +174,5 @@ static partial class CiClusterPrs
     }
 
     [GeneratedRegex(@"\Aproduct \((?<os>[A-Za-z0-9_.-]+), (?<k>[1-9][0-9]?)/(?<n>[1-9][0-9]?)\)\z")] internal static partial Regex ShardPattern();
-    [GeneratedRegex(@"\Ahttps://github\.com/[^/]+/[^/]+/actions/runs/(?<run>[0-9]{1,19})/job/(?<job>[0-9]{1,19})")] private static partial Regex RunUrlPattern();
+    [GeneratedRegex(@"\Ahttps://github\.com/(?<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/(?<run>[0-9]{1,19})/job/(?<job>[0-9]{1,19})")] private static partial Regex RunUrlPattern();
 }

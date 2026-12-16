@@ -108,4 +108,43 @@ public sealed class CiClusterPrsTests
         Assert.Empty(clusters);
         Assert.Equal(["PR #2 run 200's artifacts unreadable (no answer for repos/o/r/actions/runs/200/artifacts?per_page=100)."], s.Warnings);
     }
+
+    [Fact]
+    public void Downloads_count_against_the_call_budget()
+    {
+        var f = new CiClusterFixture();
+        // PRs 1-40 each cost an artifact list and a download, PRs 41 on a list only: 1 + 80 + 69 calls reach 150 at PR 109.
+        f.Prs([.. Enumerable.Range(1, 120).Select(n => n <= 40 ? f.Failed(n, ["T.X"]) : Pr(n, [Product(n * 100)]))]);
+        foreach (var n in Enumerable.Range(41, 80)) f.Rest[$"repos/{Repo}/actions/runs/{n * 100}/artifacts?per_page=100"] = Artifacts();
+        var (_, s) = f.Clusters();
+        Assert.Equal(40, f.Downloads.Count);
+        Assert.Contains("PR #110 run 11000's artifacts unreadable (the 150-call budget is spent).", s.Warnings);
+        Assert.DoesNotContain(s.Warnings, w => w.StartsWith("PR #109 ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_download_after_the_call_budget_is_spent_is_refused_unread()
+    {
+        var f = new CiClusterFixture();
+        f.Prs([.. Enumerable.Range(1, 149).Select(n => n < 149 ? Pr(n, [Product(n * 100)]) : f.Failed(n, ["T.X"]))]);
+        foreach (var n in Enumerable.Range(1, 148)) f.Rest[$"repos/{Repo}/actions/runs/{n * 100}/artifacts?per_page=100"] = Artifacts();
+        var (_, s) = f.Clusters();
+        Assert.Empty(f.Downloads);
+        Assert.Equal(["PR #149 run 14900 test-hang-ubuntu-latest-1 not read (the 150-call budget is spent)."], s.Warnings);
+        Assert.Equal(["the 150-call budget was spent", "PR #149 run 14900 test-hang-ubuntu-latest-1 not read"], s.Incomplete);
+    }
+
+    [Fact]
+    public void A_check_whose_run_url_names_another_repository_is_ignored()
+    {
+        var f = new CiClusterFixture();
+        object Url(string url) => new { __typename = "CheckRun", name = "product (ubuntu-latest, 1/4)", conclusion = "FAILURE", completedAt = Now.AddHours(-1).ToString("O"), detailsUrl = url };
+        f.Shard(2, ["T.X"]);
+        f.Shard(3, ["T.X"]);
+        f.Prs(f.Failed(1, ["T.X"]), Pr(2, [Url("https://github.com/other/r/actions/runs/200/job/2000")]),
+            Pr(3, [Url("https://github.com/O/R/actions/runs/300/job/3000")]));
+        var (clusters, _) = f.Clusters();
+        Assert.Equal([1, 3], Assert.Single(clusters).Failures.Select(x => x.Pr));
+        Assert.DoesNotContain(f.Calls, c => c[1].Contains("/runs/200/", StringComparison.Ordinal));
+    }
 }
