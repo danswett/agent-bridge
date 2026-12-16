@@ -15,7 +15,7 @@ namespace AgentBridge.Host;
 // One agent action or person host-CLI management action (design/agent-principals.md §5.6). Direction is "out"
 // (an agent here acted on another machine), "in" (an agent elsewhere acted here) or "local".
 // Principal is "agent:<machine>/<session>" for agent rows, never the owner; person ingress uses
-// "person:local" or "person:<device id>", and the private connector uses "ha-component:local".
+// "person:local" or "person:<device id>"; rows from the retired Home Assistant connector carry "ha-component:local" or "ha:connector".
 // Reason says why in words and
 // holds no prompt text, path or token: callers pass a short reason, and the log cuts it at
 // MaxReason as well.
@@ -88,22 +88,17 @@ public sealed partial class AgentAuditLog
         this.maxBytes = maxBytes;
     }
 
-    int unauditedHa, unauditedPerson;
-    internal int PendingUnauditedHa => Volatile.Read(ref unauditedHa);
-    // Every unaudited action awaiting its audit_write_failed row, HA's and a person's stop alike.
-    internal int PendingUnaudited => Volatile.Read(ref unauditedHa) + Volatile.Read(ref unauditedPerson);
+    int unauditedPerson;
+    // Every unaudited action awaiting its audit_write_failed row.
+    internal int PendingUnaudited => Volatile.Read(ref unauditedPerson);
 
     // A host diagnostic line through this log's own sink (host.log on a host), for a caller that holds only the audit log.
     internal void Say(string line) => log(line);
 
-    // An HA action was performed although its audit row could not be written (owner decision: send anyway and log the failure,
-    // design/ha-gate-counters.md). The event goes to the host diagnostic log, never to the audit file that just failed, and an
-    // in-memory count that the next successful write flushes into the audit as one audit_write_failed row. Only a closed action
-    // kind and a sanitized session id are logged: no answer text, no token, no request body.
-    internal void RecordUnauditedHa(string kind, string? session) => RecordUnaudited(ref unauditedHa, kind, session);
-
-    // Owner decision (A), Dec 12: a person's stop is performed although its audit cannot be read or written, recorded as HA's is,
-    // and flushed as its own audit_write_failed row (principal person:client), which the gate counts the same way.
+    // Owner decision (A), Dec 12: a person's stop is performed although its audit cannot be read or written. The event goes to the
+    // host diagnostic log, never to the audit file that just failed, and an in-memory count that the next successful write flushes
+    // into the audit as one audit_write_failed row (principal person:client). Only a closed action kind and a sanitized session id
+    // are logged: no token, no request body.
     internal void RecordUnauditedPerson(string kind, string? session) => RecordUnaudited(ref unauditedPerson, kind, session);
 
     void RecordUnaudited(ref int counter, string kind, string? session)
@@ -114,14 +109,14 @@ public sealed partial class AgentAuditLog
     }
 
     // text is only measured and hashed, never kept. Returns whether the line was written. A successful write also flushes any pending
-    // unaudited-HA count, once. Keep it visible to evidence readers until the failure marker is durable.
+    // unaudited count, once. Keep it visible to evidence readers until the failure marker is durable.
     public bool Append(AgentAuditEntry entry, string? text = null) => Append(entry, retryableLock: false, text);
     internal bool Append(AgentAuditEntry entry, bool retryableLock, string? text = null, Action? onFailure = null)
     {
         var written = AppendCore(entry, text, retryableLock, onFailure);
         lock (gate)
         {
-            if (written) { Flush(ref unauditedHa, "ha:connector"); Flush(ref unauditedPerson, "person:client"); }
+            if (written) { Flush(ref unauditedPerson, "person:client"); }
         }
         return written;
     }

@@ -5,7 +5,8 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-// agent-bridge-host audit gate: the windowed HA-fallback count as one command (HA deletion gate E4(f); #1401, #1396;
+// agent-bridge-host audit gate: the windowed relay evidence as one command (HA deletion gate E4(f); #1401, #1396;
+// since HA retirement H3 (#7686) the legacy-HA counts are display only;
 // docs/design/ha-gate-counters.md section 6). It reads the audit log over a window that starts at --since, reduces it with
 // the 50 launch, 30 approval, 20 stop and 500 message floors, and exits 0 (PASS), 1 (FAIL) or 2 (INCOMPLETE).
 // Read-only: it takes no writer, creates no profile and repairs nothing. The message counts come from the fleet's send
@@ -24,7 +25,7 @@ internal static partial class AuditGateCommand
     // The closed set of reason codes the JSON carries (schema 1): never text. A shortfall of a floor is below-floor:<unit>.
     static readonly HashSet<string> Known =
     [
-        "invalidated-window", "ha-fallback", "coverage-break", "retention-trimmed-into-window", "unresolved-intent", "audit-incomplete",
+        "invalidated-window", "coverage-break", "retention-trimmed-into-window", "unresolved-intent", "audit-incomplete",
         "sequence-break", "missing-window-evidence", "missing-message-evidence",
         "below-floor:launch", "below-floor:approval", "below-floor:stop", "below-floor:message",
     ];
@@ -74,7 +75,7 @@ internal static partial class AuditGateCommand
     }
 
     static string[] Codes(GateVerdict verdict) =>
-        [.. verdict.Reasons.Select(r => r.Contains(" < ") ? "below-floor:" + r.Split(' ')[0] : r.StartsWith("ha-fallback", StringComparison.Ordinal) ? "ha-fallback" : r)
+        [.. verdict.Reasons.Select(r => r.Contains(" < ") ? "below-floor:" + r.Split(' ')[0] : r)
             .Select(code => Known.Contains(code) ? code : "audit-incomplete").Distinct()];
 
     // Schema 1, closed (host, since, readAt, kind, reasons, relay, messages, invalidated, legacyHaDispatches): the combiner refuses a field it does not know.

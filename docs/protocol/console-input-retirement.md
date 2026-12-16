@@ -49,7 +49,6 @@ Each "Retire in" entry names a route-off slice, which is followed by deletion.
 | `AgentBridge.Host.Delivery/Copilot/CopilotInputBox.cs` (317 lines) | Parses the composer from the screen | Receipts and runtime events | r-c |
 | `AgentBridge.Host/SessionService.cs:831-849` (`replies.ReplyAsync` at L844) | Typed reply entry point | Inbox ingress | r-c |
 | `AgentBridge.Host/Mcp/McpTools.cs:131-151` | MCP reply tool (gives "unknown" on timeout) | Inbox ingress plus `QueryOutcome` | r-c |
-| `AgentBridge.Host/HaReplies.cs:29,44`, `AgentBridge.Host/HaRunning.cs:34` | Home Assistant replies | Inbox ingress | r-c |
 | `AgentBridge.Host.Delivery/Handoff/HandoffAdapters.cs:62`, `AgentBridge.Host.Delivery/RetryEpisode.cs:78` | Reply callers | Inbox ingress | r-c |
 | `AgentBridge.Protocol/ReplyClear.cs:6`, `AgentBridge.Protocol/Sessions.cs:921,969`, `AgentBridge.Host/ReplyClearWiring.cs:8`, `AgentBridge.Host/ReplyClearConfirmations.cs:11`, `AgentBridge.Host/SessionService.cs:843-844` | "Clear and send" (#804) | none; there is no box to clear | r-c |
 
@@ -62,7 +61,7 @@ Each "Retire in" entry names a route-off slice, which is followed by deletion.
 | `AgentBridge.Host.Delivery/AnswerService.cs:1532,1535` | `ReadRowsAsync` reads choices from the screen | Question record from the runtime event | r-q |
 | `AgentBridge.Host.Delivery/AnswerService.cs:1684,1721,1742` | Copilot permission read and key | SDK permission callback | r-q |
 | `AgentBridge.Host.Delivery/AnswerService.cs:1914,1989,1993` | Enter and `TypeAsync` | Runtime API answer | r-q |
-| `AgentBridge.Host/SessionService.cs:585-586`, `AgentBridge.Host/HaAnswerAudit.cs:20` | Answer callers | Inbox `answer` envelope | r-q |
+| `AgentBridge.Host/SessionService.cs:585-586` | Answer callers | Inbox `answer` envelope | r-q |
 
 ### Launch, stop and recovery
 

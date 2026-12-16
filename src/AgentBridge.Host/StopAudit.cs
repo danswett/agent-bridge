@@ -15,14 +15,14 @@ internal static class StopAudit
         if (!Guid.TryParseExact(request.Request, "D", out var key) || !Guid.TryParseExact(request.Id, "D", out var target)
             || target == Guid.Empty) { return Refused("the stop needs valid request and session UUIDs"); }
         var (rows, complete) = GateAuditProjection.Load(audit.Profile);
-        // Owner decisions (b, HA) and (A, Dec 12, a person's End): the stop is still performed when its audit cannot be read or
+        // Owner decision (A, Dec 12, a person's End): the stop is still performed when its audit cannot be read or
         // written; the failure is recorded and counted.
-        void Unaudited() { if (path == "legacy-ha") { audit.RecordUnauditedHa("stop", request.Id); } else { audit.RecordUnauditedPerson("stop", request.Id); } }
-        // Request ownership is in memory, so it still binds the caller; only HA's legacy fallback was ever unowned.
+        void Unaudited() => audit.RecordUnauditedPerson("stop", request.Id);
+        // Request ownership is in memory, so it still binds the caller.
         if (!complete)
         {
             Unaudited();
-            return path == "legacy-ha" ? await stops.StopAsync(request, ct) : await stops.StopAuditedAsync(request, null, ct, principal: principal);
+            return await stops.StopAuditedAsync(request, null, ct, principal: principal);
         }
         var prior = rows.Where(r => r.Action == Ops.SessionStop && r.Request == key.ToString()).ToArray();
         if (prior.Any(r => r.Target != target.ToString() || r.Principal != principal || r.Gate is null))
@@ -46,7 +46,7 @@ internal static class StopAudit
         AgentAuditEntry Entry(Guid identity, string phase, string outcome, string reason) =>
             new(path == "relay" ? "in" : "local", key.ToString(), principal, [], Ops.SessionStop, target.ToString(), outcome,
                 Gate: new GateAuditMetadata(1, Guid.NewGuid(), Guid.Empty, 0, phase, path,
-                    path == "legacy-ha" ? "ha-component" : "person-client", identity, reason,
+                    "person-client", identity, reason,
                     ClientKind: path == "relay" ? client?.Kind : null, ClientPlatform: path == "relay" ? client?.Platform : null));
         bool Prepare(int pid, DateTimeOffset at)
         {

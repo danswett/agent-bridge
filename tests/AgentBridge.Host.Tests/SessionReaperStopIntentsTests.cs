@@ -102,7 +102,7 @@ public sealed class SessionReaperStopIntentsTests
         try
         {
             Assert.True(audit.Append(push));
-            audit.RecordUnauditedHa("stop", Target);
+            audit.RecordUnauditedPerson("stop", Target);
             IReadOnlyList<string>? observed = [];
             var reads = 0;
             clock.BeforeRead = () =>
@@ -111,7 +111,7 @@ public sealed class SessionReaperStopIntentsTests
             };
             Assert.True(audit.Append(push));
             Assert.Equal(2, reads);
-            Assert.Equal(0, audit.PendingUnauditedHa);
+            Assert.Equal(0, audit.PendingUnaudited);
             Assert.Contains(GateAuditProjection.Load(folder).Rows, row => row.Action == "audit_write_failed");
             Assert.Null(observed);
         }
