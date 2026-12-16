@@ -928,7 +928,9 @@ are checked (types, 16 KiB text) before any pipe call. This machine only: `machi
 are ignored, except by the .NET server's `send_to_agent_session` (#5882). With an `agent.hello`
 principal (no capability is needed) it takes `machine`, `session_id` and `text` and asks this host
 for [`agent.send`](#agentsend-ap5-lite) with them, so the host signs, judges (same person) and
-audits the send. Text over 4096 characters is refused as `refused: textTooLong: ...` before any
+audits the send. Its companion `read_send_result` takes only `request`, the id a send returned, and asks
+[`agent.receipt`](agent-lite.md) once for what that send became (never a resend; anything but that exact id
+is refused before any pipe call). Text over 4096 characters is refused as `refused: textTooLong: ...` before any
 pipe call. It returns the host's `outcome`, `code` and `request` unchanged, including the lane's
 `queued` and `pending` (accepted, may still arrive: never resent). A host error starting
 `refused:` is `refused`, with its code when the words carry one; the terminal `auditUnwritable`

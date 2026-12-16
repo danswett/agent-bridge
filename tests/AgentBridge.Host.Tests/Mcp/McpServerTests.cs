@@ -114,10 +114,10 @@ public sealed class McpServerTests
         var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
         var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_send_result", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session"], Names(readOnly[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_send_result"], Names(readOnly[0]));
     }
 
     // #6401 (F05): agents message through one path, send_to_agent_session (agent.send). The legacy reply tool typed straight into a
@@ -386,6 +386,51 @@ public sealed class McpServerTests
         Assert.Equal(new string('界', 256), (string?)conn.Data[0]!["reason"]);
     }
 
+    // The owner, Dec 16: told "queued, may still arrive, never resend", a sender could never find out what happened. read_send_result
+    // asks the host's agent.receipt with the id the send returned, once, and hands back exactly what it answers.
+    [Fact]
+    public async Task What_became_of_a_send_is_asked_of_agent_receipt_by_the_id_the_send_returned_and_answered_as_the_host_answers()
+    {
+        const string request = "7947bbbb-0000-4000-8000-000000000001";
+        var conn = new Conn("agent:m/s", "sessions.read");
+        conn.Answer = op => op == "agent.receipt" ? new JsonObject { ["outcome"] = "unknown", ["code"] = "lookup:unproven:delivered", ["request"] = request } : null;
+
+        var replies = await RunAsync(With(conn), Call(1, "read_send_result", $$"""{"request":"{{request}}"}"""));
+
+        Assert.Null(replies[0]["result"]!["isError"]);
+        var answer = JsonNode.Parse((string)replies[0]["result"]!["content"]![0]!["text"]!)!;
+        Assert.Equal(("unknown", "lookup:unproven:delivered", request), ((string?)answer["outcome"], (string?)answer["code"], (string?)answer["request"]));
+        // One call, to the receipt operation, carrying only the id: no text, no target, nothing that could send again.
+        Assert.Equal(["agent.receipt"], conn.Ops);
+        Assert.Equal($$"""{"request":"{{request}}"}""", conn.Data[0]!.ToJsonString());
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"request":"k1"}""")]
+    [InlineData("""{"request":"7947BBBB-0000-4000-8000-000000000001"}""")]
+    [InlineData("""{"request":"{7947bbbb-0000-4000-8000-000000000001}"}""")]
+    [InlineData("""{"request":7}""")]
+    [InlineData("""{"request":"7947bbbb-0000-4000-8000-000000000001","text":"again"}""")]
+    [InlineData("""{"request":"7947bbbb-0000-4000-8000-000000000001","session_id":"agent_bridge_0123456789abcdef"}""")]
+    public async Task An_ask_about_a_send_that_is_not_exactly_its_id_is_refused_before_the_host_is_asked(string args)
+    {
+        var conn = new Conn("agent:m/s", "sessions.read");
+        var replies = await RunAsync(With(conn), Call(1, "read_send_result", args));
+        Assert.True((bool?)replies[0]["result"]!["isError"]);
+        Assert.Empty(conn.Ops);
+    }
+
+    [Fact]
+    public async Task What_became_of_a_send_is_neither_listed_nor_asked_without_an_accepted_principal()
+    {
+        var conn = new Conn(null, "sessions.read", "sessions.reply");
+        var replies = await RunAsync(With(conn), List, Call(2, "read_send_result", """{"request":"7947bbbb-0000-4000-8000-000000000001"}"""));
+        Assert.DoesNotContain("read_send_result", Names(replies[0]));
+        Assert.True((bool?)replies[1]["result"]!["isError"]);
+        Assert.Empty(conn.Ops);
+    }
+
     [Fact]
     public async Task A_send_without_an_accepted_principal_is_not_listed_and_is_refused_before_anything_is_sent()
     {
@@ -563,7 +608,7 @@ public sealed class McpServerTests
             return Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
         }
         Assert.Empty(await Listed());
-        await using (Serve()) { Assert.Equal(["send_to_agent_session"], await Listed()); }
+        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_send_result"], await Listed()); }
         await using (Serve())
         {
             for (var i = 0; i < 100 && tokens.Count < 2; i++) { await Task.Delay(50); await Listed(); }
