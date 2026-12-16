@@ -280,9 +280,18 @@ public sealed partial class LaunchViewModel : Observable
     // sends nothing). Ticked by default (owner decision, Dec 15) and ticked again after a launch starts; a failed send leaves it unticked, so
     // the next launch goes as a console session unless the person ticks it again.
     public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
-    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); }
+    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); Raise(nameof(HeadlessNote)); Raise(nameof(MayStartAgentsNote)); }
     public bool ShowHeadless => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
         && options.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
+    // Where Headless cannot apply, one line where the tick would be says why (ui.md 6.15 rule 4, #7713); a host restriction is never overridden.
+    public string HeadlessNote => options is not { } o || !ShowForm || ShowHeadless ? ""
+        : o.Headless != true ? $"Headless isn't available on {NameOr(machine?.Name, "this machine")}."
+        : Resumed is not null || Brought is not null ? "Headless isn't available for a resumed session."
+        : agent?.Value != "copilot" ? $"Headless isn't available for {AgentOf(agent?.Value)?.Label ?? "this agent"}."
+        : "Headless isn't available for an isolated workspace.";
+    // In May start agents' place while Headless is ticked: a headless launch carries no agent scope.
+    public string MayStartAgentsNote => ShowForm && options?.AgentLaunch == true && Resumed is null && Brought is null
+        && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex } && ShowHeadless && headless ? "May start agents: not with Headless." : "";
     public string CountText
     {
         get
@@ -694,7 +703,7 @@ public sealed partial class LaunchViewModel : Observable
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
             nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(HeadlessNote), nameof(MayStartAgentsNote), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(ShowApproveFolder), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);

@@ -3856,8 +3856,8 @@ only, the same fields and rules; the native form is that track's decision.
    - **May start agents** shows when the machine says `agentLaunch`, for a new session of an
      agent other than Codex, while Headless is off; ticked by default, ticked again on `started`
      or `unconfirmed`, and a failed send keeps the person's choice (v1-launch.md `agentScope`).
-     While Headless is ticked it is absent, with "Not with Headless": a headless launch carries
-     no `agentScope`.
+     While Headless is ticked it is absent, with "May start agents: not with Headless" in its
+     place: a headless launch carries no `agentScope`.
    - **Role** (Q7) is the person's coordinator role (`coordinatorRole`), for a new session, in
      both clients: the PWA gains it and May start agents with #7713. It is never a worker `role`,
      narrows nothing and grants nothing; a role the machine does not list is refused by the host
