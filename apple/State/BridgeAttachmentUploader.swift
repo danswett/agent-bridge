@@ -33,6 +33,11 @@ public struct BridgeUploadedAttachment: Sendable, Equatable {
     public let id: UUID
     public let name: String
     public let resized: Bool
+    public let thumbnail: CGImage?
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.resized == rhs.resized
+    }
 }
 
 public struct BridgeAttachmentUploadProgress: Sendable, Equatable {
@@ -79,7 +84,7 @@ public actor BridgeAttachmentUploader {
                 try await endpoint.validateConnection()
                 await progress(.init(message: "Attached \(prepared.name)", fraction: 1))
                 try Task.checkCancellation()
-                return BridgeUploadedAttachment(id: id, name: prepared.name, resized: prepared.resized)
+                return BridgeUploadedAttachment(id: id, name: prepared.name, resized: prepared.resized, thumbnail: prepared.thumbnail)
             } catch {
                 await cleanUp(id: id, endpoint: endpoint)
                 throw error
@@ -137,7 +142,7 @@ public actor BridgeAttachmentUploader {
             try Task.checkCancellation()
             try await endpoint.validateConnection()
             try Task.checkCancellation()
-            return BridgeUploadedAttachment(id: id, name: prepared.name, resized: prepared.resized)
+            return BridgeUploadedAttachment(id: id, name: prepared.name, resized: prepared.resized, thumbnail: prepared.thumbnail)
         } catch {
             await cleanUp(id: id, endpoint: endpoint)
             throw error
@@ -183,9 +188,11 @@ public struct BridgePreparedAttachmentFile: Sendable {
     public let type: String?
     public let size: Int
     public let resized: Bool
+    public let thumbnail: CGImage?
     private let temporaryDirectory: URL?
 
-    fileprivate init(url: URL, name: String, type: String?, size: Int, resized: Bool, temporaryDirectory: URL? = nil) {
+    fileprivate init(url: URL, name: String, type: String?, size: Int, resized: Bool, thumbnail: CGImage?, temporaryDirectory: URL? = nil) {
+        self.thumbnail = thumbnail
         self.url = url; self.name = name; self.type = type; self.size = size; self.resized = resized; self.temporaryDirectory = temporaryDirectory
     }
 
@@ -212,7 +219,8 @@ public enum BridgeAttachmentImage {
         let imageTypes: Set = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/heic", "image/heif"]
         let needsConversion = mime?.hasPrefix("image/") == true && !imageTypes.contains(mime ?? "")
         if size <= maximumBytes, !needsConversion {
-            return .init(url: url, name: boundedName(url.lastPathComponent), type: mime, size: size, resized: false)
+            let preview = mime?.hasPrefix("image/") == true ? previewImage(source) : nil
+            return .init(url: url, name: boundedName(url.lastPathComponent), type: mime, size: size, resized: false, thumbnail: preview)
         }
         guard let source,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -247,11 +255,33 @@ public enum BridgeAttachmentImage {
                 let result = directory.appendingPathComponent(name)
                 do { try (output as Data).write(to: result, options: .atomic) }
                 catch { try? FileManager.default.removeItem(at: directory); throw error }
-                return .init(url: result, name: name, type: "image/jpeg", size: output.length, resized: true, temporaryDirectory: directory)
+                let jpeg = CGImageSourceCreateWithData(output as Data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+                return .init(url: result, name: name, type: "image/jpeg", size: output.length, resized: true,
+                             thumbnail: previewImage(jpeg), temporaryDirectory: directory)
             }
             edge = max(1, Int(Double(edge) * 0.7))
         }
         throw BridgeOperationError("The image could not fit this connection's attachment limit.")
+    }
+
+    /// Decode while preparing the upload. A staged attachment can outlive the
+    /// security scope, a temporary import, or even the original file's contents.
+    private static func previewImage(_ source: CGImageSource?) -> CGImage? {
+        guard let source, let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
+              let height = properties[kCGImagePropertyPixelHeight] as? NSNumber,
+              width.doubleValue > 0, height.doubleValue > 0, width.doubleValue * height.doubleValue <= 100_000_000
+        else { return nil }
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: 200, kCGImageSourceShouldCacheImmediately: true]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              max(image.width, image.height) <= 200,
+              let bitmap = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        // A separate tiny bitmap cannot retain a file-backed data provider.
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return bitmap.makeImage()
     }
 
     public static func temporaryDirectory() throws -> URL {

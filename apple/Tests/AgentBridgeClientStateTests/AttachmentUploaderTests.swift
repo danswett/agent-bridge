@@ -183,6 +183,7 @@ private func uploadFile(_ bytes: Data, extension ext: String = "bin") throws -> 
     let uploaded = try await BridgeAttachmentUploader().upload(file: file, existingCount: 0, endpoint: fixture.endpoint())
     #expect(uploaded.name == file.lastPathComponent)
     #expect(!uploaded.resized)
+    #expect(uploaded.thumbnail == nil)
     #expect(await fixture.bytes == bytes)
     #expect(await fixture.operations.filter { $0 == "attachment.start" }.count == 1)
 }
@@ -217,6 +218,27 @@ private func uploadFile(_ bytes: Data, extension ext: String = "bin") throws -> 
     #expect(await fixture.blobCalls == 1)
 }
 
+@Test func attachmentPreviewIsBoundedAndDoesNotNeedTheOriginalFileAfterUpload() async throws {
+    let file = try uploadFile(Data(), extension: "png")
+    defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+    let context = try #require(CGContext(data: nil, width: 800, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
+                                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+    context.setFillColor(CGColor(gray: 1, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: 800, height: 400))
+    let image = try #require(context.makeImage())
+    let destination = try #require(CGImageDestinationCreateWithURL(file as CFURL, UTType.png.identifier as CFString, 1, nil))
+    CGImageDestinationAddImage(destination, image, nil)
+    try #require(CGImageDestinationFinalize(destination))
+
+    let fixture = UploadFixture()
+    let uploaded = try await BridgeAttachmentUploader().upload(file: file, existingCount: 0, endpoint: fixture.endpoint())
+    try FileManager.default.removeItem(at: file)
+    let preview = try #require(uploaded.thumbnail)
+    #expect(preview.width == 200)
+    #expect(preview.height == 100)
+    #expect(preview.dataProvider?.data != nil)
+}
+
 @Test func oversizedImagesAreDownsampledToAFileThatFitsWithoutChangingTheOriginal() throws {
     let file = try uploadFile(Data(), extension: "png")
     defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
@@ -239,6 +261,8 @@ private func uploadFile(_ bytes: Data, extension ext: String = "bin") throws -> 
     let prepared = try BridgeAttachmentImage.prepare(file, maximumBytes: 32 * 1024)
     defer { prepared.removeTemporaryFile() }
     #expect(prepared.resized)
+    let preview = try #require(prepared.thumbnail)
+    #expect(max(preview.width, preview.height) <= 200)
     #expect(prepared.type == "image/jpeg")
     #expect(prepared.size <= 32 * 1024)
     #expect(prepared.url != file)
