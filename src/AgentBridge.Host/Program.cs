@@ -231,6 +231,8 @@ var serveFolder = command == "serve" ? Identity.PrepareFolder(Option("--profile"
 // A fresh install starts with lane delivery on: the default profile only, before its device key exists, so an upgrade or
 // an added profile is never written (#5883).
 if (command == "serve") { FreshInstallConfig.SeedForServe(Option("--profile"), serveFolder!, Log); }
+// The retired Home Assistant connector's section and token go before the settings are read (#7684).
+if (command == "serve") { RetiredConnector.Migrate(serveFolder!, Log); }
 var (settings, settingsProblem) = serveFolder is not null
     ? HostSettings.Load(serveFolder)
     : command is "usage" or "devbox" && Identity.IsValidProfile(Option("--profile") ?? "default")
