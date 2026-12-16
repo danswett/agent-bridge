@@ -1784,7 +1784,7 @@ static string OsName() =>
     return (
         new AnswerService(gate, source, processes, probe, guard, injector, new AnswerOptions { CopilotHome = options.CopilotHome, AttemptLedger = attempts, CopilotRemoteApproval = settings.RemoteApproval, CodexApprovalsUnsettled = codexUnsettled, Writes = writes, HostVersion = HostVersion(),
             // Headless ask_user Q3: an inbox-owned session's form is answered as an inbox Answer to its keeper, never typed.
-            InputOwnership = owners, InboxAnswer = inbox.AnswerAsync }, Log),
+            InputOwnership = owners, InboxAnswer = inbox.AnswerAsync, InboxAnswered = inbox.Answered }, Log),
         new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5), History = new PersonReplyHistory(replyClaims), InputOwnership = owners, InboxReply = inbox.ReplyAsync }, Log, attachments),
         attachments,
         new StopService(gate, source, processes, probe, injector, new WindowsProcessControl(), new StopOptions { CopilotHome = options.CopilotHome,

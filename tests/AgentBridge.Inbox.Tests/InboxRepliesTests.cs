@@ -77,6 +77,39 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal(AnswerOutcome.Refused, replies.Answer(request with { Request = "not-a-uuid" }, "phone", question, epoch, "acp-turn-3").Outcome);
     }
 
+    // §4: the host is its answers' sender and its custody is this store, so a settled answer is acknowledged before the next is admitted: a
+    // session's later questions are answered past its two protected answer slots. A retry of an admitted answer reads its retained outcome
+    // whatever became of its form; the same request saying anything else, or from another sender, is refused.
+    [Fact]
+    public void Settled_answers_free_their_slots_for_the_next_question_and_a_retry_reads_its_retained_outcome()
+    {
+        var replies = Replies();
+        var epoch = Guid.NewGuid();
+        using var fields = System.Text.Json.JsonDocument.Parse("""{"drink":"tea"}""");
+        AnswerRequest Asked() => new()
+        {
+            Id = "ls", Question = "toolu_9", Request = Guid.NewGuid().ToString(),
+            Fields = fields.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone()),
+        };
+        var (first, firstQuestion) = (Asked(), Guid.Empty);
+        for (var i = 0; i < 4; i++)
+        {
+            var request = i == 0 ? first : Asked();
+            var question = Guid.NewGuid();
+            if (i == 0) { firstQuestion = question; }
+            Assert.Null(replies.Answered(request, "phone", question));
+            Assert.Equal(AnswerOutcome.Queued, replies.Answer(request, "phone", question, epoch, $"acp-turn-{i}").Outcome);
+            var id = Guid.Parse(request.Request);
+            Assert.Null(store!.Transition(id, store.Outcome(id)!.Value.Revision, new(ReceiptState.AnswerResolved)));
+        }
+
+        Assert.Equal(new AnswerResult(AnswerOutcome.Delivered), replies.Answered(first, "phone", firstQuestion));
+        Assert.Equal(AnswerOutcome.Refused, replies.Answered(first, "laptop", firstQuestion)!.Outcome);
+        using var other = System.Text.Json.JsonDocument.Parse("""{"drink":"coffee"}""");
+        var changed = first with { Fields = other.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone()) };
+        Assert.Equal(new AnswerResult(AnswerOutcome.Refused, "identity-conflict"), replies.Answered(changed, "phone", firstQuestion));
+    }
+
     // Attachments the host staged go as an InboxPrompt body naming them, words optional; the files must be the request's, one for one.
     [Fact]
     public async Task A_reply_with_staged_files_appends_them_with_its_words_and_needs_no_words()

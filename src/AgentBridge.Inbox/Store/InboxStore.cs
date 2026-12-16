@@ -295,6 +295,20 @@ public sealed partial class InboxStore : IDisposable
         return true;
     });
 
+    // §4 for a sender whose custody is this store (the host's own answer route): its final results are already durable here, so each of a
+    // session's settled operations of that verb is acknowledged at its own fingerprint and final revision, releasing its record slot. Evidence
+    // stays until retention permits GC.
+    public int AckSettled(string session, Verb verb)
+    {
+        List<(Guid Id, string Fingerprint, long Revision)> settled;
+        lock (gate)
+        {
+            settled = Rows("SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE o.session = $0 AND o.verb = $1" +
+                $" AND r.acked = 0 AND r.state NOT IN ({Live})", r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)), session, (int)verb);
+        }
+        return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
+    }
+
     public (Receipt Receipt, long Revision, bool Acked)? Outcome(Guid operationId) => Rows<(Receipt, long, bool)?>("SELECT state, reconciling, reason," +
         " revision, acked FROM receipts WHERE op = $0", r => (new((ReceiptState)r.GetInt32(0), r.GetBoolean(1), r.IsDBNull(2) ? null : r.GetString(2)),
         r.GetInt64(3), r.GetBoolean(4)), operationId).SingleOrDefault();

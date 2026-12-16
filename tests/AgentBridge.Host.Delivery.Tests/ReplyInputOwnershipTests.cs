@@ -111,12 +111,14 @@ public sealed class ReplyInputOwnershipTests : IDisposable
     }
 
     // headless ask_user Q3: an inbox-owned session's form answer goes whole to the inbox route, checked against the question it shows; one it
-    // no longer shows is stale and goes nowhere; without the route it is refused. Nothing is typed.
+    // no longer shows is stale and goes nowhere, unless the inbox already admitted that request (a retry: its retained outcome); without the
+    // route it is refused. Nothing is typed.
     [Theory]
     [InlineData("routed", AnswerOutcome.Delivered)]
     [InlineData("stale", AnswerOutcome.Stale)]
     [InlineData("not-a-field", AnswerOutcome.Refused)]
     [InlineData("no-route", AnswerOutcome.Refused)]
+    [InlineData("retry", AnswerOutcome.Delivered)]
     public async Task An_inbox_owned_sessions_form_answer_goes_to_the_inbox_route_and_nothing_is_typed(string how, AnswerOutcome outcome)
     {
         var session = Guid.NewGuid().ToString();
@@ -133,10 +135,11 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         var injector = new Untouched();
         var answers = new AnswerService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
             new AnswerOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, InputOwnership = new Owners(session),
-                InboxAnswer = how == "no-route" ? null : (r, peer, _) => { routed.Add((r, peer)); return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)); } });
+                InboxAnswer = how == "no-route" ? null : (r, peer, _) => { routed.Add((r, peer)); return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)); },
+                InboxAnswered = (r, peer) => how == "retry" && peer == "phone" ? new AnswerResult(AnswerOutcome.Delivered) : null });
         var request = new AnswerRequest
         {
-            Id = session, Question = how == "stale" ? "q0" : "q1", Request = Guid.NewGuid().ToString(),
+            Id = session, Question = how is "stale" or "retry" ? "q0" : "q1", Request = Guid.NewGuid().ToString(),
             Fields = new Dictionary<string, System.Text.Json.JsonElement> { [how == "not-a-field" ? "colour" : "drink"] = System.Text.Json.JsonSerializer.SerializeToElement("tea") },
         };
 

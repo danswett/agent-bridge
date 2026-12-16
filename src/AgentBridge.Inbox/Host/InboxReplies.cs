@@ -67,11 +67,32 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
             MessageClass.Normal, Schedule.NextEligibleBoundary, turn, 0, question, "application/json", bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
             bytes, now, null, key.ToString("D"), null, null), new Origin(OriginKind.Person, peer ?? "local", null));
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return new(AnswerOutcome.Refused, invalid); }
+        // §4: this host is the answer's sender and its custody is this store, so a session's settled answers are acknowledged before the next
+        // is admitted; sequential questions reuse the session's two protected answer slots.
+        inbox.AckSettled(request.Id, Verb.Answer);
         var (receipt, refused) = inbox.Admit(envelope);
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
         if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return new(AnswerOutcome.Refused, "identity-conflict"); }
         wake(request.Id);
         var mapped = Map(inbox.Outcome(key)?.Receipt ?? receipt);
+        return new(mapped.Outcome, mapped.Reason);
+    }
+
+    // A retry of an answer already admitted: its retained outcome (§2), whether or not its form is still open or reported, so a lost response
+    // is recovered rather than told stale. The same sender, session, form and fields only; anything else under that request is refused without
+    // disclosing it. Null for a request this store has not admitted.
+    public AnswerResult? Answered(AnswerRequest request, string? peer, Guid question)
+    {
+        if (!Guid.TryParseExact(request.Request, "D", out var key) || store() is not { } inbox || inbox.Sent(key) is not { } first) { return null; }
+        var bytes = FormContent(request);
+        if (first.Origin != new Origin(OriginKind.Person, peer ?? "local", null) || first.Fields.Verb != Verb.Answer
+            || first.Fields.Destination.LogicalSessionId != request.Id || first.Fields.QuestionId != question || bytes is null
+            || !first.Fields.PayloadDigest.Equals(Convert.ToHexStringLower(SHA256.HashData(bytes)), StringComparison.OrdinalIgnoreCase))
+        {
+            return new(AnswerOutcome.Refused, "identity-conflict");
+        }
+        if (inbox.Outcome(key) is not { } outcome) { return null; }
+        var mapped = Map(outcome.Receipt);
         return new(mapped.Outcome, mapped.Reason);
     }
 

@@ -126,6 +126,9 @@ public sealed class AnswerOptions
     // its keeper (InboxAnswer, given the request and its sender), never typed; without InboxAnswer it is refused.
     public IInputOwnership? InputOwnership { get; init; }
     public Func<AnswerRequest, string?, CancellationToken, Task<AnswerResult>>? InboxAnswer { get; init; }
+    // An answer the inbox already admitted under that request, read before the form's checks: its retained outcome, so a retry after its form
+    // closed is told what happened rather than stale; null for one not admitted.
+    public Func<AnswerRequest, string?, AnswerResult?>? InboxAnswered { get; init; }
 }
 
 // Answers a pending question by typing into the session's own prompt, once, and says what
@@ -286,6 +289,7 @@ public sealed class AnswerService : ISessionAnswerer
 
         async Task<AnswerResult> InboxCoreAsync()
         {
+            if (options.InboxAnswered?.Invoke(request, sender) is { } known) { return known; }
             if (source.GetForDelivery(request.Id) is not { } session) { return Stale("the session has ended"); }
             if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
             if (session.Agent != AgentKind.Copilot || question.Kind != QuestionKind.Form) { return Refused("inbox:answer-unsupported: only a form is answered for a headless session"); }

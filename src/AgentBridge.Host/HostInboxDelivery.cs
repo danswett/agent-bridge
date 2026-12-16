@@ -58,16 +58,34 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             if (inbox.OrCreate() is not { } store) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, Unavailable)); }
-            if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:not-owned")); }
             var question = CopilotAcpAdapter.FormQuestionId(request.Id, request.Question);
-            if (OpenQuestion?.Invoke(request.Id, question) is not { } open) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open")); }
             var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
+            if (replies.Answered(request, peer, question) is { } known) { return Task.FromResult(known); }
+            if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:not-owned")); }
+            if (OpenQuestion?.Invoke(request.Id, question) is not { } open) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open")); }
             return Task.FromResult(replies.Answer(request, peer, question, open.Epoch, open.Turn));
         }
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
         {
             log($"inbox: an answer for {request.Id} did not complete ({e.GetType().Name})");
             return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, Unavailable));
+        }
+    }
+
+    // An answer this host already admitted under that request (AnswerOptions.InboxAnswered): its retained outcome, read before the form's
+    // own checks, so a retry after its form closed (or a host restart) is told what happened, never stale; null for one not admitted here.
+    public AnswerResult? Answered(AnswerRequest request, string? peer)
+    {
+        if (account() is not { Length: > 0 } owner) { return null; }
+        try
+        {
+            return inbox.OrCreate() is not { } store ? null
+                : new InboxReplies(owner, () => store, _ => { }, clock).Answered(request, peer, CopilotAcpAdapter.FormQuestionId(request.Id, request.Question));
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        {
+            log($"inbox: an answer's outcome for {request.Id} could not be read ({e.GetType().Name})");
+            return null;
         }
     }
 
