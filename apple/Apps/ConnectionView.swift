@@ -110,6 +110,9 @@ struct ConnectionView: View {
                     MacLoginItemView().disabled(store.isFixture)
                 #endif
                 Section("About Agent Bridge") {
+                    if let privacy = URL(string: "https://slipgates.com/privacy") {
+                        Link("Slipgates Privacy Notice", destination: privacy)
+                    }
                     if let version = bundleValue("CFBundleShortVersionString") {
                         LabeledContent("Version", value: version)
                     }

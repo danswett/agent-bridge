@@ -596,6 +596,7 @@ struct SessionWorkbench: View {
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .accessibilityHint("Open connection settings")
+        .accessibilityIdentifier("connection.open")
     }
 
     private var notices: some View {

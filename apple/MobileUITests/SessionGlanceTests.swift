@@ -3,6 +3,27 @@
 
     @MainActor
     final class SessionGlanceTests: XCTestCase {
+        func testConnectionSettingsShowThePrivacyNoticeWithoutSigningIn() {
+            continueAfterFailure = false
+            let app = XCUIApplication()
+            app.launchArguments = ["--ui-fixture"]
+            app.launch()
+            XCTAssertTrue(app.buttons["Start Live Activity"].waitForExistence(timeout: 15))
+            let settings = app.descendants(matching: .any)["connection.open"].firstMatch
+            if !settings.exists || !settings.isHittable {
+                app.navigationBars.buttons["Sessions"].tap()
+            }
+            XCTAssertTrue(settings.waitForExistence(timeout: 8))
+            settings.tap()
+            XCTAssertTrue(app.navigationBars["Connection"].waitForExistence(timeout: 8))
+            let notice = app.descendants(matching: .any)["Slipgates Privacy Notice"].firstMatch
+            for _ in 0 ..< 4 {
+                if notice.exists, notice.isHittable { break }
+                app.swipeUp()
+            }
+            XCTAssertTrue(notice.wait(for: \.isHittable, toEqual: true, timeout: 4))
+        }
+
         func testFollowingDemoSessionsStartsAndEndsALiveActivity() {
             continueAfterFailure = false
             let app = XCUIApplication()
