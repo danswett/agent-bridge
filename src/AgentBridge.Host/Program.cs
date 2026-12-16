@@ -231,6 +231,8 @@ var serveFolder = command == "serve" ? Identity.PrepareFolder(Option("--profile"
 // A fresh install starts with lane delivery on: the default profile only, before its device key exists, so an upgrade or
 // an added profile is never written (#5883).
 if (command == "serve") { FreshInstallConfig.SeedForServe(Option("--profile"), serveFolder!, Log); }
+// The retired Home Assistant connector's section and token go before the settings are read (#7684).
+if (command == "serve") { RetiredConnector.Migrate(serveFolder!, Log); }
 var (settings, settingsProblem) = serveFolder is not null
     ? HostSettings.Load(serveFolder)
     : command is "usage" or "devbox" && Identity.IsValidProfile(Option("--profile") ?? "default")
@@ -1294,8 +1296,7 @@ async Task<int> ServeAsync(HostHandover handover)
         if (stops is StopService fleetStopper)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
-                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper,
-                oneShot: session => FleetStopCommands.EndsWhenIdle(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)), log: Log);
+                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper, log: Log);
             var idleEligible = EndWhenIdleService.Eligible(session => FleetStopCommands.EndWhenIdleRequest(grantRequests, session, (request, launched) => service.LaunchedBy(request, launched)),
                 service.LaunchedBy, () => source.Held is not null, Log);
             var endWhenIdle = new EndWhenIdleService(source, session =>
@@ -1329,7 +1330,8 @@ async Task<int> ServeAsync(HostHandover handover)
     await using var relayMessages = AgentBridge.Host.Lite.RelayMessageComposition.Create(settings, new(identity.Folder, identity.Key, () => identity.Account?.AccountId,
         liteMode, source.ProcessOf, Log) { Handoff = laneComposition is null ? null : new AgentBridge.Host.Lite.LaneCompositionRelayHandoff(laneComposition), Stopping = stop.Token,
         Peers = new AgentBridge.Host.Lite.OwnLitePeers(new OwnPeers(identity.Folder, () => liteMode.On, () => identity.Account?.AccountId)) });
-    var liteSender = AgentBridge.Host.Lite.RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink, agentCredentials, identity.Key.Public, senderOutbox);
+    var liteSender = AgentBridge.Host.Lite.RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink, agentCredentials, identity.Key.Public, senderOutbox,
+        files: () => attachments);
     // #6952: held cross-machine sends proven never to have left go again, same request id, once their host is back.
     if (senderOutbox is not null) { _ = new AgentBridge.Host.Lite.LiteSenderResend(liteSender, senderOutbox.Resendable, Log).RunAsync(TimeSpan.FromSeconds(5), TimeProvider.System, stop.Token); }
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,

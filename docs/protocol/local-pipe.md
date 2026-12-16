@@ -605,7 +605,7 @@ retried automatically. This adds no person-CLI authority and does not lift the H
 
 ### `fleet.list` and `fleet.find`
 
-Agent-only reads of the account's cross-machine session list, on a connection that has passed `agent.hello` with at least the `read` scope. Described in [agent-operations.md](agent-operations.md).
+Reads of the account's cross-machine session list, on a connection that has passed `agent.hello` with at least the `read` scope, or by the person in the local app (a local connection the host classifies as the app, carrying no agent or script credential; Chief ruling, Dec 15) for the Fleet page. The person's read is read-only, with the same projection, `include`, paging and audit (principal `person:local`), and brings no other agent op, write or launch right. Described in [agent-operations.md](agent-operations.md).
 
 ### `agent.send` (AP5-lite)
 
@@ -835,6 +835,10 @@ a UUID, and a numeric `version`), `keeper-not-spawned` (not the process this hos
 before `unavailable` from a composed path), and the launch row's own `unknown-request`, `given-up` (the row was still starting when the host
 restarted and was given up; see [inbox-contract.md](inbox-contract.md) §7.6), `suspended` or `resume-failed` (an app update's suspended launch; same section), `stale-nonce`, `wrong-keeper` or `invalid-keeper` (an identity
 the row cannot hold). Windows only.
+
+A keeper reconnecting after a host restart (its connection closed) registers again and, once its session is named, names it again
+(`keeper.session`). It retries no connection, and `unavailable` from a host whose headless path is not composed yet, with backoff (1 s
+doubling to 30 s) for as long as it runs, draining on its timer meanwhile; any other refusal ends it.
 
 The keeper keeps that connection open. The host's events to it there are `keeper.wake` (its session has new work; a hint, since the keeper also
 drains on a timer and on reconnect) and `keeper.end` (end the runtime). A closed connection does not end the keeper.

@@ -1186,4 +1186,35 @@ public sealed class FleetLaunchCommandsTests
         Assert.False(result.Json.TryGetProperty("remaining", out _));
         Assert.DoesNotContain("fixture-secret-do-not-print", result.Error);
     }
+
+    // Chief P0 (Dec 14): a fleet launch, targeted or local, the host's grant paths do not take (here a host CLI caller) comes back refused, read as a
+    // receipt (no JsonException, exit 5), and nothing starts on the host it reached.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task A_fleet_launch_from_a_caller_the_grant_paths_skip_is_refused_and_starts_nothing_locally(bool grantless, bool targeted)
+    {
+        var launcher = new CountingLauncher();
+        var host = LocalApi.Handler(new SessionService(null!, new MachineInfo("machine1", "Test", "windows", "0.1.0"), launcher: launcher),
+            null!, new FixedCallerGuard(new Caller(CallerKind.HostCli, "fixture")));
+        var flags = grantless ? Flags.Select(f => f == Grant.ToString() ? Guid.Empty.ToString() : f).ToArray() : Flags;
+        var result = await Run(targeted ? [.. flags, "--target", new string('b', 32)] : flags, async (op, data) => op is Ops.Hello or AgentProtocol.Hello
+            ? JsonSerializer.SerializeToElement(new { })
+            : JsonSerializer.SerializeToElement(await host(null!, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options));
+
+        Assert.Equal(5, result.Exit);
+        Assert.Equal(("refused", "scope"), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+        Assert.DoesNotContain("JsonException", result.Error);
+        Assert.Equal(0, launcher.Calls);
+    }
+
+    sealed class CountingLauncher : ISessionLauncher
+    {
+        public int Calls;
+        public bool Available => true;
+        public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default)
+        { Calls++; return Task.FromResult(new LaunchResult(LaunchOutcome.Started)); }
+    }
 }

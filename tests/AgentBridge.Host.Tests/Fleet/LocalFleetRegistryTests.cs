@@ -135,6 +135,10 @@ public sealed class LocalFleetRegistryTests
         Assert.Null(Record.Exception(() => connection.Presence(duplicate)));
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
         Assert.Equal("refused: local fleet registry unavailable: invalid registry publication", refusal.Message);
+        // Battery B8: a fresh read does not publish the same failing input again, nor wake a fleet.find wait for it.
+        var waiting = reader.Changed;
+        using (RegistryReads.Scope(true)) { await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default)); }
+        Assert.False(waiting.IsCompleted);
         Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
         connection.Presence(new([new("M", "recovered", "host", Now)], []));
         Assert.Equal("recovered", Assert.Single(await reader.ReadAsync(default)).Name);
@@ -191,7 +195,9 @@ public sealed class LocalFleetRegistryTests
         Assert.Equal("machine", Assert.Single(first).Name);
         using (RegistryReads.Scope(true)) { Assert.Equal(first, await reader.ReadAsync(default)); }
         connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(2)]);
-        using (RegistryReads.Scope(true)) { await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default)); }
+        // Battery B8: a read that needs the current publication publishes the stream it finds ahead, before its change event.
+        using (RegistryReads.Scope(true)) { Assert.Equal(2, Assert.Single(await reader.ReadAsync(default)).Order!.Value.Seq); }
+        Assert.Equal(0, reader.ReadMetrics.Snapshot.Misses);
         connection.Registry();
         Assert.Equal(2, Assert.Single(await reader.ReadAsync(default)).Order!.Value.Seq);
         connection.Presence(new([], [new("M", "renamed", "host", Now)]));
