@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Core.Diagnostics;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -138,5 +139,102 @@ public sealed class DeliveryJournalMailboxTests
         journal.CommitMailbox("s1", [new(notice.Request, "read")]);
         Assert.Throws<InvalidOperationException>(() => journal.CommitMailbox("s1", [new(notice.Request, "dropped", "ttl")]));
         Assert.Equal(["mailboxed", "read"], States(journal));
+    }
+
+    // #737 S3: each live transition leaves one content-free record: lane * 100 + reason as the code, the stage, the wait.
+    static (JournalKind, JournalOutcome, int?, JournalStageName?, long?)[] Diagnosed(DiagnosticsJournal sink, out byte[][] bytes)
+    {
+        var entries = sink.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries.Reverse().ToArray();
+        bytes = entries.Select(JournalCodec.Write).ToArray();
+        return entries.Select(e => (e.Kind, e.Outcome, e.Code, e.Stages is [var s] ? s.Name : (JournalStageName?)null, e.DurationMs)).ToArray();
+    }
+
+    [Fact]
+    public void Typed_mailbox_and_doorbell_transitions_are_journaled_by_lane_and_closed_reason_without_content()
+    {
+        var sink = new DiagnosticsJournal(time);
+        var fail = false;
+        using var journal = Journal(append: l => { if (fail) { throw new IOException("disk full"); } lines.Add(l); });
+        journal.Diagnostics = sink;
+        var sent = Item(body: "private typed words");
+        var header = new DeliveryHeader(sent.Sender.From, sent.Request.ToString("D"), null, sent.At, "normal", 0);
+        journal.Write("s1", header, sent.Body, DeliveryState.Enqueued);
+        time.Advance(TimeSpan.FromSeconds(2));
+        var handed = journal.ReserveHandoff("s1", header, sent.Body, 'q');
+        journal.Write("s1", handed, sent.Body, DeliveryState.Typed);
+        time.Advance(TimeSpan.FromSeconds(3));
+        journal.Write("s1", handed, sent.Body, DeliveryState.Delivered);
+        journal.Write("s1", handed, sent.Body, DeliveryState.Acked);
+        var big = Item(body: "private large words");
+        var bigHeader = header with { Id = big.Request.ToString("D") };
+        journal.Write("s1", bigHeader, big.Body, DeliveryState.Enqueued);
+        journal.Write("s1", bigHeader, big.Body, DeliveryState.Refused, reason: "tooLargeToVerify");
+        var old = Item();
+        var oldHeader = header with { Id = old.Request.ToString("D") };
+        journal.Write("s1", oldHeader, old.Body, DeliveryState.Enqueued);
+        journal.Write("s1", oldHeader, old.Body, DeliveryState.Dropped, reason: "some new wording, never kept");
+        var full = Item();
+        journal.Write("s1", header with { Id = full.Request.ToString("D") }, full.Body, DeliveryState.Refused, null, null, "storeFull", DeliveryLaneCode.Mailbox);
+        fail = true;
+        Assert.Throws<IOException>(() => journal.Write("s1", header with { Id = Guid.NewGuid().ToString("D") }, "x", DeliveryState.Enqueued));
+        Assert.Equal<(JournalKind, JournalOutcome, int?, JournalStageName?, long?)>([
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 100, JournalStageName.Queued, 0),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 100, JournalStageName.Typed, 2000),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 100, JournalStageName.Confirmed, 5000),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 100, JournalStageName.Queued, 5000),
+            (JournalKind.DeliveryRefused, JournalOutcome.Refused, 115, null, 5000),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 100, JournalStageName.Queued, 5000),
+            (JournalKind.DeliveryRefused, JournalOutcome.Cancelled, 199, null, 5000),
+            (JournalKind.DeliveryRefused, JournalOutcome.Refused, 222, null, 5000),
+            (JournalKind.DeliveryRefused, JournalOutcome.Failed, 102, null, 5000),
+        ], Diagnosed(sink, out _));
+
+        var mailFail = false;
+        using var mail = Journal(append: l => { if (mailFail) { throw new IOException("disk full"); } lines.Add(l); });
+        var box = new DiagnosticsJournal(time);
+        mail.Diagnostics = box;
+        var (a, b) = (Item(), Item());
+        Accept(mail, a); Accept(mail, b);
+        time.Advance(TimeSpan.FromSeconds(1));
+        mail.CommitMailbox("s1", [new(a.Request, "read"), new(b.Request, "dropped", "ttl")]);
+        var first = mail.Ring("s1", new(Guid.NewGuid().ToString("D"), 1, 1, 1, 2, 0, 42, 1, default));
+        mail.CloseRing("s1", first, "ring-settled");
+        var c = Item(); Accept(mail, c);
+        var fresh = mail.Ring("s1", new(Guid.NewGuid().ToString("D"), 2, 1, 3, 3, 0, 42, 1, default));
+        mail.CloseRing("s1", fresh, "ring-settled");
+        var again = mail.Ring("s1", new(Guid.NewGuid().ToString("D"), 3, 1, 3, 3, 0, 42, 1, default));
+        mail.CloseRing("s1", again, "ring-retired", "not-typed");
+        var d = Item(); Accept(mail, d);
+        var unsent = mail.Ring("s1", new(Guid.NewGuid().ToString("D"), 4, 1, 4, 4, 0, 42, 1, default));
+        mail.CloseRing("s1", unsent, "ring-retired", "not-typed");
+        mail.Ring("s1", new(Guid.NewGuid().ToString("D"), 5, 1, 4, 4, 0, 42, 1, default));
+        mailFail = true;
+        Assert.Throws<IOException>(() => Accept(mail, Item()));
+        Assert.Equal<(JournalKind, JournalOutcome, int?, JournalStageName?, long?)>([
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 200, JournalStageName.Queued, 0),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 200, JournalStageName.Queued, 0),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 200, JournalStageName.Confirmed, 1000),
+            (JournalKind.DeliveryRefused, JournalOutcome.Cancelled, 203, null, 1000),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 300, JournalStageName.Typed, null),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 300, JournalStageName.Confirmed, null),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 200, JournalStageName.Queued, 0),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 300, JournalStageName.Typed, null),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 300, JournalStageName.Confirmed, null),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 318, JournalStageName.Typed, null),
+            (JournalKind.DeliveryRefused, JournalOutcome.Cancelled, 320, null, null),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 200, JournalStageName.Queued, 0),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 300, JournalStageName.Typed, null),
+            (JournalKind.DeliveryRefused, JournalOutcome.Cancelled, 320, null, null),
+            (JournalKind.DeliveryStage, JournalOutcome.Ok, 300, JournalStageName.Typed, null),
+            (JournalKind.DeliveryRefused, JournalOutcome.Failed, 202, null, 0),
+        ], Diagnosed(box, out var written));
+
+        var canaries = new[] { "private", "s1", "peer", "never kept", "disk full", "storeFull", "not-typed", sent.Request.ToString("D"), a.Request.ToString("D"), first.Id };
+        Diagnosed(sink, out var typed);
+        foreach (var bytes in typed.Concat(written))
+        {
+            var text = Encoding.UTF8.GetString(bytes);
+            Assert.All(canaries, canary => Assert.DoesNotContain(canary, text, StringComparison.OrdinalIgnoreCase));
+        }
     }
 }

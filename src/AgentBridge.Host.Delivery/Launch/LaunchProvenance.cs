@@ -20,6 +20,9 @@ internal sealed class LaunchProvenance
     readonly Lock gate = new();
     readonly Dictionary<Guid, Origin> origins = [];
     readonly HashSet<Guid> superseding = [];
+    // When this host run prepared each launch (Preparing, ReserveFleet): only that run's follow can bind it (Contains).
+    readonly Dictionary<Guid, long> prepared = [];
+    readonly TimeProvider time;
     bool unavailable;
     // Role: the launch's own role name (a coordinator's role, #4318), kept so a later caller is judged by what was recorded, never by a name.
     sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false, bool Headless = false);
@@ -31,12 +34,13 @@ internal sealed class LaunchProvenance
 
     readonly Action<TimeSpan>? wait;
 
-    public LaunchProvenance(string? path, Action<string> log, Action? committed = null, Action<TimeSpan>? wait = null)
+    public LaunchProvenance(string? path, Action<string> log, Action? committed = null, TimeProvider? time = null, Action<TimeSpan>? wait = null)
     {
         this.wait = wait;
         this.path = path;
         this.log = log;
         this.committed = committed;
+        this.time = time ?? TimeProvider.System;
         if (path is null) { return; }
         try
         {
@@ -84,6 +88,7 @@ internal sealed class LaunchProvenance
             { superseding.Add(request); }
             origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless);
             Save();
+            prepared[request] = time.GetTimestamp();
         }
     }
 
@@ -105,6 +110,7 @@ internal sealed class LaunchProvenance
             { return $"fleet launch limit: {limits.Live} live fleet workers on this machine; one must end first (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
             origins[request] = new(session, null, "fleet", role, now, Depth: 1, SessionRole: sessionRole, DisplayRole: displayRole, AgentOrigin: true);
             Save();
+            prepared[request] = time.GetTimestamp();
             return null;
         }
     }
@@ -118,6 +124,7 @@ internal sealed class LaunchProvenance
             Check();
             if (!origins.TryGetValue(request, out var origin) || origin.Grant != "fleet" || origin.Process is not null || origin.ReservedAt is null) { return false; }
             origins.Remove(request);
+            prepared.Remove(request);
             Save();
             return true;
         }
@@ -150,6 +157,7 @@ internal sealed class LaunchProvenance
             Check();
             if (!origins.TryGetValue(request, out var earlier) || earlier.Process is not null) { return false; }
             origins[request] = earlier with { Session = session, Process = process };
+            prepared.Remove(request);
             Save();
             return true;
         }
@@ -165,6 +173,7 @@ internal sealed class LaunchProvenance
             if (!origins.TryGetValue(request, out var origin) || origin.Process is not null) { return false; }
             origins.Remove(request);
             superseding.Remove(request);
+            prepared.Remove(request);
             Save();
             return true;
         }
@@ -172,7 +181,7 @@ internal sealed class LaunchProvenance
 
     public void Abandon(Guid request)
     {
-        lock (gate) { Check(); origins.Remove(request); superseding.Remove(request); Save(); }
+        lock (gate) { Check(); origins.Remove(request); superseding.Remove(request); prepared.Remove(request); Save(); }
     }
 
     public void Bound(Guid request, string session, SessionProcess process)
@@ -184,6 +193,7 @@ internal sealed class LaunchProvenance
             var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, Scope: earlier?.Scope, RecoveryPending: earlier?.RecoveryPending ?? false, AgentOrigin: earlier?.AgentOrigin ?? false, Headless: earlier?.Headless ?? false);
             if (origins.GetValueOrDefault(request) == origin) { return; }
             origins[request] = origin;
+            prepared.Remove(request);
             if (superseding.Remove(request))
             {
                 foreach (var old in origins.Where(e => e.Key != request && string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).Select(e => e.Key).ToList()) { origins.Remove(old); }
@@ -206,11 +216,24 @@ internal sealed class LaunchProvenance
         lock (gate)
         {
             Check();
-            if (origins.Values.Any(o => o.Process is null && (o.Session.Length == 0 || string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))))
+            var bound = process is not null && origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process == process);
+            // An unfinished headless launch binds only a session whose process runs under its own keeper (IHeadlessLauncher.Owns), so it
+            // can never be, or re-bind, a process another launch's record already holds: it refuses only the rest. While a keeper is yet to
+            // name its session (followed indefinitely while it runs, #7579), every fleet worker's end and idle end is still told.
+            // Any other unfinished launch with no session yet binds only from the follow of the host run that prepared it, for at most
+            // FleetReservationLifetime: one left by an earlier run (a host restarted mid-launch; nothing resumes it) or older than that can
+            // never bind again, so it too refuses only processes no record holds (Chief S54, Dec 15: such a row from Nov 22 silenced every
+            // --end-when-idle end on its host).
+            var now = time.GetTimestamp();
+            if (origins.Any(e => e.Value.Process is null && (e.Value.Session.Length == 0 && !(bound && (e.Value.Headless || !Following(e.Key, now)))
+                || string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase))))
             { throw new InvalidOperationException("refused: an unfinished launch has no durable process binding"); }
-            return process is not null && origins.Values.Any(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase) && o.Process == process);
+            return bound;
         }
     }
+
+    // An unbound launch this host run prepared, within the longest follow window: only its follow binds it, and only while it runs.
+    bool Following(Guid request, long now) => prepared.TryGetValue(request, out var at) && time.GetElapsedTime(at, now) < FleetReservationLifetime;
 
     // The fleet launch this request made bound exactly this session and process, and is still its record: a resume in place supersedes it.
     public bool LaunchedBy(Guid request, string session, SessionProcess? process)
@@ -385,9 +408,13 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // A read by session alone refuses while any unbound launch could still name this session. One no follow can bind (Contains: not
+    // headless, and not followed by this host run) never will, so it no longer refuses every session's role, scope or fleet history.
     void Unfinished(string session)
     {
-        if (origins.Values.Any(o => o.Process is null && (o.Session.Length == 0 || string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase))))
+        var now = time.GetTimestamp();
+        if (origins.Any(e => e.Value.Process is null && (e.Value.Session.Length == 0 && (e.Value.Headless || Following(e.Key, now))
+            || string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase))))
         { throw new InvalidOperationException("refused: an unfinished launch has no durable process binding"); }
     }
 
