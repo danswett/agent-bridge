@@ -769,6 +769,8 @@ public sealed class AnswerService : ISessionAnswerer
         InjectionResult typed;
         string? held;
         string? partial;
+        // Words through a list's Other (#7947): typed by TypeOtherAsync, and never resumed or reset as a part-answered form is.
+        var other = false;
         var progress = new FormProgress();
         var attempt = AttemptLedger.Key("copilot", session.Id, question.Id);
         try
@@ -812,17 +814,15 @@ public sealed class AnswerService : ISessionAnswerer
             form = verified;
             var (planned, problem) = CopilotPlanner.Plan(form, request);
             if (planned is null) { return Refused(problem!); }
-            // Other's words go into a box the session draws apart from the form, which no key here
-            // is held to: refused before any key, as the listing (Other unavailable) already says;
-            // Answers.Check refuses it first for a field listed so, and this for one listed before.
-            if (CopilotPlanner.ThroughOther(form, planned))
-            {
-                return Refused(AnswerReasons.Text(AnswerReasons.OtherNotSendable));
-            }
+            // Other's words go into a box the session draws apart from the form. They are typed only by TypeOtherAsync, every
+            // key of them held to that box as read (#7947). A field still listed with Other unavailable never gets here:
+            // Answers.Check refuses it first, so this is reached only for one listed without that mark.
+            other = CopilotPlanner.ThroughOther(form, planned);
             (plan, from) = (planned, call.ScannedTo);
 
             if (Claim(attempt, request, by, new("copilot", transcript, question.Id, from), timeline) is { } claimed) { return Refused(claimed); }
-            (typed, held, partial) = await TypeWordsApartAsync(session.Id, pid, form, plan.Keys, StillAsked, timeline, progress);
+            if (other) { ((typed, held), partial) = (await TypeOtherAsync(session.Id, pid, form, plan, StillAsked, timeline), null); }
+            else { (typed, held, partial) = await TypeWordsApartAsync(session.Id, pid, form, plan.Keys, StillAsked, timeline, progress); }
             trace.Stage("typed");
         }
         finally { gate.DoneTyping(); }
@@ -834,7 +834,7 @@ public sealed class AnswerService : ISessionAnswerer
         // finished from the field it stopped at once the screen shows it there again, or else
         // cancelled and answered afresh when the session asks the same question again, or the
         // answer's card is retired as out of date (RecoverAsync).
-        if (options.ResumeWait > TimeSpan.Zero && (typed.Status == InjectionStatus.Interrupted || (typed.Status == InjectionStatus.Typed && held is not null)))
+        if (!other && options.ResumeWait > TimeSpan.Zero && (typed.Status == InjectionStatus.Interrupted || (typed.Status == InjectionStatus.Typed && held is not null)))
         {
             Recovered recovered;
             try { recovered = await RecoverAsync(typed, held); }
@@ -1152,6 +1152,60 @@ public sealed class AnswerService : ISessionAnswerer
         var (result, held) = await TypeFieldsAsync(sessionId, pid, form, plan, stillAsked, progress, timeline);
         CopilotAnswerTrace.Current.Value?.Taken(progress.Taken);
         return (result, held, held is not null && progress.Taken > 0 ? progress.Said(form) : null);
+    }
+
+    // #7947: a person's own words through a lone option list's Other, as Copilot CLI 1.0.103 and 1.0.128 take them (captured live,
+    // Dec 16): the walk turns the Other row into a label, and the words go into the session's own prompt row under the form.
+    // Three writes, each its own attach, each held to the screen as read just before it:
+    //   1. the walk (Up to the top, Down once per option), while the form shows at its field and nothing is under it;
+    //   2. the words, once the box is on screen and proved empty (its placeholder AND the cursor at its first cell: #908);
+    //   3. Enter, once the box reads as exactly the words with the cursor straight after them.
+    // Nothing typed is a refusal, and the prompt can be answered again. Once the walk has gone, a stop is Held: nothing more
+    // is pressed and the answer is unconfirmed, for the person at the machine (the walk alone only moves the selection).
+    // Never resumed or reset: the form's own recovery types Esc and walks fields, and knows nothing of this box.
+    async Task<(InjectionResult Result, string? Held)> TypeOtherAsync(string sessionId, int pid, CopilotForm form, CopilotPlan plan, Func<string?> stillAsked, DeliveryTimeline? timeline)
+    {
+        static (InjectionResult, string?) Nothing(string why) => (new InjectionResult(InjectionStatus.NothingTyped, why), null);
+        static (InjectionResult, string?) Stopped(string why) => (new InjectionResult(InjectionStatus.Typed, "ok"), why);
+        if (plan.Fields is not [{ Value: Expected.Words { Text: var words } }] || plan.Keys.Sends is not [var walk, ..])
+        { return Nothing("an answer of your own can be typed only into a question that is one list of options; answer at the machine"); }
+        async Task<ConsoleScreen?> ReadAsync()
+        {
+            CopilotAnswerTrace.Current.Value?.Read();
+            try { return await injector.ReadScreenAsync(pid) is { Rows: not null } screen ? screen : null; }
+            catch (Exception e) { log($"could not read the screen of pid {pid}: {e.GetType().Name}: {e.Message}"); return null; }
+        }
+        // The box once it is on screen and reads as wanted, within WordsWait.
+        async Task<CopilotFormScreen.OtherBox?> BoxAsync(Func<CopilotFormScreen.OtherBox, bool> wanted)
+        {
+            var started = options.Time.GetTimestamp();
+            while (true)
+            {
+                if (await ReadAsync() is { } screen && CopilotFormScreen.OpenOther(screen.Rows!, form, screen.Cursor) is { } box && wanted(box)) { return box; }
+                if (options.Time.GetElapsedTime(started) >= options.WordsWait) { return null; }
+                await Task.Delay(options.ScreenPollInterval ?? options.PollInterval, options.Time);
+            }
+        }
+
+        if (await ReadAsync() is not { Rows: { } rows }) { return Nothing("the host could not read the session's screen, which it needs to type an answer of your own only into Copilot's answer box; answer at the machine"); }
+        if (CopilotFormScreen.Showing(rows, form, 0) is { } off) { return Nothing($"{off}; answer at the machine"); }
+        if (stillAsked() is { } gone) { return Nothing(gone); }
+        var first = await TypeAsync(pid, new KeyPlan([walk with { Expect = Rows(rows), Checks = Below(rows) }]) { Proceed = stillAsked }, timeline, final: false);
+        if (first.Status != InjectionStatus.Typed) { return (first, null); }
+
+        if (await BoxAsync(_ => true) is not { } box) { return Stopped("Copilot's answer box did not open under the form as the host knows it"); }
+        var (send, problem) = CopilotPlanner.OtherWords(box, words);
+        if (send is null) { return Stopped(problem!); }
+        var second = await TypeAsync(pid, new KeyPlan([send]) { Proceed = stillAsked }, timeline, final: false);
+        if (second.Status == InjectionStatus.NothingTyped) { return Stopped("Copilot's answer box changed before the words could go"); }
+        if (second.Status != InjectionStatus.Typed) { return (AfterPart(second, true), null); }
+
+        if (CopilotPlanner.OtherSubmit(box, words) is not { } submit || await BoxAsync(shown => shown.Text == send.Text) is null)
+        { return Stopped("the words did not show in Copilot's answer box as they were typed"); }
+        var third = await TypeAsync(pid, new KeyPlan([submit]) { Proceed = stillAsked }, timeline);
+        if (third.Status == InjectionStatus.NothingTyped) { return Stopped("Copilot's answer box no longer showed exactly the words, so their Enter was not pressed"); }
+        log($"typed an answer of the person's own into Copilot's answer box in {Short(sessionId)} (pid {pid}) -> {third.Status}");
+        return (AfterPart(third, true), null);
     }
 
     // How far a form's keys got: the fields that took their Enter, and whether any key has gone

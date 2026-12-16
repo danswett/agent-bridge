@@ -147,8 +147,10 @@ letter. Expected: Enter goes only after the words show on screen; recorded answe
 Expected: plain decimal delivered; an outside value is refused before any key. `[Auto | A, B]`
 
 **Q-05 Other option.** Other in a single choice, a multi-field form, and a checkbox list.
-Expected: same as the pin (today refused before any key with `otherNotSendable`, #908, #876,
-#146). If a candidate draws Other differently, capture it; this plan does not unblock Other.
+Expected: in a single choice the words are delivered (#7947): typed into the answer box only
+once the cursor proves it empty, as captured on 1.0.103 and 1.0.128. A multi-field form and a
+checkbox list still take no Other. If a candidate draws the box differently, capture it with
+the cursor's cell: an unrecognised box is not typed into, and the answer is unconfirmed.
 `[Auto | A, B]`
 
 **Q-06 Multi-field form.** 2, 4 and 6 fields mixing choice, boolean, multi, text, number.
