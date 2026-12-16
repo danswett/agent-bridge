@@ -22,7 +22,7 @@ public static class DoctorCommand
     public const string Leftover = "leftover";
     public const string Unreadable = "unreadable";
 
-    static readonly string[] Owned = ["Slipgates", "Fleet-", "SG-", "AgentBridge"];
+    static readonly string[] Owned = [AgentBridge.Protocol.Product.Name, "Fleet-", "SG-", "AgentBridge"];
     static readonly string[] Leftovers = ["AgentBridgeDaemon", "AgentBridgeDevBoxKeepAwake"];
     static readonly HashSet<string> Windowless = new(StringComparer.OrdinalIgnoreCase) { "wscript.exe", "pythonw.exe", "agent-bridge-hostw.exe" };
 
@@ -56,8 +56,8 @@ public static class DoctorCommand
                     _ => $"unreadable: {f.Task}'s actions could not be read",
                 });
             }
-            output.WriteLine(findings.Count == 0 ? $"doctor: clean ({count} Slipgates tasks checked)"
-                : $"doctor: {findings.Count} finding(s) in {count} Slipgates tasks checked");
+            output.WriteLine(findings.Count == 0 ? $"doctor: clean ({count} {AgentBridge.Protocol.Product.Name} tasks checked)"
+                : $"doctor: {findings.Count} finding(s) in {count} {AgentBridge.Protocol.Product.Name} tasks checked");
         }
         return findings.Count == 0 ? 0 : 1;
     }
