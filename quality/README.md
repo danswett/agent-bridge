@@ -1890,8 +1890,10 @@ are optional everywhere; never request, wait for or depend on them.
 Every head needs the required CI/checks, finding dispositions, resolved threads and
 its own posted independent receipts. Retained evidence belongs in those receipts.
 A reader may post an exact-head receipt while that head's CI is still pending (Chief
-override, 2026-12-15 20:49 PT); merge still needs every required check green, and the
-receipt stays bound to that exact head.
+override, 2026-12-15 20:49 PT); only the "after CI is green" ordering is gone. The
+receipt names that exact head, and a new push voids it; retained evidence can only
+support a new receipt naming the new head. Merge still needs every required check
+green plus merge-rule; a receipt never substitutes for CI.
 Quality classifies sensitivity with the evaluator: one ordinary family, two sensitive
 families; both read security-subject docs in full and verdicts name the exact head.
 
