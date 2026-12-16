@@ -471,7 +471,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    **The first-parent shortcut.** Every push now runs at once, so a parent's run (first attempt or rerun) is often still running. On main the base is the first parent, recorded as `relied-parent`, only when all three hold: that
    parent's own run is in progress (for under 2 hours), the latest published release is that parent,
    and a passed base is proven. A running main commit's run is never cancelled by a later push, so it will test the parent's change, and this
-   run tests only its own diff. Otherwise the base is the common ancestor of the passed commit and the release (the whole ring if
+   run tests only its own diff. With `AB_CI_COALESCE` true, the parent's run must also have a product shard out of the queue: a later
+   push's `coalesce` job may cancel one that hasn't ([ci-runners.md](../docs/design/ci-runners.md), "Burst coalescing"), so this run then
+   diffs from the passed base and covers the parent's change itself. Otherwise the base is the common ancestor of the passed commit and the release (the whole ring if
    either is unknown) and the run relies on nothing (`relied-parent=none`): a parent that failed, was cancelled, ran past 2 hours (a
    zombie), is queued/waiting, or whose runs can't be read is not relied on, so its change carries forward. **Release debt is unchanged**, so the shortcut
    only pays once releases keep up (or the release debt is narrowed to the app jobs, a separate decision). The record came first,
