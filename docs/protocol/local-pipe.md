@@ -1180,8 +1180,13 @@ off) drops the host's ownership record and writes `<profile>\mcp-optout.json`, a
 does removing Copilot's setup. While that marker exists startup registers nothing; only a person's own
 registration (Settings messaging on with its confirm, or Copilot setup with the MCP tick) removes it. Turning
 messaging off while the entry is still there writes no marker.
-Existing stdio MCP children, and readable `agent-bridge-host` runs of `send`, `inbox read`, `fleet list` and `fleet end`,
-are clients, not serving-host update blockers; the app waits up to 10 s for non-MCP ones to end.
+A readable `agent-bridge-host` run of this installation blocks an update only when its first argument is a verb that
+may hold or write profile or package state itself: `serve`, `keeper`, `--session-console`, `--probe-custodian`, the
+`migration.lock` transactions `migrate`, `rollback`, `migration` and `hooks`, and the commands that write a profile
+directly (`sign-in`, `whoami`, `config`, `workspace`, `peers`, `roster-pin`, `host-sign`, `grants`, `agents`, `shadow`, `setup-unattended`,
+`disable-unattended`, `audit archive`). Every other verb (stdio MCP children, `send`, `inbox`, `fleet`, `status`, ...) is a client, whatever
+quoted paths or text follow it; the app waits up to 10 s for non-MCP ones to end and Update.exe ends any that remain. A run
+that cannot be looked at, or whose verb is missing or not plain lowercase (for example quoted), still blocks.
 
 The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
 is what Copilot, Claude and Codex run, from a copy outside the installation, since Update.exe ends every
