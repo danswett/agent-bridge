@@ -131,6 +131,9 @@ public static class FleetLaunchCommands
                         // #7799: a launch the target says is still starting is followed again (a watch never launches), up to StartingFollow.
                         if (!ungranted || wait is not null || time.GetUtcNow() >= following
                             || ReadReceipt(status)?.Reason != LaunchService.StartingCode) { break; }
+                        // A round answered before its deadline (a target clock ahead of this one) waits it out, so the follow never spins.
+                        var early = until - time.GetUtcNow();
+                        if (early > TimeSpan.Zero) { await Task.Delay(early, time); }
                         until = time.GetUtcNow() + FollowWait;
                         selected = selected with { WatchUntil = until };
                     }

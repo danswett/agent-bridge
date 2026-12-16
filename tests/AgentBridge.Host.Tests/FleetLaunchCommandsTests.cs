@@ -160,6 +160,27 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(!settles, result.Error.Contains("still starting", StringComparison.Ordinal));
     }
 
+    // #7799: a target answering each watch at once (its clock ahead of this one) is not re-watched until the round's deadline passes.
+    [Fact]
+    public async Task A_starting_watch_answered_before_its_deadline_waits_it_out()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        string[] flags = [.. Flags, "--permissions", "ask"];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var watches = 0;
+        var running = Task.Run(() => Run(flags, (op, data) =>
+        {
+            if (op == FleetLaunchCommands.WatchOp) { Interlocked.Increment(ref watches); }
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0, new(LaunchOutcome.Unconfirmed), null, false, null, null,
+                op == FleetLaunchCommands.WatchOp ? "starting" : null);
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        }, time: time));
+        while (!running.IsCompleted) { await Task.Delay(20); time.Advance(FleetLaunchCommands.FollowWait); }
+        var rounds = (int)Math.Ceiling(FleetLaunchCommands.StartingFollow / FleetLaunchCommands.FollowWait);
+        Assert.InRange(Volatile.Read(ref watches), 1, rounds + 1);
+        Assert.Equal((7, "starting"), ((await running).Exit, (await running).Json.GetProperty("reason").GetString()));
+    }
+
     // The follow's pipe call outlasts its own deadline (now + FollowWait) by the reply budget, so a reply at the deadline is read.
     [Fact]
     public async Task Without_wait_the_follow_watch_pipe_call_is_held_past_its_deadline()
