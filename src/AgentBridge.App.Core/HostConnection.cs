@@ -632,6 +632,8 @@ public sealed class HostConnection : IAsyncDisposable
             Sessions.AbandonSnapshot(ch, at);
             Gapped?.Invoke();
         });
+        // B2 (#7697): a launch.options.changed may be among what was dropped.
+        ui.Post(LaunchOptionsCache.Gap);
         gaps.Release();
     }
 

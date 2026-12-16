@@ -102,19 +102,31 @@ public sealed class LaunchOptionsCacheTests : IAsyncLifetime
         var changes = 0;
         cache.Changed += () => changes++;
         Assert.False(cache.Fresh(announces: true));
-        cache.Offer(Options());
+        cache.Offer(Options(), cache.Generation);
         Assert.True(cache.Fresh(announces: true));
         Assert.False(cache.Fresh(announces: false));
         cache.Notice(2);
-        cache.Offer(Options());
+        cache.Offer(Options(), cache.Generation);
         Assert.False(cache.Fresh(announces: true));
         version = 2;
-        cache.Offer(Options());
+        cache.Offer(Options(), cache.Generation);
         Assert.True(cache.Fresh(announces: true));
         cache.Notice(2);
         Assert.Equal(1, changes);
+        // A read asked before the link dropped is drawn but never trusted, even when it lands after.
+        var asked = cache.Generation;
         cache.Lost();
         Assert.False(cache.Fresh(announces: true));
         Assert.NotNull(cache.Options);
+        cache.Offer(Options(), asked);
+        Assert.False(cache.Fresh(announces: true));
+        cache.Offer(Options(), cache.Generation);
+        Assert.True(cache.Fresh(announces: true));
+        // A gap in the host's events may have dropped a notice: stale, and said so.
+        asked = cache.Generation;
+        cache.Gap();
+        Assert.Equal((false, 2), (cache.Fresh(announces: true), changes));
+        cache.Offer(Options(), asked);
+        Assert.False(cache.Fresh(announces: true));
     }
 }

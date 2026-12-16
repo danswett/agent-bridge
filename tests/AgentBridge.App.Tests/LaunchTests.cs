@@ -462,9 +462,10 @@ public sealed class LaunchTests : IAsyncLifetime
         await connection.CallAsync(FakeHost.Barrier);
         Assert.Equal(asked, optionsAsked);
 
+        // B2 (#7697): drawn at once from what the machine answered last, then asked once, as this host announces no changes.
         unseen.Opened();
-        await Wait.UntilAsync(() => unseen.ShowForm, "the machine's choices");
-        Assert.Equal(asked + 1, optionsAsked);
+        Assert.True(unseen.ShowForm);
+        await Wait.UntilAsync(() => optionsAsked == asked + 1, "asked once the page opened");
     }
 
     [Fact]
