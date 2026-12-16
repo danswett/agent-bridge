@@ -30,7 +30,7 @@ struct AgentBridgeApp: App {
             MenuBarExtra {
                 BridgeMenuView(store: store)
             } label: {
-                let count = store.entries.lazy.filter { $0.session.question != nil }.count
+                let count = SessionAttentionList(store.entries, samples: store.isSample).waiting.count
                 HStack(spacing: 3) {
                     Image("MenuBarIcon").renderingMode(.template)
                     if count > 0 { Text("\(count)").monospacedDigit() }
@@ -49,7 +49,7 @@ struct AgentBridgeApp: App {
         var body: some View {
             Text(store.connectionStatus)
             Divider()
-            ForEach(Array(store.entries.filter { $0.session.question != nil }.prefix(8))) { entry in
+            ForEach(SessionAttentionList(store.entries, samples: store.isSample).menuEntries) { entry in
                 Button("\(entry.machineName): \(entry.session.title)") {
                     store.selectedSessionID = entry.id
                     openWindow(id: "workbench")

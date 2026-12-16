@@ -105,24 +105,35 @@ public enum SessionPresentation {
     }
 
     public static func search(sessions: [BridgeSession], query: String, machineName: String? = nil) -> [BridgeSession] {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        search(entries: sessions, query: query, session: { $0 }, machineName: { _ in machineName }, identity: { $0.id })
+    }
+
+    /// Preserve the whole row because two machines can advertise the same session ID.
+    public static func search<Entry>(entries: [Entry], query: String, session: (Entry) -> BridgeSession,
+                                     machineName: (Entry) -> String?, identity: (Entry) -> String) -> [Entry]
+    {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !words.isEmpty else { return sessions }
-        return sessions.filter { session in
-            let text = [session.title, session.agent, session.repository, session.branch, session.cwd, machineName]
-                .compactMap(\.self).joined(separator: " ")
-            return words.allSatisfy { text.localizedCaseInsensitiveContains($0) }
-        }.sorted { lhs, rhs in
-            let leftPrefix = lhs.title.lowercased().hasPrefix(query.lowercased())
-            let rightPrefix = rhs.title.lowercased().hasPrefix(query.lowercased())
-            if leftPrefix != rightPrefix {
-                return leftPrefix
+        guard !words.isEmpty else { return entries }
+        let digits = query.filter { $0 != "-" }
+        let matchID = digits.count >= 4 && digits.allSatisfy { $0.isASCII && $0.isHexDigit }
+        let matches = entries.compactMap { entry -> (entry: Entry, rank: Int, updated: String, id: String)? in
+            let value = session(entry)
+            let rank: Int
+            if matchID, value.id.filter({ $0 != "-" }).lowercased().hasPrefix(digits) {
+                rank = 0
+            } else {
+                let fields = [value.title, value.agent, value.repository, value.branch, value.cwd, machineName(entry)].compactMap(\.self)
+                guard words.allSatisfy({ word in fields.contains { $0.localizedCaseInsensitiveContains(word) } }) else { return nil }
+                rank = value.title.lowercased().hasPrefix(query) ? 1 : 2
             }
-            if lhs.updatedAt != rhs.updatedAt {
-                return (lhs.updatedAt ?? "") > (rhs.updatedAt ?? "")
-            }
-            return lhs.id < rhs.id
+            return (entry, rank, value.updatedAt ?? "", identity(entry))
         }
+        return matches.sorted { left, right in
+            if left.rank != right.rank { return left.rank < right.rank }
+            if left.updated != right.updated { return left.updated > right.updated }
+            return left.id < right.id
+        }.map(\.entry)
     }
 
     public static func needsYou(sessions: [BridgeSession]) -> [BridgeSession] {
