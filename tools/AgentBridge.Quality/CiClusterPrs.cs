@@ -41,8 +41,11 @@ internal sealed class CiClusterSession(string repository, Func<IReadOnlyList<str
         return root.GetProperty("data");
     }
 
-    /// <summary>An artifact's test outcomes, or null when it's past a cap, over a limit or unreadable: warned and recorded as unread.</summary>
-    public Dictionary<string, string>? Read(CiClusterArtifact artifact, string what, bool main)
+    /// <summary>
+    /// An artifact's test outcomes, or null when it's past a cap, over a limit, unreadable or refused by
+    /// <paramref name="refuse"/> (which names why a downloaded zip can't be evidence): warned and recorded as unread.
+    /// </summary>
+    public Dictionary<string, string>? Read(CiClusterArtifact artifact, string what, bool main, Func<byte[], string?>? refuse = null)
     {
         if ((main ? mainLeft : prLeft) <= 0) { Incomplete.Add($"{what} not read (past the {MaxDownloads}-download cap)"); return null; }
         try
@@ -51,7 +54,8 @@ internal sealed class CiClusterSession(string repository, Func<IReadOnlyList<str
             {
                 Reserve();
                 if (main) mainLeft--; else prLeft--;
-                return download($"repos/{Repository}/actions/artifacts/{artifact.Id}/zip");
+                var zip = download($"repos/{Repository}/actions/artifacts/{artifact.Id}/zip");
+                return zip.LongLength <= CiClusterTrx.MaxArtifactBytes && refuse?.Invoke(zip) is { } why ? throw new InvalidDataException(why) : zip;
             }, inflated);
         }
         catch (Exception e) when (CiClusterPrs.IsReadFailure(e))

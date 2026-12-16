@@ -147,4 +147,16 @@ public sealed class CiClusterPrsTests
         Assert.Equal([1, 3], Assert.Single(clusters).Failures.Select(x => x.Pr));
         Assert.DoesNotContain(f.Calls, c => c[1].Contains("/runs/200/", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void A_downloaded_zip_the_caller_refuses_is_warned_about_and_unread()
+    {
+        var f = new CiClusterFixture();
+        f.Zips[$"repos/{Repo}/actions/artifacts/7/zip"] = CiClusterTrxTests.Zip(("T.X", "Passed"));
+        var s = f.Session();
+        Assert.Null(s.Read(new(7, 1000), "main run 1 coverage-x-1", main: true, refuse: zip => zip.Length > 0 ? "it holds a marker" : null));
+        Assert.Equal(["main run 1 coverage-x-1 not read (it holds a marker)."], s.Warnings);
+        Assert.Equal(["main run 1 coverage-x-1 not read"], s.Incomplete);
+        Assert.Equal("Passed", s.Read(new(7, 1000), "again", main: true)!["T.X"]);
+    }
 }
