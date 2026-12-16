@@ -43,3 +43,10 @@ rows in memory until cleared and drops offline and ended sessions.
 The OS 26 audio tap uses a bounded stream and stops on input changes.
 Only the unchanged draft can receive text. A stale caret falls back to
 the end of the draft. Invalid ranges cannot split a character.
+
+## Dictation sessions
+
+One composer at a time can record on iOS and macOS 26. The analyzer uses
+on-device speech recognition and can request a language download. Tentative
+words replace the preview. Only finalized words reach the draft after Stop.
+Losing the active window during recording cancels the session.
