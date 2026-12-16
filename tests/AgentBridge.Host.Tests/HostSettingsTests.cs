@@ -470,7 +470,6 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(settings.RemoteApproval);
         Assert.False(settings.HomeAssistant.Enabled);
         Assert.Contains(settings.HomeAssistantProblems, p => p.Contains("baseUrl", StringComparison.Ordinal));
-
     }
 
     // Retired (#7685): no Home Assistant setting can be set or unset, and refusing one leaves the file as it was.
@@ -632,93 +631,5 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(0, Run("config", "set", "usage.copilotAccounts", "[\"alt-login\",\"\",\"third\"]"));
         Assert.Equal([(2, "alt-login"), (4, "third")], HostSettings.Load(folder).Settings.Usage.CopilotAccounts.Select(a => (a.Slot, a.Login)));
         Assert.Empty(HostSettings.Load(folder).Settings.UsageProblems);
-    }
-
-    [Fact]
-    public void The_home_assistant_token_is_read_without_an_argument_kept_protected_and_never_shown()
-    {
-        const string token = SecretPromptTests.Token;
-        const string config = """{"homeAssistant":{"baseUrl":"http://ha.test:8123"}}""";
-        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), config);
-        var output = new StringWriter();
-        var error = new StringWriter();
-        Assert.Equal(0, HaCommands.Run(["ha", "token", "set"], folder, () => token, output, error, devBuild: true, agentHaBridge: () => null, confirm: () => "yes"));
-        Assert.DoesNotContain(token, output.ToString(), StringComparison.Ordinal);
-        Assert.Equal(config, File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
-        Assert.Equal(token, AgentBridge.HomeAssistant.HaTokenStore.Load(folder));
-
-        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "homeAssistant": { "enabled": true, "baseUrl": "http://ha.test:8123" } }""");
-        output = new StringWriter();
-        Assert.Equal(0, HaCommands.Run(["ha", "status"], folder, () => null, output, error, devBuild: true, agentHaBridge: () => null));
-        var status = output.ToString();
-        Assert.Contains("development build", status, StringComparison.Ordinal);
-        Assert.Contains("token: stored, protected", status, StringComparison.Ordinal);
-        Assert.DoesNotContain(token, status, StringComparison.Ordinal);
-
-        Assert.Equal(1, HaCommands.Run(["ha", "token", "set"], folder, () => "  ", output, error, devBuild: true, agentHaBridge: () => null));
-        Assert.Equal(token, AgentBridge.HomeAssistant.HaTokenStore.Load(folder));
-        Assert.Equal(0, HaCommands.Run(["ha", "token", "clear"], folder, () => null, output, error, devBuild: true, agentHaBridge: () => null));
-        Assert.Null(AgentBridge.HomeAssistant.HaTokenStore.Load(folder));
-    }
-
-    // ha status reads what the host has recorded of Home Assistant's refusals, and never asks Home
-    // Assistant; ha token set is a change, so the token gets one attempt of its own (#227).
-    [Fact]
-    public async Task Ha_status_says_Home_Assistant_rejected_the_token_and_ha_token_set_earns_it_one_fresh_attempt()
-    {
-        const string token = SecretPromptTests.Token;
-        var profile = Directory.CreateDirectory(Path.Combine(folder, "default")).FullName;
-        File.WriteAllText(Path.Combine(profile, HostSettings.FileName), """{ "homeAssistant": { "baseUrl": "http://ha.test:8123" } }""");
-        AgentBridge.HomeAssistant.HaTokenStore.Save(profile, token);
-        var guard = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(profile));
-        var client = new AgentBridge.HomeAssistant.HomeAssistantClient(new Uri("http://ha.test:8123"), token, new HttpClient(new Refusing()), auth: guard);
-        await Assert.ThrowsAsync<AgentBridge.HomeAssistant.HomeAssistantAuthException>(() => client.PublishAsync("t", "p", false));
-        Assert.NotNull(client.Refused);
-
-        string Status()
-        {
-            var output = new StringWriter();
-            Assert.Equal(0, HaCommands.Run(["ha", "status"], profile, () => null, output, new StringWriter(), devBuild: false, agentHaBridge: null));
-            return output.ToString();
-        }
-        Assert.Contains("refused: Home Assistant rejected the token: run `agent-bridge-host ha token set`", Status(), StringComparison.Ordinal);
-        Assert.DoesNotContain(token, Status(), StringComparison.Ordinal);
-
-        Assert.Equal(0, HaCommands.Run(["ha", "token", "set"], profile, () => token, new StringWriter(), new StringWriter(), devBuild: false, agentHaBridge: null, confirm: () => "yes"));
-        Assert.DoesNotContain("refused:", Status(), StringComparison.Ordinal);
-        var restarted = new AgentBridge.HomeAssistant.HomeAssistantClient(new Uri("http://ha.test:8123"), token, new HttpClient(new Refusing()),
-            auth: new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(profile)));
-        Assert.Null(restarted.Refused);
-    }
-
-    // ha token set exits at once, so a reset it could not record would be lost with it: it says
-    // so and fails, and the token stays held, rather than reporting a recovery that did not happen.
-    [Fact]
-    public async Task Ha_token_set_fails_and_says_so_when_it_cannot_record_that_the_token_was_given_again()
-    {
-        const string token = SecretPromptTests.Token;
-        var profile = Directory.CreateDirectory(Path.Combine(folder, "default")).FullName;
-        File.WriteAllText(Path.Combine(profile, HostSettings.FileName), """{ "homeAssistant": { "baseUrl": "http://ha.test:8123" } }""");
-        var record = AgentBridge.HomeAssistant.HaAuthGuard.FileFor(profile);
-        var client = new AgentBridge.HomeAssistant.HomeAssistantClient(new Uri("http://ha.test:8123"), token, new HttpClient(new Refusing()),
-            auth: new AgentBridge.HomeAssistant.HaAuthGuard(record));
-        await Assert.ThrowsAsync<AgentBridge.HomeAssistant.HomeAssistantAuthException>(() => client.PublishAsync("t", "p", false));
-        Directory.CreateDirectory(record + ".tmp");
-
-        var error = new StringWriter();
-        Assert.Equal(1, HaCommands.Run(["ha", "token", "set"], profile, () => token, new StringWriter(), error, devBuild: false, agentHaBridge: null, confirm: () => "yes"));
-        Assert.Contains("could not record", error.ToString(), StringComparison.Ordinal);
-        Assert.DoesNotContain(token, error.ToString(), StringComparison.Ordinal);
-
-        Directory.Delete(record + ".tmp");
-        var restarted = new AgentBridge.HomeAssistant.HomeAssistantClient(new Uri("http://ha.test:8123"), token, new HttpClient(new Refusing()),
-            auth: new AgentBridge.HomeAssistant.HaAuthGuard(record));
-        Assert.NotNull(restarted.Refused);
-    }
-
-    sealed class Refusing : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.Unauthorized));
     }
 }

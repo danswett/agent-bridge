@@ -68,17 +68,6 @@ public static class ConfigCommands
         }
     }
 
-    internal static int SetAuditedHaConnection(string folder, bool enabled, TextWriter output, TextWriter error)
-    {
-        var path = Path.Combine(folder, HostSettings.FileName);
-        try { return Set(path, "homeAssistant.enabled", enabled ? "true" : "false", output, error, connectionControl: true); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
-        {
-            error.WriteLine($"{path}: {e.Message}");
-            return 1;
-        }
-    }
-
     static int Usage(TextWriter error)
     {
         error.WriteLine("usage: agent-bridge-host workspace list | workspace add <folder> [--label <label>] [--isolate] | workspace remove <label or folder>");
@@ -175,10 +164,10 @@ public static class ConfigCommands
         return 0;
     }
 
-    static int Set(string path, string key, string? value, TextWriter output, TextWriter error, bool connectionControl = false)
+    static int Set(string path, string key, string? value, TextWriter output, TextWriter error)
     {
         var parts = key.Split('.');
-        var known = connectionControl && key == "homeAssistant.enabled" || Keys.Contains(key, StringComparer.Ordinal)
+        var known = Keys.Contains(key, StringComparer.Ordinal)
             || (parts.Length == 4 && parts[0] == "launch" && parts[1] == "agents" && Delivery.Launch.Launchers.Find(parts[2]) is not null && AgentKeys.Contains(parts[3]));
         if (!known)
         {
