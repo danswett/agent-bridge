@@ -128,5 +128,9 @@ public sealed class LaunchOptionsCacheTests : IAsyncLifetime
         Assert.Equal((false, 2), (cache.Fresh(announces: true), changes));
         cache.Offer(Options(), asked);
         Assert.False(cache.Fresh(announces: true));
+        // The notice the gap dropped named a newer version than the last one heard: a read after the gap is fresh.
+        version = 3;
+        cache.Offer(Options(), cache.Generation);
+        Assert.True(cache.Fresh(announces: true));
     }
 }
