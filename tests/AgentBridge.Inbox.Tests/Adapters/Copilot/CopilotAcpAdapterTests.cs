@@ -191,6 +191,19 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(6));
     }
+    // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
+    [Theory]
+    [InlineData("copilot 1.0.125 starting"), InlineData(""), InlineData("[1,2]"), InlineData("{\"jsonrpc\":")]
+    public async Task A_line_that_is_not_a_message_is_passed_over_and_the_session_goes_on_taking_prompts(string noise)
+    {
+        await Ready();
+        agent.Say(noise);
+        var sent = await adapter.SendAsync(Env("after"), default).WaitAsync(HangGuard);
+        Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), (sent.Outcome, sent.State));
+        var prompt = await Prompted("after");
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+    }
     [Fact]
     public async Task Malformed_prompt_response_blocks_dispatch_then_transport_close_stays_reconciling_and_unknown()
     {

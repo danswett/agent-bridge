@@ -23,8 +23,9 @@ static partial class RunnerRouting
     // The whole guard, as quality/README.md gives it. The repository variable lets one setting flip the pool off.
     internal const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
     // Disjoint Windows labels apply without inventory admission; Linux always needs its own idle snapshot. A release dispatch
-    // (Dispatch) takes the release pool, ab-ci-release, which has no ab-ci label (ab-ci-smoke.yml runs on bare ab-ci).
-    internal const string ProductPools = "matrix.os == 'ubuntu-latest' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]' || github.event_name == 'push' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]' || github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
+    // (Dispatch) takes the release pool, ab-ci-release, which has no ab-ci label (ab-ci-smoke.yml runs on bare ab-ci), for
+    // Linux as for Windows (LinuxPools).
+    internal const string ProductPools = "matrix.os == 'ubuntu-latest' && (" + LinuxPools + ") || github.event_name == 'push' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]' || github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
     // ci.yml plan and product-complete (Windows), and the light jobs (Linux): main's pool on a push, the release pool on a release dispatch.
     internal const string ControlPools = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'";
     internal const string LinuxPools = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'";
@@ -33,11 +34,13 @@ static partial class RunnerRouting
     // A main push that plan spilled (main-spill: ab-ci-main backed up) takes no self-hosted Windows slot: not the static list,
     // not runner-pool's admission and, without AB_CI_RUNNER_POOLS, not every shard; its Windows shards run hosted.
     // A release dispatch (use_ab_ci) needs no admission: every Windows shard queues for ab-ci-release (runner-pool skips it), while
-    // ProductHybrid's Windows arm still requires AB_CI_SELF_HOSTED for it, so the master switch sends it hosted.
+    // ProductHybrid's Windows arm still requires AB_CI_SELF_HOSTED for it, so the master switch sends it hosted. Its Ubuntu
+    // shards stay hosted unless AB_CI_RELEASE_LINUX_SHARDS ("2,3,4") lists them (shard 1, the relay container, never).
     internal const string ProductCapacity = "(needs.plan.outputs.main-spill != 'true' && (vars.AB_CI_RUNNER_POOLS != 'true' || github.event_name == 'workflow_dispatch' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || " + MainPushShards + "))";
     internal const string MainPushShards = "contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard))";
     internal const string MainPushLinuxShards = "contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard))";
-    internal const string ProductHybrid = "${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || " + MainPushLinuxShards + ")) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && "
+    internal const string ReleaseLinuxShards = "contains(format(',{0},', github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' && vars.AB_CI_RELEASE_LINUX_SHARDS || ''), format(',{0},', matrix.shard))";
+    internal const string ProductHybrid = "${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || " + MainPushLinuxShards + ")) || (matrix.os == 'ubuntu-latest' && matrix.shard != '1' && " + ReleaseLinuxShards + ") || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || matrix.shard == '8' || matrix.shard == '9'))) && "
         + ProductCapacity + ")) && ((" + Guard + ") || " + Dispatch + ") && fromJSON(" + ProductPools + ") || matrix.os }}";
     static readonly string[] Privileged = ["pull_request_target", "workflow_run"];
     // What the native plan producer may put in ci.yml product's matrix; the source pin holds the ordered map.

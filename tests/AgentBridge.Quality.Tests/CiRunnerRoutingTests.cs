@@ -192,6 +192,34 @@ public sealed class CiRunnerRoutingTests
         }
     }
 
+    // ... and its Ubuntu shards listed in AB_CI_RELEASE_LINUX_SHARDS queue for the release pool's Linux runners, admitted or not,
+    // whatever AB_CI_LINUX_PRODUCT says; shard 1 (the relay container) and unlisted shards stay hosted, as do AB_CI_SELF_HOSTED
+    // off, unticked and another ref.
+    [Theory]
+    [InlineData("refs/heads/main", "true", "true", "2,4", 4, "ab-ci-release-linux")]
+    [InlineData("refs/heads/main", "true", "true", "2,4", 2, "ab-ci-release-linux")]
+    [InlineData("refs/heads/main", "true", "true", "4", 2, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "true", "1,2,3,4", 1, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "true", "", 4, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "true", null, 4, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "true", "14", 4, "ubuntu-latest")]
+    [InlineData("refs/heads/main", "true", "false", "4", 4, "ubuntu-latest")]
+    [InlineData("refs/heads/main", null, "true", "4", 4, "ubuntu-latest")]
+    [InlineData("refs/heads/other", "true", "true", "4", 4, "ubuntu-latest")]
+    public void A_release_dispatch_queues_its_listed_ubuntu_shards_for_the_release_pool(
+        string gitRef, string? useAbCi, string enabled, string? listed, int shard, string expected)
+    {
+        foreach (var linuxEnabled in new[] { "true", "" })
+        {
+            foreach (var admitted in new[] { "[2,3,4]", "[]" })
+            {
+                Assert.Equal(expected, ProductRoute("workflow_dispatch", shard, enabled, "true", false, "ubuntu-latest", "true", true, admitted,
+                    linuxEnabled, new() { ["github.ref"] = gitRef, ["inputs.use_ab_ci"] = useAbCi, ["needs.plan.outputs.main-spill"] = "",
+                        ["vars.AB_CI_RELEASE_LINUX_SHARDS"] = listed }));
+            }
+        }
+    }
+
     // ... and no push or pull request reaches the release pool: a PR, same repo or fork, with every switch on.
     [Theory]
     [InlineData("pull_request", false)]
@@ -203,8 +231,10 @@ public sealed class CiRunnerRoutingTests
         {
             foreach (var shard in Enumerable.Range(1, 9))
             {
-                Assert.NotEqual("ab-ci-release", ProductRoute(eventName, shard, "true", "true", fork, os, "true", true, "[2,3,4]",
-                    extra: new() { ["github.ref"] = eventName == "push" ? "refs/heads/main" : "refs/pull/1/merge", ["inputs.use_ab_ci"] = "true" }));
+                Assert.DoesNotContain("ab-ci-release", $"{ProductRoute(eventName, shard, "true", "true", fork, os, "true", true, "[2,3,4]",
+                    extra: new() { ["github.ref"] = eventName == "push" ? "refs/heads/main" : "refs/pull/1/merge", ["inputs.use_ab_ci"] = "true",
+                        ["vars.AB_CI_RELEASE_LINUX_SHARDS"] = "2,3,4", ["vars.AB_CI_MAIN_PUSH_SHARDS"] = "7", ["vars.AB_CI_MAIN_PUSH_LINUX_SHARDS"] = "2,3,4" })}",
+                    StringComparison.Ordinal);
             }
         }
     }
@@ -341,6 +371,7 @@ public sealed class CiRunnerRoutingTests
             .Replace("contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard)", "poolReady == 'true'", StringComparison.Ordinal)
             .Replace("contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard)", "linuxReady == 'true'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'", "'ab-ci-linux'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]'", "'ab-ci-release-linux'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]'", "'ab-ci'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'", "'ab-ci-main'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'", "'ab-ci-pr'", StringComparison.Ordinal)

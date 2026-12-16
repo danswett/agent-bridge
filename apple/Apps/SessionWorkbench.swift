@@ -252,6 +252,15 @@ struct SessionWorkbench: View {
                         .labelStyle(.iconOnly)
                 }
             }
+            if let response = store.notifications.feedback.unsentResponse {
+                DisclosureGroup("Review unsent response") {
+                    ScrollView {
+                        Text(verbatim: response).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 100)
+                }
+            }
             Label(store.connectionStatus, systemImage: store.isLive ? "checkmark.circle" : "network")
             ForEach(store.hosts.filter { $0.discoveryHold != nil }) { host in
                 Label("\(host.name): \(host.discoveryHold ?? "")", systemImage: "exclamationmark.triangle")
@@ -259,6 +268,6 @@ struct SessionWorkbench: View {
         }
         .font(.caption).foregroundStyle(.secondary)
         .frame(maxWidth: .infinity, alignment: .leading).padding(12).background(.bar)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 }

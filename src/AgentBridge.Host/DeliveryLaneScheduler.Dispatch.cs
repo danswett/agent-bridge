@@ -538,20 +538,42 @@ internal sealed partial class DeliveryLaneScheduler
             List<DeliveryHeader> unconfirmed = [];
             // Audit item 3: keys may have gone and the agent did not take the send, so the host's own text may sit in the box.
             var typedUnconfirmed = result.Outcome != AnswerOutcome.Delivered && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent;
+            // #7798: the replier proves no key went (a fence or the injector stopped before typing), so nothing of ours is in the
+            // box. The journal keeps each reserved id unconfirmed (a handoff never returns to enqueued) and each member is offered
+            // again under a fresh id, as a cleared park is, a bounded number of times in a row.
+            List<(Authority Authority, DeliveryHeader Header, string Body, bool Durable)> redeliver = [];
+            var generation = 0;
             lock (sync)
             {
                 if (counted is not null && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent) { Retire(counted); }
                 foreach (var member in handedOff)
                 {
+                    if (Guid.TryParse(member.Header.Id, out var was) && reoffers.Remove(was, out var n)) { generation = Math.Max(generation, n); }
+                }
+                var again = result.Outcome != AnswerOutcome.Delivered && result.KeyDisposition == ReplyKeyDisposition.NoKeysSent &&
+                    result.ResumeHandoff is null && !uncertain && !journal.Uncertain && generation < MaxReoffers;
+                foreach (var member in handedOff)
+                {
                     var state = result.Outcome == AnswerOutcome.Delivered && result.Stage != ReplyStage.Queued && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
-                    if (journal.Write(session, member.Header, member.Item.Body, state,
-                            reason: !typedUnconfirmed ? result.Reason : result.Reason is { Length: > 0 } why ? $"{TypedUnconfirmed}; {why}" : TypedUnconfirmed) != DeliveryState.Delivered)
-                    { unconfirmed.Add(member.Header); }
+                    var reason = again ? result.Reason is { Length: > 0 } nothing ? $"{NothingTyped}; {nothing}" : NothingTyped
+                        : !typedUnconfirmed ? result.Reason : result.Reason is { Length: > 0 } why ? $"{TypedUnconfirmed}; {why}" : TypedUnconfirmed;
+                    if (journal.Write(session, member.Header, member.Item.Body, state, reason: reason) != DeliveryState.Delivered)
+                    {
+                        unconfirmed.Add(member.Header);
+                        if (again && fences.TryGetValue((session, member.Header.Id), out var fence))
+                        { redeliver.Add((fence, member.Header, member.Item.Body, recoverable.Contains(Guid.Parse(member.Header.Id)))); }
+                    }
                     else { Collect(member.Header.Id); }
                 }
-                if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
+                if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); redeliver.Clear(); }
             }
             if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
+            if (redeliver.Count > 0)
+            {
+                var offered = Reoffer(session, redeliver, generation + 1);
+                unconfirmed.RemoveAll(header => offered.Contains(header.Id));
+                if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
+            }
             if ((result.ResumeHandoff ?? (typedUnconfirmed ? Settled(session, time.GetTimestamp(), result.Recorded) : null)) is { } resume && !journal.Uncertain)
                 lock (sync)
                 {
