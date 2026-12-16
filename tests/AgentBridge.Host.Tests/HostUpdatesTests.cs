@@ -245,12 +245,13 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Equal("https://api.github.com/repos/danswett/agent-bridge/releases?per_page=10&page=1", github.Url);
     }
 
-    // C5: once slots are in use or the setting is on, a host-side native install would replace root\current under them,
-    // so it is refused before anything is stopped or applied; otherwise the legacy install goes on as before.
+    // C5: once a slot is active or the setting is on, a host-side native install would replace root\current under them,
+    // so it is refused before anything is stopped or applied; otherwise the legacy install goes on as before. The
+    // bootstrap ledger alone, with no slot active, refuses nothing (#7820): current is what runs then.
     [Theory]
     [InlineData(null, false)]
     [InlineData("active-slot.json", true)]
-    [InlineData("stable-entry.json", true)]
+    [InlineData("stable-entry.json", false)]
     [InlineData("slot-activation.json", true)]
     public async Task A_native_install_is_refused_once_slots_are_in_use_or_the_setting_is_on(string? file, bool refused)
     {
