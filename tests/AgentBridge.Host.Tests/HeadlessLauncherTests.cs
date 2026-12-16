@@ -341,7 +341,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var (key, session) = await Suspended(Open());
         var failed = new List<(string, string)>();
         var lines = new List<string>();
-        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:ake\copilot.exe",
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
             (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add, alive: _ => false)
         { KeeperCheck = TimeSpan.FromMilliseconds(10) });
         headless.ResumeFailed = (s, why) => failed.Add((s, why));
@@ -353,6 +353,34 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Contains(lines, l => l.StartsWith(AgentBridge.Inbox.Keeper.KeeperServe.ResumeFailedCode, StringComparison.Ordinal));
         Assert.Empty(headless.Suspended());
         Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
+    // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
+    // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
+    [Fact]
+    public async Task A_typed_session_is_adopted_suspended_with_its_settings_and_resumed_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (key, session) = (Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        var settings = new HeadlessSuspended(key, session, @"C:\typed", "claude-haiku-4.5", false, 1);
+
+        Assert.Null(headless.Adopt(settings));
+        Assert.Equal(settings, Assert.Single(headless.Suspended()));
+        Assert.Equal(InputOwner.Inbox, Store()!.OwnerOf(session));
+        var again = Guid.NewGuid();
+        Assert.Equal("session-named-elsewhere", headless.Adopt(settings with { Key = again }));
+        Assert.False(File.Exists(Path.Combine(root, "launches", again.ToString("N") + ".json")));
+
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        var arguments = spawned[^1].Arguments;
+        Assert.Equal(session, Value(arguments, "--resume"));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(arguments, "--nonce")), Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await resuming);
+        Assert.Equal(key, Store()!.LaunchOf(session));
+        Assert.Empty(Store()!.SuspendedLaunches());
     }
 
     // A suspended launch whose spawn settings were not kept cannot be resumed as it was: it is given up at once.
