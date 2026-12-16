@@ -19,32 +19,22 @@ public sealed record LaneDeliveryStop(string Value, DateTimeOffset Since, DateTi
 // roster says only that, never the reasons, which name processes. Value is always "held".
 public sealed record HeldSince(string Value, DateTimeOffset Since, DateTimeOffset ObservedAt);
 
-// This host's roster performance since it started (host.roster.stats, owner Dec 15): roster reads and misses, fleet.list and fleet.find
-// p95 latency, roster-caused launch refusals, the p95 publication delay and the stalest published record. Counts and milliseconds only:
-// never an id, name or cause. A percentile is absent until it has a sample.
-public sealed record RosterStatsSummary(long Reads, long ReadMiss, long Refused, DateTimeOffset ObservedAt, long? ListP95Ms = null, long? FindP95Ms = null,
-    long? PublishP95Ms = null, long? StaleMaxS = null)
-{
-    // At most 2^53, so every JSON reader holds it exactly.
-    public const long Max = 9007199254740992;
-    internal static readonly string[] Required = ["observedAt", "readMiss", "reads", "refused"];
-    internal static readonly string[] Optional = ["findP95Ms", "listP95Ms", "publishP95Ms", "staleMaxS"];
-}
-
 // Informational only: never a grant or an update command. HostChannel: release or dev (the host's build); HostArch: x64, arm64 or x86
 // (owner, Dec 15: the fleet view shows each machine's host version, channel and architecture, from the roster only).
 public sealed record MachineHealth(HealthObservation? HostVersion, HealthObservation? UpdateState, LaneDeliveryStop? LaneDelivery = null, HealthObservation? DevBoxKeepAwake = null,
     HealthObservation? HostChannel = null, HealthObservation? HostArch = null, HealthObservation? ViewOnly = null, HeldSince? DiscoveryHeld = null,
-    RosterStatsSummary? RosterStats = null)
+    HealthObservation? RosterStats = null)
 {
     // ViewOnly: why this host takes no answers, replies or launches from other devices, as a fixed code (ViewOnlyCodes); absent when
     // it does. DiscoveryHeld: see HeldSince. Both for the Fleet page, from the roster only (owner, Dec 15).
     public static readonly string[] ViewOnlyCodes = ["config", "config-problem", "agent-ha-bridge"];
+    // RosterStats: this host's roster performance as a band word only (owner, Dec 15); the figures never ride the roster.
+    public static readonly string[] RosterBands = ["ok", "degraded", "poor"];
     // Older relays refuse unknown health members, and older readers drop the whole block on one: rosterHostStateV1, and dark until
     // every host reads them (as PublishHostBuild).
     public const string HostStateCapability = "rosterHostStateV1";
     public const bool PublishHostState = false;
-    // rosterStats (RosterStatsSummary): rosterStatsV1, and dark until every host reads it, as PublishHostBuild.
+    // rosterStats (a RosterBands word): rosterStatsV1, and dark until every host reads it, as PublishHostBuild.
     public const string RosterStatsCapability = "rosterStatsV1";
     public const bool PublishRosterStats = false;
     public const string RelayCapability = "rosterMachineHealthV1";
@@ -70,10 +60,9 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
     static MachineHealth? Check(JsonElement value)
     {
         if (value.ValueKind != JsonValueKind.Object) { return null; }
-        HealthObservation? version = null, update = null, devBox = null, channel = null, arch = null, viewOnly = null;
+        HealthObservation? version = null, update = null, devBox = null, channel = null, arch = null, viewOnly = null, stats = null;
         LaneDeliveryStop? lane = null;
         HeldSince? held = null;
-        RosterStatsSummary? stats = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var p in value.EnumerateObject())
         {
@@ -86,12 +75,6 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
                 held = new("held", heldSince, heldSeen);
                 continue;
             }
-            if (p.Name == "rosterStats")
-            {
-                if (!seen.Add(p.Name) || ReadStats(p.Value) is not { } read) { return null; }
-                stats = read;
-                continue;
-            }
             if (p.Name == "laneDelivery")
             {
                 if (!seen.Add(p.Name) || p.Value.ValueKind != JsonValueKind.Object
@@ -101,7 +84,7 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
                 lane = new(reason.GetString()!, since, observed);
                 continue;
             }
-            if (!seen.Add(p.Name) || p.Name is not ("hostVersion" or "updateState" or "devBoxKeepAwake" or "hostChannel" or "hostArch" or "viewOnly")
+            if (!seen.Add(p.Name) || p.Name is not ("hostVersion" or "updateState" or "devBoxKeepAwake" or "hostChannel" or "hostArch" or "viewOnly" or "rosterStats")
                 || p.Value.ValueKind != JsonValueKind.Object
                 || !p.Value.EnumerateObject().Select(f => f.Name).Order(StringComparer.Ordinal).SequenceEqual(["observedAt", "value"])
                 || p.Value.GetProperty("value") is not { ValueKind: JsonValueKind.String } text
@@ -128,6 +111,11 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
                 if (!ViewOnlyCodes.Contains(word)) { return null; }
                 viewOnly = new(word, at);
             }
+            else if (p.Name == "rosterStats")
+            {
+                if (!RosterBands.Contains(word)) { return null; }
+                stats = new(word, at);
+            }
             else if (p.Name == "hostArch")
             {
                 if (word is not ("x64" or "arm64" or "x86")) { return null; }
@@ -142,23 +130,6 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
         return seen.Count == 0 ? null : new(version, update, lane, devBox, channel, arch, viewOnly, held, stats);
     }
 
-    static RosterStatsSummary? ReadStats(JsonElement value)
-    {
-        if (value.ValueKind != JsonValueKind.Object) { return null; }
-        var names = value.EnumerateObject().Select(f => f.Name).ToArray();
-        if (names.Distinct(StringComparer.Ordinal).Count() != names.Length || !RosterStatsSummary.Required.All(names.Contains)
-            || !names.All(n => RosterStatsSummary.Required.Contains(n) || RosterStatsSummary.Optional.Contains(n))
-            || Stamp(value.GetProperty("observedAt")) is not { } observed) { return null; }
-        long? Count(string name)
-        {
-            if (!value.TryGetProperty(name, out var n)) { return null; }
-            return n.ValueKind == JsonValueKind.Number && n.TryGetInt64(out var v) && v is >= 0 and <= RosterStatsSummary.Max
-                ? v : throw new InvalidOperationException("roster stats: " + name);
-        }
-        return new(Count("reads")!.Value, Count("readMiss")!.Value, Count("refused")!.Value, observed,
-            Count("listP95Ms"), Count("findP95Ms"), Count("publishP95Ms"), Count("staleMaxS"));
-    }
-
     static DateTimeOffset? Stamp(JsonElement stamp) =>
         stamp.ValueKind == JsonValueKind.String && stamp.GetString() is { Length: <= 40 } && stamp.TryGetDateTimeOffset(out var at) ? at : null;
 
@@ -168,8 +139,8 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
             observation is not null && (observation.ObservedAt - now).Duration() <= LiveWindow ? observation : null;
         var lane = LaneDelivery is not null && (LaneDelivery.ObservedAt - now).Duration() <= LiveWindow ? LaneDelivery : null;
         var held = DiscoveryHeld is not null && (DiscoveryHeld.ObservedAt - now).Duration() <= LiveWindow ? DiscoveryHeld : null;
-        var stats = RosterStats is not null && (RosterStats.ObservedAt - now).Duration() <= LiveWindow ? RosterStats : null;
-        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane, Keep(DevBoxKeepAwake), Keep(HostChannel), Keep(HostArch), Keep(ViewOnly), held, stats);
+        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane, Keep(DevBoxKeepAwake), Keep(HostChannel), Keep(HostArch), Keep(ViewOnly), held,
+            Keep(RosterStats));
         return fresh.HostVersion is null && fresh.UpdateState is null && fresh.LaneDelivery is null && fresh.DevBoxKeepAwake is null
             && fresh.HostChannel is null && fresh.HostArch is null && fresh.ViewOnly is null && fresh.DiscoveryHeld is null && fresh.RosterStats is null ? null : fresh;
     }

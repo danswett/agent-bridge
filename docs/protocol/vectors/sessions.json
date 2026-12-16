@@ -1748,14 +1748,8 @@
               "observedAt": "2026-10-28T04:22:43.182Z"
             },
             "rosterStats": {
-              "reads": 120,
-              "readMiss": 3,
-              "refused": 1,
-              "observedAt": "2026-10-28T04:22:43.182Z",
-              "listP95Ms": 40,
-              "findP95Ms": 90,
-              "publishP95Ms": 30,
-              "staleMaxS": 12
+              "value": "degraded",
+              "observedAt": "2026-10-28T04:22:43.182Z"
             }
           }
         }
@@ -1769,32 +1763,6 @@
               "value": "pending",
               "observedAt": "2026-10-28T04:22:43.182Z"
             }
-          },
-          "refusedBy": "parse"
-        }
-      ]
-    },
-    "RosterStatsSummary": {
-      "direction": "host-to-host",
-      "valid": [
-        {
-          "name": "no-samples",
-          "json": {
-            "reads": 0,
-            "readMiss": 0,
-            "refused": 0,
-            "observedAt": "2026-10-28T04:22:43.182Z"
-          }
-        }
-      ],
-      "refused": [
-        {
-          "name": "wrong-type-reads",
-          "json": {
-            "reads": "many",
-            "readMiss": 0,
-            "refused": 0,
-            "observedAt": "2026-10-28T04:22:43.182Z"
           },
           "refusedBy": "parse"
         }

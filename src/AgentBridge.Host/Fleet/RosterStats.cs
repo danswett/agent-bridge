@@ -86,13 +86,17 @@ internal sealed class RosterStats(TimeProvider time)
         }
     }
 
-    // The roster health member (rosterStatsV1): totals only, never a cause or outcome word.
-    public static RosterStatsSummary Summary(View v, DateTimeOffset now)
+    // The roster health member (rosterStatsV1, owner Dec 15): a band word only; the figures stay in the log line and E2E reads.
+    // poor or degraded when the read miss rate, a p95 latency or the stalest record crosses its limit; ok otherwise and before
+    // MinReads reads. Refusals are left out: they are cumulative and would pin the band.
+    internal const long MinReads = 20;
+    public static string Band(View v)
     {
-        static long Cap(long n) => Math.Clamp(n, 0, RosterStatsSummary.Max);
-        static long? CapOrNull(long? n) => n is { } x ? Cap(x) : null;
-        return new(Cap(v.Reads.Total), Cap(v.Reads.Total - v.Reads.Ok), Cap(v.Refusals.Values.Sum()), now,
-            CapOrNull(v.FleetList.P95Ms), CapOrNull(v.FleetFind.P95Ms), CapOrNull(v.Publication.DelayP95Ms), CapOrNull(v.Records?.StaleMaxS));
+        var missPercent = v.Reads.Total >= MinReads ? (v.Reads.Total - v.Reads.Ok) * 100 / v.Reads.Total : 0;
+        long list = v.FleetList.P95Ms ?? 0, find = v.FleetFind.P95Ms ?? 0, publish = v.Publication.DelayP95Ms ?? 0, stale = v.Records?.StaleMaxS ?? 0;
+        if (missPercent >= 25 || list >= 2000 || find >= 5000 || publish >= 5000 || stale >= 300) { return "poor"; }
+        if (missPercent >= 5 || list >= (long)SlowCall.TotalMilliseconds || find >= 1000 || publish >= 1000 || stale >= 60) { return "degraded"; }
+        return "ok";
     }
 
     // One host.log line of fixed keys; counts are since the host started.

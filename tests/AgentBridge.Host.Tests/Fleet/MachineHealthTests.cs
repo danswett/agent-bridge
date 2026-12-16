@@ -70,18 +70,16 @@ public sealed class MachineHealthTests
         Assert.Null(health.Fresh(Start.AddSeconds(61)));
     }
 
-    // The roster's own performance rides health as non-negative integer counts, and nothing else (no cause words, no fractions).
+    // The roster's own performance rides health as a band word only (owner, Dec 15): never a count, percentile or cause.
     [Theory]
-    [InlineData("""{"reads":120,"readMiss":3,"refused":1,"listP95Ms":40,"findP95Ms":90,"publishP95Ms":30,"staleMaxS":12,"observedAt":"2026-12-01T12:00:00Z"}""", true)]
-    [InlineData("""{"reads":0,"readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", true)]
-    [InlineData("""{"reads":0,"readMiss":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
-    [InlineData("""{"reads":1.5,"readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
-    [InlineData("""{"reads":-1,"readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
-    [InlineData("""{"reads":"1","readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
-    [InlineData("""{"reads":9007199254740993,"readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
-    [InlineData("""{"reads":1,"readMiss":0,"refused":0,"miss_timeout":1,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
-    [InlineData("""{"reads":1,"reads":2,"readMiss":0,"refused":0,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
-    public void Roster_stats_ride_health_as_counts_only(string stats, bool accepted)
+    [InlineData("""{"value":"ok","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"degraded","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"poor","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"good","observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"value":3,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"value":"ok","reads":120,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":120,"readMiss":3,"refused":1,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    public void Roster_stats_ride_health_as_a_band_word_only(string stats, bool accepted)
     {
         using var doc = JsonDocument.Parse($$"""{"rosterStats":{{stats}}}""");
         var health = MachineHealth.Read(doc.RootElement);

@@ -61,6 +61,25 @@ public sealed class RosterStatsTests
         Assert.Equal(line, RosterStats.Line(JsonSerializer.Deserialize<RosterStats.View>(json, ProtocolJson.Options)!));
     }
 
+    // The roster carries only the band word (owner, Dec 15): ok until a limit is crossed, and a miss rate only after MinReads reads.
+    [Theory]
+    [InlineData(0, 0, null, null, "ok")]
+    [InlineData(3, 0, null, null, "ok")]
+    [InlineData(100, 96, 40L, 10L, "ok")]
+    [InlineData(100, 94, 40L, 10L, "degraded")]
+    [InlineData(100, 100, 250L, 10L, "degraded")]
+    [InlineData(100, 100, 40L, 60L, "degraded")]
+    [InlineData(100, 75, 40L, 10L, "poor")]
+    [InlineData(100, 100, 2000L, 10L, "poor")]
+    [InlineData(100, 100, 40L, 300L, "poor")]
+    public void The_band_word_follows_the_miss_rate_latency_and_staleness(long reads, long ok, long? listP95, long? staleMax, string band)
+    {
+        var view = new RosterStats.View(Now, Now, new(reads, ok, new Dictionary<string, long>(), null, null), new(1, 1, 0, null, listP95),
+            new(0, new Dictionary<string, long>(), null, null), new Dictionary<string, long> { ["roster-publicationPending"] = 9 }, new(0, null, null),
+            staleMax is null ? null : new(1, 1, 1, staleMax, staleMax));
+        Assert.Equal(band, RosterStats.Band(view));
+    }
+
     // A listing during a reconnect is served from retained history: that is a read too, counted once.
     [Fact]
     public async Task A_read_from_retained_history_counts_once()

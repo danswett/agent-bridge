@@ -148,11 +148,11 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             if (invalidHealth) { observedHealth = null; }
             if (invalidHealth && !invalidHealthReported) { log?.Invoke("fleet machine health: invalid health omitted"); }
             invalidHealthReported = invalidHealth;
-            // rosterStats is left out: its counters move on every read, so it rides the 20 s heartbeat rather than wake a publication.
+            // rosterStats is a band word, so its change wakes a publication; its observation time does not.
             var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value,
                 laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null, devBoxKeepAwake = observedHealth.DevBoxKeepAwake?.Value,
                 hostChannel = observedHealth.HostChannel?.Value, hostArch = observedHealth.HostArch?.Value, viewOnly = observedHealth.ViewOnly?.Value,
-                discoveryHeld = observedHealth.DiscoveryHeld?.Since };
+                discoveryHeld = observedHealth.DiscoveryHeld?.Since, rosterStats = observedHealth.RosterStats?.Value };
             var truncated = held is not null;
             var content = JsonSerializer.Serialize(new { truncated, sessions, launch, health = healthContent }, ProtocolJson.Options);
             if (!force && content == lastContent && elapsed < TimeSpan.FromSeconds(20)) { return false; }

@@ -151,26 +151,27 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         Assert.Equal((hostState ? "agent-ha-bridge" : null, hostState ? since : (DateTimeOffset?)null), (health.ViewOnly?.Value, health.DiscoveryHeld?.Since));
     }
 
-    // Roster stats go only to a relay offering rosterStatsV1, and a counter that moved alone does not republish before the heartbeat.
+    // The roster band goes only to a relay offering rosterStatsV1, and a band change wakes a publication before the heartbeat there.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Roster_stats_go_only_to_a_relay_that_offers_them_and_never_wake_a_publication(bool rosterStats)
+    public async Task Roster_band_goes_only_to_a_relay_that_offers_it_and_a_change_publishes(bool rosterStats)
     {
-        long reads = 7;
+        var band = "ok";
         publication = new(source, "machine", share: true, time: clock,
-            health: now => new(new("0.1.123", now), null, RosterStats: new(reads, 1, 0, now, ListP95Ms: 40)));
+            health: now => new(new("0.1.123", now), null, RosterStats: new(band, now)));
         var heartbeat = clock.Expect(20000);
         Start(health: true, rosterStats: rosterStats);
         var health = MachineHealth.Read((await Read()).GetProperty("health"))!;
         Assert.Equal("0.1.123", health.HostVersion!.Value);
-        Assert.Equal(rosterStats ? (7L, 40L) : ((long, long)?)null, health.RosterStats is { } s ? (s.Reads, s.ListP95Ms!.Value) : null);
+        Assert.Equal(rosterStats ? "ok" : null, health.RosterStats?.Value);
         await heartbeat;
-        reads = 8;
+        band = "poor";
         var coalescing = clock.Expect(75);
         source.Notify();
         await coalescing;
         clock.Time.Advance(TimeSpan.FromMilliseconds(75));
+        if (rosterStats) { Assert.Equal("poor", MachineHealth.Read((await Read()).GetProperty("health"))!.RosterStats!.Value); return; }
         await Task.Delay(50);
         Assert.False(sent.Reader.TryPeek(out _));
     }
