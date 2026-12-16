@@ -2278,7 +2278,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   those pull requests is a cluster, classified against main's newest 10 completed ci.yml push runs, newest first. In each
   run a test's outcome is its worst across every shard: every `coverage-OS-K` TRX is read (`test-hang-OS-K` where a shard has
   no coverage), a failure kept beside a passing retry in a green run counts as non-green, and the run counts as
-  incomplete when a read is capped, too large or fails, or a product shard the run ran (green ones too) left no artifact. **MAIN-RED**: main's newest run with the test failed it. **PR-LOCAL**: main
+  incomplete when a read is capped, too large or fails, an artifact holds a TRX withheld as `NotPublished`, or a product shard the run ran (green ones too) left no artifact. **MAIN-RED**: main's newest run with the test failed it. **PR-LOCAL**: main
   passed it in a run created before the cluster's newest pull request failure whose commit is an ancestor of every
   clustered pull request's head (the compare API's `ahead` or `identical`, once per commit and head), with no newer
   non-green result. **UNKNOWN**: anything else, including a newer timeout, error or incomplete run, which is never walked
