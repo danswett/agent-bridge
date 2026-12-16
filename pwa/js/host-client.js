@@ -166,6 +166,8 @@ export class HostClient {
 
   // Requests awaiting their response.
   get pending() { return this.#pending.size; }
+  // The run of the host its list comes from (hello's machine.instance), once subscribed; null from a host that does not say.
+  get instance() { return this.#instance; }
 
   // Every page of sessions.list. Not used by the live view, which subscribes instead (pages
   // can overlap or miss a session if anything changes between them), but kept for one-shot
