@@ -24,6 +24,10 @@ one used by the Windows app. Custom relays require HTTPS; authentication and blo
 HTTP requests refuse redirects. Tokens and device keys are scoped to the relay
 and GitHub account and stored in this installation's Keychain.
 
+The credential store distinguishes a missing item from denied access or a
+locked device. Device identity creation uses insert-only writes. If another
+instance creates the identity first, the client reuses the saved key.
+
 The app does not install, restart, migrate or reconfigure a local host. Mac/Linux
 hosts currently advertise read-only session capabilities. Actions work only when
 the connected host offers them, such as a capable remote Windows host.
