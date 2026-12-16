@@ -3804,7 +3804,8 @@ only, the same fields and rules; the native form is that track's decision.
      already holds: "Offline · last seen 3 h ago" (no age when none is known), "Update needed"
      (its version is older than Launch needs), "Can't take launches" (it leaves out
      `sessions.launch`), "View only".
-     A reason is never invented.
+     A reason is never invented. A View only machine can still be picked, to show a folder-trust
+     question waiting there read-only (rule 7); Launch sends it nothing.
    - **The chosen machine going offline** stays chosen, now with its reason; Launch says why and
      sends nothing (rule 8's Launch rules). When it comes back it is ready again, without a re-pick.
    - **Switching machine** shows that machine's cached choices at once (rule 3) and its remembered

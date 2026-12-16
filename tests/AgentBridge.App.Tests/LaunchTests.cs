@@ -1013,15 +1013,17 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_machine_that_cannot_launch_is_not_offered()
+    public async Task A_machine_that_cannot_launch_stays_named_and_says_why()
     {
         Assert.True(launch.Available);
         host.Capabilities.Remove(LaunchProtocol.Capability);
         await host.StopAsync();
         host.Start();
 
-        await Wait.UntilAsync(() => !launch.Available, "Launch to go");
-        Assert.Empty(launch.Machines);
+        await Wait.UntilAsync(() => launch.Machines is [{ Why: "Can't take launches" }], "the reason");
+        Assert.False(launch.Available);
+        Assert.True(launch.ShowMachines);
+        Assert.False(launch.CanLaunch);
     }
 }
 
@@ -1081,7 +1083,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     public async Task Another_machine_offers_its_own_choices_and_a_launch_there_goes_to_its_host_only()
     {
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         Assert.Equal(["Test PC (this machine)", "Build server"], launch.Machines.Select(m => m.Label));
         Assert.Equal("here", launch.Workspace!.Value);
 
@@ -1093,6 +1095,27 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("there", Assert.Single(remoteHost.Sent(LaunchProtocol.Launch)).GetProperty("workspace").GetString());
         Assert.Empty(localHost.Sent(LaunchProtocol.Launch));
+    }
+
+    [Fact]
+    public async Task The_machines_are_this_one_first_then_those_that_can_launch_then_the_rest_by_name_each_saying_why()
+    {
+        var launch = LaunchPage.Open(main, ui);
+        link.Set(FleetState.Connected, ("remote-id", "Build server"), ("able-id", "able"));
+        ui.Post(() => main.SetOffline([new("zeta-id", "Zeta", "host", Make.T0.AddHours(-3)), new("alpha-id", "alpha box", "host", Make.T0.AddMinutes(-5))],
+            (_, _) => Task.FromResult<string?>(null), clock));
+
+        await Wait.UntilAsync(() => launch.Machines.Count == 5 && launch.Machines.Count(m => m.Why is null) == 2, "every machine");
+        Assert.Equal(["Test PC (this machine)", "Build server", "able", "alpha box", "Zeta"], launch.Machines.Select(m => m.Label));
+        Assert.Equal([null, null, "Connecting", $"Offline · last seen {Words.Ago(Make.T0.AddMinutes(-5), Make.T0)}", $"Offline · last seen {Words.Ago(Make.T0.AddHours(-3), Make.T0)}"],
+            launch.Machines.Select(m => m.Why));
+
+        // Listed is not choosable: picking one that cannot launch changes nothing.
+        var picked = new TaskCompletionSource();
+        ui.Post(() => { launch.SelectedMachine = launch.Machines[2]; launch.SelectedMachine = launch.Machines[4]; picked.SetResult(); });
+        await picked.Task.WaitAsync(FakeHost.Patience);
+        Assert.Equal(Machine.LocalKey, launch.SelectedMachine?.Value);
+        Assert.True(launch.ShowForm);
     }
 
     [Fact]
@@ -1108,7 +1131,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             return new LaunchOptions { Defaults = new() { Permissions = LaunchProtocol.Ask } };
         });
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         Assert.True(launch.ShowResumeIncomplete);
 
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
@@ -1129,7 +1152,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         var opened = new List<string>();
         main.OpenRequested += c => opened.Add(c.Id);
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         ui.Post(() => { launch.Prompt = "Go."; launch.Launch(); });
@@ -1151,7 +1174,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         remoteHost.On(LaunchProtocol.Launch, _ => throw new InvalidOperationException("the launcher could not be found"));
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         // Its notices wait in the queue: the failure is in before the page hears of it.
@@ -1174,13 +1197,15 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     public async Task A_machine_that_drops_out_for_a_moment_comes_back_with_what_was_picked_on_it()
     {
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         ui.Post(() => { launch.Workspace = launch.Workspaces.Single(w => w.Value == "there-2"); launch.Permissions = launch.PermissionChoices.Single(c => c.Value == LaunchProtocol.AllowAll); });
 
         link.Set(FleetState.Connected);
-        await Wait.UntilAsync(() => launch.Machines.Count == 1, "the machine to leave");
+        await Wait.UntilAsync(() => launch.Machines[1].Why?.StartsWith("Offline · last seen") == true, "the machine to leave");
+        // Still listed and still picked, with its reason: nothing can be sent to it (ui.md 6.15 rule 2).
+        Assert.Equal(("remote-id", false), (launch.SelectedMachine!.Value, launch.CanLaunch));
         link.Set(FleetState.Connected, ("remote-id", "Build server"));
 
         await Wait.UntilAsync(() => launch.SelectedMachine?.Value == "remote-id" && launch.ShowForm, "the machine to come back");
@@ -1198,7 +1223,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             Defaults = new LaunchDefaults { Agent = "claude", Workspace = "there", Permissions = LaunchProtocol.Ask },
         });
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         ui.Post(() => launch.Workspace = launch.Workspaces.Single(w => w.Value == "there-2"));
@@ -1208,7 +1233,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         fail = false;
 
         link.Set(FleetState.Connected);
-        await Wait.UntilAsync(() => launch.Machines.Count == 1, "the machine to leave");
+        await Wait.UntilAsync(() => launch.Machines[1].Why?.StartsWith("Offline · last seen") == true, "the machine to leave");
         link.Set(FleetState.Connected, ("remote-id", "Build server"));
 
         await Wait.UntilAsync(() => launch.SelectedMachine?.Value == "remote-id" && launch.ShowForm, "the machine to come back");
@@ -1231,7 +1256,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             Launched = new LaunchedWith { Agent = "claude", Permissions = LaunchProtocol.Ask, Workspace = "there-2", Transfer = new LaunchedTransfer { From = LaptopId, Session = Brought, Bytes = 4096 } },
         });
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the other machine's session offered");
 
@@ -1301,7 +1326,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         link.Sources.Add(Laptop());
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')));
@@ -1330,7 +1355,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         link.Sources.Add(Laptop());
         remoteHost.On(LaunchProtocol.Launch, _ => new LaunchResult(LaunchOutcome.Failed) { Reason = "the agent did not start" });
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         ui.Post(() => { launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')); launch.Launch(); });
@@ -1369,7 +1394,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         link.Sources.Add(Laptop());
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         // Quotes count twice once sent: within the prompt limit, 100 bytes short of the request's
@@ -1427,7 +1452,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         link.Sources.Add(Laptop());
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')));
@@ -1448,7 +1473,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         link.Sources.Add(Laptop());
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')));
@@ -1474,7 +1499,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     public async Task Discovery_asks_again_when_this_machines_host_comes_online_as_a_source_for_another()
     {
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         await Task.Delay(300);
@@ -1517,7 +1542,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         var gate = new TaskCompletionSource();
         remoteHost.OnAsync(LaunchProtocol.Launch, async _ => { await FakeHost.Until(gate.Task); return new LaunchResult(LaunchOutcome.Started) { Session = "there-new" }; });
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         ui.Post(launch.Launch);

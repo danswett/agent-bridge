@@ -78,7 +78,7 @@ public sealed class TrustTests : IAsyncLifetime
     {
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
         var page = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => page.Machines.Count == 2, "both machines");
+        await Wait.UntilAsync(() => page.Machines.Count(m => !m.Disabled) == 2, "both machines");
         ui.Post(() => page.SelectedMachine = page.Machines.Single(m => m.Value == "remote-id"));
         await Wait.UntilAsync(() => page.TrustQuestions.Count == 1, "the question");
         return (page, page.TrustQuestions[0]);
@@ -179,7 +179,7 @@ public sealed class TrustTests : IAsyncLifetime
         });
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
         var page = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => page.Machines.Count == 2, "both machines");
+        await Wait.UntilAsync(() => page.Machines.Count(m => !m.Disabled) == 2, "both machines");
         ui.Post(() => page.SelectedMachine = page.Machines.Single(m => m.Value == "remote-id"));
         await Wait.UntilAsync(() => page.CanLaunch, "the form");
         ui.Post(() => { page.Prompt = "fix the build"; page.FleetName = "SG Trusted"; });
@@ -218,7 +218,7 @@ public sealed class TrustTests : IAsyncLifetime
         });
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
         var page = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => page.Machines.Count == 2, "both machines");
+        await Wait.UntilAsync(() => page.Machines.Count(m => !m.Disabled) == 2, "both machines");
         ui.Post(() => page.SelectedMachine = page.Machines.Single(m => m.Value == "remote-id"));
         await Wait.UntilAsync(() => page.CanLaunch, "the form");
         ui.Post(() => page.Prompt = "fix the build");
@@ -245,7 +245,7 @@ public sealed class TrustTests : IAsyncLifetime
         });
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
         var page = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => page.Machines.Count == 2, "both machines");
+        await Wait.UntilAsync(() => page.Machines.Count(m => !m.Disabled) == 2, "both machines");
         ui.Post(() => page.SelectedMachine = page.Machines.Single(m => m.Value == "remote-id"));
         await Wait.UntilAsync(() => page.CanLaunch, "the form");
         ui.Post(() => page.Prompt = "fix the build");
@@ -282,7 +282,7 @@ public sealed class TrustTests : IAsyncLifetime
             : new TrustAnswerResult(TrustAnswerOutcome.Declined, "Codex was not trusted with there, and closed; nothing was launched");
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
         var page = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => page.Machines.Count == 2, "both machines");
+        await Wait.UntilAsync(() => page.Machines.Count(m => !m.Disabled) == 2, "both machines");
         ui.Post(() => page.SelectedMachine = page.Machines.Single(m => m.Value == "remote-id"));
         await Wait.UntilAsync(() => page.CanLaunch, "the form");
         ui.Post(() => page.Prompt = "fix the build");
@@ -368,7 +368,7 @@ public sealed class TrustTests : IAsyncLifetime
         });
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
         var page = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => page.Machines.Count == 2, "both machines");
+        await Wait.UntilAsync(() => page.Machines.Count(m => !m.Disabled) == 2, "both machines");
         ui.Post(() => page.SelectedMachine = page.Machines.Single(m => m.Value == "remote-id"));
         await Wait.UntilAsync(() => page.CanLaunch, "the form");
         ui.Post(() => page.Prompt = "fix the build");
@@ -615,7 +615,7 @@ public sealed class TrustTests : IAsyncLifetime
         remoteHost.On(LaunchProtocol.Launch, _ => new LaunchResult(LaunchOutcome.Busy, "Codex in there is waiting for a person to answer whether to trust that folder") { Trust = Question() });
         link.Set(FleetState.Connected, ("remote-id", "Build server"), ("host-id", "Test PC"));
         var page = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => page.Machines.Count == 2, "both machines");
+        await Wait.UntilAsync(() => page.Machines.Count(m => !m.Disabled) == 2, "both machines");
         ui.Post(() => page.SelectedMachine = page.Machines.Single(m => m.Value == "remote-id"));
         await Wait.UntilAsync(() => page.CanLaunch, "the form");
         ui.Post(() => page.Prompt = "fix the build");

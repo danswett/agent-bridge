@@ -5,8 +5,9 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
-// One entry of a picker: what is sent, and what the person reads.
-public sealed record Choice(string Value, string Label)
+// One entry of a picker: what is sent, and what the person reads, with why a machine cannot launch
+// now (ui.md §6.15 rule 2). A Disabled one is listed but cannot be picked.
+public sealed record Choice(string Value, string Label, string? Why = null, bool Disabled = false)
 {
     public override string ToString() => Label;
 }
@@ -26,7 +27,8 @@ public sealed record Choice(string Value, string Label)
 //
 // A launched agent asking whether to trust its folder is shown here too, and answered from here
 // where the machine allows it (LaunchViewModel.Trust.cs). A machine that does not take launches
-// now (read-only: agent-ha-bridge runs there) is still listed, to show such a question read-only.
+// now is still listed with why (LaunchViewModel.Machines.cs); a View only one can be picked, and one
+// picked as it stopped stays picked, to show such a question read-only.
 public sealed partial class LaunchViewModel : Observable
 {
     public const string ApproveHint = "Settings > Project folders > Add folder in the Windows app on that machine, then restart its host and reload launch choices";
@@ -102,6 +104,7 @@ public sealed partial class LaunchViewModel : Observable
         this.main = main;
         this.ui = ui;
         main.MachinesUpdated += MachinesUpdated;
+        main.OfflineMachines.CollectionChanged += (_, _) => MachinesUpdated();
         MachinesUpdated();
         WatchSummary();
     }
@@ -181,9 +184,9 @@ public sealed partial class LaunchViewModel : Observable
         _ = SourcesAsync(m, loads);
     }
 
-    // The machines that can launch now, this one first.
+    // Every machine of the account, in LaunchViewModel.Machines.cs's order; those that cannot launch now say why.
     public IReadOnlyList<Choice> Machines { get; private set; } = [];
-    public bool Available => Machines.Count > 0;
+    public bool Available => Machines.Any(m => m.Why is null);
     // Named even when it is the only one (ui.md 6.15 rule 2), so the person reads where it will run.
     public bool ShowMachines => Machines.Count > 0;
     Choice? selectedMachine;
@@ -192,7 +195,8 @@ public sealed partial class LaunchViewModel : Observable
         get => selectedMachine;
         set
         {
-            if (filling || value is null || value.Value == selectedMachine?.Value) { return; }
+            // An unavailable machine is never picked, though the one picked may become one.
+            if (filling || value is null || value.Value == selectedMachine?.Value || value.Disabled) { return; }
             selectedMachine = value;
             wanted = value.Value;
             Raise();
@@ -368,9 +372,7 @@ public sealed partial class LaunchViewModel : Observable
             watching.Remove(m);
         }
         WatchSessions();
-        var list = main.AllMachines.Where(m => m.Host.Can(LaunchProtocol.Capability) || ReadOnly(m) is not null)
-            .OrderBy(m => m.IsLocal ? 0 : 1)
-            .Select(m => new Choice(m.Key, m.IsLocal ? $"{m.Name} (this machine)" : m.Name)).ToList();
+        var list = MachineChoices();
         if (list.SequenceEqual(Machines))
         {
             // The same machines, but the one shown may have begun or stopped taking launches.
@@ -378,15 +380,25 @@ public sealed partial class LaunchViewModel : Observable
             Rediscover();
             return;
         }
+        var wasReady = selectedMachine is { Disabled: false };
         Machines = list;
         filling = true;
         try { Raise(nameof(Machines)); }
         finally { filling = false; }
         Raise(nameof(Available));
         Raise(nameof(ShowMachines));
-        var keep = list.FirstOrDefault(c => c.Value == wanted) ?? list.FirstOrDefault(c => c.Value == selectedMachine?.Value) ?? list.FirstOrDefault();
+        // The machine picked stays picked while it is away, with its reason, and is ready again when
+        // back (rule 2): only one no longer listed at all gives way, to the first that can launch.
+        var keep = list.FirstOrDefault(c => c.Value == wanted) ?? list.FirstOrDefault(c => c.Value == selectedMachine?.Value)
+            ?? list.FirstOrDefault(c => c.Why is null) ?? list.FirstOrDefault(c => !c.Disabled) ?? list.FirstOrDefault();
         if (keep?.Value != selectedMachine?.Value) { selectedMachine = keep; Target(keep is null ? null : main.MachineOf(keep.Value)); }
-        else { selectedMachine = keep; }
+        else
+        {
+            selectedMachine = keep;
+            // Back, or connected at last, with no choices yet (a listing that failed while it was away).
+            if (!wasReady && keep is { Disabled: false } && options is null && shown && !loading && machine is not null) { _ = RefreshAsync(); }
+            if (InspectOnly != drawnInspect) { Draw(); }
+        }
         Raise(nameof(SelectedMachine));
         Raise(nameof(Title));
         Show();
@@ -434,6 +446,8 @@ public sealed partial class LaunchViewModel : Observable
     public void Opened()
     {
         shown = true;
+        // How long ago an offline machine was seen, as of now.
+        MachinesUpdated();
         if (machine is not null && !loading) { _ = RefreshAsync(); }
     }
 
