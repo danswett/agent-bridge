@@ -27,14 +27,19 @@ public sealed class FleetPublication
         TimeProvider? time = null, Action<string>? log = null, Func<JsonElement, JsonElement>? sign = null,
         Func<string, SessionProcess?, string?>? sessionRole = null, Func<FleetLaunchOffer>? launchOffers = null,
         Func<string, SessionProcess?, string?>? displayRole = null, Func<DateTimeOffset, MachineHealth>? health = null,
-        Func<string, SessionProcess?, RosterScreenProof?>? screen = null, FleetActivations? activations = null, DurableSessionErrors? errors = null)
+        Func<string, SessionProcess?, RosterScreenProof?>? screen = null, FleetActivations? activations = null, DurableSessionErrors? errors = null,
+        Func<string, SessionProcess?, string?>? cliVersion = null)
     {
         this.source = source; this.share = share; this.log = log;
         clock = time ?? TimeProvider.System;
-        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole, launchOffers, log, displayRole, health, screen, activations, errors);
+        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole, launchOffers, log, displayRole, health, screen, activations, errors, cliVersion);
     }
 
     public FleetPublicationStatus Status => Volatile.Read(ref status);
+
+    // RosterStats: the delay from a change to the put that published it. removalSeen: when the first removal not yet looked at came.
+    internal Action<TimeSpan>? Published { get; set; }
+    long removalSeen;
 
     public async Task<bool> PollAsync(Func<JsonElement, CancellationToken, Task> put, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
@@ -127,7 +132,7 @@ public sealed class FleetPublication
             await foreach (var change in subscription.Events.ReadAllAsync(token))
             {
                 token.ThrowIfCancellationRequested();
-                if (change.Name == Events.SessionRemove) { removals.Writer.TryWrite(true); }
+                if (change.Name == Events.SessionRemove) { Interlocked.CompareExchange(ref removalSeen, clock.GetTimestamp(), 0); removals.Writer.TryWrite(true); }
                 else { Signal(); }
             }
         }
@@ -135,9 +140,22 @@ public sealed class FleetPublication
         async Task LoopAsync(CancellationToken token)
         {
             var force = true;
+            // RosterStats: when the first change not yet published was seen; a put that sends it gives the publication delay.
+            long? pendingSince = null;
+            // Before every attempt, a retry included: the earliest change or removal not yet published.
+            void Pending()
+            {
+                if (wake.Reader.TryPeek(out var first)) { pendingSince = Math.Min(pendingSince ?? first, first); }
+                if (Interlocked.Exchange(ref removalSeen, 0) is var removed and not 0) { pendingSince = Math.Min(pendingSince ?? removed, removed); }
+            }
             while (true)
             {
-                if (await PollAsync(put, force, token, relaySupportsSessionId, relaySupportsEvidence, relaySupportsSessionRole, relaySupportsLaunchOffers, relaySupportsDisplayRole, relaySupportsHealth, relayRecordMaxBytes, relaySupportsLaneErrors, relaySupportsFieldObservedAt, relaySupportsLaneDelivery, relaySupportsAwaitingAnswer, relaySupportsModelContext, relaySupportsDevBoxKeepAwake, relaySupportsScreenProof, relaySupportsSessionHealth, relaySupportsPages, relaySupportsFieldObservedAtV2, relaySupportsDurableErrors, relaySupportsShards, relaySupportsWait, relaySupportsLaunchSeatRoles, relaySupportsExecutionIdentity, relaySupportsLaneHold, relaySupportsLastTool, relaySupportsTurn, relaySupportsHostBuild, relaySupportsHostState, relaySupportsLoadBand)) { force = false; }
+                Pending();
+                var sent = await PollAsync(put, force, token, relaySupportsSessionId, relaySupportsEvidence, relaySupportsSessionRole, relaySupportsLaunchOffers, relaySupportsDisplayRole, relaySupportsHealth, relayRecordMaxBytes, relaySupportsLaneErrors, relaySupportsFieldObservedAt, relaySupportsLaneDelivery, relaySupportsAwaitingAnswer, relaySupportsModelContext, relaySupportsDevBoxKeepAwake, relaySupportsScreenProof, relaySupportsSessionHealth, relaySupportsPages, relaySupportsFieldObservedAtV2, relaySupportsDurableErrors, relaySupportsShards, relaySupportsWait, relaySupportsLaunchSeatRoles, relaySupportsExecutionIdentity, relaySupportsLaneHold, relaySupportsLastTool, relaySupportsTurn, relaySupportsHostBuild, relaySupportsHostState, relaySupportsLoadBand);
+                if (sent) { force = false; }
+                if (sent && pendingSince is { } since) { Published?.Invoke(clock.GetElapsedTime(since)); }
+                // Sent, or nothing to send (a change that left the record as it was): either way nothing is pending now.
+                if (sent || failedAt is null) { pendingSince = null; }
                 var backoff = failedAt is { } at ? retry - clock.GetElapsedTime(at) : TimeSpan.Zero;
                 if (backoff > TimeSpan.Zero)
                 {
@@ -154,6 +172,7 @@ public sealed class FleetPublication
                     if (coalescing > TimeSpan.Zero) { await WaitAsync(coalescing, token, removalsOnly: true); }
                     removals.Reader.TryRead(out _);
                 }
+                Pending();
                 wake.Reader.TryRead(out _);
             }
         }

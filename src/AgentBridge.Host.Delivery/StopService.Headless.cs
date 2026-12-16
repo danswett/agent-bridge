@@ -5,8 +5,9 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host.Delivery;
 
 // What converting a typed session to headless came to at its console. Exited: the console is gone; Refusal is then null when the session was
-// adopted, or why adopting it failed. Not exited: Refusal says why, nothing was adopted, and the session is still typed.
-public sealed record HeadlessExit(bool Exited, string? Refusal);
+// adopted, or why adopting it failed. Not exited: Refusal says why, nothing was adopted, and the session is still typed. Console is the
+// process that exited and what a self-relaunch put around it, which no later holder check counts as another holder.
+public sealed record HeadlessExit(bool Exited, string? Refusal, IReadOnlySet<SessionProcess>? Console = null);
 
 public sealed partial class StopService
 {
@@ -17,7 +18,8 @@ public sealed partial class StopService
     // held, the input box is verified empty, and the session is checked again at the worker's slot. The console is never terminated: one that
     // does not exit within wait stays typed. adopt runs once it has exited, still under the claim, so no delivery reaches the session between
     // its console and its inbox; it returns why it could not adopt, or null. Between turns only: a session that is working, waiting, running
-    // background work, or may be asking is refused.
+    // background work, or may be asking is refused, and so is one another runtime may hold too (ISessionSource.OtherHolder): checked before
+    // anything is typed and again once the console exited, before adopting.
     public async Task<HeadlessExit> ExitToHeadlessAsync(string sessionId, Guid key, Func<string?> adopt, TimeSpan wait)
     {
         if (!options.PlatformSupported) { return No("unsupported-platform"); }
@@ -29,6 +31,8 @@ public sealed partial class StopService
         if (source.ProcessOf(sessionId) is not { StartedAt: { } startedAt } bound) { return No("process-unknown"); }
         var pid = bound.Id;
         if (Unfit(session) is { } unfit) { return No(unfit); }
+        var console = new HashSet<SessionProcess> { new(pid, startedAt) };
+        if (source.OtherHolder(sessionId, console) is { } holder) { log($"{Short(sessionId)} is not converted to headless: {holder}"); return No(holder); }
         var opened = control.Open(pid, startedAt);
         if (opened.Refusal is { } refusal) { return No(refusal); }
         if (opened.Process is not { } held) { return No("session-ended"); }
@@ -72,11 +76,15 @@ public sealed partial class StopService
                 log($"{Short(sessionId)} (pid {pid}) did not exit within {wait.TotalSeconds:0} s, so it stays a typed session");
                 return No("console-did-not-exit");
             }
-            string? notAdopted;
-            try { notAdopted = adopt(); }
-            catch (Exception e) when (e is not OutOfMemoryException) { notAdopted = $"adopt-failed: {e.GetType().Name}"; }
+            // A runtime that resumed it while its console was exiting keeps it: never adopted beside one.
+            var notAdopted = source.OtherHolder(sessionId, console);
+            if (notAdopted is null)
+            {
+                try { notAdopted = adopt(); }
+                catch (Exception e) when (e is not OutOfMemoryException) { notAdopted = $"adopt-failed: {e.GetType().Name}"; }
+            }
             if (notAdopted is not null) { log($"{Short(sessionId)} exited but was not adopted: {notAdopted}"); }
-            return new(true, notAdopted);
+            return new(true, notAdopted, console);
         }
         finally
         {
@@ -96,7 +104,7 @@ public sealed partial class StopService
             : source.ProcessOf(sessionId) is not { StartedAt: { } at } rebound || rebound.Id != pid || !Same(at, startedAt)
                 || processes.GetAgentProcesses(AgentKind.Copilot).FirstOrDefault(p => p.Id == pid) is not { StartedAt: { } running } || !Same(running, startedAt)
                 ? "session-ended"
-            : Unfit(current);
+            : Unfit(current) ?? source.OtherHolder(sessionId, console);
 
         static HeadlessExit No(string reason) => new(false, reason);
     }
