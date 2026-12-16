@@ -275,6 +275,9 @@ public sealed class McpToolsTests
         Assert.Equal(("fleet.end", machine, force ? true : null), (op, (string?)data!["target"], (bool?)data["force"]));
         Assert.Equal(("refused", "working", machine), ((string?)answer["outcome"], (string?)answer["reason"], (string?)answer["machine"]));
         Assert.Equal(machine is null ? null : TimeSpan.FromSeconds(45), host.Timeouts[0]);
+        // A remote end that timed out is unconfirmed at the host: the tool says unknown, to resend the same request.
+        host.Answer = (_, d) => new JsonObject { ["request"] = d!["request"]!.DeepClone(), ["grant"] = Guid.Empty.ToString("D"), ["generation"] = 0, ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
+        Assert.Equal("unknown", (string?)(await McpTools.EndAsync(host, "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", default, machine, force))["outcome"]);
     }
 
     [Fact]

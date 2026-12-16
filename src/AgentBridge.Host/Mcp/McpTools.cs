@@ -144,7 +144,9 @@ public static class McpTools
         {
             return new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = e.Kind == McpFailure.Unavailable ? "unknown" : "refused", ["reason"] = e.Message };
         }
-        var answer = new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = receipt?["outcome"]?.DeepClone() };
+        // The host's unconfirmed (a lost or late answer, here or from the far host) is the tool's "unknown": resend the SAME request.
+        var outcome = (string?)receipt?["outcome"];
+        var answer = new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = outcome == "unconfirmed" ? "unknown" : outcome };
         if (machine is not null) { answer["machine"] = machine; }
         if (receipt?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
         return answer;
