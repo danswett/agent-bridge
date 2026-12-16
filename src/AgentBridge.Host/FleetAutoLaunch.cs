@@ -52,6 +52,16 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             && (open || inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace))));
     }
 
+    // #7834: "the fleet changed under this placement" was judged by the snapshot object, and the relay client publishes a new
+    // one for every presence message. A phone closing its socket 15 s after its app was hidden therefore refused a launch as
+    // target-offline with every host online, and the repeat answered duplicate-id. What a placement depends on is which
+    // hosts are present, so that is what is compared; a lost roster, or a host arriving or leaving, still refuses.
+    internal static bool SameHosts(PresenceSnapshot chosenFrom, PresenceSnapshot? now)
+    {
+        static HashSet<string> Hosts(PresenceSnapshot s) => s.Presence.Where(p => p.Kind == "host").Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
+        return now is not null && (ReferenceEquals(chosenFrom, now) || Hosts(chosenFrom).SetEquals(Hosts(now)));
+    }
+
     internal static void Restore(LaunchRequestStore? requests)
     {
         foreach (var row in requests?.All().Where(r => !r.Finished) ?? []) { requests!.Fail(row.Id, "unconfirmed"); }
@@ -197,7 +207,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 return candidate;
             }
             bool Current() => disposal is null && !shutdown.IsCancellationRequested && mode.On && credentials.IsLive(caller) && account == link.Account && self == link.Self
-                && ReferenceEquals(roster, link.AuthenticatedPresence);
+                && SameHosts(roster, link.AuthenticatedPresence);
             var hosts = roster.Presence.Where(p => p.Kind == "host").Select(p => p.Id).Append(self).Distinct(StringComparer.Ordinal).ToArray();
             var candidates = new List<FleetPlacementCandidate>();
             var builds = await ReadBuilds();
@@ -234,7 +244,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             placement = buildWarning ?? choice.Reason;
             var fresh = await Observe(target);
             if (!Compatible(target, await ReadBuilds())) { return Refuse("policy"); }
-            if (!ReferenceEquals(roster, link.AuthenticatedPresence)) { return Refuse("target-offline"); }
+            if (!SameHosts(roster, link.AuthenticatedPresence)) { return Refuse("target-offline"); }
             if (!Current() || fresh.DeviceId != target
                 || FleetPlacement.Recommend([fresh], true, Limits, time.GetUtcNow()).DeviceId != target)
             { requests.Refuse(key, "policy"); return Refuse("policy"); }

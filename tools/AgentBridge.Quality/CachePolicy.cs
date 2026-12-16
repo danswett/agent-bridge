@@ -38,7 +38,7 @@ static partial class CachePolicy
     [GeneratedRegex(@"(^|[/\\*])(obj|bin)([/\\]|$)", RegexOptions.Multiline)]
     private static partial Regex BuildOutput();
     // Pin shell + complete script, not a shell parser: an executable can come from a variable or environment.
-    // ci.yml plan changes must deliberately re-review this no-build-server contract before updating a fingerprint.
+    // ci.yml plan and quality-gate changes must deliberately re-review this no-build-server contract before updating a fingerprint.
     static readonly HashSet<string> PlanningScripts = [
         "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release)
         "49714FF5CBD75180316456DDA64B9700111258D8302DBFCDE97660BB2BF1C7EC", // Manual admission (bash)
@@ -57,6 +57,11 @@ static partial class CachePolicy
         "A514E1F3142F8FC61E7A68F1C6AA16980B3D11AB720E7EBA442CC19FBF0C05DA", // Silent-revert
         "A936E85188C6A4964565F465683609EEBBB988B70A0CAA27B78F61BF615350E8", // Release evidence (runs the built tool only)
         "ADC324601FA4D4555BAEC3C13B9354CBFAB101A340BDC9D522A4C3CC6E85F8A3", // Native plan
+        "22B43367CC0022583CFEE4FFCCDF83E85A05609CE7924ADB459CA41C1CAA6F30", // Gate: waiver build
+        "10C508449893FF86EA544720A1AACD017EA7DF792BB338D5A7C8E4D356B52B88", // Gate: win-arm64 waiver
+        "56F68AE88620DEBCCEAA6B6A655D15A277D3CE424947F9A8BC6C7411A6E3331D", // Gate: app result
+        "5F98A7578DFF50A017EBAC96B4675B5F902FD261630D2C77BF98D7896A5B6E85", // Gate: selected jobs passed
+        "E409D6CCAAD54502AB11D4B120C9366510D1DF239A67ED149F52F1B2E3F8A2E8", // Gate: draft notice
     ];
 
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
@@ -103,10 +108,10 @@ static partial class CachePolicy
             if (caches.Any(s => !(Child(s, "with") is YamlMappingNode w && (Scalar(w, "path") ?? "").Trim().StartsWith("${{ runner.temp }}", StringComparison.Ordinal)))) { problems.Add($"{ab} it caches only from ${{{{ runner.temp }}}}"); }
             // Artifact uploads cannot start .NET build servers and may publish the cleanup result.
             var last = top.LastOrDefault(s => Action(s) != "actions/upload-artifact");
-            if (!(name == "plan" && Child(root, "defaults") is null && Child(job, "defaults") is null && DisablesBuildServers(steps.Select(s => s.Step)))
+            if (!(name is "plan" or "quality-gate" && Child(root, "defaults") is null && Child(job, "defaults") is null && DisablesBuildServers(steps.Select(s => s.Step)))
                 && (last is null || Expression(Scalar(last, "if")) != "always()" || !Run(last).Contains("dotnet build-server shutdown", StringComparison.Ordinal)))
             {
-                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown; plan may instead disable build servers on every build");
+                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown; plan and quality-gate may instead disable build servers on every build");
             }
         }
         return problems;
