@@ -228,13 +228,18 @@ static partial class SelfTest
                 { check(true, $"wheel down across the stored/live line (report-only): not measured, no list or history ({phase})"); return; }
                 // The wheel up takes the view from the end's pin, as the person's did before they read from the reply's start.
                 await Notch(-1);
-                list.ScrollIntoView(list.Items[0], ScrollIntoViewAlignment.Leading);
-                for (var n = 0; n < 30; n++) { await Frame(); }
                 double? First() => list.ContainerFromIndex(0) is Microsoft.UI.Xaml.FrameworkElement c ? c.TransformToVisual(scroll).TransformPoint(default).Y : null;
-                if (First() is not { } top) { check(true, $"wheel down across the stored/live line (report-only): not measured, the reply's first block is not laid out ({phase})"); return; }
-                // A third of a view of stored turns above the line, as in the recording.
-                scroll.ChangeView(null, Math.Max(0, scroll.VerticalOffset + top - scroll.ViewportHeight / 3), null, disableAnimation: true);
-                for (var n = 0; n < 30; n++) { await Frame(); }
+                // The line is where the header ends: a third of a view of stored turns above it, as in the recording. By the header's
+                // own height, twice (it is an estimate until its last rows are laid out), and never by ScrollIntoView: that left the
+                // view 22,000 px above the line in the first three runs, and may be what upset the check after this stage.
+                if (list.Header is not Microsoft.UI.Xaml.FrameworkElement header) { check(true, $"wheel down across the stored/live line (report-only): not measured, no header ({phase})"); return; }
+                for (var settle = 0; settle < 2; settle++)
+                {
+                    scroll.ChangeView(null, Math.Max(0, header.ActualHeight - scroll.ViewportHeight / 3), null, disableAnimation: true);
+                    for (var n = 0; n < 30; n++) { await Frame(); }
+                }
+                if (First() is not { } top || top < 0 || top > scroll.ViewportHeight)
+                { check(true, $"wheel down across the stored/live line (report-only): not measured, the line is not in view (first block at {First()?.ToString("0.#") ?? "-"}, view {scroll.ViewportHeight:0.#}, header {header.ActualHeight:0.#}; {phase})"); return; }
                 int Realised() { var c = 0; for (var i = 0; i < (rows.ItemsSourceView?.Count ?? 0); i++) { if (rows.TryGetElement(i) is not null) { c++; } } return c; }
                 var (startOffset, startHeader, startRows, startTop) = (scroll.VerticalOffset, rows.ActualHeight, Realised(), First());
                 // Per frame: where the reply's first block is drawn (null once it is recycled), and the line's place in the content
@@ -243,6 +248,9 @@ static partial class SelfTest
                 var (headerLow, headerHigh, rowsLow, rowsHigh) = (startHeader, startHeader, startRows, startRows);
                 var (lastTop, lastOffset, lastHeader) = (startTop, startOffset, startHeader);
                 var jumps = new List<string>();
+                // A jump the next frame undoes is a flicker; one that stays is what the owner saw (thrown back, and left there).
+                var (undone, stayed) = (0, 0);
+                double? before = null;
                 // The four frames before the first jump and the four from it: what moved first, the offset or the header.
                 var (recent, around, after) = (new Queue<string>(), new List<string>(), 0);
                 // Whether any move of the app's own was asked for meanwhile: the last three it asked for, as PinState names them.
@@ -262,8 +270,10 @@ static partial class SelfTest
                     var frame = $"{clock.ElapsedMilliseconds} off {offset:0.#} hdr {header:0.#} top {(at is { } t ? t.ToString("0.#") : "-")} {(moving ? "moving" : "still")} {pending}";
                     if (after > 0) { around.Add(frame); after--; }
                     else if (around.Count == 0) { recent.Enqueue(frame); if (recent.Count > 4) { recent.Dequeue(); } }
+                    if (before is { } was && at is { } here) { if (here <= was + 8) { undone++; } else { stayed++; } before = null; }
                     if (back > 8)
                     {
+                        before ??= lastTop;
                         if (backs == 0) { around.AddRange(recent); around[^1] += " <-JUMP"; after = 3; }
                         backs++;
                         worstBack = Math.Max(worstBack, back);
@@ -288,7 +298,7 @@ static partial class SelfTest
                 // Left at the end and still, as the phase before left it for the checks after this one.
                 scroll.ChangeView(null, scroll.ScrollableHeight, null, disableAnimation: true);
                 for (var n = 0; n < 30; n++) { await Frame(); }
-                check(true, $"wheel down across the stored/live line, {(real ? "real notches" : "control notches")} (report-only): drawn moving back on {backs} of {frames} frames, by up to {worstBack:0.#}"
+                check(true, $"wheel down across the stored/live line, {(real ? "real notches" : "control notches")} (report-only): drawn moving back on {backs} of {frames} frames, by up to {worstBack:0.#} ({undone} undone by the next frame, {stayed} left there)"
                     + $"; offset {startOffset:0.#} to {scroll.VerticalOffset:0.#}, moved back by up to {worstRetreat:0.#}; header height {headerLow:0.#} to {headerHigh:0.#} (was {startHeader:0.#})"
                     + $"; stored rows realised {rowsLow} to {rowsHigh} (was {startRows}); the line's place {(lineLow <= lineHigh ? $"{lineLow:0.#} to {lineHigh:0.#}" : "never seen")}"
                     + $"; moves of the app's own asked for meanwhile: {asked}; first {(jumps.Count == 0 ? "none" : string.Join("; ", jumps))}"
