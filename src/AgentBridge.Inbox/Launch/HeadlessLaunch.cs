@@ -65,6 +65,8 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     {
         null => new(LaunchStatus.Refused, "unknown-request"),
         { GivenUp: true } => new(LaunchStatus.Refused, "host-restarted"),
+        // A resume whose keeper could not load its session: terminal, never waited on again.
+        { ResumeFailed: true } => new(LaunchStatus.Refused, LaunchRow.ResumeFailedCode),
         { Registered: true } => new(LaunchStatus.Registered),
         _ => new(LaunchStatus.Starting),
     };

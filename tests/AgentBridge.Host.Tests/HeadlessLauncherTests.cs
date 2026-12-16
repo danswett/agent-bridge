@@ -158,7 +158,34 @@ public sealed class HeadlessLauncherTests : IDisposable
         var later = await headless.LaunchAsync(Start(Guid.NewGuid()) with
             { Request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = session, Headless = true } }, CancellationToken.None);
         Assert.StartsWith("resume-failed:", later.Reason);
+        // Its own request replayed is refused too, never waited on.
+        Assert.StartsWith("resume-failed:", (await headless.LaunchAsync(Start(again) with
+            { Request = new LaunchRequest { Request = again.ToString("D"), Agent = "copilot", Resume = session, Headless = true } }, CancellationToken.None)).Reason);
         _ = resuming;
+    }
+
+    // Self-review (Dec 15): a loading keeper gone before naming its session (a host restart in between, so nothing watched it) is marked
+    // resume-failed when the next resume of that session asks, never loaded again by it.
+    [Fact]
+    public async Task A_dead_loading_resume_found_by_the_next_resume_is_marked_failed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var next = Keeper with { Pid = 4500 };
+        var headless = Watch(Open(alive: _ => true, starts: () => spawned.Count > 1 ? next : Keeper, exited: k => k != next));
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var again = Guid.NewGuid();
+        _ = headless.LaunchAsync(Start(again) with { Request = new LaunchRequest { Request = again.ToString("D"), Agent = "copilot", Resume = session, Headless = true } }, CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(again, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), next));
+        Assert.True(Store()!.Launch(again)!.Loading);
+        var restarted = Watch(Open(exited: _ => true));
+        var later = await restarted.LaunchAsync(Start(Guid.NewGuid()) with
+            { Request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = session, Headless = true } }, CancellationToken.None);
+        Assert.StartsWith("resume-failed:", later.Reason);
+        Assert.True(Store()!.Launch(again)!.ResumeFailed);
     }
 
     // A keeper slower than the launch's wait still hands its first prompt over once it names its session.

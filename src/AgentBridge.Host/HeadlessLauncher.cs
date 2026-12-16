@@ -257,6 +257,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             { return (ResumeRefusal("resuming"), null); }
         }
         else if (Stored(request) is not { } keeper || exited?.Invoke(keeper) is not { } gone) { return (ResumeRefusal("keeper-unknown"), null); }
+        // A keeper that registered to load the session and is gone before naming it could not load it: marked so, never loaded again.
+        else if (row.Loading)
+        {
+            if (!gone) { return (ResumeRefusal("resuming"), null); }
+            current.FailResume(request, row.Nonce);
+            return (ResumeRefusal(LaunchRow.ResumeFailedCode), null);
+        }
         else if (!gone) { return (ResumeRefusal("live"), null); }
         return (null, (request, $"{column} {session}"));
     }
