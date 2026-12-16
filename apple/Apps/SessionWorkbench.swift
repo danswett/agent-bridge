@@ -175,7 +175,9 @@ struct SessionWorkbench: View {
                                      // Leaving the detail must not cancel the shared transport.
                                      try await Task { try await host.call("session.get", data: ["id": .string(id)]) }.value
                                  }
-                             }, onLoadDelegate: delegateLoader(for: entry), onAskMainToStop: delegateStopDraft(for: entry))
+                             }, onLoadDelegate: delegateLoader(for: entry), onAskMainToStop: delegateStopDraft(for: entry),
+                             historyHost: entry.ended ? nil : entry.host.flatMap { $0.can("sessions.history") ? $0 : nil },
+                             queueHost: entry.host, ended: entry.ended)
             .id(entry.id)
             .toolbar {
                 if let host = entry.host, !entry.ended {

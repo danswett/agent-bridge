@@ -15,3 +15,7 @@ Return sends on Mac and Shift-Return inserts a line. Return adds a line on iPad 
 ## Previous and pending messages
 
 Load older turns from the connected host in pages. A pending message can show the reason it is waiting. Use Refresh queue for current status or Show full message on hosts that offer it. Hide copy affects only the local copy. A message leaving the queue does not prove delivery.
+
+## Reading a conversation
+
+Open a session to see its prompt, response and earlier messages in one scrolling view. Host capabilities determine which details can load. Approval cards continue to show their literal source. The reading preference controls reasoning and tools.
