@@ -77,6 +77,10 @@ static partial class SelfTest
             var (headerLow, headerHigh, rowsLow, rowsHigh) = (startHeader, startHeader, startRows, startRows);
             double? lastTop = start, before = null;
             var (lastOffset, lastHeader) = (startOffset, startHeader);
+            // Whether a jump came with older turns being drawn in above (the count of drawn stored rows went up) or with none
+            // (rows already drawn changing height), and how much of the header's change was the rows' own.
+            int Drawn() => rows.ItemsSourceView?.Count ?? 0;
+            var (lastDrawn, lastRowsHeight) = (Drawn(), rows.ActualHeight);
             var (jumps, recent, around, after) = (new List<string>(), new Queue<string>(), new List<string>(), 0);
             var requestsBefore = Requests(view.PinState());
             void Observe()
@@ -84,7 +88,8 @@ static partial class SelfTest
                 frames++;
                 var (offset, at, height, held) = (scroll.VerticalOffset, First(), header.ActualHeight, Realised());
                 (headerLow, headerHigh, rowsLow, rowsHigh) = (Math.Min(headerLow, height), Math.Max(headerHigh, height), Math.Min(rowsLow, held), Math.Max(rowsHigh, held));
-                var frame = $"{clock.ElapsedMilliseconds} off {offset:0.#} hdr {height:0.#} top {(at is { } t ? t.ToString("0.#") : "-")} {(moving ? "moving" : "still")}";
+                var (drawn, rowsHeight) = (Drawn(), rows.ActualHeight);
+                var frame = $"{clock.ElapsedMilliseconds} off {offset:0.#} hdr {height:0.#} rows {rowsHeight:0.#} drawn {drawn} top {(at is { } t ? t.ToString("0.#") : "-")} {(moving ? "moving" : "still")}";
                 if (after > 0) { around.Add(frame); after--; }
                 else if (around.Count == 0) { recent.Enqueue(frame); if (recent.Count > 4) { recent.Dequeue(); } }
                 // A jump the next frame undoes is a flicker; one that stays is what the owner saw (thrown back, and left there).
@@ -97,10 +102,10 @@ static partial class SelfTest
                     before ??= lastTop;
                     backs++;
                     worstBack = Math.Max(worstBack, back);
-                    if (jumps.Count < 6) { jumps.Add($"{back:0.#} (offset {offset - lastOffset:+0.#;-0.#;0}, header {height - lastHeader:+0.#;-0.#;0}, rows {held})"); }
+                    if (jumps.Count < 6) { jumps.Add($"{back:0.#} (offset {offset - lastOffset:+0.#;-0.#;0}, header {height - lastHeader:+0.#;-0.#;0} of which its rows {rowsHeight - lastRowsHeight:+0.#;-0.#;0}, stored rows drawn {drawn - lastDrawn:+0;-0;0}, realised {held})"); }
                 }
                 worstRetreat = Math.Max(worstRetreat, lastOffset - offset);
-                (lastTop, lastOffset, lastHeader) = (at, offset, height);
+                (lastTop, lastOffset, lastHeader, lastDrawn, lastRowsHeight) = (at, offset, height, drawn, rowsHeight);
             }
             EventHandler<object> observe = (_, _) => Observe();
             CompositionTarget.Rendering += observe;
