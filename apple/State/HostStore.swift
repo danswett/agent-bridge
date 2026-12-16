@@ -89,6 +89,8 @@ final class HostStore: Identifiable {
     private(set) var discoveryHold: String?
     private(set) var connectionID = UUID()
     private(set) var attempts: [String: MutationAttempt] = [:]
+    private(set) var replyQueues: [String: ReplyQueue] = [:]
+    @ObservationIgnored private var queueReads: [String: UUID] = [:]
     var replyDrafts: [String: String] = [:]
     var attachmentDrafts: [String: [(UUID, String)]] = [:]
     var onSessionsChanged: (@MainActor ([BridgeSession], [BridgeSession], Bool) -> Void)?
@@ -253,12 +255,82 @@ final class HostStore: Identifiable {
             let result = try await call(attempt.operation.op, data: attempt.operation.data,
                                         timeout: timeout, onlyOn: connection, onlyTo: attempt.hostInstance)
             attempts[slot]?.result = result
+            if attempt.operation.op == "session.reply", result["outcome"]?.string == "queued",
+               let id = attempt.operation.requestID, let session = attempt.operation.data["id"]?.string,
+               let text = attempt.operation.data["text"]?.string
+            {
+                queueReads[session] = nil
+                replyQueues[session, default: ReplyQueue()].accept(id: id, text: text,
+                                                                   inbox: result["reason"]?.string?.hasPrefix("inbox:") == true)
+                reconcileQueue(session)
+            }
             if attempt.consumesReplyDraft {
                 cleanReplyDraft(attempt, result: result)
             }
             onMutationResult?(attempt.operation, result)
         } catch { attempts[slot]?.error = "Delivery was not confirmed. Check the session before trying again." }
         attempts[slot]?.isSending = false
+    }
+
+    func dismissQueueCopy(_ id: UUID, session: String) {
+        replyQueues[session]?.dismiss(id)
+    }
+
+    func expandQueuedMessage(_ request: UUID, session: String) async throws {
+        guard can("sessions.read"), sessions.contains(where: { $0.id == session }),
+              replyQueues[session]?.messages.contains(where: { $0.id == request && $0.preview && $0.state == .pending }) == true
+        else { throw RelayError.disconnected }
+        let raw = try await call("session.get", data: ["id": .string(session), "include": .string("queue"),
+                                                       "queueRequest": .string(request.uuidString.lowercased())],
+                                 onlyOn: connectionID, onlyTo: instance)
+        guard sessions.contains(where: { $0.id == session }) else { throw RelayError.disconnected }
+        try replyQueues[session]?.expand(raw, session: session, request: request)
+    }
+
+    func reconcileQueue(_ id: String, history: [ConversationHistory.Turn] = []) {
+        guard var queue = replyQueues[id], !queue.messages.isEmpty else { return }
+        let before = queue.messages.count
+        if let session = sessions.first(where: { $0.id == id }),
+           ConversationHistory.sender(from: session.activity?["userMessageFrom"]) == nil,
+           let prompt = session.activity?["userMessage"]?.string
+        {
+            queue.matchPrompt(prompt)
+        }
+        for turn in history where turn.sender == nil {
+            if let prompt = turn.prompt { queue.matchPrompt(prompt) }
+        }
+        if queue.messages.count != before { replyQueues[id] = queue }
+    }
+
+    func refreshQueue(session id: String) async {
+        guard isLive, can("sessions.read"), sessions.contains(where: { $0.id == id }) else { return }
+        let token = UUID(), connection = connectionID, process = instance
+        queueReads[id] = token
+        defer { if queueReads[id] == token { queueReads[id] = nil } }
+        func current() -> Bool {
+            !Task.isCancelled && isLive && connectionID == connection && instance == process &&
+                queueReads[id] == token && sessions.contains(where: { $0.id == id })
+        }
+        do {
+            var snapshot = ReplyQueue.Snapshot()
+            // Cap one refresh at five pages and never apply a half-read or stale cursor chain.
+            for _ in 0 ..< 5 {
+                var data: [String: JSONValue] = ["id": .string(id), "include": .string("queue")]
+                if let next = snapshot.next { data["queueCursor"] = .string(next) }
+                // Leaving a view must not cancel the shared encrypted transport.
+                let raw = try await Task { @MainActor [data] in
+                    try await self.call("session.get", data: data, onlyOn: connection, onlyTo: process)
+                }.value
+                guard current() else { return }
+                try snapshot.append(raw, sessionID: id)
+                if snapshot.next == nil { break }
+            }
+            replyQueues[id, default: ReplyQueue()].refresh(snapshot)
+            reconcileQueue(id)
+        } catch {
+            guard current() else { return }
+            replyQueues[id, default: ReplyQueue()].refresh(nil)
+        }
     }
 
     private func cleanReplyDraft(_ attempt: MutationAttempt, result: JSONValue) {

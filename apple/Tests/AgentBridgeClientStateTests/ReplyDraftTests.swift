@@ -12,6 +12,7 @@ private actor ReplyDraftHost {
     private(set) var launches = 0
     let messages = AsyncThrowingStream<BridgeEnvelope, any Error>.makeStream()
     private(set) var replyRequests: [BridgeRequest] = []
+    private(set) var queueReads: [BridgeRequest] = []
     private var pending: CheckedContinuation<JSONValue, Never>?
     private var sequence = 0
 
@@ -71,6 +72,16 @@ private actor ReplyDraftHost {
             result = .object(["outcome": .string("started")])
         case "session.stop" where delivery == .held:
             result = await withCheckedContinuation { pending = $0 }
+        case "session.get" where request.data["include"]?.string == "queue":
+            queueReads.append(request)
+            let rows: [JSONValue] = replyRequests.prefix(1).map { reply in
+                .object(["request": reply.data["request"] ?? .null, "preview": .string("Status?"),
+                         "queuedAt": .string("2026-12-15T15:10:29.4511242-08:00")])
+            }
+            result = .object(["id": .string("s1"), "queue": .object([
+                "available": .bool(true), "durable": .bool(true), "truncated": .bool(false),
+                "count": .number(Double(rows.count)), "messages": .array(rows),
+            ])])
         case "session.reply":
             replyRequests.append(request)
             if delivery == .loseFirst, replyRequests.count == 1 {
@@ -210,6 +221,39 @@ func sendingReservesTheSlotImmediatelyAndCleansOnlyConsumedDraftContent(outcome:
         #expect(host.replyDrafts["s1"] == "Continue")
         #expect(await fixture.replyRequests.isEmpty)
     }
+}
+
+@MainActor @Test func aQueuedReplyUnlocksTheComposerWithoutResendingTheAcceptedMessage() async throws {
+    let fixture = ReplyDraftHost(.held)
+    let host = try await connectedDraftHost(fixture)
+    defer { host.stop() }
+    let slot = "session:s1"
+    host.replyDrafts["s1"] = "Status?"
+    try host.sendDraft(sessionID: "s1", connection: host.connectionID)
+    try await awaitDraftState { await fixture.isPending }
+    await fixture.finish("queued")
+    try await awaitDraftState { host.attempts[slot]?.isSending == false }
+    let receipt = try #require(host.attempts[slot])
+    #expect(!receipt.uncertain)
+    #expect(!receipt.canRetry)
+    #expect(host.replyDrafts["s1"] == "")
+    await host.retry(slot)
+    #expect(await fixture.replyRequests.count == 1)
+    host.replyDrafts["s1"] = "Next question"
+    try host.sendDraft(sessionID: "s1", connection: host.connectionID)
+    try await awaitDraftState { host.attempts[slot]?.isSending == false }
+    #expect(await fixture.replyRequests.map { $0.data["text"]?.string } == ["Status?", "Next question"])
+    #expect(host.attempts[slot]?.operation.requestID != receipt.operation.requestID)
+    #expect(host.replyQueues["s1"]?.messages.map(\.text) == ["Status?"])
+    await host.refreshQueue(session: "s1")
+    await host.refreshQueue(session: "other")
+    #expect(await fixture.queueReads.map(\.data) == [["id": .string("s1"), "include": .string("queue")]])
+    #expect(host.replyQueues["s1"]?.count == 1)
+    let acceptedID = try #require(receipt.operation.requestID)
+    #expect(host.replyQueues["s1"]?.messages.map(\.id) == [acceptedID])
+    #expect(host.replyQueues["s1"]?.messages.first?.preview == false)
+    #expect(host.replyQueues["other"] == nil)
+    #expect(await fixture.replyRequests.count == 2)
 }
 
 @MainActor @Test func deliveredReplyRemovesOnlyItsPrefixWithoutAnOpenEditor() async throws {
