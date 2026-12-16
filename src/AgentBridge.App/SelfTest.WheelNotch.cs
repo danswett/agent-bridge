@@ -217,6 +217,70 @@ static partial class SelfTest
                     + $"short of the end on {measure.ShortFrames} of {measure.Frames} frames, by up to {measure.WorstGap:0.#}; moved back up by up to {measure.WorstBack:0.#}; pin releases {view.PinReleases - releases}; pin {view.PinState()}");
             }
             await StreamAtEnd(wheel: false);
+            // The owner's recording (#1756, Dec 16, 0.1.14443): an idle session, the last reply taller than the view, the wheel turned down
+            // through it. On crossing the line where the stored turns (the list's header) end and the reply's blocks begin, the view was
+            // thrown back 244 to 450 px in one frame, 26 times in 26 s, always from that line and always to the same place; up was smooth.
+            // REPORT-ONLY: what was drawn moving back while the wheel turns down, and which of the offset, the extent and the header's
+            // height changed with it, so the cause can be named before anything is changed.
+            async Task AcrossHistoryLine(bool real)
+            {
+                phase = real ? "history-line:real" : "history-line";
+                if (ById<ListView>(view, "Conversation") is not { Items.Count: > 0 } list || ById<ItemsRepeater>(view, "History") is not { } rows)
+                { check(true, $"wheel down across the stored/live line (report-only): not measured, no list or history ({phase})"); return; }
+                // The wheel up takes the view from the end's pin, as the person's did before they read from the reply's start.
+                await Notch(-1);
+                list.ScrollIntoView(list.Items[0], ScrollIntoViewAlignment.Leading);
+                for (var n = 0; n < 30; n++) { await Frame(); }
+                double? First() => list.ContainerFromIndex(0) is Microsoft.UI.Xaml.FrameworkElement c ? c.TransformToVisual(scroll).TransformPoint(default).Y : null;
+                if (First() is not { } top) { check(true, $"wheel down across the stored/live line (report-only): not measured, the reply's first block is not laid out ({phase})"); return; }
+                // A third of a view of stored turns above the line, as in the recording.
+                scroll.ChangeView(null, Math.Max(0, scroll.VerticalOffset + top - scroll.ViewportHeight / 3), null, disableAnimation: true);
+                for (var n = 0; n < 30; n++) { await Frame(); }
+                int Realised() { var c = 0; for (var i = 0; i < (rows.ItemsSourceView?.Count ?? 0); i++) { if (rows.TryGetElement(i) is not null) { c++; } } return c; }
+                var (startOffset, startHeader, startRows, startTop) = (scroll.VerticalOffset, rows.ActualHeight, Realised(), First());
+                // Per frame: where the reply's first block is drawn (null once it is recycled), and the line's place in the content
+                // (offset + that top), which only a change of height above it can move.
+                var (frames, backs, worstBack, worstRetreat, lineLow, lineHigh) = (0, 0, 0.0, 0.0, double.MaxValue, double.MinValue);
+                var (headerLow, headerHigh, rowsLow, rowsHigh) = (startHeader, startHeader, startRows, startRows);
+                var (lastTop, lastOffset) = (startTop, startOffset);
+                var jumps = new List<string>();
+                void Observe()
+                {
+                    frames++;
+                    var (offset, at, header, held) = (scroll.VerticalOffset, First(), rows.ActualHeight, Realised());
+                    trace.Add(new { ms = clock.ElapsedMilliseconds, phase, kind = "line", offset, extent = scroll.ScrollableHeight, top = at, header, realised = held });
+                    (headerLow, headerHigh, rowsLow, rowsHigh) = (Math.Min(headerLow, header), Math.Max(headerHigh, header), Math.Min(rowsLow, held), Math.Max(rowsHigh, held));
+                    if (at is { } now) { (lineLow, lineHigh) = (Math.Min(lineLow, offset + now), Math.Max(lineHigh, offset + now)); }
+                    // Drawn lower than the frame before, with the wheel turned down: what the person saw as the throw back.
+                    var back = at is { } a && lastTop is { } b ? a - b : lastOffset - offset;
+                    if (back > 8)
+                    {
+                        backs++;
+                        worstBack = Math.Max(worstBack, back);
+                        if (jumps.Count < 6) { jumps.Add($"{back:0.#} (offset {lastOffset:0.#}->{offset:0.#}, header {header:0.#}, rows {held})"); }
+                    }
+                    worstRetreat = Math.Max(worstRetreat, lastOffset - offset);
+                    (lastTop, lastOffset) = (at, offset);
+                }
+                EventHandler<object> observe = (_, _) => Observe();
+                CompositionTarget.Rendering += observe;
+                try
+                {
+                    for (var n = 0; n < 12; n++)
+                    {
+                        if (real) { RealNotches(1); for (var k = 0; k < 14; k++) { await Frame(); } }
+                        else { await Notch(1); }
+                    }
+                    for (var n = 0; n < 30; n++) { await Frame(); }
+                }
+                finally { CompositionTarget.Rendering -= observe; }
+                check(true, $"wheel down across the stored/live line, {(real ? "real notches" : "control notches")} (report-only): drawn moving back on {backs} of {frames} frames, by up to {worstBack:0.#}"
+                    + $"; offset {startOffset:0.#} to {scroll.VerticalOffset:0.#}, moved back by up to {worstRetreat:0.#}; header height {headerLow:0.#} to {headerHigh:0.#} (was {startHeader:0.#})"
+                    + $"; stored rows realised {rowsLow} to {rowsHigh} (was {startRows}); the line's place {(lineLow <= lineHigh ? $"{lineLow:0.#} to {lineHigh:0.#}" : "never seen")}"
+                    + $"; first {(jumps.Count == 0 ? "none" : string.Join("; ", jumps))}; pin {view.PinState()}");
+            }
+            await AcrossHistoryLine(real: false);
+            if (RealWheelSkip() is null) { await AcrossHistoryLine(real: true); }
         }
         finally
         {
