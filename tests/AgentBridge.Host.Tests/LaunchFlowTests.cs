@@ -116,7 +116,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
         Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
-        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null)
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<string, bool>? agentExcludedWorkspace = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -124,6 +124,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         {
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
+            AgentExcludedWorkspace = agentExcludedWorkspace,
             AgentLaunchOn = agentLaunchCheck ?? (agentLaunchOn is null ? null : () => agentLaunchOn.Value),
             AgentsOn = agentsOn,
             Time = time ?? clock,
@@ -1544,6 +1545,19 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var again = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
         Assert.Equal((LaunchOutcome.Refused, "that session is already running; two agents on one session would corrupt it"), (again.Outcome, again.Reason));
         Assert.Single(starter.Specs);
+    }
+
+    // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
+    [Fact]
+    public async Task An_agents_resume_into_a_workspace_excluded_for_agents_is_refused_scope()
+    {
+        const string Id = "58585858-5858-4585-8585-585858585858";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config(), agentExcludedWorkspace: _ => true);
+        var refused = await launcher.LaunchWorkerAuditedAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" },
+            "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "scope"), (refused.Outcome, refused.Reason));
+        Assert.Empty(starter.Specs);
     }
 
     [Fact]

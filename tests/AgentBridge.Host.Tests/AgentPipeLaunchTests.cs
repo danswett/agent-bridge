@@ -677,6 +677,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal((resumed, (string?)null, (string?)null), (seen!.Resume, seen.Workspace, seen.FleetName));
     }
 
+    [Fact]
+    public async Task A_resume_of_a_session_excluded_for_agents_is_refused_scope()
+    {
+        var resumed = Guid.NewGuid().ToString("D");
+        var config = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(config, File.ReadAllText(config).Replace("\"inbound\":{\"local\":", $"\"inbound\":{{\"exclude\":{{\"sessions\":[\"{resumed}\"]}},\"local\":"));
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "resume", "", "claude", Permissions: "ask", Resume: resumed), ProtocolJson.Options));
+        Assert.Equal(("scope", 0), (receipt.Reason, launcher.Launches));
+    }
+
     [Theory]
     [InlineData("workspace")]
     [InlineData("grant")]

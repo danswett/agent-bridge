@@ -220,6 +220,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || context.Ungranted && input.Agent == "agency" && input.LaunchProfile is { } profile
                 && inbound?.Profiles.Contains(profile, StringComparer.Ordinal) != true
             || settings.Agents.Excludes(session)
+            // The session to resume (owner, Dec 15) is held to the person's exclusions too.
+            || input.Resume is { } resumed && settings.Agents.Excludes(resumed)
             || settings.Agents.ExcludedWorkspaces.Contains(input.Workspace)) { throw new FleetLaunchDenied("scope"); }
         if (!Local(input.Target, device)) { throw new FleetLaunchDenied("target-offline"); }
         return settings;

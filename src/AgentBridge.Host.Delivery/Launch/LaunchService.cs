@@ -116,6 +116,9 @@ public sealed class LaunchServiceOptions
     // The coordinator roles the person listed in agents.resume.roles, read when a launch names one. Null or empty: not checked (the role is
     // recorded and has no authority until a person lists it). Listed: a person's launch naming another role is a typo, refused with the list.
     public Func<IReadOnlyList<string>>? CoordinatorRoles { get; init; }
+    // Whether the person excluded agents from a workspace label (agents.inbound.exclude.workspaces); read when an agent resumes a session,
+    // whose folder names no workspace in the request. Unset: none is excluded. A setting that cannot be read should answer true.
+    public Func<string, bool>? AgentExcludedWorkspace { get; init; }
     // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
     // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
     public Func<bool>? AgentLaunchOn { get; init; }
@@ -1084,10 +1087,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             var (plan, problem) = Settle(request, resolved);
             if (plan is null) { return Refused(problem!); }
+            // An agent's resume (owner, Dec 15) still honours the person's exclusions: the workspace its folder is in, now and at dispatch.
+            string? Excluded() => plan.Resume is not null && (fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal))
+                && Approved(plan.Directory)?.Label is { } label && options.AgentExcludedWorkspace?.Invoke(label) == true ? "scope" : null;
+            if (Excluded() is { } excluded) { return Refused(excluded); }
             // Workspaces are read live (CurrentWorkspaces), so a checked launch is held to the one it was settled on: the dispatch checks
             // compare config.json with the launcher's list now, and a workspace moved or made isolated meanwhile must not start as planned.
-            if (dispatch is { } checks) { dispatch = () => checks() ?? Unsettled(plan); }
-            else if (fleet) { dispatch = () => Unsettled(plan); }
+            if (dispatch is { } checks) { dispatch = () => checks() ?? Unsettled(plan) ?? Excluded(); }
+            else if (fleet) { dispatch = () => Unsettled(plan) ?? Excluded(); }
             if (request.Headless == true) { return await HeadlessAsync(plan, request, key, peer, ct, prepare, fleet, dispatch, worker); }
 
             Claim? claim = null;
