@@ -912,8 +912,23 @@ jobs:
       # ring 0's in-process filter on a draft (the fast ring), and empty otherwise: every test runs.
       # On a push to main only, a shard whose failed tests are all known flakes (at most five, each
       # named in an open flaky issue the plan listed) retries just those once (quality/README.md §5).
+      # The reflection guards first, in whichever shard its plan runs them (quality/README.md, product shards): a break shows in
+      # minutes, not at the end of a long shard. A no-op elsewhere; never retried; TRX and coverage under TestResults/first-classes.
+      # Its test-filter output is TEST_FILTER with those classes excluded, for the main step below.
+      - name: Guard classes first, where this shard runs them
+        id: first-classes
+        if: env.DOTNET_TARGET != '' && matrix.os != 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $plan = if ($env:PRODUCT_OS -eq 'ubuntu-latest') { '--of', '4', '--plan', 'quality/test-shards.json' } else { '--of', '9', '--plan', 'quality/test-shards-windows.json' }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-shards --target "$env:DOTNET_TARGET" --shard "$env:PRODUCT_SHARD" @plan --filter "$env:TEST_FILTER" --first-classes QuarantineTests,InjectorArchitectureTests
+          exit $LASTEXITCODE
+        timeout-minutes: 10
+        env:
+          DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
+      # A guard that failed still lets the rest of the shard run.
       - name: dotnet test, with coverage and per-test times
-        if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
+        if: (success() || steps.first-classes.outcome == 'failure') && env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
         shell: pwsh
         run: |
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-shards --target "$env:DOTNET_TARGET" --shard "$env:PRODUCT_SHARD" --of 4 --filter "$env:TEST_FILTER"
@@ -921,9 +936,10 @@ jobs:
         timeout-minutes: 20
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
+          TEST_FILTER: ${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}
           AB_KNOWN_FLAKES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.known-flakes || '' }}
       - name: Windows product tests retry only failed cases once
-        if: env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
+        if: (success() || steps.first-classes.outcome == 'failure') && env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
         shell: pwsh
         run: |
           if ($env:PRODUCT_OS -ne 'windows-11-arm') {
@@ -941,6 +957,7 @@ jobs:
         timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
+          TEST_FILTER: ${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}
       - name: Inspect reusable head tests
         id: reuse-proof
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft && env.WHOLE_SOLUTION == 'true' && env.TEST_FILTER == ''

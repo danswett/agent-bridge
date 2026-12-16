@@ -1426,6 +1426,14 @@ a next-free-worker queue (four hosted processes, the existing share cap self-hos
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Exception cleanup kills an owned worker's
 whole process tree; a forced termination of the parent cannot run that cleanup. Each child publishes its summary on completion with synchronized appends, preserving completed retry ledgers if another worker times out. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. Native `ProductTestShardsTests` cover execution and refusal parity; the legacy source/offline checks remain for a separate deletion cut. `ProductShardGateCommandTests` cover the unchanged completeness gate and exact Arm64 waiver.
+**Guard classes first.** The reflection guards `QuarantineTests` (App.Tests) and `InjectorArchitectureTests` (Host.Tests) used to fail 15 to 25 minutes into a
+long shard. `product`'s step "Guard classes first, where this shard runs them" calls `product-test-shards` with the main step's plan and filter plus
+`--first-classes QuarantineTests,InjectorArchitectureTests`, right after the build. Membership is the plan's: for each selected project the plan runs in this shard,
+it reads the built assembly's test names from metadata (as `shard-verify` does) and keeps the tests the plan routes here (`RunningShards`) whose class has one of
+those simple names; no shard number is written down, and a shard holding neither is a no-op. Each holding project runs `(filter)&(plan's filter)&(FullyQualifiedName~Class.)`
+once, never retried (they are guards), with TRX and coverage in `TestResults/first-classes`, its own directory (each project's TRX must be its assembly's), which the main
+run merges into the shard's coverage and stage-ci-diagnostics publishes with the rest, so `shard-plan` still sees those classes. Its `test-filter` output, TEST_FILTER
+`&FullyQualifiedName!~Class.` for each class found (at most 2,000 characters), is the main step's TEST_FILTER, so they don't run twice.
 **The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
 `TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
 even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a contract failure line

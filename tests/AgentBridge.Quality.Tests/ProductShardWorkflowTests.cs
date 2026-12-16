@@ -21,6 +21,32 @@ public sealed class ProductShardWorkflowTests
         }
     }
 
+    // The guards run first wherever the plan puts them (no shard number), right after the build, and the main steps exclude what they ran.
+    [Fact]
+    public void Guard_classes_run_first_by_plan_membership_and_the_main_steps_exclude_them()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var steps = ((YamlSequenceNode)yaml.Documents[0].RootNode["jobs"]["product"]["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        int Index(string name) => steps.FindIndex(s => s.Children.TryGetValue("name", out var n) && n.ToString() == name);
+        var first = steps[Index("Guard classes first, where this shard runs them")];
+        Assert.Equal("first-classes", first["id"].ToString());
+        Assert.DoesNotContain("shard", first["if"].ToString(), StringComparison.Ordinal);
+        var command = first["run"].ToString();
+        Assert.Contains("product-test-shards --target \"$env:DOTNET_TARGET\" --shard \"$env:PRODUCT_SHARD\" @plan --filter \"$env:TEST_FILTER\" --first-classes QuarantineTests,InjectorArchitectureTests", command, StringComparison.Ordinal);
+        Assert.Contains("'--of', '4', '--plan', 'quality/test-shards.json'", command, StringComparison.Ordinal);
+        Assert.Contains("'--of', '9', '--plan', 'quality/test-shards-windows.json'", command, StringComparison.Ordinal);
+        Assert.True(steps.FindIndex(s => s.Children.TryGetValue("run", out var r) && r.ToString().StartsWith("dotnet build AgentBridge.slnx", StringComparison.Ordinal)) < steps.IndexOf(first));
+        foreach (var name in new[] { "dotnet test, with coverage and per-test times", "Windows product tests retry only failed cases once" })
+        {
+            var main = steps[Index(name)];
+            Assert.True(Index(name) > steps.IndexOf(first));
+            Assert.StartsWith("(success() || steps.first-classes.outcome == 'failure') && ", main["if"].ToString(), StringComparison.Ordinal);
+            Assert.Equal("${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}", main["env"]["TEST_FILTER"].ToString());
+        }
+    }
+
     // Each OS's matrix legs, its --of and its plan's shard count agree: Windows back on four shards, or a plan of another size, fails here and not as a CI run.
     [Theory]
     [InlineData("ubuntu-latest", "dotnet test, with coverage and per-test times", 4)]
