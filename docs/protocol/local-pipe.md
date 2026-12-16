@@ -1183,7 +1183,7 @@ messaging off while the entry is still there writes no marker.
 A readable `agent-bridge-host` run of this installation blocks an update only when its first argument is a verb that
 may hold or write profile or package state itself: `serve`, `keeper`, `--session-console`, `--probe-custodian`, the
 `migration.lock` transactions `migrate`, `rollback`, `migration` and `hooks`, and the commands that write a profile
-directly (`sign-in`, `config`, `workspace`, `peers`, `roster-pin`, `host-sign`, `grants`, `shadow`, `setup-unattended`,
+directly (`sign-in`, `whoami`, `config`, `workspace`, `peers`, `roster-pin`, `host-sign`, `grants`, `agents`, `shadow`, `setup-unattended`,
 `disable-unattended`, `audit archive`). Every other verb (stdio MCP children, `send`, `inbox`, `fleet`, `status`, ...) is a client, whatever
 quoted paths or text follow it; the app waits up to 10 s for non-MCP ones to end and Update.exe ends any that remain. A run
 that cannot be looked at, or whose verb is missing or not plain lowercase (for example quoted), still blocks.

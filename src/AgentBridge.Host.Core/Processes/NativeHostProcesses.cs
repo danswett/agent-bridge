@@ -26,8 +26,9 @@ public static class NativeHostProcesses
         "serve", "keeper", "--session-console", "--probe-custodian",
         // Transactions under migration.lock: migration and rollback, and hook installs, removals and cleanups.
         "migrate", "rollback", "migration", "hooks",
-        // Written by the command itself, often after a person's typed confirmation, not through a host.
-        "sign-in", "config", "workspace", "peers", "roster-pin", "host-sign", "grants", "shadow",
+        // Written by the command itself, often after a person's typed confirmation, not through a host. whoami loads
+        // the identity, which makes a device key when there is none; agents lite kill writes its epoch and config.json.
+        "sign-in", "whoami", "config", "workspace", "peers", "roster-pin", "host-sign", "grants", "agents", "shadow",
         "setup-unattended", "disable-unattended",
     };
 
