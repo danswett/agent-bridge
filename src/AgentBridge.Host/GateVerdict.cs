@@ -34,6 +34,8 @@ internal sealed record GateVerdict(GateVerdictKind Kind, IReadOnlyList<string> R
         var faults = new List<string>();
         if (audit.Invalidated) { faults.Add("invalidated-window"); }
         // HA retirement H3 (#7686): the host has no HA path left, so legacy-ha rows and recorder fallbacks are display only, never a fault.
+        // An action performed with no audit row (a person's stop whose write failed) still fails the window.
+        if (audit.UnauditedWrites > 0) { faults.Add($"unaudited-write: {audit.UnauditedWrites} actions with no audit row"); }
         if (faults.Count > 0) { return new(GateVerdictKind.Fail, faults, relay); }
 
         var missing = audit.IncompleteReasons.ToList();

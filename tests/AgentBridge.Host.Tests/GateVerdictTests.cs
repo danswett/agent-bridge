@@ -70,6 +70,28 @@ public sealed class GateVerdictTests : IDisposable
     }
 
     [Fact]
+    public void An_action_with_no_audit_row_fails_the_window()
+    {
+        var report = Report() with { UnauditedWrites = 2 };
+        var verdict = GateVerdict.Evaluate(report, Messages);
+        Assert.Equal((GateVerdictKind.Fail, 1), (verdict.Kind, verdict.ExitCode));
+        Assert.Contains(verdict.Reasons, r => r.StartsWith("unaudited-write", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_person_stop_whose_audit_write_failed_is_counted_in_the_window()
+    {
+        var since = Now.AddMinutes(-1);
+        Directory.CreateDirectory(Profile);
+        var log = new AgentAuditLog(Profile, clock);
+        log.RecordUnauditedPerson("stop", "s1");
+        Assert.True(log.Append(new AgentAuditEntry("local", Guid.NewGuid().ToString(), "person:local", [], "push", "x", "sent")));
+        var report = GateAuditProjection.ReadWindow(Profile, since);
+        Assert.Equal((1, 0), (report.UnauditedWrites, report.LegacyHaDispatches));
+        Assert.Equal(GateVerdictKind.Fail, GateVerdict.Evaluate(report, Messages).Kind);
+    }
+
+    [Fact]
     public void An_invalidated_window_fails_with_its_totals_left_visible()
     {
         var verdict = GateVerdict.Evaluate(Report(invalidated: true), Messages);

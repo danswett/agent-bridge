@@ -59,7 +59,7 @@ internal sealed record ClientIdentity(string Kind, string Platform);
 
 internal sealed record GateAuditTotal(string Action, string Path, string ActorKind, int Successes);
 internal sealed record GateAuditReport(IReadOnlyList<GateAuditTotal> Totals, IReadOnlyList<string> IncompleteReasons, bool Invalidated,
-    int LegacyHaDispatches = 0);
+    int LegacyHaDispatches = 0, int UnauditedWrites = 0);
 
 internal static class GateAuditProjection
 {
@@ -172,13 +172,14 @@ internal static class GateAuditProjection
                 totals[key]++;
             }
         }
-        // Each audit_write_failed row is HA actions performed with no audit row (the write failed): an unaudited HA dispatch, so a FAIL.
+        // Each audit_write_failed row counts actions performed with no audit row (the write failed): a FAIL.
+        var unaudited = 0;
         if (since is { } window)
         {
-            haDispatches += rows.Where(r => r.Action == "audit_write_failed" && r.At >= window)
+            unaudited = rows.Where(r => r.Action == "audit_write_failed" && r.At >= window)
                 .Sum(r => int.TryParse(r.Target, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : 1);
         }
         return new(totals.Select(p => new GateAuditTotal(p.Key.Action, p.Key.Path, p.Key.ActorKind, p.Value)).ToArray(),
-            reasons.Order(StringComparer.Ordinal).ToArray(), invalidated, haDispatches);
+            reasons.Order(StringComparer.Ordinal).ToArray(), invalidated, haDispatches, unaudited);
     }
 }

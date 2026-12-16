@@ -25,7 +25,7 @@ internal static partial class AuditGateCommand
     // The closed set of reason codes the JSON carries (schema 1): never text. A shortfall of a floor is below-floor:<unit>.
     static readonly HashSet<string> Known =
     [
-        "invalidated-window", "coverage-break", "retention-trimmed-into-window", "unresolved-intent", "audit-incomplete",
+        "invalidated-window", "unaudited-write", "coverage-break", "retention-trimmed-into-window", "unresolved-intent", "audit-incomplete",
         "sequence-break", "missing-window-evidence", "missing-message-evidence",
         "below-floor:launch", "below-floor:approval", "below-floor:stop", "below-floor:message",
     ];
@@ -75,7 +75,7 @@ internal static partial class AuditGateCommand
     }
 
     static string[] Codes(GateVerdict verdict) =>
-        [.. verdict.Reasons.Select(r => r.Contains(" < ") ? "below-floor:" + r.Split(' ')[0] : r)
+        [.. verdict.Reasons.Select(r => r.Contains(" < ") ? "below-floor:" + r.Split(' ')[0] : r.StartsWith("unaudited-write", StringComparison.Ordinal) ? "unaudited-write" : r)
             .Select(code => Known.Contains(code) ? code : "audit-incomplete").Distinct()];
 
     // Schema 1, closed (host, since, readAt, kind, reasons, relay, messages, invalidated, legacyHaDispatches): the combiner refuses a field it does not know.
