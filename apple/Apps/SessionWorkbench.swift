@@ -48,6 +48,47 @@ struct SessionWorkbench: View {
         return store.sorted(matched)
     }
 
+    #if os(iOS)
+        @State private var sessionEditMode = EditMode.inactive
+        @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
+    /// The native row drag competes with the long press that presents the context menu.
+    private var permitsDrag: Bool {
+        #if os(iOS)
+            permitsMove && sessionEditMode == .active
+        #else
+            permitsMove
+        #endif
+    }
+
+    private var sidebarSelection: Binding<String?> {
+        #if os(iOS)
+            // Only compact navigation uses a deselection to go back. The regular
+            // sidebar also writes nil on Edit and Done while detail stays visible.
+            Binding(get: { store.selectedSessionID }, set: { id in
+                guard !sessionEditMode.isEditing, id != nil || horizontalSizeClass != .regular else { return }
+                store.selectedSessionID = id
+            })
+        #else
+            $store.selectedSessionID
+        #endif
+    }
+
+    private func sessionHeader(_ title: String, canEdit: Bool) -> some View {
+        #if os(iOS)
+            HStack {
+                Text(title)
+                Spacer()
+                if canEdit, permitsMove {
+                    EditButton().textCase(nil).buttonStyle(.borderless).frame(minHeight: 44)
+                }
+            }
+        #else
+            Text(title)
+        #endif
+    }
+
     private var permitsMove: Bool {
         search.isEmpty && !showingConnection && !showingActions && !showingMachines && !showingLaunch
     }
@@ -56,16 +97,18 @@ struct SessionWorkbench: View {
         let rows = filtered
         let ids = rows.map(\.id)
         NavigationSplitView {
-            List(selection: $store.selectedSessionID) {
+            List(selection: sidebarSelection) {
                 if search.isEmpty, !needsOnly, !needsYou.isEmpty {
                     Section("Needs you · \(needsYou.count)") { ForEach(needsYou) { entry in row(entry) } }
                 }
-                Section(needsOnly ? "Needs you" : search.isEmpty ? "Sessions" : "Search results") {
+                Section {
                     ForEach(rows) { entry in row(entry) }
-                        .onMove(perform: permitsMove ? { offsets, destination in
-                            guard permitsMove, ids == filtered.map(\.id) else { return }
+                        .onMove(perform: permitsDrag ? { offsets, destination in
+                            guard permitsDrag, ids == filtered.map(\.id) else { return }
                             store.move(offsets, to: destination, visible: ids)
                         } : nil)
+                } header: {
+                    sessionHeader(needsOnly ? "Needs you" : search.isEmpty ? "Sessions" : "Search results", canEdit: rows.count > 1)
                 }
                 if search.isEmpty, !needsOnly, !store.endedEntries.isEmpty {
                     Section("Recently ended") {
@@ -112,6 +155,10 @@ struct SessionWorkbench: View {
                         Button("Machines", systemImage: "desktopcomputer") { showingMachines = true }
                     }
                 }
+            #if os(iOS)
+                .environment(\.editMode, $sessionEditMode)
+                .onChange(of: permitsMove && rows.count > 1) { _, allowed in if !allowed { sessionEditMode = .inactive } }
+            #endif
         } detail: {
             if let entry = selected {
                 detail(entry)
