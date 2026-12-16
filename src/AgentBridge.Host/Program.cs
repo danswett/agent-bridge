@@ -55,10 +55,6 @@ using AgentBridge.Transport;
 //   agent-bridge-host config show|set|unset     the rest of the profile's config.json
 //                                               (docs/host-config.md, docs/host-launch.md)
 //   agent-bridge-host scripts add|revoke <name> refused: script credentials are managed in the Slipgates app (Settings)
-//   agent-bridge-host ha status|token set|token clear|shadow [--json] [--window <seconds>]
-//                                               the Home Assistant connector (docs/ha-connector.md):
-//                                               whether serve would run it, and its token, which is
-//                                               read from standard input and kept protected
 //   agent-bridge-host shadow run|once|summary   compare what this host shows with what
 //                                               agent-ha-bridge's daemon shows, read-only, and
 //                                               report the week (docs/host-shadow.md)
@@ -214,20 +210,12 @@ if (command == "roster-pin")
         }, HostRoster.Now, Console.Out, Console.Error);
 }
 
-// Inventory must return before even intake or device/account identity files are opened.
-if (command == "ha" && HaCommands.TryInventoryCommand(arguments, Identity.DefaultRoot, Console.Out, Console.Error) is { } inventoryExit)
-{
-    return inventoryExit;
-}
-
 var defaults = readRoots ?? SessionSourceOptions.ForCurrentUser();
 // serve reads what it may do on this machine from the profile's config.json (HostSettings), and
-// so do ha shadow, which must see the sessions as serve would (permissions.remoteApproval), and
-// usage, which reads what serve would (usage.*). usage only reads the file: it never makes the
-// profile a device key, as loading its identity would. serve and ha shadow also read whether this
-// profile has taken over agent-ha-bridge's hooks (IntakeState, docs/host-hooks.md).
-var serveFolder = command == "serve" ? Identity.PrepareFolder(Option("--profile") ?? "default")
-    : command == "ha" && arguments.ElementAtOrDefault(1) == "shadow" ? LoadIdentity().Folder : null;
+// so does usage, which reads what serve would (usage.*). usage only reads the file: it never makes
+// the profile a device key, as loading its identity would. serve also reads whether this profile
+// has taken over agent-ha-bridge's hooks (IntakeState, docs/host-hooks.md).
+var serveFolder = command == "serve" ? Identity.PrepareFolder(Option("--profile") ?? "default") : null;
 // A fresh install starts with lane delivery on: the default profile only, before its device key exists, so an upgrade or
 // an added profile is never written (#5883).
 if (command == "serve") { FreshInstallConfig.SeedForServe(Option("--profile"), serveFolder!, Log); }
@@ -406,33 +394,6 @@ switch (command)
             Environment.SetEnvironmentVariable(HostLauncherContract.CheckStopVariable, null);
             return await HostHandover.RunAsync(ServeAsync, RestartSelf, supervised, checkStop);
         }
-    case "ha" when arguments.ElementAtOrDefault(1) == "shadow":
-        {
-            await using var source = new SessionSource(options);
-            await source.RefreshAsync();
-            // One reading of every agent's usage, further Copilot accounts included, as the usage
-            // command takes it, so the usage sensors are compared too. None when usage.publish is
-            // off: serve would publish none either.
-            using var http = new UsageHttp(TimeSpan.FromSeconds(15));
-            Action<string> note = m => Console.Error.WriteLine($"{DateTime.Now:HH:mm:ss} {m}");
-            await using var monitor = settings.Usage.Publish ? NewUsageMonitor(source, http, note) : null;
-            if (monitor is not null)
-            {
-                await monitor.PassAsync();
-                for (var i = 1; i < settings.Usage.CopilotAccounts.Count; i++) { await monitor.PassAsync(); }
-            }
-            return await HaCommands.ShadowAsync(LoadIdentity().Folder, source, Flag("--json"), Option("--window"), HostVersion(), IsDevBuild(), null, Console.Out, Console.Error,
-                usage: monitor is null ? null : () => monitor.Current);
-        }
-    case "ha":
-        {
-            var rest = new List<string>(arguments);
-            var p = rest.IndexOf("--profile");
-            if (p >= 0) { rest.RemoveRange(p, Math.Min(2, rest.Count - p)); }
-            if (HaCommands.Writes(rest) && Refused("change the host's Home Assistant connection or token")) { return 4; }
-            Func<string?>? active = OperatingSystem.IsWindows() ? new AgentHaBridgeProbe().Active : null;
-            return HaCommands.Run(rest, LoadIdentity().Folder, () => HaCommands.ReadSecret(Console.Error), Console.Out, Console.Error, IsDevBuild(), active, () => SecretInput.Read(Console.Error));
-        }
     case "shadow":
         return await AgentBridge.Host.Shadow.ShadowCommand.RunAsync(arguments, options, HostVersion(), IsDevBuild(), Console.Out, Console.Error);
     case "workspace" or "config":
@@ -503,7 +464,7 @@ switch (command)
         Console.Error.WriteLine("       agent-bridge-host host-sign init [--profile <name>]");
         Console.Error.WriteLine("       " + PublicFeedbackCheckCommand.Usage);
         Console.Error.WriteLine("       agent-bridge-host roster-pin set|show [--profile <name>] (set: a person types the genesis fingerprint)");
-        Console.Error.WriteLine("       agent-bridge-host workspace list | workspace add <folder> [--label <label>] [--isolate] | workspace remove <label or folder> | config show | config set <key> <value> | config unset <key> | ha status | ha token set | ha token clear | ha shadow [--json] [--window <seconds>]");
+        Console.Error.WriteLine("       agent-bridge-host workspace list | workspace add <folder> [--label <label>] [--isolate] | workspace remove <label or folder> | config show | config set <key> <value> | config unset <key>");
         Console.Error.WriteLine("       " + OwnPeerCommands.Usage);
         Console.Error.WriteLine("       " + AgentBridge.Host.Cli.ScriptCredentialCommands.Usage);
         Console.Error.WriteLine("       " + AgentCommands.Usage);
