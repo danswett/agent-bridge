@@ -25,12 +25,11 @@ private struct SnapshotEntry: TimelineEntry {
     }
 
     var current: BridgeSnapshot? {
-        guard let snapshot, max(date, .now) < snapshot.staleDate else { return nil }
-        return snapshot
+        snapshot?.current(at: max(date, .now))
     }
 
     var needsYou: Bool { (current?.waiting ?? 0) > 0 }
-    var url: URL? { URL(string: needsYou ? "agentbridge://sessions/waiting" : "agentbridge://sessions") }
+    var url: URL? { snapshot?.waitingURL(at: max(date, .now)) ?? BridgeSnapshot.allSessionsURL }
     var tint: Color { needsYou ? .orange : .teal }
     var symbol: String {
         if current == nil { return snapshot == nil ? "terminal" : "clock" }
@@ -76,7 +75,7 @@ private struct SessionsWidget: Widget {
         }
         .configurationDisplayName("Slipgates")
         .description("See how many sessions are working or waiting for you.")
-        .supportedFamilies([.systemSmall, .systemMedium, .accessoryCircular, .accessoryRectangular, .accessoryInline])
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .accessoryCircular, .accessoryRectangular, .accessoryInline])
     }
 }
 
@@ -102,9 +101,64 @@ private struct SessionWidgetView: View {
                 Text(entry.headline)
                 if let current = entry.current, entry.needsYou { Text("\(current.working) working") }
             }.lineLimit(1).minimumScaleFactor(0.75)
+        case .systemMedium, .systemLarge:
+            SessionDestinations(entry: entry, spacious: family == .systemLarge)
         default:
             SessionSummary(entry: entry, compact: family == .systemSmall)
         }
+    }
+}
+
+private struct SessionDestinations: View {
+    let entry: SnapshotEntry
+    let spacious: Bool
+
+    var body: some View {
+        if let value = entry.current, let all = BridgeSnapshot.allSessionsURL {
+            VStack(alignment: .leading, spacing: spacious ? 18 : 8) {
+                HStack {
+                    Label(value.demo == true ? "Demo sessions" : "Slipgates", systemImage: "terminal.fill")
+                        .font(.subheadline.bold()).widgetAccentable()
+                    Spacer()
+                    Text(value.updatedAt, style: .time).font(.caption).foregroundStyle(.secondary)
+                }
+                let layout = spacious ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 10))
+                layout {
+                    Link(destination: all) {
+                        tile("All sessions", count: value.total, symbol: "rectangle.stack", tint: .teal)
+                    }
+                    if let waiting = value.waitingURL(at: max(entry.date, .now)) {
+                        Link(destination: waiting) {
+                            tile("Waiting", count: value.waiting, symbol: "questionmark.bubble.fill", tint: .orange)
+                        }
+                    } else {
+                        Link(destination: all) {
+                            tile("Working", count: value.working, symbol: "waveform", tint: .teal)
+                        }
+                    }
+                }
+                if spacious {
+                    Label("\(value.working) working · \(value.total - value.waiting - value.working) idle", systemImage: "waveform")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            .monospacedDigit().privacySensitive()
+        } else {
+            SessionSummary(entry: entry)
+        }
+    }
+
+    private func tile(_ name: LocalizedStringKey, count: Int, symbol: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Label(name, systemImage: symbol).font(.caption.bold()).foregroundStyle(tint).widgetAccentable()
+            Text(count, format: .number).font(.system(spacious ? .largeTitle : .title, design: .rounded, weight: .bold))
+        }
+        .lineLimit(1).minimumScaleFactor(0.7)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(tint.opacity(0.11), in: .rect(cornerRadius: 16))
+        .contentShape(.rect)
+        .accessibilityElement(children: .combine)
     }
 }
 

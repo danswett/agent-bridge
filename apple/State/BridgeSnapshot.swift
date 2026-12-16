@@ -38,3 +38,21 @@ struct BridgeSnapshot: Codable, Hashable, Sendable {
         }
     #endif
 }
+
+extension BridgeSnapshot {
+    /// Counts are mutually exclusive. Treat an inconsistent or future-dated
+    /// reading like an expired one, including after the system clock moves.
+    func current(at date: Date) -> Self? {
+        guard date >= updatedAt, date < staleDate, total >= 0,
+              waiting >= 0, working >= 0, waiting <= total, working <= total - waiting
+        else { return nil }
+        return self
+    }
+
+    static let allSessionsURL = URL(string: "agentbridge://sessions")
+
+    func waitingURL(at date: Date) -> URL? {
+        guard let value = current(at: date), value.waiting > 0 else { return nil }
+        return URL(string: "agentbridge://sessions/waiting")
+    }
+}
