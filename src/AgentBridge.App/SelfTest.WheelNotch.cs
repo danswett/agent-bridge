@@ -216,7 +216,6 @@ static partial class SelfTest
                 check(true, $"streaming reply at the end, pointer over, {(wheel ? "wheel down at the end" : "no wheel")} (report-only; {landed} of 12 lines landed, start pin {startPin}): rests {scroll.ScrollableHeight - scroll.VerticalOffset:0.#} from the end; "
                     + $"short of the end on {measure.ShortFrames} of {measure.Frames} frames, by up to {measure.WorstGap:0.#}; moved back up by up to {measure.WorstBack:0.#}; pin releases {view.PinReleases - releases}; pin {view.PinState()}");
             }
-            await StreamAtEnd(wheel: false);
             // The owner's recording (#1756, Dec 16, 0.1.14443): an idle session, the last reply taller than the view, the wheel turned down
             // through it. On crossing the line where the stored turns (the list's header) end and the reply's blocks begin, the view was
             // thrown back 244 to 450 px in one frame, 26 times in 26 s, always from that line and always to the same place; up was smooth.
@@ -244,6 +243,8 @@ static partial class SelfTest
                 var (headerLow, headerHigh, rowsLow, rowsHigh) = (startHeader, startHeader, startRows, startRows);
                 var (lastTop, lastOffset, lastHeader) = (startTop, startOffset, startHeader);
                 var jumps = new List<string>();
+                // The four frames before the first jump and the four from it: what moved first, the offset or the header.
+                var (recent, around, after) = (new Queue<string>(), new List<string>(), 0);
                 // Whether any move of the app's own was asked for meanwhile: the last three it asked for, as PinState names them.
                 static string Requests(string pin) => pin.IndexOf("requests=[", StringComparison.Ordinal) is >= 0 and var i ? pin[i..] : "";
                 var requestsBefore = Requests(view.PinState());
@@ -256,8 +257,14 @@ static partial class SelfTest
                     if (at is { } now) { (lineLow, lineHigh) = (Math.Min(lineLow, offset + now), Math.Max(lineHigh, offset + now)); }
                     // Drawn lower than the frame before, with the wheel turned down: what the person saw as the throw back.
                     var back = at is { } a && lastTop is { } b ? a - b : lastOffset - offset;
+                    var pin = view.PinState();
+                    var pending = pin.IndexOf("anchoring=", StringComparison.Ordinal) is >= 0 and var p ? pin[p..].Split(' ')[0] : "";
+                    var frame = $"{clock.ElapsedMilliseconds} off {offset:0.#} hdr {header:0.#} top {(at is { } t ? t.ToString("0.#") : "-")} {(moving ? "moving" : "still")} {pending}";
+                    if (after > 0) { around.Add(frame); after--; }
+                    else if (around.Count == 0) { recent.Enqueue(frame); if (recent.Count > 4) { recent.Dequeue(); } }
                     if (back > 8)
                     {
+                        if (backs == 0) { around.AddRange(recent); around[^1] += " <-JUMP"; after = 3; }
                         backs++;
                         worstBack = Math.Max(worstBack, back);
                         if (jumps.Count < 6) { jumps.Add($"{back:0.#} (offset {offset - lastOffset:+0.#;-0.#;0}, header {header - lastHeader:+0.#;-0.#;0}, rows {held})"); }
@@ -284,10 +291,14 @@ static partial class SelfTest
                 check(true, $"wheel down across the stored/live line, {(real ? "real notches" : "control notches")} (report-only): drawn moving back on {backs} of {frames} frames, by up to {worstBack:0.#}"
                     + $"; offset {startOffset:0.#} to {scroll.VerticalOffset:0.#}, moved back by up to {worstRetreat:0.#}; header height {headerLow:0.#} to {headerHigh:0.#} (was {startHeader:0.#})"
                     + $"; stored rows realised {rowsLow} to {rowsHigh} (was {startRows}); the line's place {(lineLow <= lineHigh ? $"{lineLow:0.#} to {lineHigh:0.#}" : "never seen")}"
-                    + $"; moves of the app's own asked for meanwhile: {asked}; first {(jumps.Count == 0 ? "none" : string.Join("; ", jumps))}; pin {view.PinState()}");
+                    + $"; moves of the app's own asked for meanwhile: {asked}; first {(jumps.Count == 0 ? "none" : string.Join("; ", jumps))}"
+                    + $"; frames round the first [{string.Join(" | ", around)}]; pin {view.PinState()}");
             }
-            // Control notches only: real ones sent last could still be arriving under the check that runs after this one.
+            // Before the last streaming phase, not after it: run last, the scroll-preserve check that follows this stage failed its
+            // setup twice (CI 49857429392, 49862325284). The stage now ends as it did before this measure was added. Control notches only.
             await AcrossHistoryLine(real: false);
+            await StreamAtEnd(wheel: false);
+
         }
         finally
         {
