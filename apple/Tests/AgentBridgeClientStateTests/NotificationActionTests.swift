@@ -187,6 +187,20 @@ private actor NoticeHost {
     #expect(operations.last?.data["request"] == .string(request.requestID.uuidString.lowercased()))
 }
 
+@MainActor @Test func notificationDeliveryDoesNotClaimNothingWasSentWhenContextChangesAfterDispatch() async throws {
+    let session = actionSession(questionID: nil)
+    let fixture = NoticeHost(fresh: session, initial: session, outcome: "queued")
+    let host = HostStore(id: "m", name: "Mac", isLocal: false) { await fixture.connection() }
+    defer { host.stop() }; host.start()
+    try await awaitNotice { host.isLive }
+    let request = try actionRequest(actionNotice(session), text: "Continue")
+    let result = await BridgeNotificationDelivery.perform(request, host: host, scope: "account-one") {
+        host.attempts["session:s"] == nil
+    }
+    #expect(result == "Delivery was not confirmed. Check the session before trying again.")
+    #expect(await fixture.operations.filter { $0.op == "session.reply" }.count == 1)
+}
+
 @MainActor @Test func notificationDeliveryRejectsAChangedFreshQuestionWithoutSending() async throws {
     let fixture = NoticeHost(fresh: actionSession(questionID: "replacement"))
     let host = HostStore(id: "m", name: "Mac", isLocal: false) { await fixture.connection() }

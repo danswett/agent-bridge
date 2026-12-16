@@ -33,7 +33,7 @@ public struct BridgeOperationError: LocalizedError, Sendable, Equatable {
 
 public struct BridgeDeliveryResult: Sendable, Equatable {
     public enum Outcome: String, Sendable {
-        case delivered, unconfirmed, stale, busy, refused
+        case delivered, queued, unconfirmed, stale, busy, refused
     }
 
     public let outcome: Outcome
@@ -42,8 +42,16 @@ public struct BridgeDeliveryResult: Sendable, Equatable {
         outcome == .busy || outcome == .refused
     }
 
-    public init(json: JSONValue) {
-        outcome = Outcome(rawValue: json["outcome"]?.string ?? "") ?? .unconfirmed
+    public var queueStatus: String? {
+        guard outcome == .queued else { return nil }
+        return reason?.hasPrefix("inbox:") == true ? "Queued · Delivered to the session inbox" : "Queued · Waiting for the session"
+    }
+
+    public init(json: JSONValue, isReply: Bool = false) {
+        // A queued reply is accepted. A progress stage named queued or
+        // a new answer outcome carries no such guarantee.
+        let value = Outcome(rawValue: json["outcome"]?.string ?? "") ?? .unconfirmed
+        outcome = value == .queued && !isReply ? .unconfirmed : value
         reason = json["reason"]?.string
     }
 }

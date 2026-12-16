@@ -35,6 +35,11 @@ struct MutationAttempt {
         return result != nil || now >= retryDeadline || (liveInstance != nil && liveInstance != hostInstance)
     }
 
+    var delivery: BridgeDeliveryResult? {
+        guard let result, operation.op == "session.reply" || operation.op == "session.answer" else { return nil }
+        return BridgeDeliveryResult(json: result, isReply: operation.op == "session.reply")
+    }
+
     var queuedReplyMessage: String? {
         guard operation.op == "session.reply", result?["outcome"]?.string == "queued" else { return nil }
         return result?["reason"]?.string?.hasPrefix("inbox:") == true
@@ -173,13 +178,44 @@ final class HostStore: Identifiable {
         }
     }
 
-    func perform(_ operation: BridgeOperation, slot: String, consumesReplyDraft: Bool = false) async {
+    func sendDraft(sessionID: String, connection: UUID, allowRepeat: Bool = false) throws {
+        guard connection == connectionID, isLive else {
+            throw BridgeOperationError("The connection changed. Check the session before sending.")
+        }
+        guard readOnlyReason == nil else { throw BridgeOperationError("This machine is read-only.") }
+        guard let session = sessions.first(where: { $0.id == sessionID }), session.status != "ending" else {
+            throw BridgeOperationError("This session is no longer available.")
+        }
+        let text = replyDrafts[sessionID] ?? ""
+        guard allowRepeat || !repeatsUnconfirmedReply(text, sessionID: sessionID) else {
+            throw BridgeOperationError("Check the conversation before sending the same text again.")
+        }
+        let operation = try BridgeSessionOperations.reply(
+            sessionID: sessionID, text: text,
+            attachments: attachmentDrafts[sessionID]?.map(\.0) ?? [],
+            hasQuestion: session.question != nil, capabilities: capabilities
+        )
+        let slot = "session:\(sessionID)"
+        guard reserve(operation, slot: slot, consumesReplyDraft: true) else {
+            throw BridgeOperationError("Check the previous action before sending again.")
+        }
+        // Reserve before a second press can run. Delivery belongs to the host even
+        // if the composer disappears or the user switches to another session.
+        Task { await self.deliver(slot, onlyOn: connection) }
+    }
+
+    private func reserve(_ operation: BridgeOperation, slot: String, consumesReplyDraft: Bool) -> Bool {
         if operation.op == "session.stop" {
-            guard let id = operation.data["id"]?.string, slot == "stop:\(id)" else { return }
+            guard let id = operation.data["id"]?.string, slot == "stop:\(id)" else { return false }
         }
         guard isLive, readOnlyReason == nil, attempts[slot]?.isSending != true, attempts[slot]?.uncertain != true,
-              !blockedByOtherAction(operation) else { return }
+              !blockedByOtherAction(operation) else { return false }
         attempts[slot] = MutationAttempt(operation: operation, hostInstance: instance, consumesReplyDraft: consumesReplyDraft)
+        return true
+    }
+
+    func perform(_ operation: BridgeOperation, slot: String, consumesReplyDraft: Bool = false) async {
+        guard reserve(operation, slot: slot, consumesReplyDraft: consumesReplyDraft) else { return }
         await deliver(slot)
     }
 
@@ -210,12 +246,12 @@ final class HostStore: Identifiable {
         attempts["launch"]?.error = nil
     }
 
-    private func deliver(_ slot: String) async {
+    private func deliver(_ slot: String, onlyOn connection: UUID? = nil) async {
         guard let attempt = attempts[slot] else { return }
         do {
             let timeout: Duration = attempt.operation.data["transfer"] != nil ? BridgeTransfer.timeout : .seconds(120)
             let result = try await call(attempt.operation.op, data: attempt.operation.data,
-                                        timeout: timeout, onlyTo: attempt.hostInstance)
+                                        timeout: timeout, onlyOn: connection, onlyTo: attempt.hostInstance)
             attempts[slot]?.result = result
             if attempt.consumesReplyDraft {
                 cleanReplyDraft(attempt, result: result)

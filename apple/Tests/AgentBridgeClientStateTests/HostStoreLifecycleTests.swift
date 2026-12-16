@@ -250,3 +250,27 @@ private actor DeferredProvider {
     await refreshing.value
     #expect(host.usage?["revision"] == .number(2))
 }
+
+@MainActor @Test func aLostReplyCanBeAcknowledgedAfterHostRestartWithoutReplayingOnTheReplacement() async throws {
+    let old = LifecycleHost(instance: "old", replyMode: .lose)
+    let current = LifecycleHost(instance: "current")
+    let host = HostStore(id: "fixture", name: "Fixture", isLocal: false) { await old.transport() }
+    defer { host.stop() }
+    host.start()
+    try await awaitLifecycle { host.isLive }
+    let slot = "session:s1"
+    host.replyDrafts["s1"] = "Continue"
+    try host.sendDraft(sessionID: "s1", connection: host.connectionID)
+    try await awaitLifecycle { host.attempts[slot]?.uncertain == true }
+    let receipt = try #require(host.attempts[slot])
+    #expect(!host.clearAttempt(slot, matching: receipt))
+    #expect(host.attempts[slot]?.uncertain == true)
+    host.reconnect { await current.transport() }
+    try await awaitLifecycle { host.isLive }
+    #expect(host.attempts[slot]?.uncertain == true)
+    #expect(host.clearAttempt(slot, matching: receipt))
+    #expect(host.attempts[slot] == nil)
+    #expect(host.replyDrafts["s1"] == "Continue")
+    await host.retry(slot)
+    #expect(await current.count("session.reply") == 0)
+}

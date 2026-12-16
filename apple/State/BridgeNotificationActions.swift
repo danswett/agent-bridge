@@ -137,8 +137,7 @@ enum BridgeNotificationDelivery {
             let operation = try BridgeNotificationActions.operation(request, current: fresh, scope: scope, capabilities: host.capabilities, isLive: host.isLive)
             guard !host.blockedByOtherAction(operation) else { return notSent }
             await host.perform(operation, slot: slot)
-            guard isCurrentContext(), let attempt = host.attempts[slot], attempt.operation.requestID == operation.requestID else { return notSent }
-            guard let outcome = attempt.result?["outcome"]?.string else { return "Delivery was not confirmed. Check the session before trying again." }
+            guard isCurrentContext(), let attempt = host.attempts[slot], attempt.operation.requestID == operation.requestID, let outcome = attempt.result?["outcome"]?.string else { return "Delivery was not confirmed. Check the session before trying again." }
             // #967's words (#995): the conversation shows whether it went, never the machine (#696).
             let unconfirmed = operation.op == "session.reply"
                 ? "Sent, but not confirmed. Check the conversation before sending it again."
