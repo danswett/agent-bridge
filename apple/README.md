@@ -72,6 +72,8 @@ and never replays the request. Setup still requires a valid greeting and session
 subscription. Two consecutive missed background greetings on a live connection
 trigger recovery. Each new session in a snapshot renews its 15-second inactivity
 deadline. Partial snapshots never replace the last synchronized list.
+Loading shows progress when a machine reports a consistent total. A local
+connection failure stays visible on the Mac while the socket reconnects.
 
 ## Verify
 
