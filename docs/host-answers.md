@@ -771,7 +771,9 @@ order, committed with its own Enter:
   2.1.273: `2`, `3` and four Downs recorded "Billing, Search".
 * **Words of your own** (#7947; one question of one option only). The prompt draws a row
   after its last option, numbered like one: "Type something else". As captured from
-  Claude Code 2.1.340: Down from the last option lands on it; there the footer reads
+  Claude Code 2.1.340, and answered live through the host on 2.1.341 (which writes the same
+  footer in lower case; it is matched by its words, in either case): Down from the last
+  option lands on it; there the footer reads
   "Enter to submit" in place of "Enter to select"; words typed replace the row's label in
   place; Enter submits them and the transcript records them as the question's answer. The
   host reads the screen in the typing turn and types only if the prompt is on it exactly

@@ -46,6 +46,30 @@ public class ClaudeOtherTests
         Fields = new Dictionary<string, JsonElement> { [name] = JsonSerializer.SerializeToElement(new { other = words }) },
     };
 
+    // Found by the live end-to-end run (Dec 16): Claude Code 2.1.341, a day after 2.1.340, writes its footer in lower case
+    // ("enter to select", "enter to submit", "esc to cancel"). Matched by case, the prompt was not found and every answer of
+    // your own was refused. Both spellings are the same prompt, and each send's checks hold on either.
+    [Theory]
+    [InlineData("  ↑/↓ to navigate · Enter to select · Esc to cancel", "  ↑/↓ to navigate · Enter to submit · ctrl+g to edit in Notepad · Esc to cancel")]
+    [InlineData("  ↑/↓ to navigate · enter to select · esc to cancel", "  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Notepad · esc to cancel")]
+    public void The_prompt_is_the_same_prompt_whichever_case_its_footer_is_written_in(string selecting, string submitting)
+    {
+        var opened = With(r => r[19] = selecting);
+        var (screen, problem) = ClaudeOther.Read(opened, Colour);
+        Assert.Null(problem);
+        var sends = ClaudeOther.Plan(new([Colour]), Own("violet"), screen!).Plan!.Keys.Sends;
+        static bool Holds(KeySend send, List<string> rows) =>
+            (send.Expect ?? []).All(e => e.Row < rows.Count && rows[e.Row].TrimEnd(' ') == e.Text) && (send.Checks ?? []).All(c => c.Passes(rows));
+        var moved = With(r => { r[11] = "    1. Red"; r[17] = "  > 4. Type something else"; r[19] = submitting; });
+        var typed = With(r => { r[11] = "    1. Red"; r[17] = "  > 4. violet"; r[19] = submitting; });
+        Assert.True(Holds(sends[0], opened));
+        Assert.True(Holds(sends[1], moved));
+        Assert.True(Holds(sends[2], typed));
+        // Still only on the row that submits: with the footer offering to select, in either case, no words and no Enter.
+        Assert.False(Holds(sends[1], With(r => { r[11] = "    1. Red"; r[17] = "  > 4. Type something else"; r[19] = selecting; })));
+        Assert.False(Holds(sends[2], With(r => { r[11] = "    1. Red"; r[17] = "  > 4. violet"; r[19] = selecting; })));
+    }
+
     [Fact]
     public void The_prompt_is_found_as_it_was_captured_with_its_free_text_row_and_footer()
     {

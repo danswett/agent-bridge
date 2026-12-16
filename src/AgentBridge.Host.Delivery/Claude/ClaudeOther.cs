@@ -69,13 +69,14 @@ public static partial class ClaudeOther
                 }
                 // A description is words under its option. A row numbered like an option, or the footer, where the
                 // next option should be means the list is not the one asked.
-                else if (n == 1 ? row.Length != 0 : Numbered().IsMatch(row) || row.Contains("Esc to cancel", StringComparison.Ordinal)) { return (null, unseen); }
+                else if (n == 1 ? row.Length != 0 : Numbered().IsMatch(row) || row.Contains("esc to cancel", StringComparison.OrdinalIgnoreCase)) { return (null, unseen); }
             }
             if (!found) { return (null, unseen); }
         }
         var other = at - 1;
         for (; at < rows.Count && rows[at].Trim(' ').Length == 0; at++) { }
-        if (at >= rows.Count || !rows[at].Contains("Enter to select", StringComparison.Ordinal) || !rows[at].Contains("Esc to cancel", StringComparison.Ordinal)) { return (null, unseen); }
+        // By words, not by case: 2.1.340 wrote "Enter to select · Esc to cancel", 2.1.341 "enter to select · esc to cancel" (seen live).
+        if (at >= rows.Count || !rows[at].Contains("enter to select", StringComparison.OrdinalIgnoreCase) || !rows[at].Contains("esc to cancel", StringComparison.OrdinalIgnoreCase)) { return (null, unseen); }
         return (new([.. Enumerable.Range(question, at - question + 1).Select(i => new ScreenRow(i, rows[i].TrimEnd(' ')))], other, at, marked!), null);
     }
 
@@ -90,7 +91,8 @@ public static partial class ClaudeOther
         var (field, words, problem) = Words(form, answer);
         if (field is null || words is null) { return (null, problem); }
         var row = $"{screen.Marked}{(field.Options.Count + 1).ToString(CultureInfo.InvariantCulture)}. ";
-        ScreenRowCheck[] submits = [new(screen.FooterRow, ScreenCheck.WithAny, ["Enter to submit"]), new(screen.FooterRow, ScreenCheck.WithNone, ["Enter to select"])];
+        // Either case of the footer (above). There is no "contains, ignoring case" check, so the two spellings seen are named.
+        ScreenRowCheck[] submits = [new(screen.FooterRow, ScreenCheck.WithAny, ["Enter to submit", "enter to submit"]), new(screen.FooterRow, ScreenCheck.WithNoneIgnoreCase, ["enter to select"])];
         KeySend[] sends =
         [
             new(string.Concat(Enumerable.Repeat(KeyPlan.Down, field.Options.Count)), false, 0, MoveMs, screen.Rows),
