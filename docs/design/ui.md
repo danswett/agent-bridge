@@ -3914,16 +3914,19 @@ only, the same fields and rules; the native form is that track's decision.
    | Outcome | Line | Next |
    |---|---|---|
    | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration) |
-   | `unconfirmed`, or an outcome the client doesn't know | "Started, but not confirmed: *reason*. Check *machine* before launching again." | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
+   | `unconfirmed`, or an outcome the client doesn't know | "Not confirmed whether the session started: *reason*. Check *machine* before launching again." (it may not have) | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
    | `busy` | The host's words, then "Try again in a moment" | Launch comes back after 2 s (§7) |
-   | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7) |
-   | `refused`, a value not offered | "Not launched: *machine* doesn't offer *value*." | The control named, focused |
-   | `refused`, the account | "Not launched: *reason*." | "Pick another account" opens More options at Account |
-   | `refused`, launching off or an older host | "*machine* isn't taking launches: *reason*." | "Update *machine*" where an update is the cause |
-   | `refused`, any other reason | "Not launched: *reason*." (the host's words; "Nothing was started.") | None invented |
-   | `failed` | "Couldn't start *agent*: *reason*." (`executableNotFound`: "*agent* isn't installed where *machine* looks") | None invented |
+   | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7); the choices are read again |
+   | `refused`, a value not offered | "Not launched: *machine* doesn't offer *value*." | The choices are read again and the control named is focused, More options opened for it |
+   | `refused`, the account | "Not launched: *reason*." | "Pick another account" opens More options at Account (once Account is built, #7720; until then none) |
+   | `refused`, launching off or an older host | "*machine* isn't taking launches: *reason*." (code `kill-switch`, or the host's "launching is turned off") | "Update *machine*" where an update is the cause (not yet: no host says so) |
+   | `refused`, any other reason | "Not launched: *reason*." (the host's words); no reason: "Not launched: *machine* gave no reason. Nothing was started." | None invented |
+   | `failed` | "Couldn't start *agent*: *reason*." (`executableNotFound`: "Couldn't start *agent*: it isn't installed where *machine* looks.") | **Try again** (§7) |
 
    - **Unknown means unconfirmed:** something may have started, so nothing says it didn't.
+   - **Read from the host's words:** a refusal is sorted by its code where the host gives one,
+     else by the host's fixed phrasing ("no workspace is approved", "*what* not offered by",
+     "Unknown *what* '*value*'"); a reason not recognised is shown as written.
    - **A complaint about what is picked** stays until the setting it names changes (§7).
    - **Launch is never disabled** while its request is on its way (§9.2, #369): it says it is
      busy and a second press does nothing, so a launch goes once. An unavailable machine, a

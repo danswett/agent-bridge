@@ -70,6 +70,7 @@ public sealed partial class LaunchViewModel : Observable
     // its machine left before saying what became of it.
     Machine? lastMachine;
     string lastName = "";
+    string? lastAgent;
     Delivery? last;
     string? lost;
     // The machine last picked by hand, picked again when it comes back after dropping out.
@@ -791,6 +792,7 @@ public sealed partial class LaunchViewModel : Observable
         lastVia = via;
         lastSource = from;
         lastName = m.Name;
+        lastAgent = AgentOf(launch.Agent)?.Label;
         last = null;
         mayStartAgentsEdited = false;
         // No request is ever replayed to a host that restarted meanwhile: it remembers requests in
@@ -876,7 +878,7 @@ public sealed partial class LaunchViewModel : Observable
         if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
         if (outcome is "started" or "unconfirmed") { Headless = true; }
         // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
-        if (outcome == "refused") { Headless = false; }
+        if (outcome == "refused") { Headless = false; if (m == lastMachine) { NextStep(m, d); } }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
@@ -902,7 +904,7 @@ public sealed partial class LaunchViewModel : Observable
 
     void Show()
     {
-        var (text, tone) = lost is not null ? (lost, Tone.Warn) : last is { } e ? Describe(e, lastName, startedLate: e.Request == startedLate) : ("", Tone.None);
+        var (text, tone) = lost is not null ? (lost, Tone.Warn) : last is { } e ? Describe(e, lastName, startedLate: e.Request == startedLate, agentLabel: lastAgent) : ("", Tone.None);
         // Only a change is news: the status line is announced to screen readers whenever it is
         // raised, and this runs on every update of any machine.
         if (text != StatusText || tone != StatusTone)
@@ -917,7 +919,7 @@ public sealed partial class LaunchViewModel : Observable
 
     // What a launch's progress or outcome says (describeLaunch in the PWA). startedLate: an
     // unconfirmed one whose session has since appeared (LaunchViewModel.Late.cs).
-    public static (string Text, Tone Tone) Describe(Delivery e, string? machineName, bool startedLate = false)
+    public static (string Text, Tone Tone) Describe(Delivery e, string? machineName, bool startedLate = false, string? agentLabel = null)
     {
         var on = string.IsNullOrEmpty(machineName) ? "" : $" on {machineName}";
         switch (e.State)
@@ -937,13 +939,13 @@ public sealed partial class LaunchViewModel : Observable
         {
             "started" => (Result(e)?.Launched?.Transfer is not null ? $"Session brought over and started{how}. The original is still on its machine." : $"Session started{how}.", Tone.Ok),
             // Also said here when the launch may never have gone (no reply, a host that restarted).
-            "unconfirmed" => ($"Not confirmed whether the session started{(e.Reason is { } r ? $": {Sentence(r)}" : ".")} Check at the machine before launching again.", Tone.Warn),
+            "unconfirmed" => ($"Not confirmed whether the session started{(e.Reason is { } r ? $": {Sentence(r)}" : ".")} Check {NameOr(machineName, "at the machine")} before launching again.", Tone.Warn),
             // A resume the host holds back while its discovery is held (#1064): the waiting form, not a refusal.
             "busy" when e.Payload is LaunchRequest { Resume: not null } && e.Reason is { } w && w.StartsWith("Held:", StringComparison.Ordinal)
                 => ($"{(string.IsNullOrEmpty(machineName) ? "The machine" : machineName)} is still finding its sessions. Try Launch again in a moment.", Tone.Progress),
             "busy" => (BusyText(e.Reason), Tone.Warn),
-            "refused" => ($"Not launched: {Sentence(e.Reason ?? "the machine refused it")}", Tone.Bad),
-            _ => ($"Couldn't launch{(e.Reason is { } f ? $": {Sentence(f)}" : ". Check at the machine.")}{Again(e, machineName)}", Tone.Bad),
+            "refused" => (Refused(e, machineName), Tone.Bad),
+            _ => ($"{Failed(e, machineName, agentLabel)}{Again(e, machineName)}", Tone.Bad),
         };
     }
 
@@ -954,8 +956,6 @@ public sealed partial class LaunchViewModel : Observable
         var retry = reason.Contains("try again", StringComparison.OrdinalIgnoreCase) ? "" : " Try again in a moment.";
         return $"{prefix}{Sentence(reason)}{retry}";
     }
-
-    static string NameOr(string? name) => string.IsNullOrEmpty(name) ? "The machine" : name;
 
     // What Try again sends: the launch as it was pressed, which the form may no longer show.
     static string Again(Delivery e, string? machineName)

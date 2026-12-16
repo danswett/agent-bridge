@@ -488,6 +488,48 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(Tone.Warn, launch.StatusTone);
     }
 
+    // #7712: a refusal in the person's words, read from the host's reason or code.
+    [Theory]
+    [InlineData("no workspace is approved on this machine; approve a folder first", null, "Not launched: no approved folder on Test PC.")]
+    [InlineData("model not offered by Test PC: 'gpt-x' for Copilot; it offers a, b", null, "Not launched: Test PC doesn't offer gpt-x.")]
+    [InlineData("Unknown effort 'max' for Copilot; it offers low", null, "Not launched: Test PC doesn't offer max.")]
+    [InlineData("launching is turned off on this machine", "kill-switch", "Test PC isn't taking launches: launching is turned off on this machine.")]
+    [InlineData("the prompt names a file", "bad-argument", "Not launched: the prompt names a file.")]
+    [InlineData(null, null, "Not launched: Test PC gave no reason. Nothing was started.")]
+    public async Task A_refusal_says_what_to_do_next(string? reason, string? code, string expected)
+    {
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, reason) { Code = code };
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.Equal(expected, launch.StatusText);
+        Assert.Equal(Tone.Bad, launch.StatusTone);
+    }
+
+    [Fact]
+    public async Task A_refusal_naming_a_choice_no_longer_offered_reads_the_choices_again_and_focuses_that_picker()
+    {
+        string? focused = null;
+        launch.FocusRequested += f => focused = f;
+        var listed = Volatile.Read(ref optionsAsked);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "model not offered by Test PC: 'gpt-x' for Copilot; it offers a");
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => focused is not null && Volatile.Read(ref optionsAsked) > listed, "focus and a fresh listing");
+        Assert.Equal("model", focused);
+        Assert.True(launch.MoreOpen);
+    }
+
+    [Fact]
+    public async Task A_failed_start_names_the_agent_and_a_missing_one_says_it_is_not_installed()
+    {
+        outcome = _ => new LaunchResult(LaunchOutcome.Failed, "not found") { Code = "executableNotFound" };
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "failed", "failed");
+        Assert.Matches("^Couldn't start [A-Z][^:]*: it isn't installed where Test PC looks\\.", launch.StatusText);
+    }
+
     [Fact]
     public async Task A_launch_whose_response_is_lost_is_sent_again_with_the_same_request_and_starts_once()
     {
@@ -536,7 +578,7 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(launch.Launch);
 
         await Wait.UntilAsync(() => launch.State == "unconfirmed", "unconfirmed");
-        Assert.Equal("Not confirmed whether the session started. Check at the machine before launching again.", launch.StatusText);
+        Assert.Equal("Not confirmed whether the session started. Check Test PC before launching again.", launch.StatusText);
     }
 
     [Fact]
