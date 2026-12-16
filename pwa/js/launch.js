@@ -32,6 +32,14 @@ export function classifyRefusal(reason, code) {
   const m = NOT_OFFERED.exec(reason) ?? UNKNOWN.exec(reason);
   return m ? { kind: 'notOffered', control: m[1], value: m[2] || null } : { kind: 'other' };
 }
+// ui.md 6.15 rule 5 (#7713): a fleet name suggested from the agent and workspace, in the host's characters only, with " 2", " 3" past
+// a name taken; room is kept for the number. Empty when nothing is left of them.
+export function suggestFleetName(agentLabel, workspace, taken) {
+  const base = `${agentLabel ?? ''} ${workspace ?? ''}`.replace(/[^A-Za-z0-9_.+()-]+/g, ' ').trim().slice(0, 61).trim();
+  if (!base || !agentLabel) { return ''; }
+  for (let i = 1; i < 100; i++) { const name = i === 1 ? base : `${base} ${i}`; if (!taken(name)) { return name; } }
+  return '';
+}
 const MAX_NAME = 256;
 const MAX_ATTACHMENTS = 10;
 const MAX_COMMAND_BODY = 2048;

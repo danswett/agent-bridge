@@ -91,7 +91,7 @@ test.describe('on a phone', () => {
     const [sent] = await log(page);
     expect(sent).toEqual({
       request: expect.stringMatching(UUID), agent: 'copilot', workspace: 'agent-bridge',
-      model: 'gpt-6-sol', effort: 'high', context: '', permissions: 'ask', prompt,
+      model: 'gpt-6-sol', effort: 'high', context: '', permissions: 'ask', prompt, fleetName: 'Copilot agent-bridge',
     });
     const id = await page.evaluate(() => window.agentBridgeDemo.launches.get('demo').detail.session);
     // Jumped to: its session's view, pushed on a phone (#179).
@@ -223,11 +223,44 @@ test.describe('on a phone', () => {
     await launchButton(page).tap();
     await expect(status(page)).toHaveText('Session started in a new worktree.');
     expect((await log(page))[0].fleetName).toBe('SG Headless 1');
-    await expect(field(page, 'fleetName')).toHaveValue('');
+    await expect(field(page, 'fleetName')).toHaveValue('Copilot agent-bridge');
 
     await go(page, 'launch');
     await field(page, 'resume').selectOption(RESUMABLE);
     await expect(field(page, 'fleetName')).toBeHidden();
+  });
+
+  // ui.md 6.15 rule 5 (#7713): suggested from the agent and workspace, past a name a live session holds or this page launched with;
+  // an edit or a clear outlives a redraw, and a clear sends none.
+  test('the fleet name is suggested past a taken name, and an edit or a clear is kept', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const name = field(page, 'fleetName');
+    const error = panel(page).locator('.launch-name-error');
+    await expect(name).toHaveValue('Copilot agent-bridge');
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Session started in a new worktree.');
+    expect((await log(page))[0].fleetName).toBe('Copilot agent-bridge');
+    await go(page, 'launch');
+    await expect(name).toHaveValue('Copilot agent-bridge 2');
+
+    await page.evaluate(() => { const at = new Date().toISOString(); window.agentBridgeDemo.upsert({ id: 'listed-1', agent: 'copilot', title: 'Codex agent-bridge', cwd: 'C:\\Users\\demo\\repos\\agent-bridge', status: 'idle', statusSince: at, startedAt: at, updatedAt: at, processId: 4300 }); });
+    await field(page, 'agent').selectOption('codex');
+    await expect(name).toHaveValue('Codex agent-bridge 2');
+    await name.fill('Codex agent-bridge');
+    await expect(error).toHaveText('A live session is already named Codex agent-bridge.');
+    await expect(name).toHaveAttribute('aria-describedby', 'launch-fleet-name-error');
+    await field(page, 'prompt').fill('Add pagination.');
+    await launchButton(page).tap();
+    await expect(status(page)).toContainText('a live session is already named Codex agent-bridge');
+
+    await name.fill('');
+    await expect(error).toBeHidden();
+    await field(page, 'agent').selectOption('copilot');
+    await expect(name).toHaveValue('');
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Session started in a new worktree.');
+    expect((await log(page)).at(-1).fleetName).toBeUndefined();
   });
 
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
@@ -1272,7 +1305,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await expect(status(page)).toHaveClass(/\bok\b/);
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     await expect(field(page, 'prompt')).toHaveValue('');
-    await expect(field(page, 'fleetName')).toHaveValue('');
+    await expect(field(page, 'fleetName')).toHaveValue('Codex agent-bridge');
     // Said once: the machine listed again redraws the status, but leaves its words alone.
     await page.evaluate(() => {
       window.__statusChanges = 0;

@@ -9,7 +9,7 @@ import { ago } from '../../js/ui/time.js';
 import { LINGER_READ_MS } from '../../js/ui/receipt.js';
 import { LaunchService } from '../../js/launch-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
-import { approveRoute, checkLaunch, classifyRefusal, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, MAX_PROMPT } from '../../js/launch.js';
+import { approveRoute, checkLaunch, classifyRefusal, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, suggestFleetName, FLEET_NAME, MAX_PROMPT } from '../../js/launch.js';
 import { describeLaunch, describeTrust, launchPending, RESUMABLE_INCOMPLETE_NOTE } from '../../js/ui/launch-view.js';
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -477,4 +477,13 @@ test("a folder is approved at its machine: in the app's Settings on Windows, els
   assert.equal(approveRoute('Desk', 'windows'), "approve a folder at Desk, in the Slipgates app's Settings");
   assert.equal(approveRoute('Desk', 'linux'), 'at Desk, run: agent-bridge-host workspace add <folder>');
   assert.equal(approveRoute('Desk', null), 'at Desk, run: agent-bridge-host workspace add <folder>');
+});
+
+test('a suggested fleet name keeps only the host\'s characters, leaves room for a number, and is empty with no agent', () => {
+  assert.equal(suggestFleetName('Copilot', 'my/app & co', () => false), 'Copilot my app co');
+  const long = suggestFleetName('Copilot', 'w'.repeat(80), (n) => !n.endsWith(' 2'));
+  assert.match(long, / 2$/);
+  assert.ok(FLEET_NAME.test(long));
+  assert.equal(suggestFleetName(undefined, 'app', () => false), '');
+  assert.equal(suggestFleetName('Copilot', 'app', () => true), '');
 });
