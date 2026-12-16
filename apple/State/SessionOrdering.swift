@@ -1,5 +1,32 @@
 import Foundation
 
+extension SessionEntry {
+    var needsYou: Bool {
+        !ended && host?.isLive != false && BridgeNotificationPlanner.pendingQuestion(session) != nil
+    }
+}
+
+@MainActor
+struct NeedsYouFilter {
+    private var shown: Set<String>?
+
+    var isOn: Bool { shown != nil }
+
+    mutating func set(_ enabled: Bool, waiting: Set<String>) {
+        shown = enabled ? waiting : nil
+    }
+
+    /// Answering a question should leave the row in place until the filter is turned off.
+    mutating func remember(_ waiting: Set<String>) {
+        shown?.formUnion(waiting)
+    }
+
+    func includes(_ entry: SessionEntry) -> Bool {
+        guard let shown else { return true }
+        return !entry.ended && entry.host?.isLive != false && (entry.needsYou || shown.contains(entry.id))
+    }
+}
+
 @MainActor
 enum SessionOrdering {
     static func sorted(_ entries: [SessionEntry], pinned: Set<String>, manualOrder: [String], sortOrder: String) -> [SessionEntry] {
