@@ -129,6 +129,15 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         else { Assert.Empty(kept); }
     }
 
+    // Self-review (Dec 15): only the main box over its footer is a draft; a box-shaped block with anything drawn below it may be the agent's output.
+    [Fact]
+    public void Only_the_main_input_box_is_kept_as_a_draft()
+    {
+        Assert.Equal(("person's draft", false), SubmitGuard.Draft(AgentKind.Copilot, StalledInjector.Draft));
+        Assert.Null(SubmitGuard.Draft(AgentKind.Copilot, [.. StalledInjector.Draft, "Allow this tool? (y/n)"]));
+        Assert.Null(SubmitGuard.Draft(AgentKind.Copilot, StalledInjector.Empty));
+    }
+
     [Fact]
     public void Ended_drafts_keep_only_the_newest_and_mark_a_cut_off_one()
     {

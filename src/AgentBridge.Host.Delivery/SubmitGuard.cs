@@ -37,12 +37,13 @@ public static class SubmitGuard
     }
 
     // What the screen shows in the session's one input box, whatever its state, or null when it holds nothing (an empty box, or the shell
-    // placeholder): what an end that types nothing leaves there (Chief, Dec 15). Partial: the box's top is scrolled away, so the text is cut.
+    // placeholder): what an end that types nothing leaves there (Chief, Dec 15). Only Copilot's main box, anchored over its footer: one drawn
+    // above it, or above a dialog, may be the agent's own output. Partial: the box's top is scrolled away, so the text is cut.
     internal static (string Text, bool Partial)? Draft(AgentKind agent, IReadOnlyList<string> rows)
     {
         if (agent == AgentKind.Copilot)
         {
-            return ReadCopilot(rows).State is { Content.Length: > 0 } state && !(state.Shell && state.Content == CopilotInputBoxReader.ShellPlaceholder)
+            return ReadCopilot(rows).State is { Main: true, Content.Length: > 0 } state && !(state.Shell && state.Content == CopilotInputBoxReader.ShellPlaceholder)
                 ? (state.Content, !state.Complete) : null;
         }
         var other = agent == AgentKind.Claude ? ClaudeComposer.Find(rows) : agent == AgentKind.Codex ? CodexComposer.Find(rows) : null;

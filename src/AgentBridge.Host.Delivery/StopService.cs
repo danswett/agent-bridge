@@ -107,6 +107,8 @@ public sealed class StopOptions
 public sealed class StopService : ISessionStopper
 {
     static readonly KeyPlan ExitKeys = new([new KeySend("/exit", true, CopilotPlanner.ReplyEnterDelayMs, 0)]);
+    // The longest an end waits on its one extra screen read to keep a draft.
+    static readonly TimeSpan DraftReadBudget = TimeSpan.FromSeconds(2);
     public const string ComposerRefusal = "the input box is occupied or could not be verified; clear it at the machine; the session was not ended";
 
     readonly ISessionSource source;
@@ -355,15 +357,22 @@ public sealed class StopService : ISessionStopper
                 { log($"end of {Short(session.Id)} could not bind its tree: {capture.Diagnostic}"); return Failed("still-running"); }
                 if (!personConfirmation && CheckAgent() is { } agentRefusal) { return agentRefusal; }
                 var parked = fleetRecovery && now.QueueDeferral?.LaneError is not null;
-                // An end that types nothing keeps what the box holds (Chief, Dec 15): read from the screen already read, or read once now.
-                // Never for an inbox-owned session, whose console is not read.
-                async Task KeepDraftAsync(IReadOnlyList<string>? rows)
+                // An end that types nothing keeps what the box holds (Chief, Dec 15): read from the screen already read, or read once now
+                // (never again after a read that failed), bounded so it cannot eat the grace. Never for an inbox-owned session, whose console is not read.
+                async Task KeepDraftAsync(IReadOnlyList<string>? rows, bool reread = true)
                 {
                     if (options.DraftsFolder is not { } folder) { return; }
                     if (rows is null)
                     {
-                        try { rows = (await injector.ReadScreenAsync(pid, deadline.Token))?.Rows; }
-                        catch (Exception e) when (e is not OutOfMemoryException) { log($"end of {Short(session.Id)} could not read its input box to keep a draft: {e.GetType().Name}"); }
+                        var budget = options.Grace - options.Time.GetElapsedTime(began);
+                        if (!reread || budget <= TimeSpan.Zero) { return; }
+                        var reading = injector.ReadScreenAsync(pid, deadline.Token);
+                        try { rows = (await reading.WaitAsync(budget < DraftReadBudget ? budget : DraftReadBudget, options.Time, deadline.Token))?.Rows; }
+                        catch (Exception e) when (e is not OutOfMemoryException)
+                        {
+                            _ = reading.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                            log($"end of {Short(session.Id)} could not read its input box to keep a draft: {e.GetType().Name}");
+                        }
                     }
                     if (rows is null || SubmitGuard.Draft(now.Agent, rows) is not { } draft) { return; }
                     try
@@ -404,7 +413,7 @@ public sealed class StopService : ISessionStopper
                     if (screen?.Rows is not { } rows || SubmitGuard.ForStop(now.Agent, rows) is not { } box)
                     {
                         if (Occupied() is { } occupied) { return occupied; }
-                        await KeepDraftAsync(screen?.Rows);
+                        await KeepDraftAsync(screen?.Rows, reread: false);
                     }
                     else
                     {
