@@ -642,13 +642,15 @@ export class LaunchPanel {
   }
 
   // Replaces a select's options, keeping what was picked if it is still there and still about
-  // the same thing (scope: the agent a model was picked for).
+  // the same thing (scope: the agent a model was picked for); else the first of preferred offered
+  // (a remembered pick, then the configured default: never the first entry over a default, #7961).
   static #fill(select, choices, preferred, scope = '') {
     const before = select.value;
     const keep = select.dataset.scope === scope;
     select.replaceChildren(...choices.map(([value, label]) => h('option', { value }, label)));
     const values = choices.map(([value]) => value);
-    select.value = keep && values.includes(before) ? before : values.includes(preferred) ? preferred : values[0] ?? '';
+    const wanted = [preferred].flat().find((v) => v != null && values.includes(v));
+    select.value = keep && values.includes(before) ? before : wanted ?? values[0] ?? '';
     select.dataset.scope = scope;
   }
 
@@ -709,17 +711,17 @@ export class LaunchPanel {
     // A machine newly picked starts from what was remembered on it (ui.md 6.15 rule 4), checked against what it offers now.
     const fresh = e.agent.dataset.scope === undefined;
     const mem = this.#target ? recall(this.storage, this.#target.hostId) : { agents: {} };
-    LaunchPanel.#fill(e.agent, agents.map((a) => [a.id, a.label]), resume?.launcher ?? (fresh ? mem.agent : null) ?? o.defaults.agent);
+    LaunchPanel.#fill(e.agent, agents.map((a) => [a.id, a.label]), resume?.launcher ?? [fresh ? mem.agent : null, o.defaults.agent]);
     if (fresh) { LaunchPanel.#gone(e.gone.agent, !resume && mem.agent && e.agent.value !== mem.agent ? goneNote(mem.agentLabel ?? mem.agent, name) : ''); }
     const agent = this.#agent(e.agent.value);
-    LaunchPanel.#fill(e.workspace, o.workspaces.map((w) => [w.label, w.isolate ? `${w.label} (new worktree)` : w.label]), (fresh ? mem.workspace : null) ?? o.defaults.workspace);
+    LaunchPanel.#fill(e.workspace, o.workspaces.map((w) => [w.label, w.isolate ? `${w.label} (new worktree)` : w.label]), [fresh ? mem.workspace : null, o.defaults.workspace]);
     if (fresh) { LaunchPanel.#gone(e.gone.workspace, (!resume || resume.remote) && o.workspaces.length > 0 && mem.workspace && e.workspace.value !== mem.workspace ? goneNote(mem.workspace, name) : ''); }
     if (agent?.profiles) { LaunchPanel.#fill(e.profile, [[AGENT_DEFAULT, 'Default profile'], ...agent.profiles.map((p) => [p, p])], agent.defaults.profile ?? AGENT_DEFAULT, agent.id); }
     for (const axis of ['model', 'effort', 'context']) {
       const values = tuning(agent?.[`${axis}s`] ?? [], agent?.defaults[axis]);
       // Another agent (or machine): that agent's remembered value here, else its default.
       const was = e[axis].dataset.scope !== (agent?.id ?? '') ? mem.agents[agent?.id]?.[axis] ?? null : undefined;
-      LaunchPanel.#fill(e[axis], [[AGENT_DEFAULT, 'Agent default'], ...values.map((v) => [v, v])], was ?? agent?.defaults[axis] ?? AGENT_DEFAULT, agent?.id ?? '');
+      LaunchPanel.#fill(e[axis], [[AGENT_DEFAULT, 'Agent default'], ...values.map((v) => [v, v])], [was, agent?.defaults[axis] ?? AGENT_DEFAULT], agent?.id ?? '');
       if (was !== undefined) { LaunchPanel.#gone(e.gone[axis], values.length > 0 && was !== null && e[axis].value !== was ? goneNote(was, name) : ''); }
       e.fields[axis].hidden = values.length === 0;
       e.fields[axis].dataset.offered = values.length > 0 ? 'yes' : '';

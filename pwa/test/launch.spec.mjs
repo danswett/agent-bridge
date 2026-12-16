@@ -170,6 +170,33 @@ test.describe('on a phone', () => {
     expect(sent).toMatchObject({ workspace: 'agent-bridge', model: 'gpt-6-sol', effort: 'high', permissions: 'ask' });
   });
 
+  test('a remembered workspace no longer offered falls back to the configured default, not the first offered (#7961)', async ({ page }) => {
+    await page.addInitScript(() => {
+      let demo;
+      Object.defineProperty(window, 'agentBridgeDemo', { configurable: true, get: () => demo, set: (v) => {
+        demo = v;
+        v.host.launchOptions = { ...v.host.launchOptions, defaults: { ...v.host.launchOptions.defaults, workspace: 'notes' } };
+      } });
+    });
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'workspace')).toHaveValue('notes');
+    await field(page, 'workspace').selectOption('agent-bridge');
+    await page.evaluate(() => {
+      const all = JSON.parse(localStorage.getItem('agent-bridge.app.launchChoices'));
+      for (const id of Object.keys(all)) { all[id].workspace = 'retired-folder'; }
+      localStorage.setItem('agent-bridge.app.launchChoices', JSON.stringify(all));
+    });
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await openPanel(page);
+    await expect(field(page, 'workspace')).toHaveValue('notes');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveText(['retired-folder is no longer offered on Demo machine. Using the default.']);
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[0]).toMatchObject({ workspace: 'notes' });
+  });
+
   test('Resume a session opens More options at Resume, and a session picked is named beside it once closed', async ({ page }) => {
     await openDemo(page, '', { more: false });
     await openPanel(page);
