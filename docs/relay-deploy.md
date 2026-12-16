@@ -681,7 +681,12 @@ Turn it on as for the roster: staging first (what-if shows only the table servic
 one role assignment and the four variables), then production with a person's approval. The
 role assignment can take a few minutes; until then seat messages answer `unavailable`.
 `roleSendV1` also needs `Relay__Messages__*`, which stays off until hosts take delivery of
-queued messages.
+queued messages. When it is turned on, the store-and-forward policy is required, or the relay
+refuses to start ([design](design/relay-store-and-forward.md), #7847). The production values,
+approved by the owner (Dec 16): `Relay__Messages__MessageTtl=7.00:00:00`,
+`Relay__Messages__ReceiptRetention=7.00:00:00` and
+`Relay__Messages__RequestBindingLifetime=30.00:00:00`. A sender must never retry a request id
+older than 30 days: past it the id is free, and a retry would be a new message.
 
 ### Review records and the GitHub webhook (reviewRecordsV1, dark)
 

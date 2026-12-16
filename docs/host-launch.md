@@ -620,7 +620,7 @@ the primary checkout.
 | A live session, of any agent, works in it or below it (physically, links resolved) | `a live session is working in it` |
 | A session waiting to be restored after a reboot or a crash worked in it or below it, or the host's record of those cannot be read, which keeps every one ([below](#restoring-after-a-reboot-or-a-crash)) | `a live session is working in it`, or `the sessions waiting to be restored cannot be read` |
 | Its git common folder is not the repository's | `which repository it belongs to is uncertain` |
-| It is locked (`git worktree lock`): a launch still starting, or anyone's lock | `it is locked (…)` |
+| It is locked (`git worktree lock`): a launch still starting, or anyone's lock. A launch lock this host process is not starting and that is over 40 minutes old was left by a host restarted mid-launch (#7790): it is unlocked and the rows below decide | `it is locked (…)` |
 | A tracked entry is a link, a submodule or a conflict; a path in it is a junction or symlink; a tracked file is missing | `it holds a link, a submodule, a conflict, or a tracked file that is missing or unreadable` |
 | Any uncommitted or untracked file | `it has uncommitted or untracked files` |
 | Any ignored file except the build outputs named below | `it has ignored files, which may be someone's local data` |
