@@ -119,7 +119,9 @@ can recover a draft (Chief, Dec 15). Nothing is ever submitted. The text goes to
 attachments. A box whose top is scrolled out of view is kept with a note that its start is
 missing; text is cut at 65,536 characters, and only the newest 100 files are kept. The log says
 `kept the unsubmitted draft of … (N characters) in <file>` and never holds the text. An
-inbox-owned (headless) session's console is never read, so nothing is kept for one.
+inbox-owned (headless) session's console is never read, so nothing is kept for one, nor for
+an end during a departure exclusion, when no console may be touched and the process is
+terminated without a read.
 
 ## Authorized agent end
 
