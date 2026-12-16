@@ -72,6 +72,37 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal((kind, sender), (origin.Kind, origin.Session));
     }
 
+    // headless ask_user Q3: a form answer is admitted only for a form the session's keeper reported, addressed to its epoch and turn under the
+    // bridge question id the host derives from the ask_user call; one not reported (yet, or forgotten in a host restart) is busy, never typed.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_form_answer_is_admitted_only_for_a_form_its_keeper_reported_and_goes_to_that_keepers_epoch_and_turn()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        var epoch = Guid.NewGuid();
+        var question = AgentBridge.Inbox.Adapters.Copilot.CopilotAcpAdapter.FormQuestionId("s1", "toolu_9");
+        var request = new AnswerRequest
+        {
+            Id = "s1", Question = "toolu_9", Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, System.Text.Json.JsonElement> { ["drink"] = System.Text.Json.JsonSerializer.SerializeToElement("tea") },
+        };
+
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open"), await delivery.AnswerAsync(request, "phone", default));
+        var questions = new KeeperQuestions();
+        delivery.OpenQuestion = questions.Find;
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open"), await delivery.AnswerAsync(request, "phone", default));
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, "inbox:not-owned"), await delivery.AnswerAsync(request with { Id = "s2" }, "phone", default));
+        questions.Open("s1", question, epoch, "acp-turn-2");
+
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.AnswerAsync(request, "phone", default)).Outcome);
+        var sent = inbox.OrCreate()!.Load(Guid.Parse(request.Request))!;
+        Assert.Equal((Verb.Answer, (Guid?)question, "acp-turn-2"), (sent.Fields.Verb, sent.Fields.QuestionId, sent.Fields.ExpectedTurnId));
+        Assert.Equal(new Destination("s1", AddressMode.Exact, epoch), sent.Fields.Destination);
+        Assert.Equal(["s1"], woken);
+        readOnly = "read-only";
+        Assert.Equal(AnswerOutcome.Refused, (await delivery.AnswerAsync(request, "phone", default)).Outcome);
+    }
+
     // The prompt belongs to the account it launched under: signed out or signed in as another, it waits (busy) and goes nowhere else.
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_first_prompt_waits_for_its_own_account_and_a_launch_with_none_held_appends_nothing()

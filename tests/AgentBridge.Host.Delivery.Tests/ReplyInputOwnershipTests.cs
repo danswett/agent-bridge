@@ -109,4 +109,42 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         Assert.Equal((request, "phone"), Assert.Single(routed));
         Assert.Equal(0, injector.Calls);
     }
+
+    // headless ask_user Q3: an inbox-owned session's form answer goes whole to the inbox route, checked against the question it shows; one it
+    // no longer shows is stale and goes nowhere; without the route it is refused. Nothing is typed.
+    [Theory]
+    [InlineData("routed", AnswerOutcome.Delivered)]
+    [InlineData("stale", AnswerOutcome.Stale)]
+    [InlineData("not-a-field", AnswerOutcome.Refused)]
+    [InlineData("no-route", AnswerOutcome.Refused)]
+    public async Task An_inbox_owned_sessions_form_answer_goes_to_the_inbox_route_and_nothing_is_typed(string how, AnswerOutcome outcome)
+    {
+        var session = Guid.NewGuid().ToString();
+        var arguments = System.Text.Json.JsonSerializer.SerializeToElement(new
+        {
+            message = "Tea?",
+            requestedSchema = new { properties = new Dictionary<string, object> { ["drink"] = new { type = "string", @enum = new[] { "tea", "coffee" } } } },
+        });
+        Fixture.Append(f.CopilotSession(session, 100), Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("q1", "ask_user", arguments, 3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var routed = new List<(AnswerRequest, string?)>();
+        var injector = new Untouched();
+        var answers = new AnswerService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
+            new AnswerOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, InputOwnership = new Owners(session),
+                InboxAnswer = how == "no-route" ? null : (r, peer, _) => { routed.Add((r, peer)); return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)); } });
+        var request = new AnswerRequest
+        {
+            Id = session, Question = how == "stale" ? "q0" : "q1", Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, System.Text.Json.JsonElement> { [how == "not-a-field" ? "colour" : "drink"] = System.Text.Json.JsonSerializer.SerializeToElement("tea") },
+        };
+
+        var result = await answers.AnswerAsync(request, sender: "phone");
+
+        Assert.Equal(outcome, result.Outcome);
+        if (how == "no-route") { Assert.Equal(IInputOwnership.ConsoleRetired, result.Reason); }
+        if (how == "routed") { Assert.Equal((request, "phone"), Assert.Single(routed)); } else { Assert.Empty(routed); }
+        Assert.Equal(0, injector.Calls);
+    }
 }

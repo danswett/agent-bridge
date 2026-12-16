@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Protocol;
@@ -52,6 +53,59 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         return Map(inbox.Outcome(key)?.Receipt ?? receipt);
     }
 
+    // Headless ask_user Q3: a person's answer to a form the session's keeper reported open (keeper.question), as an inbox Answer, never typed.
+    // It is targeted (§2): addressed to that keeper's runtime epoch exactly, fenced on the turn and question it reported and owner revision 0,
+    // and keyed, as a reply is, by its request on a stream of its own, so a retry reports the first operation. Its body is the form's content:
+    // a JSON object of the fields given, an Other choice as its words (the adapter checks the names against the form's own fields).
+    public AnswerResult Answer(AnswerRequest request, string? peer, Guid question, Guid epoch, string turn)
+    {
+        if (!Guid.TryParseExact(request.Request, "D", out var key)) { return new(AnswerOutcome.Refused, "request must be a UUID"); }
+        if (FormContent(request) is not { } bytes) { return new(AnswerOutcome.Refused, "answer:not-the-forms-fields"); }
+        if (store() is not { } inbox) { return new(AnswerOutcome.Busy, "inbox:unavailable"); }
+        var now = clock();
+        var envelope = Envelope.Create(new(1, key, account, new(request.Id, AddressMode.Exact, epoch), key, 1, 1, Verb.Answer,
+            MessageClass.Normal, Schedule.NextEligibleBoundary, turn, 0, question, "application/json", bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
+            bytes, now, null, key.ToString("D"), null, null), new Origin(OriginKind.Person, peer ?? "local", null));
+        if (Envelope.Validate(envelope, account, now) is { } invalid) { return new(AnswerOutcome.Refused, invalid); }
+        var (receipt, refused) = inbox.Admit(envelope);
+        if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
+        if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return new(AnswerOutcome.Refused, "identity-conflict"); }
+        wake(request.Id);
+        var mapped = Map(inbox.Outcome(key)?.Receipt ?? receipt);
+        return new(mapped.Outcome, mapped.Reason);
+    }
+
+    // The answer's fields as the form's content; null for a text answer or none.
+    static byte[]? FormContent(AnswerRequest request)
+    {
+        if (request.Text is not null || request.Fields is not { Count: > 0 } fields) { return null; }
+        using var buffer = new MemoryStream();
+        using (var json = new Utf8JsonWriter(buffer))
+        {
+            json.WriteStartObject();
+            foreach (var (name, value) in fields)
+            {
+                json.WritePropertyName(name);
+                if (value.ValueKind == JsonValueKind.Array)
+                {
+                    json.WriteStartArray();
+                    foreach (var item in value.EnumerateArray()) { Choice(json, item); }
+                    json.WriteEndArray();
+                }
+                else { Choice(json, value); }
+            }
+            json.WriteEndObject();
+        }
+        return buffer.ToArray();
+    }
+
+    // A choice of Other ({"other": words}) is its words; anything else as given.
+    static void Choice(Utf8JsonWriter json, JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.Object && value.TryGetProperty("other", out var other) && other.ValueKind == JsonValueKind.String) { json.WriteStringValue(other.GetString()); }
+        else { value.WriteTo(json); }
+    }
+
     // Everything its sender set matches but when it was made, which a later envelope always changes. Another sender, destination or text is not.
     static bool IsRetry(InboxStore inbox, Envelope env) => inbox.Sent(env.Fields.OperationId) is { } first && first.Origin == env.Origin &&
         first.Fields with { CreatedAt = default } == env.Fields with { CreatedAt = default, Payload = default };
@@ -59,7 +113,7 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     static ReplyResult Map(Receipt receipt) => receipt switch
     {
         { Reconciling: true } r => new(AnswerOutcome.Unconfirmed, r.Reason),
-        { State: RuntimeIngested or Applied or Processed } => new(AnswerOutcome.Delivered),
+        { State: RuntimeIngested or Applied or Processed or AnswerResolved } => new(AnswerOutcome.Delivered),
         { State: ProviderAdmitted } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "provider-admitted"),
         { State: Queued } r => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + (r.Reason ?? "queued")),
         { State: TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
