@@ -10,17 +10,25 @@ public static class NativeHostProcesses
     public static bool IsMcpClient(string? image, DateTimeOffset? startedAt, string? commandLine) =>
         image is not null && startedAt is not null && PlainArguments(commandLine) is ["mcp"];
 
-    // Only a run that holds profile or package state blocks an update: a profile's host (serve), a keeper
-    // holding a headless session, a migration or rollback mid-transaction, and a session's console or a
-    // probe's custodian. Every other verb (send, inbox, fleet, status, mcp, ...) is a client of a host that
-    // holds no profile, whatever quoted paths or text follow it. One that cannot be read, or whose verb is
-    // not plain, still blocks: not knowing is not permission.
+    // Only a run that may hold or write profile or package state blocks an update; its first argument says
+    // which. Every other verb (send, inbox, fleet, status, mcp, ...) is a client of a host, whatever quoted paths
+    // or text follow it: what it changes, the host it talks to changes. One that cannot be read, or whose verb
+    // is not plain, still blocks: not knowing is not permission.
     public static bool IsClient(string? image, DateTimeOffset? startedAt, string? commandLine) =>
-        image is not null && startedAt is not null && Verb(commandLine) is { } verb && !HoldsState.Contains(verb);
+        image is not null && startedAt is not null && Leading(commandLine) is [{ Length: > 0 } verb, var next]
+        && !HoldsState.Contains(verb)
+        // audit reads, except archive, which rewrites the audit log; a second word that is not plain may be it.
+        && !(verb == "audit" && next is null or "archive");
 
     static readonly HashSet<string> HoldsState = new(StringComparer.Ordinal)
     {
-        "serve", "keeper", "migrate", "rollback", "migration", "--session-console", "--probe-custodian",
+        // A profile's host, a keeper holding a headless session, a session's console, a probe's custodian.
+        "serve", "keeper", "--session-console", "--probe-custodian",
+        // Transactions under migration.lock: migration and rollback, and hook installs, removals and cleanups.
+        "migrate", "rollback", "migration", "hooks",
+        // Written by the command itself, often after a person's typed confirmation, not through a host.
+        "sign-in", "config", "workspace", "peers", "roster-pin", "host-sign", "grants", "shadow",
+        "setup-unattended", "disable-unattended",
     };
 
     public static IEnumerable<Observed> Serving(string appFolder, IEnumerable<Observed> running)
@@ -53,19 +61,29 @@ public static class NativeHostProcesses
 
     // The first argument alone, as Windows reads it, when it is a plain verb (lowercase letters, digits and
     // hyphens) after the image; null when absent or written any other way. Whatever follows it is not read.
-    public static string? Verb(string? commandLine)
+    public static string? Verb(string? commandLine) => Leading(commandLine) is [{ Length: > 0 } verb, _] ? verb : null;
+
+    // The first two arguments after the image: each plain, "" when there is none, null when written any other
+    // way (and nothing after it is read). Null when the image itself is not plainly delimited.
+    static string?[]? Leading(string? commandLine)
     {
         if (string.IsNullOrEmpty(commandLine) || commandLine[0] is ' ' or '\t') { return null; }
         var quoted = commandLine[0] == '"';
         var end = quoted ? commandLine.IndexOf('"', 1) + 1 : commandLine.IndexOfAny([' ', '\t']);
         if (quoted && end == 0) { return null; }
         if (end < 0 || (!quoted && commandLine.AsSpan(0, end).Contains('"'))) { return null; }
+        if (end >= commandLine.Length || commandLine[end] is not (' ' or '\t')) { return null; }
         var i = end;
-        if (i >= commandLine.Length || commandLine[i] is not (' ' or '\t')) { return null; }
+        var first = Word(commandLine, ref i);
+        return [first, first is { Length: > 0 } ? Word(commandLine, ref i) : null];
+    }
+
+    static string? Word(string commandLine, ref int i)
+    {
         while (i < commandLine.Length && commandLine[i] is ' ' or '\t') { i++; }
         var start = i;
         while (i < commandLine.Length && commandLine[i] is (>= 'a' and <= 'z') or (>= '0' and <= '9') or '-') { i++; }
-        if (i == start || (i < commandLine.Length && commandLine[i] is not (' ' or '\t'))) { return null; }
+        if (i < commandLine.Length && commandLine[i] is not (' ' or '\t')) { return null; }
         return commandLine[start..i];
     }
 
