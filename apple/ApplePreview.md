@@ -23,3 +23,7 @@ Open a session to see its prompt, response and earlier messages in one scrolling
 ## Inline replies
 
 When the connected session accepts replies, compose below the transcript. Each draft stays with its session. A reconnect clears staged files and calls out the need to attach them again. Open Session actions to check receipts, answer questions or end the session. Repeat prompts apply to the inline field too.
+
+## Local Mac windows
+
+On Mac, New Local Agent opens a separate local chat. Select a trusted folder and an installed, supported command line client. File edits are opt-in. The local process belongs to that window. It is unavailable through a remote session or the relay. Demo and sample views cannot launch it.

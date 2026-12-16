@@ -27,6 +27,14 @@ struct AgentBridgeApp: App {
             #endif
         }
         #if os(macOS)
+            WindowGroup("Local Agent", id: "local-agent") {
+                MacAgentView(store: store)
+            }
+            .defaultSize(width: 740, height: 640)
+            .commands {
+                CommandGroup(after: .newItem) { NewLocalAgentButton().keyboardShortcut("n", modifiers: [.command, .shift]) }
+            }
+
             MenuBarExtra {
                 BridgeMenuView(store: store)
             } label: {
@@ -38,6 +46,16 @@ struct AgentBridgeApp: App {
 }
 
 #if os(macOS)
+    struct NewLocalAgentButton: View {
+        @Environment(\.openWindow) private var openWindow
+        var body: some View {
+            Button("New Local Agent", systemImage: "terminal") {
+                openWindow(id: "local-agent")
+                NSApp.activate()
+            }
+        }
+    }
+
     private struct BridgeMenuView: View {
         @Bindable var store: BridgeStore
         @Environment(\.openWindow) private var openWindow
