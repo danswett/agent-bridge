@@ -11,6 +11,7 @@ The mobile app embeds a WidgetKit extension. It reads only session counts,
 the update time and a demo flag from the shared App Group. Counts expire
 after five minutes without an update. The app wiring follows separately.
 Select **AgentBridgeMobileDemo** to run the offline debug fixture.
+See the [Apple 26 review guide](Apple26.md) for proposed workflows and checks.
 
 ## Run
 
