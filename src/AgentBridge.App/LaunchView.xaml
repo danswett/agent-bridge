@@ -91,6 +91,11 @@
                     Text="{x:Bind ViewModel.Note, Mode=OneWay}"
                     Foreground="{x:Bind local:LaunchView.NoteBrush(ViewModel.NoteWarns), Mode=OneWay}"
                     Visibility="{x:Bind local:Ui.Some(ViewModel.Note), Mode=OneWay}" />
+                <Button
+                    AutomationProperties.AutomationId="LaunchApproveFolder"
+                    Content="Approve a folder"
+                    Click="OnApproveFolder"
+                    Visibility="{x:Bind local:Ui.Show(ViewModel.ShowApproveFolder), Mode=OneWay}" />
                 <InfoBar
                     AutomationProperties.AutomationId="LaunchBusy"
                     IsClosable="False" Severity="Warning"
