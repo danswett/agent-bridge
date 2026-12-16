@@ -1368,8 +1368,7 @@ suites:
     # The same scenarios with the real Copilot CLI, Claude Code and Codex, on test accounts.
     platforms: [win-x64, linux-x64, macos-arm64]
     runner: lab
-    command: agent-bridge-rehearsal soak run (tools/AgentBridge.Rehearsal), generalized from shadow-soak-vm.ps1
-    status: partial
+    status: planned
 
   - id: winui-ui
     validation_plan: native
@@ -1393,16 +1392,6 @@ suites:
     runner: lab
     command: docs/parity-checklist.md
     status: partial
-
-  - id: shadow-soak
-    validation_plan: ha-compatibility
-    kind: live
-    ring: 4
-    select: always
-    platforms: [win-x64]
-    runner: lab
-    command: build/shadow-soak-vm.ps1 -Status (gate PASS)
-    status: exists
 
   - id: lab-release-verify
     validation_plan: native

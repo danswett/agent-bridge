@@ -371,7 +371,7 @@ manual rehearsal to the automated tests.
 
 Every suite requires `validation_plan: native` or `ha-compatibility`; missing or unknown values fail the catalog check.
 This reports scope only (`validationPlan` in selected/skipped suite JSON): no selection, ring, command, job or gate changes.
-The six HA-only suites are `homeassistant`, `ha-integration`, `ha-contract-drift`, `ha-contract-fixtures`, `migrate-rollback` and `shadow-soak`; shared rehearsal and native checks remain `native`.
+The five HA-only suites are `homeassistant`, `ha-integration`, `ha-contract-drift`, `ha-contract-fixtures` and `migrate-rollback`; shared rehearsal and native checks remain `native`.
 
 One selector, `tools/AgentBridge.Quality` (`agent-bridge-quality select`), serves both ring 0 on a
 laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a change needs. Its
@@ -2479,9 +2479,9 @@ so the name reads `unknown`.
 
 ## 6. The lab: disposable machines
 
-Today `build/rehearsal-azure-vmw.ps1` and `build/shadow-soak-vm.ps1` build and drive two
+Today `build/rehearsal-azure-vmw.ps1` builds and drives two
 Windows VMs well: idempotent, `az vm run-command` instead of SSH, snapshots, auto-shutdown,
-one secret DPAPI-protected. The lab generalizes them rather than replacing them.
+one secret DPAPI-protected. The lab generalizes it rather than replacing it.
 
 The contract agreed on #357 and #736 (ownership, v1 and v2 coverage, `result.json`, outcomes,
 lifecycle, evidence) and what of it exists are in [lab/README.md](lab/README.md), which wins
@@ -2606,14 +2606,14 @@ State (2026-11-04): the lab's contract is agreed and written down
 2 and 4. SRE owns the fleet, images, lab environment, PPE, cut and promotion they feed
 (#590, #451). Built: the nightly flake hunt (item 6, #509). Partial: a
 draft of item 1's provisioning step that refuses to apply, checked against a stand-in `az`
-(`lab-scripts`); `lab-e2e-agents` only as the shadow soak. Unbuilt: the rest of items 1–5.
+(`lab-scripts`). Unbuilt: the rest of items 1–5.
 What blocks the first run is listed in [lab/README.md §10](lab/README.md#10-before-anything-runs).
 
 1. `quality/lab/`: fleet, `run.ps1` and the `lab` OIDC environment, starting from the
    rehearsal scripts. Add Linux, Arm64 and Windows 10.
 2. Simulated agents (`tests/AgentBridge.AgentSim`) and `lab-e2e-simulated` on every OS.
 3. `agent-drift` nightly.
-4. `lab-e2e-agents`: the soak driver as a scenario runner on test accounts.
+4. `lab-e2e-agents`: a scenario runner for the real agents on test accounts.
 5. `perf-host` corpus replay and `perf-relay-load` on staging; `relay-dast`; fuzz targets.
 6. The flake record (the nightly flake hunt, done in #509, read each Monday in the weekly
    report on #357) and the selection-miss report.
