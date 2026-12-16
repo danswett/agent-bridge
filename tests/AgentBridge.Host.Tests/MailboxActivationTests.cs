@@ -214,6 +214,27 @@ public sealed partial class MailboxActivationTests : IDisposable
         console.Rows = Box(Ring); Assert.True(composer.SubmitOwnPrefix(S, Ring, () => true));
     }
 
+    // Chief S54 P0 (Dec 16): a doorbell cut short in the paste, or left whole once its Enters are spent, is cleared with Ctrl+End then
+    // Ctrl+U and no Enter, only when this incarnation's idle box holds on one exact row a start of the caller's own line.
+    [Fact]
+    public void Only_a_start_of_its_own_line_on_one_exact_row_of_this_incarnations_idle_box_is_cleared()
+    {
+        var composer = Composer(); var mine = (42, Started.UtcTicks); var start = Ring[..Ring.IndexOf(' ', 30)];
+        Assert.False(composer.ClearOwn(S, Ring, () => true)); // an empty box
+        console.Rows = Box("a person's words"); Assert.False(composer.ClearOwn(S, Ring, () => true));
+        console.Rows = Box(Ring + " and more"); Assert.False(composer.ClearOwn(S, Ring, () => true));
+        console.Rows = Box(Ring, 60); Assert.False(composer.ClearOwn(S, Ring, () => true)); // two rows: Ctrl+U takes only one
+        console.Rows = Box(start);
+        Assert.False(composer.ClearOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ClearOwn(S, Ring, () => false, mine));
+        source.DeliveryStatus = SessionStatus.Working; Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); source.DeliveryStatus = null;
+        Assert.Empty(console.Sent);
+        Assert.True(composer.ClearOwn(S, Ring, () => true, mine));
+        console.Rows = Box(Ring); Assert.True(composer.ClearOwn(S, Ring, () => true));
+        Assert.Equal(["\u001b[1;5F\u0015", "\u001b[1;5F\u0015"], console.Sent.Select(s => s.Text));
+        Assert.DoesNotContain(console.Sent, s => s.Enter);
+    }
+
     [Fact]
     public void A_host_turning_read_only_after_the_paste_presses_no_Enter()
     {
