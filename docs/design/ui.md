@@ -3870,8 +3870,11 @@ only, the same fields and rules; the native form is that track's decision.
    suggestion comes only when the person changes Agent or Workspace and has not edited the box.
    - **Checked in both clients before sending**, as the host checks: 1-64 ASCII letters, digits,
      spaces or `_.+()-`, no space at either end, and no live session of that name in the roster
-     the client holds. The error is under the box and tied to it; the host stays the authority,
-     and no client asks the network to check.
+     the client holds: the live sessions each machine lists, a session launched with a fleet name
+     being listed under it (the Fleet page's roster joins once a client reads it). The error is
+     under the box and tied to it; the host stays the authority, and no client asks the network
+     to check. A name this client launched a session with is not suggested again.
+   - **Today:** the Windows app suggests and checks; the PWA follows (#7713).
    - **New sessions only:** absent for Resume, a transfer and a one-shot launch. A resumed
      session's title is never copied in as a fleet name.
 

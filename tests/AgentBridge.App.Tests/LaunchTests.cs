@@ -287,12 +287,40 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => { launch.FleetName = " SG Headless 1 "; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("SG Headless 1", Assert.Single(Sent()).GetProperty("fleetName").GetString());
-        await Wait.UntilAsync(() => launch.FleetName == "", "the name cleared, so a second launch is not refused as a duplicate");
-        ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge", "the name it went with replaced by a fresh suggestion");
+        ui.Post(() => { launch.FleetName = ""; launch.Prompt = "again"; launch.Launch(); });
         await Wait.UntilAsync(() => Sent().Count() == 2, "second launch");
         Assert.False(Sent().Last().TryGetProperty("fleetName", out _));
         ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
         Assert.False(TestUi.Read(() => launch.ShowFleetName));
+    }
+
+    // ui.md 6.15 rule 5 (#7713): a suggestion from the agent and workspace, past a name a listed session holds, which no redraw
+    // replaces once edited or cleared; a taken name is said under the box and stops the press.
+    [Fact]
+    public async Task The_fleet_name_is_suggested_past_a_listed_name_and_an_edit_or_clear_outlives_a_redraw()
+    {
+        Assert.Equal("Copilot bridge", launch.FleetName);
+        Assert.False(launch.HasDraft);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("named-1") with { Title = "Copilot bridge" });
+        await Wait.UntilAsync(() => main.AllCards.Any(c => c.Id == "named-1"), "the named session listed");
+        await launch.RefreshAsync();
+        Assert.Equal("Copilot bridge 2", TestUi.Read(() => launch.FleetName));
+
+        ui.Post(() => launch.FleetName = "Copilot bridge");
+        Assert.Equal("A live session is already named Copilot bridge.", TestUi.Read(() => launch.FleetNameError));
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        Assert.Equal("Not launched: a live session is already named Copilot bridge.", TestUi.Read(() => launch.Problem));
+        Assert.Empty(Sent());
+
+        ui.Post(() => launch.FleetName = "");
+        await launch.RefreshAsync();
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
+        Assert.Equal("", TestUi.Read(() => launch.FleetName));
+        ui.Post(() => launch.FleetName = "Mine");
+        await launch.RefreshAsync();
+        Assert.Equal("Mine", TestUi.Read(() => launch.FleetName));
+        Assert.True(launch.HasDraft);
     }
 
     // ui.md 6.15 rule 1 (#7719): More options is closed the first time; while closed, what in it differs from the machine's defaults
@@ -993,7 +1021,7 @@ public sealed class LaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("", launch.Prompt);
-        Assert.Equal("", launch.FleetName);
+        Assert.NotEqual("SG Late", launch.FleetName);
         // A card asked to open before it arrived opens as it arrives: once it is here, it would have.
         await Wait.UntilAsync(() => main.AllCards.Any(c => c.Id == "new-1"), "its card");
         Assert.Empty(opened);

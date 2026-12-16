@@ -83,7 +83,6 @@ public sealed partial class LaunchViewModel : Observable
     sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Profile, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope);
     string prompt = "";
     string coordinatorRole = "";
-    string fleetName = "";
     bool mayStartAgents = true;
     bool mayStartAgentsEdited;
     // Ticked by default (owner decision, Dec 15: headless by default).
@@ -242,7 +241,7 @@ public sealed partial class LaunchViewModel : Observable
     {
         get => workspace;
         // The Headless tick hides for a new worktree, and May start agents follows it.
-        set { Pick(ref workspace, value); Raise(nameof(ShowHeadless)); RaiseHeadless(); }
+        set { Pick(ref workspace, value); Raise(nameof(ShowHeadless)); RaiseHeadless(); SuggestFleetName(); }
     }
     public Choice? Profile { get => profile; set => Pick(ref profile, value); }
     public Choice? Model { get => model; set => Pick(ref model, value); }
@@ -251,7 +250,7 @@ public sealed partial class LaunchViewModel : Observable
     public Choice? Permissions { get => permissions; set => Pick(ref permissions, value); }
 
     // Whether a quit would lose a launch being written (#7004), on this page or left for another.
-    public bool HasDraft => prompt.Length > 0 || coordinatorRole.Length > 0 || fleetName.Length > 0;
+    public bool HasDraft => prompt.Length > 0 || coordinatorRole.Length > 0 || fleetNameEdited && fleetName.Length > 0;
 
     public string Prompt
     {
@@ -267,10 +266,6 @@ public sealed partial class LaunchViewModel : Observable
     // The host records it so a coordinator can later resume a stuck worker. Blank sends nothing.
     public string CoordinatorRole { get => coordinatorRole; set => Set(ref coordinatorRole, value ?? ""); }
     public bool ShowCoordinatorRole => Resumed is null && Brought is null;
-    // The Fleet name box: the name agents find the new session by (fleet tools, messaging). A headless session gets no other: its title is
-    // its first prompt until it has one. A new session only; blank sends nothing. The host checks the rule and duplicates again.
-    public string FleetName { get => fleetName; set => Set(ref fleetName, value ?? ""); }
-    public bool ShowFleetName => Resumed is null && Brought is null;
     // The "May start agents" tick (#2777): the launched session gets the agent launch scope. Shown only while the host says its agent launch switch is
     // on, for a new session. Ticked by default on every new launch (owner ruling, Dec 14: a coordinator launched without it had only read tools); the
     // person may untick it, and it is ticked again after a launch starts or is unconfirmed unless the person changed it since that launch went (the
@@ -695,6 +690,7 @@ public sealed partial class LaunchViewModel : Observable
             }
         }
         finally { filling = false; }
+        SuggestFleetName();
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
             nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote),
@@ -756,8 +752,7 @@ public sealed partial class LaunchViewModel : Observable
             ?? (launch.Transfer is not null && !TakesTransfers(m) ? "this machine does not take sessions from other machines now" : null)
             ?? (launch.Headless == true && o.Workspaces.FirstOrDefault(w => w.Label == launch.Workspace)?.Isolate == true
                 ? "a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless" : null)
-            ?? (launch.FleetName is { } named && !ValidFleetName(named)
-                ? "a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters" : null);
+            ?? (launch.FleetName is { } named && FleetNameProblem(named) is { } badName ? char.ToLowerInvariant(badName[0]) + badName[1..^1] : null);
         if (problem is not null)
         {
             SetProblem($"Not launched: {Sentence(problem)}");
@@ -805,7 +800,7 @@ public sealed partial class LaunchViewModel : Observable
     void WentWith(string? sentPrompt, string? sentFleetName)
     {
         if ((string.IsNullOrWhiteSpace(prompt) ? null : prompt) == sentPrompt) { Prompt = ""; CoordinatorRole = ""; }
-        if (sentFleetName is { } held && fleetName.Trim() == held) { FleetName = ""; }
+        if (sentFleetName is { } held) { FleetNameWent(held); }
     }
 
     // The host's rule (FleetNames.IsValidName).

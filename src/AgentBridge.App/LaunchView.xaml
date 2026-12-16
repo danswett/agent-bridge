@@ -153,7 +153,8 @@
                         MaxLength="64"
                         PlaceholderText="Optional. The name agents find this session by"
                         Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFleetName), Mode=OneWay}"
-                        Text="{x:Bind ViewModel.FleetName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                        Text="{x:Bind ViewModel.FleetName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                        Description="{x:Bind ViewModel.FleetNameError, Mode=OneWay}" />
                     <!-- One disclosure, remembered open or closed; closed, what differs from the defaults is named beside it. Collapsed
                          controls take no focus, and opening or closing it keeps focus on it. -->
                     <Expander
