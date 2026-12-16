@@ -23,7 +23,18 @@ struct SessionAttentionList {
     }
 
     var menuEntries: [SessionEntry] {
-        waiting.map { entry in
+        Array(oldestFirst(waiting).prefix(8))
+    }
+
+    func nextWaitingID(after id: String?) -> String? {
+        let ordered = oldestFirst(scoped)
+        guard let index = ordered.firstIndex(where: { $0.id == id }),
+              index + 1 < ordered.count else { return ordered.first?.id }
+        return ordered[index + 1].id
+    }
+
+    private func oldestFirst(_ entries: [SessionEntry]) -> [SessionEntry] {
+        entries.map { entry in
             (entry, SessionPresentation.date(entry.session.question?["askedAt"]?.string))
         }.sorted { lhs, rhs in
             switch (lhs.1, rhs.1) {
@@ -32,7 +43,7 @@ struct SessionAttentionList {
             case (nil, _?): false
             default: lhs.0.id < rhs.0.id
             }
-        }.prefix(8).map(\.0)
+        }.map(\.0)
     }
 
     func retainedIDs(visible: [SessionEntry], previous: [String]) -> [String] {

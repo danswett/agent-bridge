@@ -44,6 +44,9 @@ the connected host offers them, such as a capable remote Windows host.
   Answered rows remain in the filtered list until you close the filter.
   Search always shows global results. The Mac menu uses the same count and
   opens the eight oldest waiting sessions, with undated questions last.
+  **Next Waiting Session** in the filters menu or **Command-Shift-J** moves
+  through every question on the selected machines, oldest first. It wraps at
+  the end. Close search and any open sheets to use the shortcut.
 - Both approval views show the literal message, including Markdown fences.
   Hidden characters and right-to-left text appear as escapes. A CRLF still
   triggers the hidden-character warning. PowerShell look-alikes stay visible.

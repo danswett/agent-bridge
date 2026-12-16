@@ -21,6 +21,19 @@ struct SessionWorkbench: View {
         !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var canNavigateQuestions: Bool {
+        !searching && !searchFocused && !showingConnection && !showingMachines && !showingLaunch && !showingActions
+    }
+
+    private func nextWaitingSession() {
+        // A question can be answered elsewhere while the menu is still open.
+        guard canNavigateQuestions else { return }
+        let current = SessionAttentionList(store.entries, samples: store.isSample, includes: { store.includesSelectedMachine($0.host) })
+        if let id = current.nextWaitingID(after: store.selectedSessionID) {
+            store.selectedSessionID = id
+        }
+    }
+
     private func matches(_ entries: [SessionEntry]) -> [SessionEntry] {
         guard searching else { return store.sorted(entries.filter { store.includesSelectedMachine($0.host) }) }
         return SessionPresentation.search(entries: entries, query: search, session: { $0.session },
@@ -34,6 +47,7 @@ struct SessionWorkbench: View {
         let matches = matches(entries)
         let filtered = filtering ? attention.rows(in: matches, retaining: retained) : matches
         let count = attention.waiting.count
+        let canAdvance = canNavigateQuestions && !attention.scoped.isEmpty
         NavigationSplitView {
             List(selection: $store.selectedSessionID) {
                 #if os(macOS)
@@ -83,6 +97,8 @@ struct SessionWorkbench: View {
                                 .disabled(searching)
                             Button("Search Sessions", systemImage: "magnifyingglass") { searchFocused = true }
                                 .keyboardShortcut("k", modifiers: .command)
+                            Button("Next Waiting Session", systemImage: "arrow.right.circle", action: nextWaitingSession)
+                                .disabled(!canAdvance)
                             Picker("Order", selection: $store.sortOrder) {
                                 Text("Your order").tag("manual"); Text("Most recent").tag("recent"); Text("Machine").tag("machine")
                             }
@@ -127,6 +143,7 @@ struct SessionWorkbench: View {
         .onChange(of: store.activeOrigin) { retained = [] }
         .onChange(of: store.activeAccountID) { retained = [] }
         .safeAreaInset(edge: .bottom) { connectionFooter }
+        .focusedSceneValue(\.nextWaitingSession, canAdvance ? nextWaitingSession : nil)
         .tint(.teal)
         .sheet(isPresented: $showingConnection) { ConnectionView(store: store) }
         .sheet(isPresented: $showingMachines) { MachinesView(store: store) }
