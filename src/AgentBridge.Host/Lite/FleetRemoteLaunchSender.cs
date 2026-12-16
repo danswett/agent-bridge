@@ -141,7 +141,16 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                     or InvalidOperationException or TimeoutException or OperationCanceledException)
                 {
                     if (ct.IsCancellationRequested) { return Refuse("unavailable"); }
-                    if (read == 2 || deadline.IsCancellationRequested) { unread = "roster-" + e.GetType().Name; }
+                    var why = RosterCause(e);
+                    // Dec 15: a sending host that has just restarted or updated is briefly still publishing its own registry update.
+                    // That is waited out, a read every PendingRetry until the same 30 s deadline, not counted as one of the two failures.
+                    if (why is "roster-publicationPending" or "roster-registryUnavailable" && !deadline.IsCancellationRequested)
+                    {
+                        try { await Task.Delay(PendingRetry, time, deadline.Token); read--; continue; }
+                        catch (OperationCanceledException) { }
+                    }
+                    if (ct.IsCancellationRequested) { return Refuse("unavailable"); }
+                    if (read >= 2 || deadline.IsCancellationRequested) { unread = why; }
                 }
             }
             if (unread is not null)
@@ -246,4 +255,23 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var matches = hosts.Where(id => id.StartsWith(target[13..], StringComparison.Ordinal)).Distinct().ToList();
         return matches.Count == 1 ? matches[0] : null;
     }
+
+    // Which roster refusal stopped a launch, as a fixed word for the sending host's log line (Dec 15: the type alone,
+    // roster-InvalidOperationException, could not say which of eight refusals it was). Never the message, which can name accounts.
+    internal static readonly TimeSpan PendingRetry = TimeSpan.FromMilliseconds(250);
+
+    internal static string RosterCause(Exception e) => "roster-" + (e.Message switch
+    {
+        var m when m.StartsWith("refused: off:", StringComparison.Ordinal) => "off",
+        var m when m.StartsWith("refused: notConnected:", StringComparison.Ordinal) => "notConnected",
+        var m when m.StartsWith("refused: notSameAccount:", StringComparison.Ordinal) => "notSameAccount",
+        var m when m.Contains("isn't connected to the relay", StringComparison.Ordinal) => "disconnected",
+        var m when m.Contains("connection changed", StringComparison.Ordinal) => "connectionChanged",
+        var m when m.Contains("account changed", StringComparison.Ordinal) || m.Contains("no authenticated account scope", StringComparison.Ordinal) => "accountChanged",
+        var m when m.Contains("still being published", StringComparison.Ordinal) => "publicationPending",
+        var m when m.Contains("local fleet registry unavailable", StringComparison.Ordinal) => "registryUnavailable",
+        var m when m.Contains("membership changed", StringComparison.Ordinal) => "membershipChanged",
+        var m when m.Contains("retained fleet", StringComparison.Ordinal) => "retainedChanged",
+        _ => e.GetType().Name,
+    });
 }
