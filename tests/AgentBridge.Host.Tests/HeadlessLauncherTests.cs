@@ -295,6 +295,81 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Single(spawned);
     }
 
+    // An app update suspended a committed launch's keeper between turns: after it, the launch is resumed from its kept spawn settings by a
+    // keeper given --resume and a fresh nonce, which registers and names the same session again.
+    async Task<(Guid Key, string Session)> Suspended(HeadlessLauncher headless)
+    {
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Equal(session, (await launching).Session);
+        Assert.True(Store()!.Suspend(key, Keeper.Identity));
+        return (key, session);
+    }
+
+    [Fact]
+    public async Task A_suspended_launch_is_resumed_by_a_keeper_that_loads_its_session()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Open();
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+        var kept = Assert.Single(headless.Suspended());
+        Assert.Equal(new HeadlessSuspended(key, session, @"C:\work", "gpt-6.1-sol", true, 0), kept);
+
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        var arguments = spawned[^1].Arguments;
+        Assert.Equal(session, Value(arguments, "--resume"));
+        var nonce = Guid.Parse(Value(arguments, "--nonce"));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await resuming);
+        Assert.Empty(failed);
+        Assert.Empty(Store()!.SuspendedLaunches());
+        Assert.Equal(key, Store()!.LaunchOf(session));
+    }
+
+    // A resumed keeper that ends without loading its session (the CLI could not load it): the row is marked resume-failed, never loaded
+    // again, its spawn settings dropped, and the host raises the session's error.
+    [Fact]
+    public async Task A_resume_whose_keeper_ends_is_given_up_and_raises_the_sessions_error()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<(string, string)>();
+        var lines = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:ake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add, alive: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        headless.ResumeFailed = (s, why) => failed.Add((s, why));
+
+        var why = await headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        Assert.Equal("its keeper ended without loading the session", why);
+        Assert.Equal((session, why), Assert.Single(failed));
+        Assert.True(Store()!.Launch(key)!.ResumeFailed);
+        Assert.Contains(lines, l => l.StartsWith(AgentBridge.Inbox.Keeper.KeeperServe.ResumeFailedCode, StringComparison.Ordinal));
+        Assert.Empty(headless.Suspended());
+        Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
+    // A suspended launch whose spawn settings were not kept cannot be resumed as it was: it is given up at once.
+    [Fact]
+    public async Task A_suspended_launch_without_its_spawn_settings_is_given_up()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        File.Delete(Path.Combine(root, "launches", key.ToString("N") + ".json"));
+        var failed = new List<string>();
+        var headless = Open();
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+        Assert.Empty(headless.Suspended());
+        Assert.Equal(session, Assert.Single(failed));
+        Assert.True(Store()!.Launch(key)!.ResumeFailed);
+    }
+
     // A store that cannot be opened at host start (here corrupt) never stops the host: Recover logs and returns.
     [Fact]
     public void A_store_that_cannot_be_opened_at_host_start_does_not_stop_the_host()

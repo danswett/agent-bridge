@@ -667,6 +667,15 @@ async Task<int> ServeAsync(HostHandover handover)
         push.RevalidateTrust();
     }
     push?.Start();
+    // A headless session an app update suspended and its keeper could not resume (its keeper and session are gone, so no row can show it):
+    // the account's devices are told, in the host's words only; the log has its [keeper-resume-failed] line.
+    var unresumed = 0;
+    headless.ResumeFailed = (_, _) =>
+    {
+        var count = Interlocked.Increment(ref unresumed);
+        _ = push?.NotifyMachine("", machine.Name, count == 1 ? "A Copilot session could not be resumed after the app update. Resume it from Launch."
+            : $"{count} Copilot sessions could not be resumed after the app update. Resume them from Launch.", silent: false);
+    };
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
         (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
@@ -1361,6 +1370,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // What ended serving, for the journal's HostStopped: nothing on a normal stop.
     Exception? stoppedBy = null;
     startGate.Serving();
+    // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
+    if (local is not null) { launcher.ResumeSuspended(stop.Token); }
     lanePump?.Start();
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
