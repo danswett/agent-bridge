@@ -164,6 +164,46 @@ public sealed class FleetAutoLaunchTests
         Assert.Equal("target-offline", receipt.Reason);
     }
 
+    // #7793: one host that could not be observed refused the whole placement, though another could take the launch.
+    [Theory]
+    [InlineData("offline", true, null)]
+    [InlineData("untrusted", true, null)]
+    [InlineData("binding", true, null)]
+    [InlineData("local", true, null)]
+    [InlineData("offline", false, "target-offline")]
+    [InlineData("untrusted", false, "peer-not-trusted")]
+    [InlineData("binding", false, "unavailable")]
+    public async Task A_host_that_cannot_be_observed_is_passed_over_and_its_failure_answers_only_when_no_other_host_can_be_chosen(
+        string failure, bool anotherCanTakeIt, string? reason)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        var sent = new List<string?>();
+        var log = new List<string>();
+        var local = 0;
+        var adapter = new FleetAutoLaunch(new Link { Failure = failure == "local" ? null : failure }, credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, (_, _) =>
+            {
+                if (failure == "local" && ++local == 1) { throw new InvalidOperationException("fleet placement discovery busy"); }
+                return Task.FromResult(anotherCanTakeIt ? Candidate(Self) : Candidate(Self) with { Load = null });
+            }, (_, launch) =>
+            {
+                sent.Add(launch.Target);
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
+            }, log: log.Add);
+
+        var receipt = await adapter.RunAsync(caller, input);
+
+        Assert.Equal(reason, receipt.Reason);
+        Assert.Equal(anotherCanTakeIt ? [failure == "local" ? Peer : Self] : [], sent);
+        Assert.Equal(anotherCanTakeIt ? LaunchOutcome.Unconfirmed : LaunchOutcome.Refused, receipt.Result.Outcome);
+        Assert.Contains(log, line => line.Contains("could not be observed"));
+    }
+
     [Theory]
     [InlineData("known", "peer")]
     [InlineData("incomplete", null)]

@@ -201,16 +201,33 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             var hosts = roster.Presence.Where(p => p.Kind == "host").Select(p => p.Id).Append(self).Distinct(StringComparer.Ordinal).ToArray();
             var candidates = new List<FleetPlacementCandidate>();
             var builds = await ReadBuilds();
+            // #7793: every host was observed inside the one try around the whole request, so a single host that was
+            // unreachable, had lite mode off, answered with an error or was busy with another probe refused the placement
+            // though others could take it. A host that cannot be observed is not a candidate; nothing is sent to it. Its
+            // failure is kept and answers the request, as before, only when no other host can be chosen.
+            Exception? unobserved = null;
             foreach (var id in hosts)
             {
                 if (!Compatible(id, builds)) { continue; }
-                var candidate = await Observe(id);
-                if (candidate.DeviceId != id) { throw new JsonException("placement identity mismatch"); }
-                candidates.Add(candidate);
+                try
+                {
+                    var candidate = await Observe(id);
+                    if (candidate.DeviceId != id) { throw new JsonException("placement identity mismatch"); }
+                    candidates.Add(candidate);
+                }
+                // The request's own deadline or a stop ends the placement; it is not one host's failure.
+                catch (Exception e) when (!deadline.IsCancellationRequested && e is IOException or UnauthorizedAccessException or JsonException
+                    or InvalidOperationException or ArgumentException or TimeoutException or OperationCanceledException or LitePeerOfflineException
+                    or LitePeerNotTrustedException or System.Net.WebSockets.WebSocketException or KeyNotFoundException)
+                {
+                    unobserved ??= e;
+                    log?.Invoke($"fleet placement: {(id == self ? "this host" : "a peer")} could not be observed ({e.GetType().Name}); not a candidate");
+                }
             }
             var choice = FleetPlacement.Recommend(candidates, Current(), Limits, time.GetUtcNow());
             placement = buildWarning ?? choice.Reason;
             target = choice.DeviceId;
+            if (target is null && unobserved is not null) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(unobserved); }
             if (target is null) { requests.Refuse(key, "target-offline"); return Refuse("target-offline"); }
             if (!Compatible(target, await ReadBuilds()))
             { placement = buildWarning; return Refuse("policy"); }
