@@ -296,7 +296,7 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     // ui.md 6.15 rule 1 (#7719): More options is closed the first time; while closed, what in it differs from the machine's defaults
-    // for the agent is named beside it, and the defaults themselves are not.
+    // for the agent is named beside it, and the defaults themselves (Allow all among them, rule 4) are not.
     [Fact]
     public void More_options_names_what_differs_from_the_defaults_beside_it_while_closed()
     {
@@ -309,22 +309,22 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() =>
         {
             launch.Model = Pick(launch.Models, "claude-opus-5.5");
-            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll);
+            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.Ask);
             launch.CoordinatorRole = "Quality";
         });
         Assert.Contains(nameof(LaunchViewModel.MoreSummary), changed);
-        Assert.Equal("Model claude-opus-5.5 · Allow all · Role Quality", launch.MoreSummary);
+        Assert.Equal("Model claude-opus-5.5 · Ask permission · Role Quality", launch.MoreSummary);
         Assert.True(launch.ShowMoreSummary);
 
         ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
-        Assert.Equal("Resume: Fix the flaky test · Model claude-opus-5.5 · Allow all", launch.MoreSummary);
+        Assert.Equal("Resume: Fix the flaky test · Model claude-opus-5.5 · Ask permission", launch.MoreSummary);
         ui.Post(() => launch.Model = Pick(launch.Models, "gpt-6.1-sol"));
-        Assert.Equal("Resume: Fix the flaky test · Allow all", launch.MoreSummary);
+        Assert.Equal("Resume: Fix the flaky test · Ask permission", launch.MoreSummary);
 
         ui.Post(launch.ResumeASession);
         Assert.True(launch.MoreOpen);
         Assert.False(launch.ShowMoreSummary);
-        Assert.Equal("Resume: Fix the flaky test · Allow all", launch.MoreDescription);
+        Assert.Equal("Resume: Fix the flaky test · Ask permission", launch.MoreDescription);
 
         Assert.Equal("Model A · and 2 more", LaunchViewModel.Shorten(["Model A", "Effort high", "Context long"], 22));
         Assert.Equal("3 choices differ from the defaults", LaunchViewModel.Shorten(["Resume: a very long title", "Effort high", "Context long"], 10));
@@ -342,6 +342,59 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }.MoreOpen);
         first.MoreOpen = false;
         Assert.False(prefs.LaunchMoreOpen);
+    }
+
+    // ui.md 6.15 rule 4 (#7711): what the person picks is remembered on the machine, tuning for each agent, and a page opened
+    // later starts from it; Allow all when nothing is.
+    [Fact]
+    public async Task Launch_remembers_the_choices_picked_on_a_machine_and_each_agents_tuning()
+    {
+        var prefs = new AppPreferences();
+        LaunchViewModel Page() => TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        Assert.Equal(LaunchProtocol.AllowAll, launch.Permissions!.Value);
+        var first = Page();
+        await Wait.UntilAsync(() => first.ShowForm, "the choices");
+        ui.Post(() =>
+        {
+            first.Model = Pick(first.Models, "claude-opus-5.5");
+            first.Effort = Pick(first.Efforts, "high");
+            first.Permissions = Pick(first.PermissionChoices, LaunchProtocol.Ask);
+            first.Agent = Pick(first.Agents, "codex");
+        });
+        Assert.Equal("", first.Model!.Value); // Codex starts from its own default
+
+        var again = Page();
+        await Wait.UntilAsync(() => again.ShowForm, "the choices again");
+        Assert.Equal(("codex", LaunchProtocol.Ask), (again.Agent!.Value, again.Permissions!.Value));
+        ui.Post(() => again.Agent = Pick(again.Agents, "copilot"));
+        Assert.Equal(("claude-opus-5.5", "high"), (again.Model!.Value, again.Effort!.Value));
+        Assert.Equal("", again.ModelNote);
+    }
+
+    // A remembered value no longer offered falls back to the default, says so once at its control, and is never sent.
+    [Fact]
+    public async Task A_remembered_choice_no_longer_offered_falls_back_with_a_note_and_is_never_sent()
+    {
+        var prefs = new AppPreferences
+        {
+            LaunchChoices = new Dictionary<string, LaunchMemory>
+            {
+                [Machine.LocalKey] = new() { Agent = "gone", AgentLabel = "Old agent", Workspace = "moved", Agents = new Dictionary<string, LaunchAgentMemory> { ["copilot"] = new(Model: "retired-model", Effort: "low") } },
+            },
+        };
+        var page = TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        await Wait.UntilAsync(() => page.ShowForm, "the choices");
+        Assert.Equal("Old agent is no longer offered on Test PC. Using the default.", page.AgentNote);
+        Assert.Equal("moved is no longer offered on Test PC. Using the default.", page.WorkspaceNote);
+        Assert.Equal("retired-model is no longer offered on Test PC. Using the default.", page.ModelNote);
+        Assert.Equal("", page.EffortNote);
+        var s = page.Settings();
+        Assert.Equal(("copilot", "bridge", "gpt-6.1-sol", "low"), (s.Agent, s.Workspace, s.Model, s.Effort));
+
+        ui.Post(() => page.Model = Pick(page.Models, "claude-opus-5.5"));
+        Assert.Equal("", page.ModelNote);
+        Assert.Equal("Old agent is no longer offered on Test PC. Using the default.", page.AgentNote);
+        Assert.Equal("claude-opus-5.5", prefs.LaunchChoices![Machine.LocalKey].Agents!["copilot"].Model);
     }
 
     [Fact]
@@ -594,7 +647,7 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Prompt = ""; launch.Launch(); });
         // Said apart: the failure, and what Try again would send, stay as they were.
         Assert.StartsWith("Not launched: Codex", launch.Problem);
-        Assert.Contains("Try again sends that same launch to Test PC: copilot in bridge, ask permission.", launch.StatusText);
+        Assert.Contains("Try again sends that same launch to Test PC: copilot in bridge, allow all.", launch.StatusText);
 
         fail = false;
         ui.Post(launch.Resend);
@@ -1201,7 +1254,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
-        ui.Post(() => { launch.Workspace = launch.Workspaces.Single(w => w.Value == "there-2"); launch.Permissions = launch.PermissionChoices.Single(c => c.Value == LaunchProtocol.AllowAll); });
+        ui.Post(() => { launch.Workspace = launch.Workspaces.Single(w => w.Value == "there-2"); launch.Permissions = launch.PermissionChoices.Single(c => c.Value == LaunchProtocol.Ask); });
 
         link.Set(FleetState.Connected);
         await Wait.UntilAsync(() => launch.Machines[1].Why?.StartsWith("Offline · last seen") == true, "the machine to leave");
@@ -1210,7 +1263,27 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         link.Set(FleetState.Connected, ("remote-id", "Build server"));
 
         await Wait.UntilAsync(() => launch.SelectedMachine?.Value == "remote-id" && launch.ShowForm, "the machine to come back");
-        Assert.Equal(("there-2", LaunchProtocol.AllowAll), (launch.Workspace!.Value, launch.Permissions!.Value));
+        Assert.Equal(("there-2", LaunchProtocol.Ask), (launch.Workspace!.Value, launch.Permissions!.Value));
+    }
+
+    // One machine's remembered choices are never another's (rule 4).
+    [Fact]
+    public async Task What_is_remembered_on_one_machine_is_not_used_on_another()
+    {
+        var prefs = new AppPreferences();
+        LaunchViewModel Page() => TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        var launch = Page();
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+        ui.Post(() => { launch.Workspace = launch.Workspaces.Single(w => w.Value == "there-2"); launch.Permissions = launch.PermissionChoices.Single(c => c.Value == LaunchProtocol.Ask); });
+
+        var again = Page();
+        await Wait.UntilAsync(() => again.ShowForm && again.Workspace is not null, "this machine's choices");
+        Assert.Equal(("here", LaunchProtocol.AllowAll, ""), (again.Workspace!.Value, again.Permissions!.Value, again.WorkspaceNote));
+        ui.Post(() => again.SelectedMachine = again.Machines[1]);
+        await Wait.UntilAsync(() => again.Workspace?.Value?.StartsWith("there") == true, "the other machine's choices again");
+        Assert.Equal(("there-2", LaunchProtocol.Ask), (again.Workspace!.Value, again.Permissions!.Value));
     }
 
     [Fact]

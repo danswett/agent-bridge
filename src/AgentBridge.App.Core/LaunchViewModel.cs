@@ -344,6 +344,7 @@ public sealed partial class LaunchViewModel : Observable
         if (filling || value is null || value == field) { return; }
         field = value;
         Raise(name);
+        Remember(name, value);
         if (redraw) { Draw(); }
     }
 
@@ -429,8 +430,12 @@ public sealed partial class LaunchViewModel : Observable
         loading = false;
         // Another machine's choices: nothing picked on the last one carries over but the prompt.
         // What was picked on this one before is kept, for as far as it is still offered (Draw).
+        // Else what was remembered there from an earlier run (LaunchViewModel.Memory).
         if (next is not null && picked.TryGetValue(next.Key, out var p))
         {
+            seeded.Clear();
+            gone.Clear();
+            fresh = false;
             (resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope) =
                 (p.Resume, p.Agent, p.Workspace, p.Profile, p.Model, p.Effort, p.Context, p.Permissions, p.PermissionsSet, p.Scope);
         }
@@ -439,6 +444,9 @@ public sealed partial class LaunchViewModel : Observable
             resume = agent = workspace = profile = model = effort = context = permissions = null;
             permissionsSet = false;
             scope = "";
+            seeded.Clear();
+            gone.Clear();
+            fresh = true;
         }
         Raise(nameof(Title));
         Draw();
@@ -622,6 +630,7 @@ public sealed partial class LaunchViewModel : Observable
             }
             else
             {
+                if (fresh) { fresh = false; SeedMachine(machine); }
                 var away = sources.SelectMany(s => s.Resumable.Select(r => new Choice($"@{s.HostId}/{r.Id}", $"{r.Title} · on {s.MachineName}"))).ToList();
                 // The options can answer before the other machines do: a session picked from one
                 // on an earlier visit stays picked until they have, rather than becoming "New
@@ -635,21 +644,28 @@ public sealed partial class LaunchViewModel : Observable
                 var kind = resumed?.Agent ?? brought?.Session.Agent;
                 Agents = [.. o.Agents.Where(a => kind is null || a.Kind == kind).Select(a => new Choice(a.Id, a.Label))];
                 agent = Keep(Agents, agent, resumed?.Launcher ?? brought?.Session.Launcher ?? o.Defaults.Agent);
+                Checked(nameof(Agent), agent, kind is null);
                 var a = AgentOf(agent?.Value);
                 Workspaces = [.. o.Workspaces.Select(w => new Choice(w.Label, w.Isolate == true ? $"{w.Label} (new worktree)" : w.Label))];
                 workspace = Keep(Workspaces, workspace, o.Defaults.Workspace);
+                Checked(nameof(Workspace), workspace, resumed is null && o.Workspaces.Count > 0);
                 // Profile, model, effort and context were picked for an agent: another agent starts
-                // from its own defaults.
+                // from what was remembered for it on this machine, else its own defaults.
                 var same = scope == (a?.Id ?? "");
                 scope = a?.Id ?? "";
+                var (m0, e0, c0) = same ? (model, effort, context) : SeedAgent(a?.Id);
                 Profiles = a?.Profiles is { } ps ? [new Choice(AgentDefault, "Default profile"), .. ps.Select(p => new Choice(p, p))] : [];
                 profile = Keep(Profiles, same ? profile : null, a?.Defaults?.Profile ?? AgentDefault);
-                (Models, model, ShowModel) = Axis(a?.Models, a?.Defaults?.Model, same ? model : null);
-                (Efforts, effort, effortOffered) = Axis(a?.Efforts, a?.Defaults?.Effort, same ? effort : null);
-                (Contexts, context, contextOffered) = Axis(a?.Contexts, a?.Defaults?.Context, same ? context : null);
+                (Models, model, ShowModel) = Axis(a?.Models, a?.Defaults?.Model, m0);
+                (Efforts, effort, effortOffered) = Axis(a?.Efforts, a?.Defaults?.Effort, e0);
+                (Contexts, context, contextOffered) = Axis(a?.Contexts, a?.Defaults?.Context, c0);
+                Checked(nameof(Model), model, ShowModel);
+                Checked(nameof(Effort), effort, effortOffered);
+                Checked(nameof(Context), context, contextOffered);
+                // Allow all unless Ask was picked (rule 4): the host's default no longer decides.
                 if (!permissionsSet || permissions is null)
                 {
-                    permissions = PermissionChoices.First(p => p.Value == (o.Defaults.Permissions == LaunchProtocol.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask));
+                    permissions = PermissionChoices.First(p => p.Value == LaunchProtocol.AllowAll);
                     permissionsSet = true;
                 }
                 ShowResume = o.Resumable.Count > 0 || away.Count > 0;
@@ -669,6 +685,7 @@ public sealed partial class LaunchViewModel : Observable
         finally { filling = false; }
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
+            nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote),
             nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
