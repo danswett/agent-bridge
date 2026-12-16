@@ -22,16 +22,17 @@ public static class LocalApi
         RemoteAuthorization? authorization = null, AgentCredentials? credentials = null, AgentBridge.Host.Lite.ILiteSender? lite = null, AgentBridge.Host.Fleet.FleetList? fleet = null,
         AgentAuditLog? audit = null, TimeProvider? auditTime = null, AgentPipeLaunch? agentLaunch = null,         SamePcPinHandoff? samePcPin = null, AgentPipeLaunch? grantLaunch = null, FleetStopCommands? fleetStop = null, FleetResumeCommands? fleetResume = null,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null, ScriptAdmission? scriptAdmission = null, ClaudeApprovalWait? approvalWait = null,
-        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null, KeeperRegisterOp? keeperRegister = null, KeeperSessionOp? keeperSession = null, KeeperQuestionOp? keeperQuestion = null) =>
+        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null, KeeperRegisterOp? keeperRegister = null, KeeperSessionOp? keeperSession = null, KeeperQuestionOp? keeperQuestion = null,
+        HostMeter? meter = null) =>
                 Handler(sessions, control, callers, log, authorization, credentials,
-                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers, keeperRegister, keeperSession, keeperQuestion);
+                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers, keeperRegister, keeperSession, keeperQuestion, meter);
 
     static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log,
         RemoteAuthorization? authorization, AgentCredentials? credentials, AgentBridge.Host.Lite.ILiteSender? lite, AgentBridge.Host.Fleet.FleetList? fleet,
         AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop, FleetResumeCommands? fleetResume,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait,
         Func<string, JsonElement, Func<bool>, object>? priority, Func<JsonElement, object>? inbox, InboxReadOps? mailbox, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers,
-        KeeperRegisterOp? keeperRegister, KeeperSessionOp? keeperSession, KeeperQuestionOp? keeperQuestion) => async (channel, op, data) =>
+        KeeperRegisterOp? keeperRegister, KeeperSessionOp? keeperSession, KeeperQuestionOp? keeperQuestion, HostMeter? meter) => async (channel, op, data) =>
     {
         try
         {
@@ -69,6 +70,12 @@ public static class LocalApi
                 actual => credentials.FleetGrant.CheckDispatch(actual, request));
         }
         if (op is "launches.status" or "launches.list") { return sessions.LaunchStatus(data, op == "launches.list"); }
+        // B1 (#7696): counts only, for any same-user pipe caller (agents included), as launches.status; never over the relay.
+        if (op == HostMeter.Op)
+        {
+            if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any()) { throw new ArgumentException($"{op} takes {{}}"); }
+            return meter?.Snapshot() ?? throw new InvalidOperationException($"refused: {op} isn't available on this host");
+        }
         if (op == FleetRoleLaunchSettings.Op)
         {
             var caller = callers.Classify(channel, fresh: true);

@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Inbox.Keeper;
@@ -40,6 +42,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         public volatile bool SpawnFailed;
         // The launch's slot proof went stale before its keeper was spawned: refused with the proof's words, nothing started.
         public volatile string? Refusal;
+        // A resume's: the suspended session its keeper loads.
+        public string? Resume { get; init; }
     }
 
     // The keeper starts Copilot and ACP negotiates before it can name a session; past this the launch answers unconfirmed.
@@ -50,6 +54,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public TimeSpan SweepAfter { get; init; } = HeadlessLaunch.RegistrationGrace;
     // What the sweep waits on before it runs (tests release it); by default SweepAfter.
     internal Func<Task>? SweepDelay { get; init; }
+    // How long a resumed keeper has to load and name its session again (Chief, Dec 15: two minutes each, one at a time).
+    public TimeSpan ResumeWait { get; init; } = TimeSpan.FromMinutes(2);
+    // A suspended session that was not resumed (session, why): the host pushes it, in its own words.
+    public Action<string, string>? ResumeFailed { get; set; }
 
     // A session's keeper channel (L4): StopOptions.InboxEnd and the inbox's wake reach the keeper through it.
     public KeeperChannels Channels { get; }
@@ -219,7 +227,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (!pending.TryGetValue(request, out var waiting)) { throw new InvalidOperationException("no launch is waiting for this keeper"); }
         var start = waiting.Start;
-        var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model);
+        var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model, waiting.Resume);
         // The source's slot proof, checked again last thing: stale now, no keeper is started and the launch is refused (it answers that itself,
         // so it is not told Ended, which means a keeper that was started) (#7338 follow-up).
         if (start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))
@@ -242,9 +250,111 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
+        if (waiting.Resume is null) { KeepSpawn(start); }
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
+    }
+
+    // What a keeper was spawned with, kept for a resume after an app update: the folder, permissions, model and depth only (the environment,
+    // the account's token and the agent credential are made again then, never written). Best effort: one not kept is not resumed.
+    string SpawnFile(Guid key) => Path.Combine(root, "launches", key.ToString("N") + ".json");
+
+    void KeepSpawn(HeadlessStart start)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, "launches"));
+            var json = new JsonObject { ["cwd"] = start.Directory, ["model"] = start.Model, ["allowAll"] = start.AllowAll, ["depth"] = start.Depth };
+            File.WriteAllText(SpawnFile(start.Key), json.ToJsonString());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { log($"launch {start.Key.ToString("D")[..8]}: its spawn settings could not be kept, so an app update cannot resume it: {e.GetType().Name}"); }
+    }
+
+    HeadlessSuspended? ReadSpawn(Guid key, string session)
+    {
+        try
+        {
+            var json = JsonNode.Parse(File.ReadAllText(SpawnFile(key)));
+            return json?["cwd"]?.GetValue<string>() is { } cwd && Path.IsPathFullyQualified(cwd) && json["allowAll"]?.GetValue<bool>() is { } allowAll
+                && json["depth"]?.GetValue<int>() is { } depth and (0 or 1)
+                ? new(key, session, cwd, json["model"]?.GetValue<string>() is { Length: > 0 } model ? model : null, allowAll, depth) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return null; }
+    }
+
+    // The launches an app update suspended, each with its spawn settings; one whose settings were not kept is given up here.
+    public IReadOnlyList<HeadlessSuspended> Suspended()
+    {
+        if (Existing() is not { } current) { return []; }
+        var found = new List<HeadlessSuspended>();
+        foreach (var (key, session) in current.SuspendedLaunches())
+        {
+            if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
+        }
+        return found;
+    }
+
+    // One suspended launch: a keeper spawned at a fresh nonce loads the session (--resume), registers and names it again within ResumeWait.
+    public async Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
+    {
+        if (Launch() is not { } headless) { return Failed("no inbox store is open"); }
+        var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
+        if (!pending.TryAdd(start.Key, waiting)) { return Failed("its launch is already starting"); }
+        var nonce = Guid.NewGuid();
+        bool started;
+        try { started = await headless.ResumeAsync(start.Key, nonce, ct); }
+        catch
+        {
+            // The row was not changed (or only its nonce): it stays suspended, for the next host start.
+            pending.TryRemove(new(start.Key, waiting));
+            throw;
+        }
+        if (!started)
+        {
+            pending.TryRemove(new(start.Key, waiting));
+            return Failed("its keeper could not be started", nonce);
+        }
+        var until = clock() + ResumeWait;
+        while (!waiting.Session.Task.IsCompleted)
+        {
+            await Task.WhenAny(waiting.Session.Task, Task.Delay(KeeperCheck, ct));
+            if (waiting.Session.Task.IsCompleted) { break; }
+            var why = waiting.Keeper is { } keeper && alive is not null && !alive(keeper) ? "its keeper ended without loading the session"
+                : clock() >= until ? $"it was not loaded within {ResumeWait.TotalSeconds:0} s" : null;
+            // A commit that won the race (Committed removes it first) is a resume, not a failure.
+            if (why is not null && pending.TryRemove(new(start.Key, waiting))) { return Failed(why, nonce); }
+        }
+        return null;
+
+        string Failed(string why, Guid? at = null) { GiveUpResume(start.Key, session, why, at); return why; }
+    }
+
+    public void GiveUpResume(Guid key, string session, string reason) => GiveUpResume(key, session, reason, null);
+
+    // From the resume's nonce, or a still-suspended row's (taken now): marked resume-failed, so it is never loaded again. A keeper that
+    // registered meanwhile is ended. Another state having won (resumed, given up) changes nothing.
+    void GiveUpResume(Guid key, string session, string reason, Guid? nonce)
+    {
+        bool marked;
+        try
+        {
+            var current = Existing();
+            marked = current is not null && (nonce is { } at && current.FailResume(key, at)
+                || current.Launch(key) is { Suspended: true } && Guid.NewGuid() is var fresh && current.Resume(key, fresh) && current.FailResume(key, fresh));
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            log($"{KeeperServe.ResumeFailedCode} launch {key.ToString("D")[..8]}: its suspended row could not be marked ({e.GetType().Name}); {reason}");
+            marked = false;
+        }
+        if (!marked) { return; }
+        log($"{KeeperServe.ResumeFailedCode} launch {key.ToString("D")[..8]}: session {session[..Math.Min(8, session.Length)]} was not resumed after the app update: {reason}");
+        _ = Channels.EndAsync(session, CancellationToken.None).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        try { File.Delete(SpawnFile(key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        try { ResumeFailed?.Invoke(session, reason); }
+        catch (Exception e) { log($"launch {key.ToString("D")[..8]}: its session's error could not be raised: {e.GetType().Name}"); }
     }
 
     // A launch past CommitWait: once its keeper is gone without naming a session, the launch is told (HeadlessStart.Ended) and forgotten.

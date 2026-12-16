@@ -230,6 +230,9 @@ progress pushes often. So a push to a draft PR runs, in CI:
   `Network` or `HomeAssistantIntegration` tests);
 - the catalog check (the plan job);
 - the silent-revert guard (#4465), a warning-only step of that job;
+- the machine-name scan (`machine-name-scan`, Chief rule Dec 15), a step of that job on every pull request and main
+  push: a line the change adds that names a fleet machine (MachineNameScanTests' and NeutralMachineNameTests' rules)
+  fails the plan with its file:line, in about a minute;
 - actionlint (Workflow lint) when a workflow changes.
 
 There's nothing on Windows, no browsers, no CodeQL and no dependency review, and the
@@ -368,7 +371,7 @@ manual rehearsal to the automated tests.
 
 Every suite requires `validation_plan: native` or `ha-compatibility`; missing or unknown values fail the catalog check.
 This reports scope only (`validationPlan` in selected/skipped suite JSON): no selection, ring, command, job or gate changes.
-The six HA-only suites are `homeassistant`, `ha-integration`, `ha-contract-drift`, `ha-contract-fixtures`, `migrate-rollback` and `shadow-soak`; shared rehearsal and native checks remain `native`.
+The five HA-only suites are `homeassistant`, `ha-integration`, `ha-contract-drift`, `ha-contract-fixtures` and `migrate-rollback`; shared rehearsal and native checks remain `native`.
 
 One selector, `tools/AgentBridge.Quality` (`agent-bridge-quality select`), serves both ring 0 on a
 laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a change needs. Its
@@ -845,7 +848,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    Green evaluator/bot credit is insufficient; missing proof holds the PR.
    Reader requirements below describe policy, not complete technical enforcement.
    - **PR size cap (machine-enforced):** `size_cap` in [`merge-rule.yml`](merge-rule.yml)
-     sets sensitive soft/hard 400/460 and non-sensitive 800/920 WHOLE (trial to Dec 8).
+     sets sensitive soft/hard 400/520 and non-sensitive 800/920 WHOLE (owner Dec 15: sensitive
+     builders target 460 and aim for 250-400; do not split below 200; grants only for
+     deletion-heavy or mechanical changes).
      WHOLE is additions plus deletions against the merge base, including tests/docs/carried
      unmerged work, not per-push totals. Main-merge lines are excluded by the three-dot
      comparison; the body must separate them and readers read the own delta.
@@ -1413,7 +1418,7 @@ unlisted class lands there and is never dropped. Small projects are listed whole
 `agent-bridge-quality shard-filter --plan FILE --project P --shard I` prints `none`, `all` or the filter, and `--check` reads the plan alone. **An empty shard prints
 `none` and is skipped, never run:** `dotnet test` reads an empty `--filter` as no filter at all, so it would run every test. **What the plan must keep true, refused
 when it is read:** no class in two lists, no two classes in different shards whose terms match each other's tests, case aside (they would run twice), no class name the
-filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download all four `coverage-windows-latest-N` artifacts, N=1..4, into separate shard directories under DIR), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. Linux's plan (`quality/test-shards.json`, four shards), regenerated Dec 11 from main run 48884344756: 10,277 s of serial Windows test time becomes 2,489, 2,481, 2,489 and 2,819 s per shard; that run did not test HomeAssistant, Host.Core, Roster or Hooks, so their entries are kept from the first plan (run 45303208572). **Windows x64 runs its own nine-shard plan** (`quality/test-shards-windows.json`, owner P0 Dec 12: `product-test-shards --of 9 --plan quality/test-shards-windows.json`; six shards from #7095 until then), generated with `shard-plan --shards 9` from main run 49075774981's `coverage-windows-latest-1..6` TRX (every test project ran): 7,740 s of serial test time becomes 844, 833, 807, 829, 1,048, 805, 891, 875 and 807 s per shard. The heaviest shard holds classes of about 600 s (for example `PlanCommandTests`) that a plan can't split. `shard-verify` checks both plans; `CiPlan.ProductShards`, `product-shard-gate` and the matrix agree on each OS's count. **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s first Linux shard (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. **The remainder guard (audit B2, #6331).** The plan rots: by Dec 11, 497 new unlisted classes had piled into the remainder (46.6% of methods), and shard 4's p90 neared the job timeout. CI passes `--max-remainder-share 0.4 --fail-remainder-share 0.6`: shard-verify counts the methods only the remainder runs, and above 40% prints a `::warning::` naming the share, the counts and the fix (regenerate the plan with `shard-plan` from a recent main run's `coverage-windows-latest-N` TRX) but passes, so drift never turns main red on an unrelated merge; only above 60%, where the remainder would outrun its timeout anyway, does it fail. Without the options nothing is checked. Automatic plan refresh remains a later piece; the shard legs and missing/skipped-shard rejection through `product-complete` and `quality-gate` are active.
+filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download all four `coverage-windows-latest-N` artifacts, N=1..4, into separate shard directories under DIR), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. Linux's plan (`quality/test-shards.json`, four shards), regenerated Dec 11 from main run 48884344756: 10,277 s of serial Windows test time becomes 2,489, 2,481, 2,489 and 2,819 s per shard; that run did not test HomeAssistant, Host.Core, Roster or Hooks, so their entries are kept from the first plan (run 45303208572). **Windows x64 runs its own nine-shard plan** (`quality/test-shards-windows.json`, owner P0 Dec 12: `product-test-shards --of 9 --plan quality/test-shards-windows.json`; six shards from #7095 until then), regenerated Dec 15 with `shard-plan --shards 9` from main runs 49695853555 and 49692295258 (all nine `coverage-windows-latest-N` TRX of each; every test project ran): per run, 7,127 s of serial test time becomes 796, 781, 764, 749, 923, 761, 772, 739 and 842 s per shard, where the Dec 12 plan (from run 49075774981) gave 683 to 1,067 s on the same runs. Shards 5 to 8 of those runs were self-hosted, so their classes weigh a little heavy. The heaviest shard holds classes of about 600 s (for example `PlanCommandTests`) that a plan can't split. `shard-verify` checks both plans; `CiPlan.ProductShards`, `product-shard-gate` and the matrix agree on each OS's count. **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s first Linux shard (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. **The remainder guard (audit B2, #6331).** The plan rots: by Dec 11, 497 new unlisted classes had piled into the remainder (46.6% of methods), and shard 4's p90 neared the job timeout. CI passes `--max-remainder-share 0.4 --fail-remainder-share 0.6`: shard-verify counts the methods only the remainder runs, and above 40% prints a `::warning::` naming the share, the counts and the fix (regenerate the plan with `shard-plan` from a recent main run's `coverage-windows-latest-N` TRX) but passes, so drift never turns main red on an unrelated merge; only above 60%, where the remainder would outrun its timeout anyway, does it fail. Without the options nothing is checked. Automatic plan refresh remains a later piece; the shard legs and missing/skipped-shard rejection through `product-complete` and `quality-gate` are active.
 
 **Product shards (hosted activation).** `agent-bridge-quality product-test-shards --target FILE --shard I --of N` uses the existing
 `shard-filter --of` contract per selected test assembly, intersects the ring filter, and never starts a `none` choice. It runs one-project filters in
@@ -1560,9 +1565,13 @@ unset or non-`true` keeps all Ubuntu shards hosted without changing Windows rout
 No variable or provisioning is changed here. Windows on Arm and the entire `app` job stay hosted.
 
 **Main control-plane priority** ([issue 6146](https://github.com/danswett/agent-bridge/issues/6146)):
-main push `plan` and Merge rule's `backstop` require
+main push `plan`, `quality-gate` and Merge rule's `backstop` require
 `[self-hosted, windows, x64, ab-ci, ab-ci-main]` when `AB_CI_SELF_HOSTED=true`.
-They do not wait for hosted PR capacity or the hosted inventory job. PR planning stays hosted;
+They do not wait for hosted PR capacity or the hosted inventory job. `quality-gate` holds only `github.token`
+(Eng, Dec 14: a self-hosted job holds no secret and runs only for a push to main); before that move it queued
+about 27 min behind a merge burst's hosted jobs while `main_green` waited on it. Its steps are pwsh, which both
+pools have. On main's pool a failure builds the waiver in a clean workspace through the runner's NuGet mirror.
+PR gates and `app-gate` stay hosted. PR planning stays hosted;
 the App-key-bearing `evaluate` job also stays on a fresh GitHub-hosted `ubuntu-latest` machine.
 Runner labels do not prevent same-repository PR workflows from selecting persistent runners.
 Main-only checkout, workspace cleaning and the protected environment do not remove earlier job state.
@@ -1589,6 +1598,7 @@ shell settings in `CachePolicy.PlanningScripts`. Those scripts disable servers o
 entrypoint and invoke only the prebuilt Quality DLL afterwards. New or modified scripts, including
 variable-held executables without literal `dotnet` text, require cleanup until the whole script is
 reviewed and its fingerprint deliberately updated. Line endings and outer whitespace are normalized.
+`quality-gate` (a push to main) follows the same contract, with its scripts fingerprinted beside planning's.
 Other reused jobs still require final cleanup.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
@@ -1674,6 +1684,10 @@ start within about a minute; a queue that grows is the signal to add runners or 
   whole solution's test step comes too close to its 20 minute limit. Nothing has to be set on a machine;
   `AB_TEST_THREADS` (1 to 999) overrides N, and any other value fails the step. Hosted runs are unchanged, and no other
   step of the job is capped by this.
+  A self-hosted Linux runner (`ab-ci-linux`, #7594) can't read physical cores or those folders, and three projects
+  at full width per runner timed out real-time test backstops there. Its shard runs one project at a time, and each
+  test host gets `DOTNET_PROCESSOR_COUNT` = the CPUs .NET sees (cgroup quota and affinity applied) divided by the
+  `Runner.Listener` processes on the host, never under 1 or over 4. `AB_TEST_THREADS` overrides it as on Windows.
 
 `ProductTrx.Read` in `tools/AgentBridge.Quality` is the reusable native reader/classifier
 for `product-test-retry`, now called directly by `ci.yml`'s hosted ARM leg. Sharded legs
@@ -1872,7 +1886,7 @@ sets review depth by risk, effective 2026-11-05 12:27 PT:
 
 | What the PR touches | Required review |
 |---|---|
-| A `sensitive_paths` match in [`merge-rule.yml`](merge-rule.yml), a security title or label, or production auth, delivery or lifecycle code | **ENTIRE:** every resulting file, read to EOF after CI is green |
+| A `sensitive_paths` match in [`merge-rule.yml`](merge-rule.yml), a security title or label, or production auth, delivery or lifecycle code | **ENTIRE:** every resulting file, read to EOF |
 | Other production code, at first review | **FULL:** the diff plus every changed file in full |
 | A re-push after a CLEAN review | **Delta:** the diff since the last CLEAN head, plus a whole read of only the files touched since |
 | A test-only or docs-only re-push | Delta only |
@@ -1886,6 +1900,11 @@ Reduced depth alone carries neither CI nor a commit status. Copilot and Codex
 are optional everywhere; never request, wait for or depend on them.
 Every head needs the required CI/checks, finding dispositions, resolved threads and
 its own posted independent receipts. Retained evidence belongs in those receipts.
+A reader may post an exact-head receipt while that head's CI is still pending (Chief
+override, 2026-12-15 20:49 PT); only the "after CI is green" ordering is gone. The
+receipt names that exact head, and a new push voids it; retained evidence can only
+support a new receipt naming the new head. Merge still needs every required check
+green plus merge-rule; a receipt never substitutes for CI.
 Quality classifies sensitivity with the evaluator: one ordinary family, two sensitive
 families; both read security-subject docs in full and verdicts name the exact head.
 
@@ -2021,7 +2040,8 @@ but no `auto_arm.last_slice_label` (`last-slice`); when either receipt present (
 `independent-review-2`) isn't clean, or an unresolved review thread's first comment
 contains `P1`; for a new, copied or renamed-in `.ps1`, or a `.ps1` edit that adds lines; over 460
 WHOLE (additions plus deletions), or 600 for a fix round (an allowed poster's receipt on an earlier
-commit of `history`), never more; on a hold label; and, for a sensitive change (a
+commit of `history`), each lowered to merge-rule's `size_cap` hard limit for the change's class
+(520 for a sensitive change), never more; on a hold label; and, for a sensitive change (a
 `sensitive_paths` match on a current or previous path, or merge-rule's security marks), unless
 both receipts are clean. Clean is matched positively (fail closed): state success, a description
 starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
@@ -2474,9 +2494,9 @@ so the name reads `unknown`.
 
 ## 6. The lab: disposable machines
 
-Today `build/rehearsal-azure-vmw.ps1` and `build/shadow-soak-vm.ps1` build and drive two
+Today `build/rehearsal-azure-vmw.ps1` builds and drives two
 Windows VMs well: idempotent, `az vm run-command` instead of SSH, snapshots, auto-shutdown,
-one secret DPAPI-protected. The lab generalizes them rather than replacing them.
+one secret DPAPI-protected. The lab generalizes it rather than replacing it.
 
 The contract agreed on #357 and #736 (ownership, v1 and v2 coverage, `result.json`, outcomes,
 lifecycle, evidence) and what of it exists are in [lab/README.md](lab/README.md), which wins
@@ -2601,14 +2621,14 @@ State (2026-11-04): the lab's contract is agreed and written down
 2 and 4. SRE owns the fleet, images, lab environment, PPE, cut and promotion they feed
 (#590, #451). Built: the nightly flake hunt (item 6, #509). Partial: a
 draft of item 1's provisioning step that refuses to apply, checked against a stand-in `az`
-(`lab-scripts`); `lab-e2e-agents` only as the shadow soak. Unbuilt: the rest of items 1–5.
+(`lab-scripts`). Unbuilt: the rest of items 1–5.
 What blocks the first run is listed in [lab/README.md §10](lab/README.md#10-before-anything-runs).
 
 1. `quality/lab/`: fleet, `run.ps1` and the `lab` OIDC environment, starting from the
    rehearsal scripts. Add Linux, Arm64 and Windows 10.
 2. Simulated agents (`tests/AgentBridge.AgentSim`) and `lab-e2e-simulated` on every OS.
 3. `agent-drift` nightly.
-4. `lab-e2e-agents`: the soak driver as a scenario runner on test accounts.
+4. `lab-e2e-agents`: a scenario runner for the real agents on test accounts.
 5. `perf-host` corpus replay and `perf-relay-load` on staging; `relay-dast`; fuzz targets.
 6. The flake record (the nightly flake hunt, done in #509, read each Monday in the weekly
    report on #357) and the selection-miss report.
