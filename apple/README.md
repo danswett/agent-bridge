@@ -40,6 +40,8 @@ the connected host offers them, such as a capable remote Windows host.
 - Both approval views show the literal message, including Markdown fences.
   Hidden characters and right-to-left text appear as escapes. A CRLF still
   triggers the hidden-character warning. PowerShell look-alikes stay visible.
+  The warnings also recognize characters already escaped by the host. The
+  card keeps each escape as written and flags an absent approval message.
 - Structured questions/approvals, replies and two-step stop. An uncertain action
   remains bound to its original UUID and host process; reconnect never silently
   sends a fresh press. A delivered composer reply removes only its sent prefix
