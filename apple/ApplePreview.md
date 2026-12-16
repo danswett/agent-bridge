@@ -11,3 +11,7 @@ A session can keep its accepted messages in memory while the host holds them. Qu
 ## Conversation input
 
 Return sends on Mac and Shift-Return inserts a line. Return adds a line on iPad and iPhone. Command-Return sends on both platforms. The microphone writes only to the current, unchanged draft. Stop inserts words. Cancel discards them. The composer is connected to sessions in a separate change.
+
+## Previous and pending messages
+
+Load older turns from the connected host in pages. A pending message can show the reason it is waiting. Use Refresh queue for current status or Show full message on hosts that offer it. Hide copy affects only the local copy. A message leaving the queue does not prove delivery.
