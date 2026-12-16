@@ -963,6 +963,10 @@ public sealed partial class HostManager
     string? stoppedMarker;
     bool stopPossiblyAccepted;
     (int Pid, DateTimeOffset? Started)? stoppingHost;
+    // Every stop begun, refused or not: what a start owed from an earlier stop checks, so a later stop (a person's, in
+    // Settings) is never undone by it (#7819).
+    int stops;
+    public int Stops => Volatile.Read(ref stops);
 
     // hold: gives up the wait for the probes only, before anything is stopped. host: the host this
     // profile ran when an update began (its pid, and when it started), which must not outlive a stop
@@ -976,6 +980,7 @@ public sealed partial class HostManager
         lock (lifecycle)
         {
             (starts, startsCancel) = (startsCancel, new CancellationTokenSource());
+            Interlocked.Increment(ref stops);
             generation = startsCancel.Token;
             if (recovery is not null) { recovery.Stopped = new(recovery.Ownership is { Stopped: true } owner ? owner.Id : recovery.Stopped?.Marker, recovery.Stopped?.Host, generation); }
             waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, hold);
