@@ -29,8 +29,11 @@ internal sealed class LaunchProvenance
     // frees a reservation its host crashed on. A proven failure releases it at once (ReleaseFleetReservation).
     public static readonly TimeSpan FleetReservationLifetime = TimeSpan.FromMinutes(40);
 
-    public LaunchProvenance(string? path, Action<string> log, Action? committed = null)
+    readonly Action<TimeSpan>? wait;
+
+    public LaunchProvenance(string? path, Action<string> log, Action? committed = null, Action<TimeSpan>? wait = null)
     {
+        this.wait = wait;
         this.path = path;
         this.log = log;
         this.committed = committed;
@@ -400,7 +403,10 @@ internal sealed class LaunchProvenance
         {
             var bytes = JsonSerializer.SerializeToUtf8Bytes(origins, Json);
             if (bytes.Length > MaxBytes) { throw new IOException("launch provenance exceeds its size limit"); }
-            TransactionScratch.Write(path, bytes, MaxBytes + 4096, sharedFolder: true);
+            // #7801: a scanner or indexer briefly holding the file failed this one write, and the latch below then refused every
+            // launch until the host restarted. The write is a fresh temporary file and one rename, so it is tried again for the
+            // bounded wait the answer ledger uses (#1389); a failure that outlasts it still latches.
+            AttemptLedger.Transient(() => { TransactionScratch.Write(path, bytes, MaxBytes + 4096, sharedFolder: true); return 0; }, wait);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
