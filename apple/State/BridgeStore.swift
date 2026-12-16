@@ -25,7 +25,8 @@ struct SessionEntry: Identifiable {
 final class BridgeStore {
     private(set) var hosts: [HostStore] = []
     private(set) var roster: [RelayMachine] = []
-    private(set) var remoteStatus = "Not signed in"
+    private(set) var relayState: RelayState = .inactive("Not signed in")
+    var remoteStatus: String { relayState.status }
     private(set) var account: RelayAccount?
     private(set) var signInCode: RelayDeviceCode?
     private(set) var signInStatus: String?
@@ -69,7 +70,9 @@ final class BridgeStore {
     var suspended: Bool { deferredSignIn.suspended }
 
     @ObservationIgnored private var relay: RelayBridge?
-    @ObservationIgnored private var relayTask: Task<Void, Never>?
+    private var relayTask: Task<Void, Never>?
+    var followingRelay: Bool { relayTask != nil }
+
     @ObservationIgnored private var signInTask: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var signInGeneration = UUID()
@@ -124,6 +127,10 @@ final class BridgeStore {
         entries.map(\.session)
     }
 
+    var localConnectionStatus: String? {
+        hosts.first(where: \.isLocal)?.status
+    }
+
     var connectionStatus: String {
         if isFixture {
             return "Demo fixture · simulated actions · no live hosts"
@@ -133,9 +140,16 @@ final class BridgeStore {
         }
         let connected = canonicalHosts.filter(\.isLive).count
         if connected > 0 {
-            return "\(connected) \(connected == 1 ? "machine" : "machines") connected · \(entries.count) sessions"
+            let count = entries.count
+            return "\(connected) \(connected == 1 ? "machine" : "machines") connected · \(count) \(count == 1 ? "session" : "sessions")"
         }
-        return hosts.first?.status ?? remoteStatus
+        if let local = hosts.first(where: \.isLocal) {
+            return local.isRunning ? "\(local.status) · \(remoteStatus)" : remoteStatus
+        }
+        if let running = hosts.first(where: \.isRunning) {
+            return "\(running.name) · \(running.status)"
+        }
+        return remoteStatus
     }
 
     private var preferenceScope: String {
@@ -188,7 +202,6 @@ final class BridgeStore {
         disconnect()
         isSample = false
         isFixture = false
-        hasRosterSnapshot = false
         loadPreferences()
         #if os(macOS)
             let chosenProfile = profile
@@ -231,7 +244,7 @@ final class BridgeStore {
             if let account {
                 startRelay(account)
             } else {
-                remoteStatus = "Sign in to connect your other machines"
+                relayState = .inactive("Sign in to connect your other machines")
             }
         } catch {
             account = nil
@@ -244,7 +257,7 @@ final class BridgeStore {
             launchDrafts = [:]
             hosts.removeAll { !$0.isLocal }
             roster = []
-            remoteStatus = BridgeShownError.sentence(for: error)
+            relayState = .inactive(BridgeShownError.sentence(for: error))
         }
     }
 
@@ -258,7 +271,8 @@ final class BridgeStore {
             Task { await old.disconnect() }
         }
         hosts.forEach { $0.stop() }
-        remoteStatus = "Disconnected"
+        hasRosterSnapshot = false
+        relayState = .inactive("Disconnected")
     }
 
     func suspend() {
@@ -360,7 +374,7 @@ final class BridgeStore {
                 try credentials.signOut(at: activeOrigin)
             }
         } catch {
-            remoteStatus = BridgeShownError.sentence(for: error)
+            relayState = .inactive(BridgeShownError.sentence(for: error))
             signInStatus = "Couldn’t remove your saved sign-in. Try signing out again."
             return
         }
@@ -386,7 +400,6 @@ final class BridgeStore {
         pinned = []
         manualOrder = []
         selectedMachine = nil
-        remoteStatus = "Signed out"
         connect()
     }
 
@@ -394,6 +407,7 @@ final class BridgeStore {
         let token = generation
         let address = relayAddress
         let name = deviceName
+        relayState = .opening
         relayTask = Task {
             guard !Task.isCancelled, token == generation else { return }
             // Keychain failures need an explicit retry. Repeating the access
@@ -402,26 +416,34 @@ final class BridgeStore {
             do {
                 identity = try credentials.identityForConnection(at: address, accountID: account.accountId)
             } catch {
-                remoteStatus = BridgeShownError.sentence(for: error)
+                relayState = .inactive(BridgeShownError.sentence(for: error))
                 relayTask = nil
                 return
             }
             var delay = 1
+            var handshake = RelayHandshakeRetries()
             while !Task.isCancelled, token == generation {
                 do {
                     let kind = "app"
                     let connection = try RelayBridge(relay: address, account: account, identity: identity, name: name, kind: kind)
                     relay = connection
-                    remoteStatus = "Connecting to relay…"
                     let events = try await connection.connect()
                     try Task.checkCancellation()
                     guard token == generation else { await connection.disconnect(); return }
                     delay = 1
-                    remoteStatus = "Signed in as \(account.login)"
+                    relayState = .discovering
                     for try await event in events {
                         guard token == generation else { await connection.disconnect(); return }
                         switch event {
-                        case let .presence(machines): applyPresence(machines, connection: connection)
+                        case let .presence(machines):
+                            handshake = RelayHandshakeRetries()
+                            relayState = .roster(known: machines.count, online: machines.filter(\.online).count)
+                            applyPresence(machines, connection: connection)
+                        case .pendingApproval:
+                            hasRosterSnapshot = false
+                            relayState = .pendingApproval
+                            roster = []
+                            hosts.filter { !$0.isLocal }.forEach { $0.stop() }
                         }
                     }
                     throw RelayError.disconnected
@@ -433,8 +455,14 @@ final class BridgeStore {
                     }
                     guard token == generation else { return }
                     relay = nil
+                    hasRosterSnapshot = false
                     hosts.filter { !$0.isLocal }.forEach { $0.stop() }
-                    remoteStatus = BridgeShownError.reconnectingStatus(for: error)
+                    if let refusal = error as? RelayCloseError, !handshake.allowsRetry(after: refusal) {
+                        relayState = .inactive(BridgeShownError.sentence(for: refusal))
+                        relayTask = nil
+                        return
+                    }
+                    relayState = .retrying(BridgeShownError.reconnectingStatus(for: error))
                 }
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                 delay = min(delay * 2, 30)

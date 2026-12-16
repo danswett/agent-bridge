@@ -24,18 +24,29 @@ struct ConnectionView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Connection") {
-                    Text(store.connectionStatus)
-                    if !store.isSample {
-                        Text(store.remoteStatus).font(.caption).foregroundStyle(.secondary)
+                Section {
+                    if store.isSample || store.isFixture {
+                        Text(store.connectionStatus)
+                    } else {
+                        LabeledContent("Relay", value: store.remoteStatus)
+                        if let local = store.localConnectionStatus {
+                            LabeledContent("Local host", value: local)
+                        }
+                        ForEach(store.hosts.filter { !$0.isLocal && $0.isRunning }) { host in
+                            LabeledContent(host.name, value: host.status)
+                        }
                     }
                     if let cacheStatus = store.cacheStatus {
                         Text(cacheStatus).font(.caption).foregroundStyle(.secondary)
                     }
-                    Button("Reconnect", action: connect).disabled(store.isSigningIn || store.isFixture)
-                    if store.isLive || store.isConnecting {
-                        Button("Disconnect", action: store.disconnect).disabled(store.isFixture)
+                    HStack {
+                        Button("Reconnect", action: connect)
+                        if store.followingRelay || store.hosts.contains(where: \.isRunning) {
+                            Button("Disconnect", action: store.disconnect)
+                        }
                     }
+                    .buttonStyle(.bordered)
+                    .disabled(store.isSigningIn || store.isFixture)
                 }
                 Section("GitHub account") {
                     if let account = store.account {

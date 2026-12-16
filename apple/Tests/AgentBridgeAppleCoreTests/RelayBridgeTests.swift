@@ -26,6 +26,8 @@ private actor MockRelaySocket: RelaySocket {
     let presenceBeforeReady: Bool
     let replyToHandshake: Bool
     let wrongHostKey: Bool
+    let earlyMessage: [String: JSONValue]?
+    nonisolated let closeCode: Int?
     private(set) var isClosed = false
     private(set) var proofAccepted = false
     private(set) var requestIDs: [Int] = []
@@ -41,7 +43,8 @@ private actor MockRelaySocket: RelaySocket {
 
     init(mode: Mode = .echo, wrongAccount: Bool = false, wrongReadyDevice: Bool = false,
          ready: Bool = true, presenceBeforeReady: Bool = false,
-         replyToHandshake: Bool = true, wrongHostKey: Bool = false)
+         replyToHandshake: Bool = true, wrongHostKey: Bool = false,
+         earlyMessage: [String: JSONValue]? = nil, closeCode: Int? = nil)
     {
         self.mode = mode
         self.wrongAccount = wrongAccount
@@ -50,6 +53,8 @@ private actor MockRelaySocket: RelaySocket {
         self.presenceBeforeReady = presenceBeforeReady
         self.replyToHandshake = replyToHandshake
         self.wrongHostKey = wrongHostKey
+        self.earlyMessage = earlyMessage
+        self.closeCode = closeCode
     }
 
     func makeBridge(identity: NoiseKeyPair = NoiseKeyPair()) -> RelayBridge {
@@ -67,6 +72,7 @@ private actor MockRelaySocket: RelaySocket {
             let json = try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
             switch json["t"]?.string {
             case "hello":
+                if !ready, closeCode != nil { close(); return }
                 guard json["token"]?.string == account.token, let pub = json["pub"]?.string else { throw RelayError.invalidMessage }
                 let publicKey = try RelayWire.unhex(pub)
                 clientPublicKey = publicKey
@@ -80,6 +86,7 @@ private actor MockRelaySocket: RelaySocket {
                                                       nonce: Data(repeating: 17, count: 32), accountID: account.accountId)
                 guard json["mac"]?.string == RelayWire.hex(expected) else { throw RelayError.invalidMessage }
                 proofAccepted = true
+                if let earlyMessage { try control(earlyMessage) }
                 if presenceBeforeReady {
                     try presence()
                 }
@@ -248,6 +255,75 @@ private actor MockRelaySocket: RelaySocket {
     #expect(await socket.proofAccepted)
     await bridge.disconnect()
     #expect(await socket.isClosed)
+}
+
+@Test(.timeLimit(.minutes(1))) func relayAcceptsALargeRosterBeforeReady() async throws {
+    let known = (1 ... 48).map { index in
+        JSONValue.object(["id": .string(String(format: "%032x", index)), "kind": .string("host"),
+                          "name": .string("Fixture machine \(index)"), "lastSeen": .string("2026-10-01T00:00:00Z")])
+    }
+    let roster: [String: JSONValue] = ["t": .string("presence"), "devices": .array([]), "known": .array(known)]
+    #expect(try JSONEncoder().encode(roster).count > RelayWire.maximumControlSize)
+    let socket = MockRelaySocket(earlyMessage: roster)
+    let bridge = await socket.makeBridge()
+    let events = try await bridge.connect()
+    var iterator = events.makeAsyncIterator()
+    guard case let .presence(machines) = try await iterator.next() else { Issue.record("Expected roster"); return }
+    #expect(machines.count == known.count)
+    #expect(machines.allSatisfy { !$0.online })
+    await bridge.disconnect()
+}
+
+@Test(.timeLimit(.minutes(1))) func relayStillBoundsPresenceAndOtherControls() async {
+    for (type, size) in [("presence", RelayWire.maximumFrameSize), ("unknown", RelayWire.maximumControlSize)] {
+        let socket = MockRelaySocket(earlyMessage: ["t": .string(type), "devices": .array([]),
+                                                    "padding": .string(String(repeating: "x", count: size))])
+        let bridge = await socket.makeBridge()
+        await #expect(throws: RelayError.invalidMessage) { try await bridge.connect() }
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) func relayRefusesUnreadableApprovalStatusBeforeAdmittingMachines() async {
+    let socket = MockRelaySocket(earlyMessage: ["t": .string("presence"), "devices": .array([]), "pending": .string("true")])
+    let bridge = await socket.makeBridge()
+    await #expect(throws: RelayError.invalidMessage) { try await bridge.connect() }
+}
+
+@Test(.timeLimit(.minutes(1))) func relayReportsPendingApprovalThenAcceptsAnApprovedRosterOnTheSameConnection() async throws {
+    let socket = MockRelaySocket(earlyMessage: ["t": .string("presence"), "devices": .array([]), "pending": .bool(true)])
+    let bridge = await socket.makeBridge()
+    let events = try await bridge.connect()
+    var iterator = events.makeAsyncIterator()
+    guard case .pendingApproval = try await iterator.next() else { Issue.record("Expected pending approval"); return }
+    guard case let .presence(machines) = try await iterator.next() else { Issue.record("Expected approval"); return }
+    #expect(await machines.first?.id == socket.hostID())
+    await bridge.disconnect()
+}
+
+@Test(.timeLimit(.minutes(1))) func relayDistinguishesTerminalClosuresFromRetryableInterruptions() async {
+    let refusals: [Int: RelayCloseError] = [
+        4000: .protocolError, 4001: .authFailed, 4003: .proofFailed, 4009: .replaced,
+        4013: .tooLarge, 4029: .tooManyDevices, 4030: .removed,
+    ]
+    for (code, expected) in refusals {
+        let bridge = await MockRelaySocket(ready: false, closeCode: code).makeBridge()
+        await #expect(throws: expected) { try await bridge.connect() }
+        #expect(BridgeShownError.sentence(for: expected) == expected.sentence)
+    }
+    for code in [1012, 4008, 4999] {
+        let bridge = await MockRelaySocket(ready: false, closeCode: code).makeBridge()
+        await #expect(throws: RelayError.disconnected) { try await bridge.connect() }
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) func removalAfterAdmissionEndsTheEventStreamWithTheRemovalError() async throws {
+    let socket = MockRelaySocket(closeCode: 4030)
+    let bridge = await socket.makeBridge()
+    let events = try await bridge.connect()
+    await socket.close()
+    await #expect(throws: RelayCloseError.removed) {
+        for try await _ in events {}
+    }
 }
 
 @Test(.timeLimit(.minutes(1))) func relayRejectsChallengeForAnotherAccountAndReadyForAnotherDevice() async {

@@ -59,7 +59,9 @@ struct MachinesView: View {
                         Text("Sample sessions have no connected machine.")
                     } else if store.hosts.isEmpty, knownWithoutHost.isEmpty {
                         ContentUnavailableView("No machines connected", systemImage: "desktopcomputer",
-                                               description: Text("Connect a local host or sign in from Connection settings."))
+                                               description: Text(store.account == nil
+                                                   ? "Connect a local host or sign in from Connection settings."
+                                                   : store.relayState.guidance))
                     }
                     if let forgetError {
                         Text(forgetError).foregroundStyle(.red)
