@@ -55,6 +55,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     [Fact]
     public void Admits_turns_a_store_that_cannot_be_opened_into_a_reason()
     {
+        if (!OperatingSystem.IsWindows()) { return; } // the inbox store requires DPAPI
         Assert.NotNull(Store());
         var headless = Watch(new HeadlessLauncher(() => true, () => throw new StoreBackpressureException("db"), () => "acct", root,
             () => @"C:\fake\copilot.exe", (_, _) => Keeper));
@@ -66,6 +67,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     [Fact]
     public void Admits_never_creates_the_store()
     {
+        if (!OperatingSystem.IsWindows()) { return; } // the inbox store requires DPAPI
         var headless = Open();
         Assert.Null(headless.Admits());
         Assert.False(File.Exists(InboxStore.FileOf(root, "acct")));
