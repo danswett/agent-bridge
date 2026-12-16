@@ -71,6 +71,57 @@ public sealed class CrashFramesTests : IDisposable
         Assert.False(CrashFrames.IsName("AgentBridge." + new string('x', 400)));
     }
 
+    // #7981 review, P2: the sender refuses a whole report, never to retry, when any string in it reads like the name of a
+    // secret, and a method of ours may honestly be named so. Such a name is sent as "[app]": ours, unnamed.
+    const string NamedLikeASecret = "AgentBridge.App.Core.AuthState.RefreshToken";
+
+    [Fact]
+    public void A_name_of_ours_the_sender_would_take_for_a_secrets_name_is_sent_as_app_and_never_as_external()
+    {
+        Assert.Equal(["AgentBridge.App.Core.RunMarker.Start", CrashFrames.Unnamed, CrashFrames.External, "AgentBridge.App.Core.RunMarker..ctor"],
+            CrashFrames.Kept(["AgentBridge.App.Core.RunMarker.Start", NamedLikeASecret, "AgentBridge.App.Core.SignIn.<StorePassword>b__3_0", "System.String.Concat", "AgentBridge.App.Core.RunMarker..ctor"]));
+        // One stored as "[app]" by the run that crashed stays so; a run of them is one; and only markers is nothing worth sending.
+        Assert.Equal([CrashFrames.Unnamed, "AgentBridge.App.Core.RunMarker.Start"], CrashFrames.Kept([CrashFrames.Unnamed, CrashFrames.Unnamed, "AgentBridge.App.Core.RunMarker.Start"]));
+        Assert.Null(CrashFrames.Kept([NamedLikeASecret, "System.String.Concat", CrashFrames.Unnamed]));
+        // What is sent is exactly what Kept writes: the marker is allowed, the name it stands for is not.
+        using var withheld = JsonDocument.Parse("""["AgentBridge.App.Core.RunMarker.Start","[app]"]""");
+        using var named = JsonDocument.Parse($$"""["AgentBridge.App.Core.RunMarker.Start","{{NamedLikeASecret}}"]""");
+        Assert.True(CrashFrames.IsAllowed(withheld.RootElement));
+        Assert.False(CrashFrames.IsAllowed(named.RootElement));
+    }
+
+    sealed class Uplink : IFeedbackUplink
+    {
+        public int Uploads;
+        public long MaxBytes => 8 * 1024 * 1024;
+        public Task<string> RequestSlotAsync(long storedSize, CancellationToken ct) => Task.FromResult("/v1/feedback/x");
+        public Task UploadAsync(string slotUrl, byte[] stored, CancellationToken ct) { Uploads++; return Task.CompletedTask; }
+    }
+
+    [Fact]
+    public async Task A_crash_that_passed_through_a_method_named_like_a_secret_is_still_reported()
+    {
+        var dir = Path.Combine(root, "run");
+        using (var crashed = RunMarker.Start(dir, "1.2.3")) { crashed.RecordCrash(Crash()); }
+        using var next = RunMarker.Start(dir, "1.2.3");
+        var previous = next.Previous with { Frames = ["AgentBridge.App.Core.RunMarker.Start", NamedLikeASecret, "AgentBridge.App.Core.RunMarker..ctor"] };
+        using var key = NSec.Cryptography.Key.Create(NSec.Cryptography.KeyAgreementAlgorithm.X25519);
+        var recipient = new FeedbackRecipient("test", key.PublicKey.Export(NSec.Cryptography.KeyBlobFormat.RawPublicKey));
+
+        var bundle = Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(previous, DateTimeOffset.UnixEpoch)).Bundle;
+        var text = Encoding.UTF8.GetString(bundle.CanonicalBytes.Span);
+        Assert.DoesNotContain("RefreshToken", text, StringComparison.Ordinal);
+        Assert.Contains("\"[app]\"", text, StringComparison.Ordinal);
+        var uplink = new Uplink();
+        Assert.IsType<FeedbackSendResult.Sent>(await new FeedbackSender(uplink, recipient).SendAsync(bundle, default));
+        Assert.Equal(1, uplink.Uploads);
+
+        // The premise, so this cannot pass by the sender having stopped looking: the same report with the name in it is refused for good.
+        var named = RecoveryFeedback.Restore(Encoding.UTF8.GetBytes(text.Replace("\"[app]\"", $"\"{NamedLikeASecret}\"", StringComparison.Ordinal)), bundle.BundleId.ToArray(), DateTimeOffset.UnixEpoch, frames: true);
+        var refused = Assert.IsType<FeedbackSendResult.Failed>(await new FeedbackSender(uplink, recipient).SendAsync(named, default));
+        Assert.Equal((FeedbackFailureReason.BadRequest, FeedbackRetry.Never), (refused.Reason, refused.Retry));
+        Assert.Equal(1, uplink.Uploads);
+    }
     [Fact]
     public void A_crash_recorded_by_one_run_reaches_the_next_runs_report_as_frames_and_says_so_to_the_person()
     {

@@ -20,6 +20,11 @@ public static partial class CrashFrames
 {
     public const int Max = 20;
     public const string External = "[external]";
+    // A method of the app's own whose name is not sent. The sender refuses a whole report, for good, when any string in it reads
+    // like the name of a secret (FeedbackSender.LooksSensitive: "token", "password", ...), and a method may honestly be named so
+    // (RefreshToken). Sent as its name, that frame cost the report of the very crash it was in (#7981 review, P2); sent as
+    // "[external]" it would say the code was not ours. This says it was, and no more.
+    public const string Unnamed = "[app]";
     // As many exceptions of a chain as RunMarker.DescribeCrash follows.
     const int MaxErrors = 16;
     const int MaxName = 2 * JournalContract.MaxIdentifier + 1;
@@ -49,8 +54,8 @@ public static partial class CrashFrames
             foreach (var frame in new StackTrace(item, fNeedFileInfo: false).GetFrames())
             {
                 var name = JournalIdentifiers.FrameOf(frame.GetMethod()) is { } ours && IsName($"{ours.Type}.{ours.Method}")
-                    ? $"{ours.Type}.{ours.Method}" : External;
-                if (name == External && frames.Count > 0 && frames[^1] == External) { continue; }
+                    ? Sendable($"{ours.Type}.{ours.Method}") : External;
+                if (IsMarker(name) && frames.Count > 0 && frames[^1] == name) { continue; }
                 if (frames.Count == Max) { return frames; }
                 frames.Add(name);
             }
@@ -58,21 +63,30 @@ public static partial class CrashFrames
         return frames;
     }
 
-    // What a marker stored, as it may be sent: every entry a name of ours or "[external]", anything else read as
-    // "[external]", runs of those as one, at most Max. Null when no name of ours is left: nothing worth sending.
+    // What a marker stored, as it may be sent: every entry a name of ours, "[app]" (a name of ours the sender would refuse,
+    // stored so or found so now: the next start may be a version whose sender reads more names as secrets) or "[external]";
+    // anything else read as "[external]"; a run of either marker as one; at most Max. Null when no name of ours is left:
+    // nothing worth sending.
     public static IReadOnlyList<string>? Kept(IEnumerable<string?>? stored)
     {
         if (stored is null) { return null; }
         var frames = new List<string>();
         foreach (var entry in stored)
         {
-            var name = entry is not null && entry != External && IsName(entry) ? entry : External;
-            if (name == External && frames.Count > 0 && frames[^1] == External) { continue; }
+            var name = entry == Unnamed ? Unnamed : entry is not null && entry != External && IsName(entry) ? Sendable(entry) : External;
+            if (IsMarker(name) && frames.Count > 0 && frames[^1] == name) { continue; }
             if (frames.Count == Max) { break; }
             frames.Add(name);
         }
-        return frames.Any(f => f != External) ? frames : null;
+        return frames.Any(f => !IsMarker(f)) ? frames : null;
     }
+
+    static bool IsMarker(string name) => name is External or Unnamed;
+
+    // The name, or "[app]" when the sender's own scan would take it for the name of a secret and refuse the report. The same
+    // question the sender asks of every string (FeedbackSender.HasSensitiveText), asked first, so a frame can never be why a
+    // report is not sent. An error or timeout in the scan counts as a hit there, and so here.
+    static string Sendable(string name) => FeedbackRedactor.MentionsSensitiveField(name) ? Unnamed : name;
 
     // A bundle's Frames exactly as Kept would write it.
     public static bool IsAllowed(JsonElement frames)
