@@ -134,6 +134,9 @@ struct LaunchView: View {
                             Text("This lets the agent act without asking for each permission in the launched session.").font(.caption)
                         }
                         TextField("Opening message", text: $draft.prompt, axis: .vertical).lineLimit(3 ... 10)
+                    }
+                    .disabled(busy)
+                    Section {
                         if launcher?.attachments == true, let target = attachmentHost, let scope = desiredAttachmentScope {
                             AttachmentComposer(store: store, host: target, attachments: attachmentBinding(for: scope),
                                                disabled: submitting || attempt?.isSending == true || attempt?.uncertain == true)
@@ -149,7 +152,6 @@ struct LaunchView: View {
                         Button(!transferID.isEmpty ? "Copy and Resume" : resumeID.isEmpty ? "Launch Session" : "Resume Session", systemImage: "play.fill") { launch(host, options: options) }
                             .disabled(busy || attachmentHost?.can("sessions.launch") != true || attempt?.uncertain == true)
                     }
-                    .disabled(busy)
                     if let attempt {
                         Section("Launch result") {
                             if attempt.isSending {

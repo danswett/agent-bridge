@@ -284,3 +284,39 @@ private func uploadFile(_ bytes: Data, extension ext: String = "bin") throws -> 
     #expect(await fixture.blobCalls == 0)
     #expect(await fixture.operations.isEmpty)
 }
+
+@Test func cancelUploadStaysLockedUntilThePendingChunkIsCleanedUp() async throws {
+    let file = try uploadFile(Data(repeating: 23, count: 100))
+    defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+    let fixture = UploadFixture()
+    let gate = UploadResponseGate()
+    let endpoint = BridgeAttachmentUploadEndpoint(capabilities: ["sessions.reply", "sessions.attach"], isLocal: true,
+                                                  validateConnection: { try await fixture.validate() }, send: { operation in
+                                                      let result = try await fixture.send(operation)
+                                                      if operation.op == "attachment.chunk" {
+                                                          await gate.holdResponse()
+                                                      }
+                                                      return result
+                                                  }, uploadBlob: { _, _ in UUID() })
+    var state = AttachmentWorkState.uploading
+    let task = Task { try await BridgeAttachmentUploader().upload(file: file, existingCount: 1, endpoint: endpoint) }
+    await gate.waitForRequest()
+    if state.requestCancellation() { task.cancel() }
+    #expect(state.busy && !state.canCancel)
+    let repeated = state.requestCancellation()
+    #expect(!repeated)
+    #expect(await !fixture.operations.contains("attachment.discard"))
+    await gate.releaseResponse()
+    await #expect(throws: CancellationError.self) { try await task.value }
+    #expect(await !gate.requestWasCancelled)
+    #expect(await fixture.operations.filter { $0 == "attachment.discard" }.count == 1)
+    state = .idle
+    #expect(!state.busy && !state.canCancel)
+}
+
+@Test func cancelUploadCannotCancelFileRemoval() {
+    var state = AttachmentWorkState.removing
+    let cancelled = state.requestCancellation()
+    #expect(!cancelled)
+    #expect(state.busy && !state.canCancel)
+}

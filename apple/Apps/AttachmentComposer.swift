@@ -18,7 +18,8 @@ struct AttachmentComposer: View {
     @State private var importing = false
     @State private var photo: PhotosPickerItem?
     @State private var work: Task<Void, Never>?
-    @State private var busy = false
+    @State private var phase = AttachmentWorkState.idle
+    private var busy: Bool { phase.busy }
     @State private var message = ""
     @State private var fraction: Double?
     @State private var error: String?
@@ -35,12 +36,17 @@ struct AttachmentComposer: View {
                     .disabled(disabled || busy)
             }
         }
-        if busy {
+        if phase == .cancelling {
+            ProgressView("Cancelling upload…")
+        } else if phase == .removing {
+            ProgressView("Removing file…")
+        } else if phase.canCancel {
             if let fraction {
                 ProgressView(message, value: fraction)
             } else {
                 ProgressView(message)
             }
+            Button("Cancel Upload", systemImage: "xmark.circle", action: cancelUpload)
         }
         if host.can("sessions.attach") {
             HStack {
@@ -73,10 +79,10 @@ struct AttachmentComposer: View {
                 }
             }
             .onChange(of: host.connectionID) {
-                work?.cancel()
+                cancelUpload()
                 attachments = []
             }
-            .onDisappear { work?.cancel() }
+            .onDisappear(perform: cancelUpload)
     }
 
     private func endpoint(connection: UUID) -> BridgeAttachmentUploadEndpoint {
@@ -91,19 +97,32 @@ struct AttachmentComposer: View {
         })
     }
 
+    private func cancelUpload() {
+        if phase.requestCancellation() {
+            work?.cancel()
+        }
+    }
+
+    private func finish() {
+        phase = .idle
+        work = nil
+        onBusy(false)
+    }
+
     private func start(_ source: @escaping @Sendable () async throws -> ImportedAttachment) {
         guard !busy, !disabled, attachments.count < 10 else { return }
         let connection = host.connectionID
         let endpoint = endpoint(connection: connection)
         let count = attachments.count
-        busy = true
+        phase = .uploading
         onBusy(true)
         message = "Importing file…"
         fraction = nil
         error = nil
         work = Task {
-            defer { busy = false; onBusy(false); work = nil }
+            defer { finish() }
             do {
+                try Task.checkCancellation()
                 let imported = try await source()
                 defer { imported.removeTemporaryFile() }
                 try Task.checkCancellation()
@@ -122,17 +141,21 @@ struct AttachmentComposer: View {
                 }
             } catch is CancellationError {
                 error = nil
-            } catch { self.error = BridgeShownError.sentence(for: error) }
+            } catch {
+                if !Task.isCancelled {
+                    self.error = BridgeShownError.sentence(for: error)
+                }
+            }
         }
     }
 
     private func remove(_ id: UUID) {
         guard !busy, !disabled else { return }
         let endpoint = endpoint(connection: host.connectionID)
-        busy = true
+        phase = .removing
         onBusy(true)
         work = Task {
-            defer { busy = false; onBusy(false); work = nil }
+            defer { finish() }
             do {
                 try await uploader.discard(id: id, endpoint: endpoint)
                 attachments.removeAll { $0.0 == id }

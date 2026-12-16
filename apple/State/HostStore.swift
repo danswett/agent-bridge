@@ -87,7 +87,17 @@ final class HostStore: Identifiable {
     private(set) var isConnecting = false
     private(set) var status = "Not connected"
     private(set) var discoveryHold: String?
-    private(set) var connectionID = UUID()
+    private(set) var connectionID = UUID() {
+        didSet {
+            // Automatic retries also replace the channel, even with the editor closed.
+            for (key, files) in attachmentDrafts where !key.hasPrefix("launch:") && !files.isEmpty {
+                needsReattachment.insert(key)
+            }
+            attachmentDrafts.removeAll()
+        }
+    }
+
+    private(set) var needsReattachment = Set<String>()
     private(set) var attempts: [String: MutationAttempt] = [:]
     private(set) var replyQueues: [String: ReplyQueue] = [:]
     @ObservationIgnored private var queueReads: [String: UUID] = [:]
@@ -165,6 +175,18 @@ final class HostStore: Identifiable {
     func reconnect(provider: @escaping @Sendable () async throws -> HostTransport) {
         self.provider = provider
         start()
+    }
+
+    func replyAttachments(for session: String, on connection: UUID) -> [(UUID, String)] {
+        connection == connectionID ? attachmentDrafts[session] ?? [] : []
+    }
+
+    func setReplyAttachments(_ files: [(UUID, String)], for session: String, on connection: UUID) {
+        guard connection == connectionID else { return }
+        attachmentDrafts[session] = files.isEmpty ? nil : files
+        if !files.isEmpty {
+            needsReattachment.remove(session)
+        }
     }
 
     /// Keep stop receipts separate so ending a session never loses a reply's retry identity.
@@ -341,6 +363,7 @@ final class HostStore: Identifiable {
               operation.data["request"]?.string.flatMap(UUID.init(uuidString:)) == request,
               let sessionID = operation.data["id"]?.string else { return }
         let files = attempt.submittedFiles
+        needsReattachment.remove(sessionID)
         attachmentDrafts[sessionID]?.removeAll { files.contains($0.0) }
         guard let sent = operation.data["text"]?.string, cleanedReplyRequests[sessionID] != request else { return }
         if outcome == "unconfirmed" {
@@ -366,7 +389,6 @@ final class HostStore: Identifiable {
     }
 
     func stop() {
-        attachmentDrafts = [:]
         generation = UUID()
         connectionID = UUID()
         task?.cancel()
@@ -544,6 +566,7 @@ final class HostStore: Identifiable {
                         if previous != latest {
                             // Preserve a small, clearly ended group, never actionable.
                             let currentIDs = Set(latest.map(\.id))
+                            needsReattachment.formIntersection(currentIDs)
                             let removed = previous.filter { !currentIDs.contains($0.id) }
                             endedSessions = Array((removed + endedSessions).filter { !currentIDs.contains($0.id) }.prefix(20))
                             sessions = latest

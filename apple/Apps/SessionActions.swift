@@ -14,7 +14,6 @@ struct SessionActions: View {
     @State private var stopConnection: UUID?
     @State private var confirmResend = false
     @State private var uploading = false
-    @State private var attachments: [(UUID, String)] = []
 
     private var replyText: Binding<String> {
         Binding(get: { host.replyDrafts[sessionID] ?? "" }, set: { host.replyDrafts[sessionID] = $0 })
@@ -69,22 +68,37 @@ struct SessionActions: View {
                 if let question {
                     questionSection(question)
                 } else if host.can("sessions.reply"), session != nil {
+                    let connection = host.connectionID
+                    let attachments = Binding(
+                        get: { host.replyAttachments(for: sessionID, on: connection) },
+                        set: { host.setReplyAttachments($0, for: sessionID, on: connection) }
+                    )
                     Section("Reply") {
+                        if host.needsReattachment.contains(sessionID) {
+                            Text("The connection changed. Attach your files again before sending.")
+                                .font(.callout)
+                        }
                         TextField("Message", text: replyText, axis: .vertical).lineLimit(3 ... 12)
                             .disabled(busy)
-                        AttachmentComposer(store: store, host: host, attachments: $attachments,
-                                           disabled: attempt?.isSending == true || stopAttempt?.isSending == true || deliveryBlocked) { uploading = $0 }
+                        AttachmentComposer(store: store, host: host, attachments: attachments,
+                                           disabled: attempt?.isSending == true || stopAttempt?.isSending == true || deliveryBlocked)
+                        { busy in
+                            if host.connectionID == connection {
+                                uploading = busy
+                            }
+                        }
+                        .id(connection)
                         Button("Send Reply", systemImage: "paperplane") {
                             if host.repeatsUnconfirmedReply(replyText.wrappedValue, sessionID: sessionID) {
                                 confirmResend = true
                             } else {
-                                sendReply()
+                                sendReply(on: connection)
                             }
                         }
                         .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(busy || deliveryBlocked || !host.isLive || replyText.wrappedValue.isEmpty && attachments.isEmpty)
+                        .disabled(busy || deliveryBlocked || !host.isLive || replyText.wrappedValue.isEmpty && attachments.wrappedValue.isEmpty)
                         .confirmationDialog("Send this reply again?", isPresented: $confirmResend, titleVisibility: .visible) {
-                            Button("Send Again") { sendReply() }
+                            Button("Send Again") { sendReply(on: connection, allowRepeat: true) }
                         } message: {
                             Text("Your previous reply may already be in the conversation.")
                         }
@@ -110,11 +124,13 @@ struct SessionActions: View {
             .navigationTitle(question == nil ? "Session actions" : "Answer question")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(busy) } }
             .interactiveDismissDisabled(busy)
-            .onAppear { resetQuestion(); attachments = host.attachmentDrafts[sessionID] ?? []; removeSubmittedReplyAttachments() }
-            .onChange(of: attachments.map(\.0)) { host.attachmentDrafts[sessionID] = attachments }
-            .onChange(of: attempt?.result) { removeSubmittedReplyAttachments() }
+            .onAppear { resetQuestion() }
             .onChange(of: question?.id) { resetQuestion() }
-            .onChange(of: host.connectionID) { stopConfirmation = nil; confirmResend = false; attachments = [] }
+            .onChange(of: host.connectionID) {
+                stopConfirmation = nil
+                confirmResend = false
+                uploading = false
+            }
         }
         #if os(macOS)
         .frame(minWidth: 480, idealWidth: 600, minHeight: 480, idealHeight: 680)
@@ -142,7 +158,8 @@ struct SessionActions: View {
             }
             if attempt.uncertain {
                 MutationRecovery(host: host, slot: slot, attempt: attempt) {
-                    removeFiles(attempt.submittedFiles)
+                    let used = attempt.submittedFiles
+                    host.attachmentDrafts[sessionID]?.removeAll { used.contains($0.0) }
                 }.disabled(busy)
             }
         }
@@ -196,31 +213,11 @@ struct SessionActions: View {
         } catch { self.error = BridgeShownError.sentence(for: error) }
     }
 
-    private func sendReply() {
+    private func sendReply(on connection: UUID, allowRepeat: Bool = false) {
+        guard !busy, !deliveryBlocked else { return }
         do {
-            guard !busy, !deliveryBlocked, host.can("sessions.reply"), let session else { return }
-            let operation = try BridgeSessionOperations.reply(sessionID: sessionID, text: replyText.wrappedValue, attachments: attachments.map(\.0),
-                                                              hasQuestion: session.question != nil, capabilities: host.capabilities)
-            let connection = host.connectionID
-            Task {
-                guard host.connectionID == connection else { return }
-                await host.perform(operation, slot: slot, consumesReplyDraft: true)
-                guard host.attempts[slot]?.operation.requestID == operation.requestID else { return }
-                removeSubmittedReplyAttachments()
-            }
+            try host.sendDraft(sessionID: sessionID, connection: connection, allowRepeat: allowRepeat)
         } catch { self.error = BridgeShownError.sentence(for: error) }
-    }
-
-    private func removeSubmittedReplyAttachments() {
-        guard let attempt, attempt.operation.op == "session.reply", let result = attempt.result,
-              ["delivered", "queued", "unconfirmed"].contains(result["outcome"]?.string ?? "") else { return }
-        removeFiles(attempt.submittedFiles)
-    }
-
-    private func removeFiles(_ used: Set<UUID>) {
-        guard !used.isEmpty else { return }
-        attachments.removeAll { used.contains($0.0) }
-        host.attachmentDrafts[sessionID]?.removeAll { used.contains($0.0) }
     }
 
     private func stop(_ confirmation: BridgeStopConfirmation?) {
