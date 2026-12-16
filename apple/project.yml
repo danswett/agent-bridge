@@ -77,6 +77,16 @@ targets:
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: dev.agentbridge.mac.uitests
       TEST_TARGET_NAME: AgentBridgeMac
+  AgentBridgeMobileUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [MobileUITests]
+    dependencies:
+      - target: AgentBridgeMobile
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.agentbridge.mobile.uitests
+      TEST_TARGET_NAME: AgentBridgeMobile
+      TARGETED_DEVICE_FAMILY: '1,2'
 schemes:
   AgentBridgeMac:
     build:
@@ -89,6 +99,9 @@ schemes:
     build:
       targets:
         AgentBridgeMobile: all
+    test:
+      targets:
+        - AgentBridgeMobileUITests
   AgentBridgeMobileDemo:
     build:
       targets:
