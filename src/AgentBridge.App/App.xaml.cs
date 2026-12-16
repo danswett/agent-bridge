@@ -232,7 +232,7 @@ public partial class App : Application
             fleet.Start();
         }
         else { _ = StartFleetAsync(connection, ui, Remote, l => link = l); }
-        var launch = this.launch = new LaunchViewModel(main, ui);
+        var launch = this.launch = new LaunchViewModel(main, ui) { Prefs = Prefs, SavePrefs = SavePrefs };
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
         if (options.SelfTest is null) { UiCallbacks.LayoutCycled = () => window?.LayoutCycled(); }

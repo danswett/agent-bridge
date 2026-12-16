@@ -150,6 +150,8 @@ public sealed record AppPreferences
     // The old per-machine Detail toggle: reasoning and the tool history on cards.
     public bool ShowDetail { get; init; } = true;
     public bool ReturnSends { get; init; }
+    // Launch's More options open or closed (ui.md 6.15 rule 1), for every machine; closed the first time.
+    public bool LaunchMoreOpen { get; init; }
     public bool Toasts { get; init; } = true;
     public bool FinishedToasts { get; init; } = true;
     // Include pre-releases when checking for updates.
