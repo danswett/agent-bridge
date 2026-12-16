@@ -807,7 +807,7 @@ export class SessionsPage {
     const was = body.dataset.sessionOpen;
     body.dataset.sessionOpen = this.#open && this.view?.selected ? 'true' : 'false';
     body.dataset.inspector = this.#inspectorHidden ? 'hidden' : 'shown';
-    this.dividers?.refresh();
+    this.dividers?.apply();
     const none = this.$('no-session');
     if (none) { none.hidden = !!this.view?.selected; }
     // Push and pop (ui.md §5.3): on a phone the screen that comes covers the other at once, and
