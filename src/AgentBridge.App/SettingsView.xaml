@@ -226,7 +226,7 @@
     
                 <TextBlock Style="{StaticResource AbSectionTitle}" Text="Project folders" />
                 <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" Text="{x:Bind core:SettingsViewModel.WorkspaceApprovalScope}" />
-                <Button Content="Add folder..." AutomationProperties.AutomationId="AddWorkspace"
+                <Button x:Name="AddWorkspaceButton" Content="Add folder..." AutomationProperties.AutomationId="AddWorkspace"
                         IsEnabled="{x:Bind ViewModel.CanApproveWorkspace, Mode=OneWay}" Click="OnAddWorkspace" />
                 <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
                            Text="{x:Bind ViewModel.WorkspaceApprovalAvailability, Mode=OneWay}"

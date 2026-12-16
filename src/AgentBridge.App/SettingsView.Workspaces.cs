@@ -10,6 +10,13 @@ public sealed partial class SettingsView
 {
     bool choosingWorkspace;
 
+    // Launch's Approve a folder: Project folders shown, and its Add folder started where it can be.
+    internal void AddFolder()
+    {
+        AddWorkspaceButton.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0.2 });
+        if (AddWorkspaceButton.IsEnabled) { AddWorkspaceButton.Focus(FocusState.Programmatic); OnAddWorkspace(AddWorkspaceButton, new RoutedEventArgs()); }
+    }
+
     async void OnAddWorkspace(object sender, RoutedEventArgs e)
     {
         if (choosingWorkspace || viewModel is not { CanApproveWorkspace: true } v) { return; }

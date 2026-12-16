@@ -111,6 +111,8 @@ public sealed partial class MainWindow : Window
         SessionsView.ViewModel = viewModel;
         SessionsView.Launch = launch;
         SessionsView.NewRequested += () => ShowPage("launch");
+        // Into Settings' own Add folder: its picker and confirmation (Cancel default), nothing approved by the press.
+        launch.ApproveFolderRequested += () => { ShowPage("settings"); SettingsPane.AddFolder(); };
         Nav.SelectedItem = SessionsItem;
         viewModel.OpenRequested += Reveal;
         FollowAppUpdate();

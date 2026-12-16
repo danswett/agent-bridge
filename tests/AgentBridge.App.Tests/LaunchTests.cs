@@ -813,15 +813,23 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_machine_with_no_approved_folder_says_how_to_approve_one_at_the_machine()
+    public async Task This_machine_with_no_approved_folder_offers_Approve_a_folder_which_only_asks_for_Settings()
     {
+        var asked = 0;
+        launch.ApproveFolderRequested += () => asked++;
+        launch.ApproveFolder();
+        Assert.Equal(0, asked);
+
         options = options with { Workspaces = [], Resumable = [] };
         await launch.RefreshAsync();
 
-        Assert.Equal($"No folder on Test PC is approved for launching yet. Use {LaunchViewModel.ApproveHint}.", launch.Note);
-        Assert.True(launch.NoteWarns);
+        Assert.Equal("No approved folders on Test PC.", launch.Note);
+        Assert.True(launch.NoteWarns && launch.ShowApproveFolder);
         ui.Post(launch.Launch);
-        Assert.Equal($"Not launched: no workspace is approved on this machine yet; use {LaunchViewModel.ApproveHint}.", launch.Problem);
+        Assert.Equal("Not launched: no approved folder on Test PC; use Approve a folder.", launch.Problem);
+        Assert.Empty(Sent());
+        launch.ApproveFolder();
+        Assert.Equal(1, asked);
         Assert.Empty(Sent());
     }
 
@@ -837,8 +845,8 @@ public sealed class LaunchTests : IAsyncLifetime
         options = options with { Workspaces = [], Resumable = [] };
         launch.Opened();
         await launch.RefreshAsync();
-        Assert.Contains("workspace add", launch.Note);
-        Assert.DoesNotContain("Windows app", launch.Note);
+        Assert.Equal("No approved folders on Test PC. At Test PC, run: agent-bridge-host workspace add <folder>.", launch.Note);
+        Assert.False(launch.ShowApproveFolder);
     }
 
     [Fact]

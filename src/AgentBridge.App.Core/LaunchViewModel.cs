@@ -31,8 +31,15 @@ public sealed record Choice(string Value, string Label, string? Why = null, bool
 // picked as it stopped stays picked, to show such a question read-only.
 public sealed partial class LaunchViewModel : Observable
 {
-    public const string ApproveHint = "Settings > Project folders > Add folder in the Windows app on that machine, then restart its host and reload launch choices";
-    string WorkspaceApprovalHint => machine?.Host.Hello?.Machine.Os == "windows" ? ApproveHint : "agent-bridge-host workspace add <folder> at that machine";
+    const string ApproveHint = "use Approve a folder";
+    // ui.md 6.15 rule 7: this machine's folders are approved here, through Settings; another's only at it. Nothing is approved remotely.
+    bool OnWindows => machine?.Host.Hello?.Machine.Os == "windows";
+    public bool ApprovesHere => machine?.IsLocal == true && OnWindows;
+    string WorkspaceApprovalHint => ApprovesHere ? ApproveHint
+        : OnWindows ? $"approve a folder at {Name}, in the {Product.Name} app's Settings" : $"at {Name}, run: agent-bridge-host workspace add <folder>";
+    public bool ShowApproveFolder { get; private set; }
+    public event Action? ApproveFolderRequested;
+    public void ApproveFolder() { if (ShowApproveFolder) { ApproveFolderRequested?.Invoke(); } }
     public const string ResumeIncompleteNotice = "Some sessions weren't checked in time. Reload choices to try again.";
     const string Key = "launch";
     const string AgentDefault = "";
@@ -675,8 +682,9 @@ public sealed partial class LaunchViewModel : Observable
                 var noAgent = o.Agents.Count == 0;
                 var noWorkspace = resumed is null && o.Workspaces.Count == 0;
                 NoteWarns = noAgent || noWorkspace;
+                ShowApproveFolder = noWorkspace && ApprovesHere;
                 Note = noAgent ? $"No agent is installed on {Name}: install Copilot, Claude or Codex there."
-                    : noWorkspace ? $"No folder on {Name} is approved for launching yet. Use {WorkspaceApprovalHint}."
+                    : noWorkspace ? ApprovesHere ? $"No approved folders on {Name}." : $"No approved folders on {Name}. {char.ToUpperInvariant(WorkspaceApprovalHint[0])}{WorkspaceApprovalHint[1..]}."
                     : brought is { } b ? $"This copies the session's whole conversation, with its checkpoints and files, from {b.From.MachineName} to {Name}, where it opens as a new session in the workspace picked. It stays on {b.From.MachineName} as it was."
                     : resume is { Value: ['@', ..] } ? "Looking for that session on the account's other machines…"
                     : resumed is not null ? "A resumed session reopens in its own folder." : "";
@@ -687,7 +695,7 @@ public sealed partial class LaunchViewModel : Observable
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
             nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote),
             nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
-            nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
+            nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(ShowApproveFolder), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
         }
@@ -739,7 +747,7 @@ public sealed partial class LaunchViewModel : Observable
             // A session from another machine not found (yet) is never launched as a new one.
             ?? (resume is { Value: ['@', ..] } && launch.Transfer is null ? "the session picked on another machine is still being looked for; try again in a moment" : null)
             ?? (launch.Resume is null && launch.Workspace is null
-                ? o.Workspaces.Count > 0 ? "pick a workspace" : $"no workspace is approved on this machine yet; use {WorkspaceApprovalHint}"
+                ? o.Workspaces.Count > 0 ? "pick a workspace" : $"no approved folder on {Name}; {WorkspaceApprovalHint}"
                 : null)
             ?? (launch.Transfer is not null && !TakesTransfers(m) ? "this machine does not take sessions from other machines now" : null)
             ?? (launch.Headless == true && o.Workspaces.FirstOrDefault(w => w.Label == launch.Workspace)?.Isolate == true

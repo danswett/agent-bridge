@@ -3840,8 +3840,8 @@ only, the same fields and rules; the native form is that track's decision.
    - **Not remembered:** First message, attachments, the Resume or transfer pick and Fleet name
      (rule 5 suggests a fresh one). Headless and May start agents follow their own rules below,
      not this memory.
-   - **Today** the app remembers all of these but Account, which waits for #7720; the PWA, the
-     host default and Approve a folder follow under #7711.
+   - **Today** both clients remember all of these but Account, which waits for #7720; rule 7's
+     Approve a folder is in both.
    - **Permissions defaults to Allow all** (Q5, Phase 1 grantless) when nothing is remembered,
      in both clients, and the host's `launch.permissions` default becomes `allowAll` with #7711
      ([host-config.md](../host-config.md)). **Ask for permissions** stays offered, and a person's
