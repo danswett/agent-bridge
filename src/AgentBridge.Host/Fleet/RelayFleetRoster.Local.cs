@@ -197,6 +197,17 @@ public sealed partial class RelayFleetRoster
             attempt.Fail(RosterReadMiss.Disconnected);
             throw new InvalidOperationException("refused: this host isn't connected to the relay");
         }
+        // Battery B8 (#7704): a read that needs the current publication, and finds the view a step behind the stream or presence
+        // (their change event not yet handled), publishes it here and reads that, rather than refusing and being asked again. The
+        // parse reuses every unchanged row, so this costs one row's work; an unchanged view costs nothing. A stream whose last
+        // publication failed is not tried again here (its next change, or presence's, tries it), so a failing input cannot spin.
+        if (RegistryReads.FreshRequested && current.RegistrySnapshot is { } stream
+            && !(Volatile.Read(ref publicationError) is { } failed && ReferenceEquals(failed.Connection, current) && ReferenceEquals(failed.Registry, stream))
+            && (view is null || !ReferenceEquals(view.Connection, current) || !ReferenceEquals(stream, view.Registry) || !ReferenceEquals(current.Snapshot, view.Presence)))
+        {
+            Refresh();
+            view = Volatile.Read(ref published);
+        }
         try { return await ReadViewAsync(current, view, attempt, ct, id, machine); }
         catch (OperationCanceledException) { attempt.Fail(RosterReadMiss.Canceled); throw; }
         catch (TimeoutException) { attempt.Fail(RosterReadMiss.Timeout); throw; }

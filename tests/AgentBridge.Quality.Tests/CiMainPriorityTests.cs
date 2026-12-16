@@ -13,17 +13,19 @@ public class CiMainPriorityTests
     }
 
     static YamlMappingNode Job(string file, string name) => (YamlMappingNode)((YamlMappingNode)Workflow(file)["jobs"])[name];
-    static string Route(YamlMappingNode job, string eventName, string branch, string enabled = "true")
+    static string Route(YamlMappingNode job, string eventName, string branch, string enabled = "true", string? useAbCi = null)
     {
         var route = job["runs-on"].ToString();
         if (!route.StartsWith("${{", StringComparison.Ordinal)) return route;
         route = route[3..^2]
-            .Replace("fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]')", "'ab-ci-main'", StringComparison.Ordinal);
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'", "'ab-ci-main'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]'", "'ab-ci-release'", StringComparison.Ordinal)
+            .Replace("fromJSON(", "(", StringComparison.Ordinal);
         return Assert.IsType<string>(MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
         {
             ["github.event_name"] = eventName, ["github.ref"] = branch,
             ["github.repository"] = "owner/repo", ["vars.AB_CI_SELF_HOSTED"] = enabled,
-            ["github.event.pull_request.head.repo.full_name"] = "owner/repo",
+            ["github.event.pull_request.head.repo.full_name"] = "owner/repo", ["inputs.use_ab_ci"] = useAbCi,
         }));
     }
 
@@ -35,6 +37,7 @@ public class CiMainPriorityTests
         Assert.Equal("ab-ci-main", Route(job, "push", "refs/heads/main"));
         Assert.Equal("ubuntu-latest", Route(job, "pull_request", "refs/pull/42/merge"));
         Assert.Equal("ubuntu-latest", Route(job, "workflow_dispatch", "refs/heads/main"));
+        Assert.Equal("ab-ci-release", Route(job, "workflow_dispatch", "refs/heads/main", useAbCi: "true"));
         Assert.Equal("ubuntu-latest", Route(job, "pull_request", "refs/heads/main"));
         Assert.Equal("ubuntu-latest", Route(job, "push", "refs/heads/topic"));
         Assert.Equal("ubuntu-latest", Route(job, "push", "refs/heads/main", "false"));

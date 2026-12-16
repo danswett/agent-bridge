@@ -471,7 +471,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    **The first-parent shortcut.** Every push now runs at once, so a parent's run (first attempt or rerun) is often still running. On main the base is the first parent, recorded as `relied-parent`, only when all three hold: that
    parent's own run is in progress (for under 2 hours), the latest published release is that parent,
    and a passed base is proven. A running main commit's run is never cancelled by a later push, so it will test the parent's change, and this
-   run tests only its own diff. Otherwise the base is the common ancestor of the passed commit and the release (the whole ring if
+   run tests only its own diff. With `AB_CI_COALESCE` true, the parent's run must also have a product shard out of the queue: a later
+   push's `coalesce` job may cancel one that hasn't ([ci-runners.md](../docs/design/ci-runners.md), "Burst coalescing"), so this run then
+   diffs from the passed base and covers the parent's change itself. Otherwise the base is the common ancestor of the passed commit and the release (the whole ring if
    either is unknown) and the run relies on nothing (`relied-parent=none`): a parent that failed, was cancelled, ran past 2 hours (a
    zombie), is queued/waiting, or whose runs can't be read is not relied on, so its change carries forward. **Release debt is unchanged**, so the shortcut
    only pays once releases keep up (or the release debt is narrowed to the app jobs, a separate decision). The record came first,
@@ -1640,12 +1642,12 @@ start within about a minute; a queue that grows is the signal to add runners or 
 
   **The one alternative to the guard: a run by hand on main.** `(<guard>) || github.event_name == 'workflow_dispatch' &&
   github.ref == 'refs/heads/main' && inputs.use_ab_ci` may also reach the pool, to try it before `AB_CI_SELF_HOSTED` flips,
-  and in `ci.yml` `product` and `product-complete`, so a release dispatch of main (`critical-release`, `release=dev|train`)
-  runs as a main push does (Chief ruling Dec 15): the Windows shards runner pool admits to idle `ab-ci-main` runners, and
-  product-complete, instead of queueing for hosted ones (Dec 15: a critical release's plan and shards waited over 20 minutes
-  for hosted runners); plan, Linux, signing, packing and publishing stay hosted. There `use_ab_ci` defaults to `true`, so
-  the 4-hour train's dispatch takes it too; unticking it runs the release all hosted, and with `AB_CI_SELF_HOSTED` off
-  runner pool admits nothing and `product` and `product-complete` check it directly, so the master switch still holds. Elsewhere it defaults to `false`.
+  and in `ci.yml`, so a release dispatch of main (`critical-release`, `release=dev|train`) runs its plan, every Windows product
+  shard, product-complete and the light jobs on the release pool, `ab-ci-release`, instead of queueing for hosted ones (Dec 15:
+  a critical release's plan and shards waited over 20 minutes for hosted runners); Ubuntu product shards, signing, packing
+  and publishing stay hosted (docs/design/ci-runners.md, "Release pool"). There `use_ab_ci` defaults to `true`, and the 4-hour
+  train's dispatch sets it; unticking it runs the release all hosted, and each release arm also checks `AB_CI_SELF_HOSTED`
+  directly, so the master switch still holds. Elsewhere it defaults to `false`.
   `use_ab_ci` must be declared as a **boolean** `workflow_dispatch` input; the lint
   fails a workflow that reads it otherwise, since a string `'false'` is non-empty and so true. Only people with write
   access can dispatch, and only main's workflow file runs.
