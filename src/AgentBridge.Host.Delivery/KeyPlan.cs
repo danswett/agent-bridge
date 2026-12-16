@@ -54,10 +54,15 @@ public enum ScreenCheck
     // caret is the cursor, so its cell says what a row's text cannot: Claude Code's empty box shows a hint, and Copilot's a
     // placeholder, that read exactly as the same words typed, with the cursor at the box's first cell in one case and past the
     // words in the other (seen live, Dec 16: Claude Code 2.1.340 column 2 against 27; Copilot CLI 1.0.103 column 2 against 21).
+    // The column is a display cell, never an index into the row's string (ScreenCell). Pair it with Expect on the rows it is
+    // about, so a read taken while the CLI redraws fails on one or the other and types nothing.
     CursorAt,
 }
 
 // A cell of the console's visible window: the column, and the row counted from the window's top as ScreenRow's is.
+// Column is the console's cursor X, a DISPLAY CELL, not an index into the row's text: after a character two cells wide (CJK,
+// most emoji) the two differ, so the column expected after some words is their width in cells (as Composer.Cells counts it),
+// never their Length (#8003 review, R7).
 public readonly record struct ScreenCell(int Column, int Row);
 
 // What a row of the console's visible window must say. The injector worker makes the same
