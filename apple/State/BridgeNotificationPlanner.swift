@@ -126,7 +126,7 @@ public enum BridgeNotificationPlanner {
                 } else {
                     continue
                 }
-                let title = showPreviews ? clean(session.title, limit: 80) : "Agent Bridge"
+                let title = showPreviews ? clean(session.originalTitle, limit: 80) : "Slipgates"
                 let body: String
                 if showPreviews {
                     let detail = kind == .question ? session.question?["message"]?.string ?? "Waiting for your answer." : session.response ?? "Finished its current turn."

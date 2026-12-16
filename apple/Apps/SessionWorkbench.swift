@@ -9,6 +9,7 @@ struct SessionWorkbench: View {
     @State private var showingMachines = false
     @State private var showingActions = false
     @State private var showingLaunch = false
+    @State private var renameDraft: RenameDraft?
     @State private var needsOnly = false
     @FocusState private var searchFocused: Bool
     @Environment(\.openWindow) private var openWindow
@@ -112,6 +113,7 @@ struct SessionWorkbench: View {
         }
         .safeAreaInset(edge: .bottom) { connectionFooter }
         .tint(.teal)
+        .sheet(item: $renameDraft) { RenameSessionView(draft: $0) }
         .sheet(isPresented: $showingConnection) { ConnectionView(store: store) }
         .sheet(isPresented: $showingMachines) { MachinesView(store: store) }
         .sheet(isPresented: $showingLaunch) { LaunchView(store: store) }
@@ -141,25 +143,23 @@ struct SessionWorkbench: View {
 
     private func row(_ entry: SessionEntry) -> some View {
         NavigationLink(value: entry.id) {
-            VStack(alignment: .leading, spacing: 4) {
-                SessionRow(session: entry.session)
-                HStack(spacing: 6) {
-                    if store.pinned.contains(entry.id) {
-                        Image(systemName: "pin.fill")
-                    }
-                    if store.isUnread(entry) {
-                        Circle().frame(width: 6, height: 6).accessibilityLabel("Unread")
-                    }
-                    Text(entry.machineName)
-                    if entry.ended {
-                        Text("Ended")
-                    } else if entry.host?.isLive == false {
-                        Text("Offline")
-                    }
-                }.font(.caption2).foregroundStyle(.secondary)
-            }
+            SessionRow(entry: entry, pinned: store.pinned.contains(entry.id), unread: store.isUnread(entry))
         }
+        #if DEBUG
+        .accessibilityIdentifier("session.\(entry.id)")
+        #endif
         .contextMenu {
+            if let target = SessionRename(entry) {
+                Button("Rename…", systemImage: "pencil") {
+                    renameDraft = RenameDraft(title: entry.session.title, hasCustomTitle: entry.session.displayTitle != nil,
+                                              machine: entry.machineName)
+                    { value in
+                        try await target.save(value, on: store.canonicalHosts)
+                    }
+                }
+                .accessibilityIdentifier("session.rename")
+                Divider()
+            }
             Button(store.pinned.contains(entry.id) ? "Unpin" : "Pin", systemImage: "pin") { store.togglePin(entry.id) }
             Button("Move Up", systemImage: "arrow.up") { store.move(entry.id, by: -1) }
             Button("Move Down", systemImage: "arrow.down") { store.move(entry.id, by: 1) }
