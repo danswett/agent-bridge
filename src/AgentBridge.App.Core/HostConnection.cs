@@ -784,6 +784,12 @@ public sealed class HostConnection : IAsyncDisposable
                     PostSessions(ch, () => Sessions.EndSnapshot(synced.DiscoveryHeld, ch, seq, synced.Revision, synced.Live));
                     break;
                 }
+            case LaunchProtocol.OptionsChanged:
+                {
+                    var changed = Received.Read<LaunchOptionsChanged>(ev.Data);
+                    ui.Post(() => LaunchOptionsCache.Notice(changed.Version));
+                    break;
+                }
             case Events.DiscoveryChanged:
                 {
                     var d = Received.Read<DiscoveryChanged>(ev.Data);
@@ -823,11 +829,14 @@ public sealed class HostConnection : IAsyncDisposable
         }
     }
 
+    // B2 (#7697): this host's launch.options as last read, shared by the Launch page.
+    public LaunchOptionsCache LaunchOptionsCache { get; } = new();
+
     void SetState(LinkState state, string? detail)
     {
         State = state;
         StateDetail = detail;
-        if (state != LinkState.Connected) { Hello = null; }
+        if (state != LinkState.Connected) { Hello = null; LaunchOptionsCache.Lost(); }
         Changed?.Invoke();
     }
 

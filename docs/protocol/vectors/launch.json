@@ -1438,6 +1438,20 @@
           }
         },
         {
+          "name": "versioned",
+          "json": {
+            "agents": [],
+            "workspaces": [],
+            "resumable": [],
+            "defaults": {
+              "agent": "copilot",
+              "workspace": "agent-bridge",
+              "permissions": "ask"
+            },
+            "version": 7
+          }
+        },
+        {
           "name": "a-count-left-out-of-zero-reads-as-absent",
           "json": {
             "defaults": {
@@ -1695,6 +1709,34 @@
           "refusedBy": "parse"
         }
       ]
+    },
+    "LaunchOptionsChanged": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "changed",
+          "json": {
+            "version": 7
+          }
+        },
+        {
+          "name": "missing-version",
+          "json": {},
+          "reads": {
+            "version": 0
+          }
+        },
+        {
+          "name": "wrong-type-version",
+          "json": {
+            "version": "many"
+          },
+          "reads": {
+            "version": 0
+          }
+        }
+      ],
+      "refused": []
     },
     "ResumableIncomplete": {
       "direction": "host",
