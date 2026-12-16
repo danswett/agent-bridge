@@ -1,21 +1,22 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
+using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
-using System.Xml.Linq;
 
 namespace AgentBridge.Quality;
 
 /// <summary>
-/// The shared-failure detector's first slice, C1a (quality/README.md §5, "CI clusters"). One GraphQL read finds the open,
-/// non-draft, auto-merge-armed pull requests and their head's failed product shards; each failed shard's
+/// The shared-failure detector's first slice, C1a (quality/README.md §5, "CI clusters"). GraphQL pages of the open pull
+/// requests give the non-draft, auto-merge-armed ones and their head's failed product shards; each failed shard's
 /// <c>test-hang-OS-K</c> artifact (sanitized TRX) names its failed tests. A test failing on two or more armed PRs inside
-/// the window is a cluster, classified against main's newest completed ci.yml push runs (their <c>coverage-OS-K</c> TRX,
-/// passed and failed, and <c>test-hang-*</c>): MAIN-RED, PR-LOCAL or UNKNOWN. It only reads and reports: a summary table,
-/// one line per cluster, and with --out a JSON file. Read failures warn and exit 0; issues, comments and reruns come later.
+/// the window is a cluster, classified against main's newest completed ci.yml push runs: MAIN-RED, PR-LOCAL or UNKNOWN.
+/// It only reads and reports: a summary table, one line per cluster, and with --out a JSON file. Every read is bounded
+/// (calls, downloads, bytes); read failures warn and exit 0. Issues, comments and reruns come later.
 /// </summary>
 static partial class CiCluster
 {
@@ -25,19 +26,67 @@ static partial class CiCluster
               shards in the last HOURS, each classified MAIN-RED, PR-LOCAL or UNKNOWN against
               main's newest 10 CI push runs. Read only; read failures warn and exit 0.
         """;
-    internal const int MaxDownloads = 40;
-    internal const int MainRuns = 10;
-    static readonly XNamespace Trx = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
-    const string Query = """
-        query($owner:String!,$name:String!){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
-        number isDraft autoMergeRequest{enabledAt} headRefOid commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{
-        __typename ... on CheckRun{name conclusion completedAt detailsUrl}}}}}}}}}}}
-        """;
+    internal const int MaxDownloads = 40, MainRuns = 10, MaxCalls = 150, MaxPrPages = 5, MaxContextPages = 5, MaxEntries = 200;
+    internal const long MaxArtifactBytes = 25L << 20, MaxEntryBytes = 50L << 20, MaxTotalBytes = 100L << 20;
+    const string Trx = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
+    const string Checks = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name conclusion completedAt detailsUrl}}";
+    const string PrQuery = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$after){"
+        + "pageInfo{hasNextPage endCursor} nodes{number isDraft autoMergeRequest{enabledAt} headRefOid commits(last:1){nodes{commit{oid "
+        + "statusCheckRollup{id contexts(first:100){" + Checks + "}}}}}}}}}";
+    const string ContextQuery = "query($id:ID!,$after:String){node(id:$id){... on StatusCheckRollup{contexts(first:100,after:$after){" + Checks + "}}}}";
 
-    internal sealed record Failure(int Pr, string Os, int Shard, long Run, long Job, DateTimeOffset CompletedAt);
+    internal sealed record Failure(int Pr, string Head, string Os, int Shard, long Run, long Job, DateTimeOffset CompletedAt);
     internal sealed record Cluster(string Test, string Class, IReadOnlyList<Failure> Failures, long? MainRun, DateTimeOffset FirstSeen);
-    sealed record MainRun(long Id, DateTimeOffset Created);
-    sealed class Budget(int left) { public int Left = left; public List<string> NotRead { get; } = []; }
+    sealed record MainRun(long Id, string Sha, string Conclusion, DateTimeOffset Created);
+    sealed record Artifact(long Id, long Size);
+
+    /// <summary>One invocation's reads: the call budget, both download caps, the inflated-byte cap, and what went unread.</summary>
+    sealed class Session(string repository, Func<IReadOnlyList<string>, string> gh, Func<string, byte[]> download)
+    {
+        public string Repository { get; } = repository;
+        public List<string> Warnings { get; } = [];
+        public List<string> Incomplete { get; } = [];
+        readonly StrongBox<long> inflated = new();
+        int calls, prLeft = MaxDownloads, mainLeft = MaxDownloads;
+
+        public string Gh(params string[] args)
+        {
+            if (++calls > MaxCalls)
+            {
+                if (calls == MaxCalls + 1) Incomplete.Add($"the {MaxCalls}-call budget was spent");
+                throw new InvalidOperationException($"the {MaxCalls}-call budget is spent");
+            }
+            return gh(args);
+        }
+
+        public JsonElement Graph(string query, params string[] variables)
+        {
+            var root = JsonSerializer.Deserialize<JsonElement>(Gh(["api", "graphql", "-f", $"query={query}", .. variables]));
+            if (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() > 0)
+                throw new InvalidDataException($"GraphQL answered with errors: {errors}");
+            return root.GetProperty("data");
+        }
+
+        /// <summary>An artifact's test outcomes, or null when it's over a limit or unreadable: warned and recorded as unread.</summary>
+        public Dictionary<string, string>? Read(Artifact artifact, string what, bool main)
+        {
+            if ((main ? mainLeft : prLeft) <= 0) { Incomplete.Add($"{what} not read (past the {MaxDownloads}-download cap)"); return null; }
+            try
+            {
+                if (artifact.Size > MaxArtifactBytes) throw new InvalidDataException($"it lists {artifact.Size} bytes, over {MaxArtifactBytes}");
+                if (main) mainLeft--; else prLeft--;
+                var zip = download($"repos/{Repository}/actions/artifacts/{artifact.Id}/zip");
+                if (zip.LongLength > MaxArtifactBytes) throw new InvalidDataException($"the download is over {MaxArtifactBytes} bytes");
+                return Outcomes(zip, inflated);
+            }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                Warnings.Add($"{what} not read ({e.Message}).");
+                Incomplete.Add($"{what} not read");
+                return null;
+            }
+        }
+    }
 
     [QualityCommand("ci-cluster", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
@@ -65,88 +114,104 @@ static partial class CiCluster
             }
             if (!RepositoryPattern().IsMatch(repository)) throw new ArgumentException("Give --repository OWNER/REPO (or GITHUB_REPOSITORY).");
         }
-        catch (ArgumentException e) { output.WriteLine($"ci-cluster: {e.Message}"); return 1; }
+        catch (ArgumentException e) { output.WriteLine($"ci-cluster: {Plain(e.Message)}"); return 1; }
 
         var at = now();
-        var warnings = new List<string>();
-        var notRead = new List<string>();
+        var s = new Session(repository, gh, download);
         IReadOnlyList<Cluster> clusters = [];
-        try
-        {
-            var failures = Failures(gh(["api", "graphql", "-f", $"query={Query}", "-f", $"owner={repository.Split('/')[0]}",
-                "-f", $"name={repository.Split('/')[1]}"]), at - TimeSpan.FromHours(hours));
-            var named = FailedTests(failures, repository, gh, download, warnings, notRead);
-            clusters = Classify(Group(named), repository, gh, download, warnings, notRead);
-        }
-        catch (Exception e) when (IsReadFailure(e)) { warnings.Add($"couldn't read the armed pull requests ({e.Message})."); }
+        try { clusters = Classify(Group(FailedTests(Failures(s, at - TimeSpan.FromHours(hours)), s)), s); }
+        catch (Exception e) when (IsReadFailure(e)) { s.Warnings.Add($"couldn't read the armed pull requests ({e.Message})."); }
 
-        foreach (var warning in warnings) output.WriteLine($"::warning::ci-cluster: {warning}");
+        foreach (var warning in s.Warnings) output.WriteLine($"::warning::ci-cluster: {Plain(warning)}");
         foreach (var c in clusters)
-            output.WriteLine($"ci-cluster: {c.Class} {c.Test} on PRs {string.Join(", ", c.Failures.Select(f => $"#{f.Pr}").Distinct())}"
+            output.WriteLine($"ci-cluster: {c.Class} {Plain(c.Test)} on PRs {string.Join(", ", c.Failures.Select(f => $"#{f.Pr}").Distinct())}"
                 + (c.MainRun is { } run ? $"; main run {run}" : "") + $"; first seen {Stamp(c.FirstSeen)}.");
         if (clusters.Count == 0) output.WriteLine($"ci-cluster: no test failed on two or more armed pull requests in the last {hours} h.");
+        if (s.Incomplete.Count > 0) output.WriteLine($"ci-cluster: coverage incomplete: {Plain(string.Join("; ", s.Incomplete))}.");
         try
         {
-            if (env("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary) File.AppendAllText(summary, Summary(repository, hours, clusters, notRead));
-            if (outFile.Length > 0) File.WriteAllText(outFile, Json(repository, hours, at, clusters, notRead, warnings));
+            if (env("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary) File.AppendAllText(summary, Summary(repository, hours, clusters, s.Incomplete));
+            if (outFile.Length > 0) File.WriteAllText(outFile, Json(repository, hours, at, clusters, s));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        { output.WriteLine($"::warning::ci-cluster: couldn't write the summary or --out ({e.Message})."); }
+        { output.WriteLine($"::warning::ci-cluster: couldn't write the summary or --out ({Plain(e.Message)})."); }
         return 0;
     }
 
     static bool IsReadFailure(Exception e) => e is InvalidOperationException or JsonException or IOException or InvalidDataException
         or KeyNotFoundException or FormatException or XmlException or System.ComponentModel.Win32Exception;
 
-    /// <summary>Failed <c>product (OS, K/N)</c> checks on the head of each open, non-draft, armed PR, completed since <paramref name="since"/>.</summary>
-    internal static IReadOnlyList<Failure> Failures(string json, DateTimeOffset since)
+    static bool More(JsonElement connection, out string after)
     {
-        using var doc = JsonDocument.Parse(json);
-        if (doc.RootElement.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() > 0)
-            throw new InvalidDataException($"GraphQL answered with errors: {errors}");
+        var page = connection.GetProperty("pageInfo");
+        after = page.GetProperty("endCursor").GetString() ?? "";
+        return page.GetProperty("hasNextPage").GetBoolean() && after.Length > 0;
+    }
+
+    /// <summary>Failed <c>product (OS, K/N)</c> checks on the head of each open, non-draft, armed PR, completed since <paramref name="since"/>.</summary>
+    static List<Failure> Failures(Session s, DateTimeOffset since)
+    {
         var list = new List<Failure>();
-        foreach (var pr in doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequests").GetProperty("nodes").EnumerateArray())
+        var (owner, name) = (s.Repository.Split('/')[0], s.Repository.Split('/')[1]);
+        var after = "";
+        for (var page = 1; ; page++)
         {
-            if (pr.GetProperty("isDraft").GetBoolean() || pr.GetProperty("autoMergeRequest").ValueKind == JsonValueKind.Null) continue;
-            var head = pr.GetProperty("headRefOid").GetString();
-            foreach (var commit in pr.GetProperty("commits").GetProperty("nodes").EnumerateArray().Select(n => n.GetProperty("commit")))
+            var prs = s.Graph(PrQuery, ["-f", $"owner={owner}", "-f", $"name={name}", .. after.Length > 0 ? new[] { "-f", $"after={after}" } : []])
+                .GetProperty("repository").GetProperty("pullRequests");
+            foreach (var pr in prs.GetProperty("nodes").EnumerateArray())
             {
-                if (commit.GetProperty("oid").GetString() != head || commit.GetProperty("statusCheckRollup").ValueKind == JsonValueKind.Null) continue;
-                foreach (var check in commit.GetProperty("statusCheckRollup").GetProperty("contexts").GetProperty("nodes").EnumerateArray())
+                if (pr.GetProperty("isDraft").GetBoolean() || pr.GetProperty("autoMergeRequest").ValueKind == JsonValueKind.Null) continue;
+                var (number, head) = (pr.GetProperty("number").GetInt32(), pr.GetProperty("headRefOid").GetString() ?? "");
+                foreach (var commit in pr.GetProperty("commits").GetProperty("nodes").EnumerateArray().Select(n => n.GetProperty("commit")))
                 {
-                    if (!check.TryGetProperty("name", out var name) || check.GetProperty("conclusion").GetString() != "FAILURE") continue;
-                    var shard = ShardPattern().Match(name.GetString() ?? "");
-                    var url = RunUrlPattern().Match(check.GetProperty("detailsUrl").GetString() ?? "");
-                    if (!shard.Success || !url.Success || check.GetProperty("completedAt").GetString() is not { } done) continue;
-                    var completed = DateTimeOffset.Parse(done, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
-                    if (completed < since) continue;
-                    list.Add(new(pr.GetProperty("number").GetInt32(), shard.Groups["os"].Value, int.Parse(shard.Groups["k"].Value, CultureInfo.InvariantCulture),
-                        long.Parse(url.Groups["run"].Value, CultureInfo.InvariantCulture), long.Parse(url.Groups["job"].Value, CultureInfo.InvariantCulture), completed));
+                    if (commit.GetProperty("oid").GetString() != head || commit.GetProperty("statusCheckRollup") is not { ValueKind: JsonValueKind.Object } rollup) continue;
+                    var contexts = rollup.GetProperty("contexts");
+                    for (var cp = 1; ; cp++)
+                    {
+                        Collect(contexts, number, head, since, list);
+                        if (!More(contexts, out var next)) break;
+                        if (cp == MaxContextPages) { s.Incomplete.Add($"PR #{number}'s checks past {MaxContextPages * 100}"); break; }
+                        contexts = s.Graph(ContextQuery, "-f", $"id={rollup.GetProperty("id").GetString()}", "-f", $"after={next}").GetProperty("node").GetProperty("contexts");
+                    }
                 }
             }
+            if (!More(prs, out after)) break;
+            if (page == MaxPrPages) { s.Incomplete.Add($"open pull requests past {MaxPrPages * 100}"); break; }
         }
         return list;
     }
 
-    /// <summary>Each failure with the failed test names in its shard's <c>test-hang-OS-K</c> artifact; missing or expired gives none.</summary>
-    static List<(Failure Failure, string Test)> FailedTests(IReadOnlyList<Failure> failures, string repository, Func<IReadOnlyList<string>, string> gh,
-        Func<string, byte[]> download, List<string> warnings, List<string> notRead)
+    static void Collect(JsonElement contexts, int pr, string head, DateTimeOffset since, List<Failure> list)
     {
-        var budget = new Budget(MaxDownloads);
-        var artifacts = new Dictionary<long, Dictionary<string, long>>();
+        foreach (var check in contexts.GetProperty("nodes").EnumerateArray())
+        {
+            if (!check.TryGetProperty("name", out var name) || check.GetProperty("conclusion").GetString() != "FAILURE") continue;
+            var shard = ShardPattern().Match(name.GetString() ?? "");
+            var url = RunUrlPattern().Match(check.GetProperty("detailsUrl").GetString() ?? "");
+            if (!shard.Success || !url.Success || check.GetProperty("completedAt").GetString() is not { } done) continue;
+            var completed = DateTimeOffset.Parse(done, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
+            if (completed >= since)
+                list.Add(new(pr, head, shard.Groups["os"].Value, int.Parse(shard.Groups["k"].Value, CultureInfo.InvariantCulture),
+                    long.Parse(url.Groups["run"].Value, CultureInfo.InvariantCulture), long.Parse(url.Groups["job"].Value, CultureInfo.InvariantCulture), completed));
+        }
+    }
+
+    /// <summary>Each failure with the failed test names in its shard's <c>test-hang-OS-K</c> artifact; missing or expired gives none.</summary>
+    static List<(Failure Failure, string Test)> FailedTests(List<Failure> failures, Session s)
+    {
+        var lists = new Dictionary<long, Dictionary<string, Artifact>>();
         var named = new List<(Failure, string)>();
         foreach (var f in failures)
         {
             try
             {
-                if (!artifacts.TryGetValue(f.Run, out var list)) artifacts[f.Run] = list = Artifacts(gh(["api", $"repos/{repository}/actions/runs/{f.Run}/artifacts?per_page=100"]));
-                if (!list.TryGetValue($"test-hang-{f.Os}-{f.Shard}", out var id)) continue;
-                if (Read(id, $"PR #{f.Pr} run {f.Run} test-hang-{f.Os}-{f.Shard}", repository, download, budget) is { } results)
+                if (!lists.TryGetValue(f.Run, out var list)) lists[f.Run] = list = Artifacts(s.Gh("api", $"repos/{s.Repository}/actions/runs/{f.Run}/artifacts?per_page=100"));
+                var artifact = $"test-hang-{f.Os}-{f.Shard}";
+                if (list.TryGetValue(artifact, out var a) && s.Read(a, $"PR #{f.Pr} run {f.Run} {artifact}", main: false) is { } results)
                     named.AddRange(results.Where(r => r.Value == "Failed").Select(r => (f, r.Key)));
             }
-            catch (Exception e) when (IsReadFailure(e)) { warnings.Add($"PR #{f.Pr} run {f.Run}'s artifacts unreadable ({e.Message})."); }
+            catch (Exception e) when (IsReadFailure(e)) { s.Warnings.Add($"PR #{f.Pr} run {f.Run}'s artifacts unreadable ({e.Message})."); }
         }
-        notRead.AddRange(budget.NotRead);
         return named;
     }
 
@@ -157,97 +222,162 @@ static partial class CiCluster
             .Where(g => g.Failures.Select(f => f.Pr).Distinct().Count() >= 2).OrderBy(g => g.Test, StringComparer.Ordinal)];
 
     /// <summary>
-    /// Walk main's newest completed push runs, newest first, reading each run's artifacts until every clustered test is
-    /// resolved. The newest run that has the test decides MAIN-RED when it failed there. When it passed, PR-LOCAL needs a
-    /// run created before the cluster's newest PR failure that passed it (that run itself, or the next older one with the
-    /// test): main was green on it when the PRs failed. A test not found, or failed on main before the PRs' newest failure
-    /// and passed since, is UNKNOWN.
+    /// Walk main's newest completed push runs, newest first. In each run a test's outcome is its worst across every shard
+    /// (a failed run's every test-hang artifact is read first), and Incomplete when a read was capped, too large or failed,
+    /// or a failed product shard left no test-hang. The newest run with the test decides MAIN-RED when it failed there; any
+    /// other non-green or incomplete result there or after a pass is UNKNOWN, never walked past. A pass is PR-LOCAL only in
+    /// a run created before the cluster's newest PR failure whose commit is an ancestor of every clustered PR's head (the
+    /// compare API, once per commit and head); otherwise the walk goes on to older runs. Not resolved within 10 runs: UNKNOWN.
     /// </summary>
-    static IReadOnlyList<Cluster> Classify(IReadOnlyList<(string Test, IReadOnlyList<Failure> Failures)> groups, string repository,
-        Func<IReadOnlyList<string>, string> gh, Func<string, byte[]> download, List<string> warnings, List<string> notRead)
+    static IReadOnlyList<Cluster> Classify(IReadOnlyList<(string Test, IReadOnlyList<Failure> Failures)> groups, Session s)
     {
         var verdict = new Dictionary<string, (string Class, long? Run)>(StringComparer.Ordinal);
-        var passedSince = new Dictionary<string, long>(StringComparer.Ordinal);
-        var budget = new Budget(MaxDownloads);
+        var passed = new Dictionary<string, long>(StringComparer.Ordinal);
+        var ancestry = new Dictionary<(string, string), bool>();
+        bool Contains(string sha, string head)
+        {
+            if (ancestry.TryGetValue((sha, head), out var known)) return known;
+            try { known = s.Gh("api", $"repos/{s.Repository}/compare/{sha}...{head}", "--jq", ".status").Trim() is "ahead" or "identical"; }
+            catch (Exception e) when (IsReadFailure(e)) { s.Warnings.Add($"couldn't compare {sha} with {head} ({e.Message})."); known = false; }
+            return ancestry[(sha, head)] = known;
+        }
         if (groups.Count > 0)
         {
             try
             {
-                foreach (var run in MainRunsPage(gh(["api", $"repos/{repository}/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page={MainRuns}"])))
+                foreach (var run in MainRunsPage(s.Gh("api", $"repos/{s.Repository}/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page={MainRuns}")))
                 {
                     var open = groups.Where(g => !verdict.ContainsKey(g.Test)).ToList();
                     if (open.Count == 0) break;
-                    var artifacts = Artifacts(gh(["api", $"repos/{repository}/actions/runs/{run.Id}/artifacts?per_page=100"]));
-                    var shards = open.SelectMany(g => g.Failures.Select(f => $"{f.Os}-{f.Shard}")).ToHashSet(StringComparer.Ordinal);
-                    // Coverage holds every result of its shard; test-hang only its failures, read where coverage is missing.
-                    var order = artifacts.Keys.Where(n => n.StartsWith("coverage-", StringComparison.Ordinal)
-                            || (n.StartsWith("test-hang-", StringComparison.Ordinal) && !artifacts.ContainsKey("coverage-" + n["test-hang-".Length..])))
-                        .OrderBy(n => shards.Contains(n[(n.StartsWith('c') ? "coverage-" : "test-hang-").Length..]) ? 0 : 1).ThenBy(n => n, StringComparer.Ordinal);
-                    var seen = new Dictionary<string, string>(StringComparer.Ordinal);
-                    foreach (var name in order)
-                    {
-                        if (open.All(g => seen.ContainsKey(g.Test))) break;
-                        if (Read(artifacts[name], $"main run {run.Id} {name}", repository, download, budget) is not { } results) continue;
-                        foreach (var g in open)
-                            if (results.TryGetValue(g.Test, out var outcome) && (outcome == "Failed" || !seen.ContainsKey(g.Test))) seen[g.Test] = outcome;
-                    }
+                    var seen = RunOutcomes(run, open, s);
                     foreach (var g in open)
                     {
                         if (!seen.TryGetValue(g.Test, out var outcome)) continue;
-                        var before = run.Created < g.Failures.Max(f => f.CompletedAt);
-                        if (!passedSince.ContainsKey(g.Test) && outcome == "Failed") verdict[g.Test] = ("MAIN-RED", run.Id);
-                        else if (before) verdict[g.Test] = outcome == "Passed" ? ("PR-LOCAL", run.Id) : ("UNKNOWN", run.Id);
-                        else passedSince.TryAdd(g.Test, run.Id);
+                        if (outcome != "Passed") { verdict[g.Test] = (outcome == "Failed" && !passed.ContainsKey(g.Test) ? "MAIN-RED" : "UNKNOWN", run.Id); continue; }
+                        passed.TryAdd(g.Test, run.Id);
+                        if (run.Created < g.Failures.Max(f => f.CompletedAt) && g.Failures.Select(f => f.Head).Distinct().All(h => Contains(run.Sha, h)))
+                            verdict[g.Test] = ("PR-LOCAL", run.Id);
                     }
                 }
             }
-            catch (Exception e) when (IsReadFailure(e)) { warnings.Add($"couldn't read main's runs ({e.Message})."); }
+            catch (Exception e) when (IsReadFailure(e)) { s.Warnings.Add($"couldn't read main's runs ({e.Message})."); }
         }
-        notRead.AddRange(budget.NotRead);
         return [.. groups.Select(g => verdict.TryGetValue(g.Test, out var v) ? new Cluster(g.Test, v.Class, g.Failures, v.Run, g.Failures[0].CompletedAt)
-            : new Cluster(g.Test, "UNKNOWN", g.Failures, passedSince.TryGetValue(g.Test, out var r) ? r : null, g.Failures[0].CompletedAt))];
+            : new Cluster(g.Test, "UNKNOWN", g.Failures, passed.TryGetValue(g.Test, out var r) ? r : null, g.Failures[0].CompletedAt))];
     }
 
-    static IEnumerable<MainRun> MainRunsPage(string json)
+    /// <summary>Each open test's worst outcome in one main run, "Incomplete" when the run's reads can't rule a failure out.</summary>
+    static Dictionary<string, string> RunOutcomes(MainRun run, List<(string Test, IReadOnlyList<Failure> Failures)> open, Session s)
     {
-        using var doc = JsonDocument.Parse(json);
-        return [.. doc.RootElement.GetProperty("workflow_runs").EnumerateArray()
-            .Select(r => new MainRun(r.GetProperty("id").GetInt64(), r.GetProperty("created_at").GetDateTimeOffset()))
+        var artifacts = Artifacts(s.Gh("api", $"repos/{s.Repository}/actions/runs/{run.Id}/artifacts?per_page=100"));
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var complete = true;
+        bool Take(string name)
+        {
+            if (s.Read(artifacts[name], $"main run {run.Id} {name}", main: true) is not { } outcomes) return complete = false;
+            foreach (var g in open)
+                if (outcomes.TryGetValue(g.Test, out var o)) result[g.Test] = Worse(result.GetValueOrDefault(g.Test), o);
+            return true;
+        }
+        // A failed run's failures are in its failed shards' test-hang artifacts; a passing coverage TRX alone could hide one.
+        if (run.Conclusion != "success")
+        {
+            if (Unaccounted(run, artifacts, s)) complete = false;
+            foreach (var name in artifacts.Keys.Where(n => n.StartsWith("test-hang-", StringComparison.Ordinal)).Order(StringComparer.Ordinal))
+                if (!Take(name)) break;
+        }
+        var shards = open.SelectMany(g => g.Failures.Select(f => $"coverage-{f.Os}-{f.Shard}")).ToHashSet(StringComparer.Ordinal);
+        foreach (var name in artifacts.Keys.Where(n => n.StartsWith("coverage-", StringComparison.Ordinal))
+            .OrderBy(n => shards.Contains(n) ? 0 : 1).ThenBy(n => n, StringComparer.Ordinal))
+            if (!complete || open.All(g => result.ContainsKey(g.Test)) || !Take(name)) break;
+        if (!complete)
+            foreach (var g in open)
+                if (result.GetValueOrDefault(g.Test) is null or "Passed") result[g.Test] = "Incomplete";
+        return result;
+    }
+
+    /// <summary>Whether a product shard of the run failed (or wasn't seen) without the test-hang artifact that would name its failures.</summary>
+    static bool Unaccounted(MainRun run, Dictionary<string, Artifact> artifacts, Session s)
+    {
+        var page = JsonSerializer.Deserialize<JsonElement>(s.Gh("api", $"repos/{s.Repository}/actions/runs/{run.Id}/jobs?filter=latest&per_page=100"));
+        var jobs = page.GetProperty("jobs");
+        if (page.GetProperty("total_count").GetInt32() > jobs.GetArrayLength()) return true;
+        foreach (var job in jobs.EnumerateArray())
+        {
+            var name = job.GetProperty("name").GetString() ?? "";
+            if (!name.StartsWith("product (", StringComparison.Ordinal) || job.GetProperty("conclusion").GetString() is "success" or "skipped") continue;
+            var shard = ShardPattern().Match(name);
+            if (!artifacts.ContainsKey("test-hang-" + (shard.Success ? $"{shard.Groups["os"].Value}-{shard.Groups["k"].Value}" : name["product (".Length..^1] + "-1")))
+                return true;
+        }
+        return false;
+    }
+
+    static IEnumerable<MainRun> MainRunsPage(string json) =>
+        [.. JsonSerializer.Deserialize<JsonElement>(json).GetProperty("workflow_runs").EnumerateArray()
+            .Select(r => new MainRun(r.GetProperty("id").GetInt64(), r.GetProperty("head_sha").GetString() ?? "", r.GetProperty("conclusion").GetString() ?? "",
+                r.GetProperty("created_at").GetDateTimeOffset()))
             .OrderByDescending(r => r.Created).Take(MainRuns)];
-    }
 
-    static Dictionary<string, long> Artifacts(string json)
+    static Dictionary<string, Artifact> Artifacts(string json)
     {
-        using var doc = JsonDocument.Parse(json);
-        var named = new Dictionary<string, long>(StringComparer.Ordinal);
-        foreach (var a in doc.RootElement.GetProperty("artifacts").EnumerateArray().Where(a => !a.GetProperty("expired").GetBoolean()))
-            named.TryAdd(a.GetProperty("name").GetString() ?? "", a.GetProperty("id").GetInt64());
+        var named = new Dictionary<string, Artifact>(StringComparer.Ordinal);
+        foreach (var a in JsonSerializer.Deserialize<JsonElement>(json).GetProperty("artifacts").EnumerateArray().Where(a => !a.GetProperty("expired").GetBoolean()))
+            named.TryAdd(a.GetProperty("name").GetString() ?? "", new(a.GetProperty("id").GetInt64(), a.TryGetProperty("size_in_bytes", out var size) ? size.GetInt64() : 0));
         return named;
     }
 
-    static Dictionary<string, string>? Read(long id, string what, string repository, Func<string, byte[]> download, Budget budget)
-    {
-        if (budget.Left <= 0) { budget.NotRead.Add(what); return null; }
-        budget.Left--;
-        return Outcomes(download($"repos/{repository}/actions/artifacts/{id}/zip"));
-    }
+    static int Rank(string? outcome) => outcome switch { null => 0, "Passed" => 1, "Failed" => 3, _ => 2 };
+    static string Worse(string? a, string b) => Rank(a) >= Rank(b) ? a! : b;
 
-    /// <summary>Each test's outcome across a zip's TRX files; a name with any Failed row is Failed.</summary>
-    internal static Dictionary<string, string> Outcomes(byte[] zip)
+    internal static Dictionary<string, string> Outcomes(byte[] zip) => Outcomes(zip, new StrongBox<long>());
+
+    /// <summary>
+    /// Each test's worst outcome across a zip's .trx entries, read in memory and streamed through XmlReader: Passed, Failed,
+    /// or another non-green outcome (Timeout, Error, Aborted...); NotExecuted is ignored. Over <see cref="MaxEntries"/>
+    /// entries, an entry inflating past <see cref="MaxEntryBytes"/> or the invocation past <see cref="MaxTotalBytes"/> throws.
+    /// </summary>
+    static Dictionary<string, string> Outcomes(byte[] zip, StrongBox<long> inflated)
     {
         var outcomes = new Dictionary<string, string>(StringComparer.Ordinal);
-        using var archive = new ZipArchive(new MemoryStream(zip), ZipArchiveMode.Read);
+        using var archive = new ZipArchive(new MemoryStream(zip, writable: false), ZipArchiveMode.Read);
+        if (archive.Entries.Count > MaxEntries) throw new InvalidDataException($"the zip has over {MaxEntries} entries");
+        var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxEntryBytes };
         foreach (var entry in archive.Entries.Where(e => e.FullName.EndsWith(".trx", StringComparison.OrdinalIgnoreCase)))
         {
-            using var stream = entry.Open();
-            using var reader = XmlReader.Create(stream, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
-            foreach (var result in XDocument.Load(reader).Descendants(Trx + "UnitTestResult"))
+            using var reader = XmlReader.Create(new Bounded(entry.Open(), inflated), settings);
+            while (reader.Read())
             {
-                var (name, outcome) = ((string?)result.Attribute("testName") ?? "", (string?)result.Attribute("outcome") ?? "");
-                if (name.Length > 0 && outcome is "Passed" or "Failed" && (outcome == "Failed" || !outcomes.ContainsKey(name))) outcomes[name] = outcome;
+                if (reader.NodeType != XmlNodeType.Element || reader.LocalName != "UnitTestResult" || reader.NamespaceURI != Trx) continue;
+                var (name, outcome) = (reader.GetAttribute("testName") ?? "", reader.GetAttribute("outcome") ?? "");
+                if (name.Length > 0 && outcome is not ("" or "NotExecuted")) outcomes[name] = Worse(outcomes.GetValueOrDefault(name), outcome);
             }
         }
         return outcomes;
+    }
+
+    sealed class Bounded(Stream inner, StrongBox<long> total) : Stream
+    {
+        long read;
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var n = inner.Read(buffer, offset, count);
+            read += n;
+            total.Value += n;
+            if (read > MaxEntryBytes || total.Value > MaxTotalBytes)
+                throw new InvalidDataException($"a TRX entry inflates past {MaxEntryBytes} bytes, or this run's past {MaxTotalBytes}");
+            return n;
+        }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => read; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
     }
 
     static byte[] Download(string path)
@@ -257,16 +387,37 @@ static partial class CiCluster
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Couldn't start gh.");
         var error = process.StandardError.ReadToEndAsync();
         using var bytes = new MemoryStream();
-        process.StandardOutput.BaseStream.CopyTo(bytes);
-        process.WaitForExit();
-        _ = error.GetAwaiter().GetResult();
+        var buffer = new byte[81920];
+        try
+        {
+            for (int n; (n = process.StandardOutput.BaseStream.Read(buffer)) > 0;)
+            {
+                bytes.Write(buffer, 0, n);
+                if (bytes.Length > MaxArtifactBytes) throw new InvalidDataException($"the download is over {MaxArtifactBytes} bytes");
+            }
+            process.WaitForExit();
+            _ = error.GetAwaiter().GetResult();
+        }
+        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         if (process.ExitCode != 0) throw new InvalidOperationException($"gh api {path} failed ({process.ExitCode}).");
         return bytes.ToArray();
     }
 
     static string Stamp(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture);
 
-    static string Summary(string repository, int hours, IReadOnlyList<Cluster> clusters, IReadOnlyList<string> notRead)
+    /// <summary>Untrusted text on one console line: no control characters, so no line can start a workflow command, and no "::".</summary>
+    internal static string Plain(string text)
+    {
+        var line = ControlPattern().Replace(text, " ").Replace("::", ": :", StringComparison.Ordinal);
+        return line.Length > 300 ? line[..300] + "..." : line;
+    }
+
+    /// <summary>Untrusted text in a markdown table cell: HTML-encoded, with no pipe, backtick, link bracket, backslash or @-mention.</summary>
+    internal static string Cell(string text) => WebUtility.HtmlEncode(Plain(text)).Replace("\\", "&#92;", StringComparison.Ordinal)
+        .Replace("|", "&#124;", StringComparison.Ordinal).Replace("`", "&#96;", StringComparison.Ordinal).Replace("@", "&#64;", StringComparison.Ordinal)
+        .Replace("[", "&#91;", StringComparison.Ordinal).Replace("]", "&#93;", StringComparison.Ordinal);
+
+    static string Summary(string repository, int hours, IReadOnlyList<Cluster> clusters, IReadOnlyList<string> incomplete)
     {
         var text = new StringBuilder($"### CI clusters (last {hours} h, armed pull requests)\n\n");
         if (clusters.Count == 0) text.Append("No test failed on two or more armed pull requests.\n");
@@ -275,25 +426,26 @@ static partial class CiCluster
         {
             var prs = string.Join(", ", c.Failures.Select(f => f.Pr).Distinct().Select(n => $"[#{n}](https://github.com/{repository}/pull/{n})"));
             var main = c.MainRun is { } run ? $"[run {run}](https://github.com/{repository}/actions/runs/{run})" : "none";
-            text.Append(CultureInfo.InvariantCulture, $"| `{c.Test.Replace("|", "\\|", StringComparison.Ordinal)}` | {c.Class} | {prs} | {main} | {Stamp(c.FirstSeen)} |\n");
+            text.Append(CultureInfo.InvariantCulture, $"| {Cell(c.Test)} | {c.Class} | {prs} | {main} | {Stamp(c.FirstSeen)} |\n");
         }
-        if (notRead.Count > 0) text.Append(CultureInfo.InvariantCulture, $"\nNot read (past the {MaxDownloads}-download cap): {string.Join("; ", notRead)}.\n");
+        if (incomplete.Count > 0) text.Append(CultureInfo.InvariantCulture, $"\n**Coverage incomplete:** {Cell(string.Join("; ", incomplete))}.\n");
         return text.Append('\n').ToString();
     }
 
-    static string Json(string repository, int hours, DateTimeOffset at, IReadOnlyList<Cluster> clusters, IReadOnlyList<string> notRead, IReadOnlyList<string> warnings) =>
+    static string Json(string repository, int hours, DateTimeOffset at, IReadOnlyList<Cluster> clusters, Session s) =>
         JsonSerializer.Serialize(new
         {
-            repository, hours, generatedAt = at, notRead, warnings,
+            repository, hours, generatedAt = at, incomplete = s.Incomplete, warnings = s.Warnings,
             clusters = clusters.Select(c => new
             {
                 test = c.Test, @class = c.Class, mainRun = c.MainRun, firstSeen = c.FirstSeen,
                 prs = c.Failures.Select(f => f.Pr).Distinct(),
-                failures = c.Failures.Select(f => new { pr = f.Pr, os = f.Os, shard = f.Shard, run = f.Run, job = f.Job, completedAt = f.CompletedAt }),
+                failures = c.Failures.Select(f => new { pr = f.Pr, head = f.Head, os = f.Os, shard = f.Shard, run = f.Run, job = f.Job, completedAt = f.CompletedAt }),
             }),
         }, new JsonSerializerOptions { WriteIndented = true });
 
     [GeneratedRegex(@"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z")] private static partial Regex RepositoryPattern();
     [GeneratedRegex(@"\Aproduct \((?<os>[A-Za-z0-9_.-]+), (?<k>[1-9][0-9]?)/(?<n>[1-9][0-9]?)\)\z")] private static partial Regex ShardPattern();
     [GeneratedRegex(@"\Ahttps://github\.com/[^/]+/[^/]+/actions/runs/(?<run>[0-9]{1,19})/job/(?<job>[0-9]{1,19})")] private static partial Regex RunUrlPattern();
+    [GeneratedRegex(@"[\p{Cc}\p{Zl}\p{Zp}]+")] private static partial Regex ControlPattern();
 }
