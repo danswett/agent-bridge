@@ -310,6 +310,64 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Equal(LaunchStatus.Starting, host.Status(other).Status);
     }
 
+    // Headless resume (ruling A, Eng's conditions, Dec 15): an ended headless session moves to a new launch in one compare-and-set, born
+    // suspended at its nonce; only that keeper registers, it must name the same session, the old launch's late keeper is refused, and a
+    // replay of the resume spawns again at a fresh nonce. Every refusal is named.
+    [Fact]
+    public async Task An_ended_headless_session_moves_to_one_resume_launch_whose_keeper_names_the_same_session()
+    {
+        Restart();
+        var session = Guid.NewGuid().ToString("D");
+        await host.LaunchAsync(request);
+        var first = Assert.Single(spawner.Spawned).Nonce;
+        Assert.Null(store!.Register(request, first, "10:1"));
+        Assert.Null(store.NameSession(request, "10:1", session));
+        var resume = Guid.NewGuid();
+        Assert.Equal("stale-source", store.ResumeEnded(resume, Guid.NewGuid(), session, request, "99:9 " + session));
+        Assert.Equal("not-headless", store.ResumeEnded(resume, Guid.NewGuid(), Guid.NewGuid().ToString("D"), request, "10:1 " + session));
+        Assert.Equal("bad-session", store.ResumeEnded(resume, Guid.NewGuid(), "typed-session", request, "10:1 " + session));
+        Assert.Equal(LaunchStatus.Starting, (await host.ResumeAsync(resume, session, request, "10:1 " + session)).Status);
+        var nonce = spawner.Spawned[^1];
+        Assert.Equal(resume, nonce.Request);
+        Assert.Equal((true, session), (store.Launch(resume)!.Suspended, store.Launch(resume)!.Session));
+        Assert.True(store.Launch(request)!.GivenUp);
+        Assert.Equal(resume, store.LaunchOf(session));
+        Assert.Equal(InputOwner.Inbox, store.OwnerOf(session));
+        Assert.Equal(LaunchRow.GiveUpCode, store.Register(request, first, "10:1"));
+        // A replay before the keeper registered turns the nonce over: the earlier keeper can never register.
+        Assert.Equal(LaunchStatus.Starting, (await host.ResumeAsync(resume, session, request, "10:1 " + session)).Status);
+        var again = spawner.Spawned[^1].Nonce;
+        Assert.NotEqual(nonce.Nonce, again);
+        Assert.Equal("stale-nonce", store.Register(resume, nonce.Nonce, "11:2"));
+        Assert.Null(store.Register(resume, again, "12:3"));
+        Assert.Equal("session-named", store.NameSession(resume, "12:3", Guid.NewGuid().ToString("D")));
+        Assert.Null(store.NameSession(resume, "12:3", session));
+        Assert.Equal(LaunchStatus.Registered, (await host.ResumeAsync(resume, session, request, "10:1 " + session)).Status);
+        Assert.Equal(3, spawner.Spawned.Count);
+    }
+
+    [Fact]
+    public async Task A_headless_resume_is_refused_for_a_released_or_failed_session_and_takes_over_a_suspended_one()
+    {
+        Restart();
+        var session = Guid.NewGuid().ToString("D");
+        await host.LaunchAsync(request);
+        Assert.Null(store!.Register(request, spawner.Spawned[0].Nonce, "10:1"));
+        Assert.Null(store.NameSession(request, "10:1", session));
+        var resume = Guid.NewGuid();
+        Assert.Null(store.ResumeEnded(resume, Guid.NewGuid(), session, request, "10:1 " + session));
+        // A resume whose keeper never registered (suspended, nothing running for it) is taken over by the next.
+        var next = Guid.NewGuid();
+        Assert.Null(store.ResumeEnded(next, Guid.NewGuid(), session, resume, "* " + session));
+        Assert.True(store.Launch(resume)!.GivenUp);
+        var nonce = store.Launch(next)!.Nonce;
+        Assert.True(store.FailResume(next, nonce));
+        Assert.Equal(LaunchRow.ResumeFailedCode, store.ResumeEnded(Guid.NewGuid(), Guid.NewGuid(), session, next, "! " + session));
+        Assert.Null(store.SetOwner(session, InputOwner.Inbox, InputOwner.Legacy));
+        Assert.Equal("session-released", store.ResumeEnded(Guid.NewGuid(), Guid.NewGuid(), session, next, "! " + session));
+        Assert.Equal("known-request", store.ResumeEnded(next, Guid.NewGuid(), session, next, "! " + session));
+    }
+
     sealed class Spawner : IKeeperSpawner
     {
         public readonly List<(Guid Request, Guid Nonce)> Spawned = [];

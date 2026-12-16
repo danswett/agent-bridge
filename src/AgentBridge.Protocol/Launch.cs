@@ -44,7 +44,8 @@ public static partial class LaunchProtocol
         if (CheckMcpProfiles(launch.McpProfiles) is { } profiles) { return profiles; }
         if (launch.FleetName is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "fleetName is only for a new session"; }
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
-        if (launch.Headless == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || launch.OneShot == true
+        // A headless resume (ruling A, Dec 15) reopens an ended headless session; the host checks that it is one.
+        if (launch.Headless == true && (launch.Agent != "copilot" || launch.Transfer is not null || launch.OneShot == true
             || launch.Attachments is { Count: > 0 }))
         { return "headless is only for an explicit new copilot session, without oneShot or attachments"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })

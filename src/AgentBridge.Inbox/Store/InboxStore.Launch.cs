@@ -187,6 +187,34 @@ public sealed partial class InboxStore
         return true;
     });
 
+    // Headless resume (ruling A, Eng's conditions, Dec 15): an ended headless session moves to a new launch, born suspended at this nonce, so
+    // only the keeper spawned with it registers and its keeper.session must name this same session (Register keeps it; NameSession refuses any
+    // other). One transaction, a compare-and-set on the source row exactly as the caller read it (`from`: its keeper column, which the caller
+    // proved holds no live keeper): the source is given up, so a late keeper of it is refused and one launch names the session at most; the
+    // input stays inbox-owned throughout, so no console takes it. A replay of the same request is "known-request" (the caller turns its nonce
+    // over with Resume). Refusals are named: a session no launch named (a typed one: adopt it instead), one released to the console, a source
+    // marked resume-failed, or a source that changed meanwhile.
+    public string? ResumeEnded(Guid requestId, Guid nonce, string session, Guid fromRequest, string from)
+    {
+        if (!Guid.TryParseExact(session, "D", out var id) || id.ToString("D") != session) { return "bad-session"; }
+        return Progress(() =>
+        {
+            using var t = Begin();
+            if (Scalar<long>("SELECT count(*) FROM launches WHERE request = $0", requestId) > 0) { return "known-request"; }
+            if (LaunchOf(session) is not { } source) { return "not-headless"; }
+            if (OwnerOf(session) != InputOwner.Inbox) { return "session-released"; }
+            if (Launch(source) is not { } row || source != fromRequest || row.Keeper is null || $"{row.Keeper} {session}" != from) { return "stale-source"; }
+            if (row.ResumeFailed) { return LaunchRow.ResumeFailedCode; }
+            if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches) { return "backpressure: launches"; }
+            if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
+            if (Exec("UPDATE launches SET keeper = '' WHERE request = $0 AND keeper = $1", source, from) != 1) { return "stale-source"; }
+            Exec("INSERT INTO launches VALUES($0, $1, $2, $3)", requestId, nonce, $"{LaunchRow.SuspendedMark} {session}", clock().UtcTicks);
+            Commit();
+            Fault?.Invoke("after-resume-ended");
+            return (string?)null;
+        });
+    }
+
     // The resumed keeper could not load its session (or never registered): the row keeps the session, marked failed, so it is not loaded again.
     // From the resume's nonce only, suspended or registered by that resume's keeper; false when another state won.
     public bool FailResume(Guid requestId, Guid nonce) => Progress(() =>

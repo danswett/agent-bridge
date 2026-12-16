@@ -144,7 +144,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public KeeperHostDetails? Details() =>
         account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
 
-    public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
+    // A resumed launch's row holds its session from the start (born suspended), so only a registered keeper's counts as named.
+    public string? Named(Guid key) => Existing()?.Launch(key) is { Registered: true, Session: { } named } ? named : null;
 
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
@@ -172,19 +173,29 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
         if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
         // A replay of a launch whose keeper already named its session answers with it, read before anything of this attempt is started.
-        if (store()?.Launch(start.Key) is { Session: { } named }) { return new(LaunchOutcome.Started) { Session = named }; }
+        if (store()?.Launch(start.Key) is { Registered: true, Session: { } named }) { return new(LaunchOutcome.Started) { Session = named }; }
+        // Headless resume (ruling A): only an ended headless session, whose launch holds no live keeper here; checked before anything is held.
+        (Guid Request, string From)? source = null;
+        if (start.Request.Resume is { } resumed && store()?.Launch(start.Key) is null)
+        {
+            var found = ResumeSource(resumed);
+            if (found is { Refusal: { } why }) { return new(LaunchOutcome.Refused, why); }
+            source = found?.Source;
+        }
         // A new launch's first prompt would be dropped while the inbox side is unbound: refused before anything is held or started.
         if (!Composed) { return new(LaunchOutcome.Refused, NotComposed); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously));
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         if (start.Request.Prompt is { Length: > 0 } prompt) { HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer); }
-        var reply = await headless.LaunchAsync(start.Key, ct);
+        var reply = start.Request.Resume is { } session
+            ? await headless.ResumeAsync(start.Key, session, source?.Request ?? Guid.Empty, source?.From ?? "", ct)
+            : await headless.LaunchAsync(start.Key, ct);
         if (waiting.Refusal is { } refused) { return new(LaunchOutcome.Refused, refused); }
         if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
             pending.TryRemove(new(start.Key, waiting));
-            return new(LaunchOutcome.Refused, $"the headless launch was refused ({reply.Refused})");
+            return new(LaunchOutcome.Refused, reply.Refused is { } code && ResumeRefusal(code) is { } said ? said : $"the headless launch was refused ({reply.Refused})");
         }
         try { return new(LaunchOutcome.Started) { Session = await waiting.Session.Task.WaitAsync(CommitWait, ct) }; }
         catch (TimeoutException)
@@ -212,11 +223,43 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         });
     }
 
+    // Where an ended headless session's resume comes from: the one launch that names it, read as the store holds it, and only while no keeper
+    // of it can be running (its registered keeper gone, or a suspended row this host run is not starting); else why not, in named words.
+    (string? Refusal, (Guid Request, string From)? Source)? ResumeSource(string session)
+    {
+        if (Existing() is not { } current) { return null; }
+        if (current.LaunchOf(session) is not { } request || current.Launch(request) is not { Keeper: { } column, Session: { } named } row || named != session)
+        { return (ResumeRefusal("not-headless"), null); }
+        if (current.OwnerOf(session) != InputOwner.Inbox) { return (ResumeRefusal("session-released"), null); }
+        if (row.ResumeFailed) { return (ResumeRefusal(LaunchRow.ResumeFailedCode), null); }
+        if (row.Suspended)
+        {
+            if (pending.ContainsKey(request) || keepers.TryGetValue(request, out var started) && alive?.Invoke(started) != false)
+            { return (ResumeRefusal("resuming"), null); }
+        }
+        else if (Stored(request) is not { } keeper || alive is null) { return (ResumeRefusal("keeper-unknown"), null); }
+        else if (alive(keeper)) { return (ResumeRefusal("live"), null); }
+        return (null, (request, $"{column} {session}"));
+    }
+
+    // Each refusal of a headless resume in words (Eng's condition: named answers), with its code.
+    static string? ResumeRefusal(string code) => code switch
+    {
+        "not-headless" => "not-headless: that session was never a headless session here, so it cannot be resumed headless; resume it typed, or convert it to headless first",
+        "session-released" => "session-released: that session's input went back to its console, so it cannot be resumed headless; resume it typed",
+        LaunchRow.ResumeFailedCode => "resume-failed: that session's last resume could not load it, so it is not loaded again",
+        "resuming" => "resuming: that session is being resumed already",
+        "keeper-unknown" => "keeper-unknown: this host cannot tell whether that session's keeper still runs, so it was not resumed",
+        "live" => "live: that session's keeper is still running; two keepers on one session would corrupt it",
+        "stale-source" => "stale-source: that session's launch changed while the resume was asked; ask again",
+        _ => null,
+    };
+
     KeeperProcess Spawn(Guid request, Guid nonce)
     {
         if (!pending.TryGetValue(request, out var waiting)) { throw new InvalidOperationException("no launch is waiting for this keeper"); }
         var start = waiting.Start;
-        var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model);
+        var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model, start.Request.Resume);
         // The source's slot proof, checked again last thing: stale now, no keeper is started and the launch is refused (it answers that itself,
         // so it is not told Ended, which means a keeper that was started) (#7338 follow-up).
         if (start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))

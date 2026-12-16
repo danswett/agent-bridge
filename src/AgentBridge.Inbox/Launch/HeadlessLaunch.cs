@@ -36,6 +36,23 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
         return Status(requestId);
     }
 
+    // Headless resume (ruling A): the ended session's launch row moves to this request (InboxStore.ResumeEnded), then one keeper is spawned at
+    // the new nonce. A replay of the same request while its row is still suspended (a host restart before the keeper registered) turns the
+    // nonce over and spawns again, so an earlier keeper of it can never register; a registered or named row answers its status.
+    public async Task<LaunchReply> ResumeAsync(Guid requestId, string session, Guid fromRequest, string from, CancellationToken ct = default)
+    {
+        var nonce = Guid.NewGuid();
+        var refused = store.ResumeEnded(requestId, nonce, session, fromRequest, from);
+        if (refused is "known-request")
+        {
+            if (store.Launch(requestId) is { Suspended: true, Session: { } kept } && kept == session && store.Resume(requestId, nonce)) { await Spawn(requestId, nonce, ct); }
+            return Status(requestId);
+        }
+        if (refused is not null) { return new(LaunchStatus.Refused, refused); }
+        await Spawn(requestId, nonce, ct);
+        return Status(requestId);
+    }
+
     // The caller acks the keeper only on null: the identity is committed first, and a same nonce and identity retry is acked again.
     public string? Register(Guid requestId, Guid nonce, string keeper) => store.Register(requestId, nonce, keeper);
 

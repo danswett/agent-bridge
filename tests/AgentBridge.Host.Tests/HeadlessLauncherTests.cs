@@ -84,6 +84,45 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(InputOwner.Inbox, Store()!.OwnerOf(session));
     }
 
+    // Headless resume (ruling A, Dec 15): an ended headless session is reopened by a keeper spawned with --resume, which must name the same
+    // session; a live keeper, one this host cannot read, or a session that was never headless is refused in named words, nothing spawned.
+    [Fact]
+    public async Task An_ended_headless_session_is_resumed_by_a_keeper_that_loads_it_and_never_while_its_keeper_runs()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var next = Keeper with { Pid = 4300 };
+        var headless = Watch(Open(alive: k => k != Keeper || running, starts: () => spawned.Count > 1 ? next : Keeper));
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        HeadlessStart Resume(Guid k, string s) => Start(k) with { Request = new LaunchRequest { Request = k.ToString("D"), Agent = "copilot", Resume = s, Headless = true } };
+
+        var count = spawned.Count;
+        var live = await headless.LaunchAsync(Resume(Guid.NewGuid(), session), CancellationToken.None);
+        Assert.Equal(LaunchOutcome.Refused, live.Outcome);
+        Assert.StartsWith("live:", live.Reason);
+        var typed = await headless.LaunchAsync(Resume(Guid.NewGuid(), Guid.NewGuid().ToString("D")), CancellationToken.None);
+        Assert.StartsWith("not-headless:", typed.Reason);
+        Assert.Equal(count, spawned.Count);
+
+        running = false;
+        var again = Guid.NewGuid();
+        var resuming = headless.LaunchAsync(Resume(again, session), CancellationToken.None);
+        var arguments = spawned[^1].Arguments;
+        Assert.Equal((session, again.ToString("D"), @"C:\work"), (Value(arguments, "--resume"), Value(arguments, "--request"), Value(arguments, "--cwd")));
+        Assert.Null(await headless.Registration()!.RegisterAsync(again, Guid.Parse(Value(arguments, "--nonce")), next));
+        Assert.Equal("session-named", headless.Launch()!.CommitSession(again, next.Identity, Guid.NewGuid().ToString("D")));
+        Assert.Null(headless.Launch()!.CommitSession(again, next.Identity, session));
+        headless.Committed(again, session);
+        Assert.Equal((LaunchOutcome.Started, session), ((await resuming).Outcome, (await resuming).Session));
+        Assert.Equal(again, Store()!.LaunchOf(session));
+        Assert.Equal(InputOwner.Inbox, Store()!.OwnerOf(session));
+        Assert.True(Store()!.Launch(key)!.GivenUp);
+    }
+
     // A keeper slower than the launch's wait still hands its first prompt over once it names its session.
     [Fact]
     public async Task A_keeper_that_names_its_session_after_the_wait_still_hands_over_the_first_prompt()

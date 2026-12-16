@@ -15,6 +15,8 @@ public sealed class HeadlessLaunchRequestTests
         var back = JsonSerializer.SerializeToElement(Headless(), ProtocolJson.Options).Deserialize<LaunchRequest>(ProtocolJson.Options)!;
         Assert.True(back.Headless);
         Assert.Null(LaunchProtocol.Check(Headless() with { Headless = false, Agent = "claude" }));
+        // Ruling A (Dec 15): an ended headless session may be resumed headless; the host checks that it is one.
+        Assert.Null(LaunchProtocol.Check(Headless() with { Workspace = null, Resume = "11111111-1111-4111-8111-111111111111" }));
     }
 
     public static TheoryData<LaunchRequest> NotHeadlessable => new()
@@ -22,7 +24,6 @@ public sealed class HeadlessLaunchRequestTests
         Headless() with { Agent = null },
         Headless() with { Agent = "claude" },
         Headless() with { Agent = "agency" },
-        Headless() with { Workspace = null, Resume = "11111111-1111-4111-8111-111111111111" },
         Headless() with { Transfer = new LaunchTransfer { From = "host", Session = "s" } },
         Headless() with { OneShot = true },
         Headless() with { Attachments = [new AttachmentRef { Id = Guid.NewGuid().ToString() }] },

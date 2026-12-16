@@ -1169,8 +1169,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // #7338 follow-up: a remote launch's slot proof is taken now, so every refusal below still drops it; it is run once checks pass.
         slotProofs.TryRemove(key, out var proof);
         if (options.Headless is not { Composed: true } headless) { return Refused("headless launch is not available on this host"); }
-        if (plan.Launcher.Id != "copilot" || plan.Resume is not null || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
-        { return Refused("a headless launch is a new Copilot session in a plain approved workspace"); }
+        // Ruling A (Dec 15): a resume reopens an ended headless session in its own folder (HeadlessLauncher checks that it is one).
+        if (plan.Launcher.Id != "copilot" || plan.Transfer is not null || plan.Isolated is not null || plan.OneShot)
+        { return Refused("a headless launch is a Copilot session, new or resumed, in a plain approved workspace"); }
         var agentPrincipal = fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null;
         if (agentPrincipal is not null && (fleet || !worker))
         { return Refused("an agent's headless launch is an ungranted fleet worker's new session in a plain workspace; nothing was started"); }
@@ -1181,6 +1182,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Agent = plan.Launcher.Id,
             Workspace = plan.Workspace,
+            Resume = plan.Resume?.Id,
             Cwd = plan.Directory,
             Model = plan.Model.Length > 0 ? plan.Model : null,
             Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,

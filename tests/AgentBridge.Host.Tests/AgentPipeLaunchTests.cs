@@ -697,15 +697,24 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData("grant")]
     [InlineData("displayRole")]
     [InlineData("endWhenIdle")]
-    [InlineData("headless")]
     [InlineData("id")]
     public void A_resume_is_a_stored_session_alone_with_no_grant_workspace_role_or_new_session_setting(string with)
     {
         var resumed = with == "id" ? "not a session id!" : Guid.NewGuid().ToString("D");
         var input = new FleetLaunchInput(1, Guid.NewGuid(), with == "grant" ? Guid.NewGuid() : Guid.Empty, "resume", with == "workspace" ? "App" : "",
-            with == "headless" ? "copilot" : "claude", Permissions: "ask", DisplayRole: with == "displayRole" ? "reviewer" : null,
-            EndWhenIdle: with == "endWhenIdle" ? true : null, Headless: with == "headless" ? true : null, Resume: resumed);
+            "claude", Permissions: "ask", DisplayRole: with == "displayRole" ? "reviewer" : null,
+            EndWhenIdle: with == "endWhenIdle" ? true : null, Resume: resumed);
         Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(JsonSerializer.SerializeToElement(input, ProtocolJson.Options)));
+    }
+
+    // Ruling A (Dec 15): a resume may be headless; the host then checks that the session is an ended headless one.
+    [Fact]
+    public void A_headless_resume_is_taken()
+    {
+        var resumed = Guid.NewGuid().ToString("D");
+        var parsed = FleetGrantLaunch.Parse(JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty, "resume", "", "copilot",
+            Permissions: "ask", Headless: true, Resume: resumed), ProtocolJson.Options));
+        Assert.Equal((true, resumed), (parsed.Headless, parsed.Resume));
     }
 
     // Phase 1 friction (Chief m111): with no grant, a workspace this machine has not approved is refused "workspace", the code the
