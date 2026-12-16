@@ -5,12 +5,11 @@ struct LaunchView: View {
     @Bindable var store: BridgeStore
     @Environment(\.dismiss) private var dismiss
     @State private var machineID = ""
-    @State private var options: BridgeLaunchOptions?
+    @State private var offers: LaunchOffers?
     @State private var draft = BridgeLaunchDraft()
     @State private var error: String?
     @State private var loading = false
     @State private var resumeID = ""
-    @State private var trustQuestions: [BridgeTrustQuestion] = []
     @State private var transferChoices: [TransferChoice] = []
     @State private var transferID = ""
     @State private var loadGeneration = UUID()
@@ -22,6 +21,10 @@ struct LaunchView: View {
     @State private var loadedDraftKey: String?
     private var host: HostStore? {
         store.hosts.first { $0.id == machineID }
+    }
+
+    private var options: BridgeLaunchOptions? {
+        transferID.isEmpty ? offers?.direct : offers?.transfer
     }
 
     private var launcher: BridgeLauncher? {
@@ -42,7 +45,9 @@ struct LaunchView: View {
 
     private var attachmentHost: HostStore? {
         guard let host else { return nil }
-        return transferID.isEmpty ? host : store.remoteHost(for: host)
+        if transferID.isEmpty { return host }
+        guard let via = store.remoteHost(for: host), offers?.transferOptions(on: via.connectionID) != nil else { return nil }
+        return via
     }
 
     private var desiredAttachmentScope: AttachmentScope? {
@@ -73,7 +78,7 @@ struct LaunchView: View {
     }
 
     private var pendingTrust: [BridgeTrustQuestion] {
-        var questions = trustQuestions
+        var questions = offers?.trustQuestions ?? []
         if let raw = attempt?.result?["trust"], let question = BridgeTrustQuestion(json: raw), !questions.contains(where: { $0.id == question.id }) {
             questions.append(question)
         }
@@ -312,7 +317,7 @@ struct LaunchView: View {
         loadGeneration = generation
         loadedMachineID = nil
         loadedDraftKey = nil
-        options = nil; draft = BridgeLaunchDraft(); resumeID = ""; transferID = ""; transferChoices = []; trustQuestions = []; error = nil; loading = false
+        offers = nil; draft = BridgeLaunchDraft(); resumeID = ""; transferID = ""; transferChoices = []; error = nil; loading = false
         synchronizeAttachments()
         guard let host else { return }
         loading = true
@@ -321,31 +326,33 @@ struct LaunchView: View {
         let saved = store.launchDrafts[selectedDraftKey]
         do {
             let operation = BridgeOperation(op: "launch.options")
-            let result = try await Task { try await host.call(operation.op, data: operation.data, timeout: .seconds(90)) }.value
+            let connection = host.connectionID
+            let result = try await Task { try await host.call(operation.op, data: operation.data, timeout: .seconds(90), onlyOn: connection) }.value
             guard generation == loadGeneration, selected == machineID, !Task.isCancelled else { return }
-            let parsed = BridgeLaunchOptions(json: result)
-            guard parsed.defaults != nil else { throw BridgeOperationError("Refresh launch options to check the machine’s permission mode.") }
-            options = parsed
+            guard var received = LaunchOffers(response: result) else { throw BridgeOperationError("Refresh launch options to check the machine’s permission mode.") }
+            offers = received
+            let parsed = received.direct
             draft.agent = parsed.defaults?["agent"]?.string ?? parsed.agents.first(where: \.supported)?.id
             draft.workspace = parsed.defaults?["workspace"]?.string ?? parsed.workspaces.first?.label
             if let saved {
                 draft = saved; resumeID = saved.resume ?? ""
             }
             draft.attachments = attachments.map(\.0)
-            trustQuestions = result["trust"]?.array?.compactMap(BridgeTrustQuestion.init) ?? []
             if let via = store.remoteHost(for: host) {
                 if host.isLocal {
-                    let remote = try await Task { try await via.call("launch.options", timeout: .seconds(90)) }.value
+                    let relayConnection = via.connectionID
+                    let remote = try await Task { try await via.call("launch.options", timeout: .seconds(90), onlyOn: relayConnection) }.value
                     guard generation == loadGeneration, selected == machineID, !Task.isCancelled else { return }
-                    if BridgeLaunchOptions.validatedDefaults(in: remote) != nil {
-                        trustQuestions = remote["trust"]?.array?.compactMap(BridgeTrustQuestion.init) ?? trustQuestions
-                    }
+                    received.receiveRelay(remote, on: relayConnection)
+                } else {
+                    received.receiveRelay(result, on: connection)
                 }
-                if via.can("sessions.transfer") {
+                offers = received
+                if received.transferOptions(on: via.connectionID) != nil, via.can("sessions.transfer") {
                     for source in store.hosts where !source.isLocal && source.id != via.id && source.can("sessions.transfer.serve") {
                         let sourceOptions = try? await Task { try await source.call("launch.options", timeout: .seconds(90)) }.value
                         guard generation == loadGeneration, selected == machineID, !Task.isCancelled else { return }
-                        if let sourceOptions {
+                        if let sourceOptions, received.transferOptions(on: via.connectionID) != nil {
                             transferChoices += BridgeLaunchOptions(json: sourceOptions).resumable.map {
                                 TransferChoice(id: source.id + ":" + $0.id, source: source, session: $0)
                             }
@@ -383,10 +390,11 @@ struct LaunchView: View {
             submittedDraft.attachments = attachments.map(\.0)
             if !transferID.isEmpty {
                 guard let choice = transferChoices.first(where: { $0.id == transferID }),
-                      let via = store.remoteHost(for: host), let peer = choice.source.peerKey, choice.source.isLive else { throw RelayError.disconnected }
+                      let via = store.remoteHost(for: host), let relayOptions = offers?.transferOptions(on: via.connectionID),
+                      let peer = choice.source.peerKey, choice.source.isLive else { throw RelayError.disconnected }
                 target = via
                 operation = try BridgeTransfer.launch(draft: submittedDraft, sourceSession: choice.session, sourcePublicKey: peer,
-                                                      targetMachineID: via.id, signerPrivateKey: store.signingKey(for: choice.source), options: options,
+                                                      targetMachineID: via.id, signerPrivateKey: store.signingKey(for: choice.source), options: relayOptions,
                                                       capabilities: via.capabilities, sourceCapabilities: choice.source.capabilities, isLocal: false)
             } else {
                 target = host

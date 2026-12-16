@@ -77,8 +77,7 @@ struct FolderTrustView: View {
             do {
                 let connection = via.connectionID
                 let current = try await via.call("launch.options", timeout: .seconds(90), onlyOn: connection)
-                guard let raw = current["trust"]?.array?.first(where: { $0["id"]?.string == question.id }),
-                      let fresh = BridgeTrustQuestion(json: raw), fresh == question,
+                guard let fresh = LaunchOffers.refreshedTrust(question, in: current),
                       let peer = via.peerKey else { throw BridgeOperationError("This folder-trust question changed. Refresh launch options and review it again.") }
                 let operation = try fresh.answer(choice: choice, currentQuestionID: question.id, machinePublicKey: peer,
                                                  signerPrivateKey: store.signingKey(for: via), capabilities: via.capabilities, isLocal: false)

@@ -62,6 +62,9 @@ the connected host offers them, such as a capable remote Windows host.
   and signed copy-and-resume between remote machines. Local targets use an
   authenticated relay connection for signed operations. Offers must declare
   an Ask or Allow all default before launch, resume or transfer is available.
+  Copy and Resume uses the current relay connection’s choices even on a local
+  Mac. An unreadable relay offer leaves ordinary local launching available.
+  Folder trust also checks the complete refreshed offer before answering.
 - Folder trust questions require a readable launcher, agent kind, folder
   and answerable flag. An unreadable repository path, scope note or warning
   discards the question before a signed answer can be prepared.
