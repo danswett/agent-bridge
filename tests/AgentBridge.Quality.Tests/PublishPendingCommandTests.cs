@@ -296,7 +296,7 @@ public sealed class PublishPendingCommandTests
     {
         var f = new Train { Dispatches = Dispatch("Release dev " + Sha, conclusion: "success") };
         Assert.Equal($"dispatched the release train for main's head {Head} (R0 and R1 green; newest release v0.1.19)", f.Check());
-        Assert.Equal(["api", "-X", "POST", "repos/o/r/actions/workflows/ci.yml/dispatches", "-f", "ref=main", "-f", "inputs[release]=train"], f.Calls[^1]);
+        Assert.Equal(["api", "-X", "POST", "repos/o/r/actions/workflows/ci.yml/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true"], f.Calls[^1]);
         Assert.Single(f.Calls, c => c.Contains("POST"));
         Assert.Contains(f.Calls, c => c[1] == $"repos/o/r/actions/workflows/ci.yml/runs?head_sha={Head}&branch=main&event=push&per_page=1");
         // Every page of the last 24 hours' dispatches.

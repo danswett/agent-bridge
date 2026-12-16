@@ -86,6 +86,50 @@ public class CiRunnerPoolTests
         Assert.Equal(expected, result.Shards);
     }
 
+    // While a release of main is queued or running, a pull request's Windows shards all wait for ab-ci-pr instead of taking the
+    // hosted runners the release's hosted jobs need: only with at least 3 ab-ci-pr runners online, and a failed read holds nothing.
+    // A push never holds, nor does a pull request whose idle ab-ci-pr runners the per-VM cap held back.
+    [Theory]
+    [InlineData("pull_request", "4242", 0, 3, "[7,5,6,8,9,3,4,1,2]", "none (a release is in flight: every Windows shard waits for ab-ci-pr)")]
+    [InlineData("pull_request", "4242", 0, 4, "[]", "per-VM cap (3)", "vm03")]
+    [InlineData("pull_request", "", 0, 3, "[7]", "insufficient eligible runners")]
+    [InlineData("pull_request", "4242", 1, 3, "[7]", "insufficient eligible runners")]
+    [InlineData("pull_request", "not-an-id", 0, 3, "[7]", "insufficient eligible runners")]
+    [InlineData("pull_request", "4242", 0, 2, "[7]", "insufficient eligible runners")]
+    [InlineData("push", "4242", 0, 3, "[]", "no eligible runners")]
+    public void A_release_in_flight_holds_a_pull_requests_windows_shards_for_ab_ci_pr(string eventName, string releases, int fail, int online, string expected, string reason, string busyVm = "vm04")
+    {
+        // One idle ab-ci-pr runner and the rest busy (on vm03, its VM, they leave the cap no room), plus an offline one.
+        var runners = new[] { Runner("ab-ci-pr", name: "ab-ci-vm03-1"), Runner("ab-ci-pr", status: "offline", name: "ab-ci-vm03-9") }
+            .Concat(Enumerable.Range(2, online - 1).Select(i => Runner("ab-ci-pr", busy: true, name: $"ab-ci-{busyVm}-{i}"))).ToArray();
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
+        var result = RunPool(eventName, pages, scenario: new Dictionary<string, string> { ["RELEASES"] = releases, ["RELEASES_FAIL"] = $"{fail}" });
+        Assert.Equal(expected, result.Shards);
+        Assert.EndsWith($"hosted fallback reason: {reason}", result.Summary);
+    }
+
+    // The release pool (ab-ci-rel-vmN-*, ab-ci-rel-linux-vmN-*) shares the VMs: its busy runners count against their VM's cap,
+    // and its idle ones, with none of the pools' labels, are never admitted. A plan on a release runner is excluded like any.
+    [Theory]
+    [InlineData("pull_request", "", "[7]")]
+    [InlineData("push", "", "[7]")]
+    [InlineData("push", "ab-ci-rel-vm03-1", "[7,5]")]
+    public void Release_runners_count_against_their_vms_cap_and_are_never_admitted(string eventName, string plan, string expected)
+    {
+        static object Release(string name, bool busy, string os) => new { name, status = "online", busy,
+            labels = new[] { "self-hosted", os, "X64", "ab-ci-release" }.Select(label => new { name = label }) };
+        var pool = eventName == "push" ? "ab-ci-main" : "ab-ci-pr";
+        var runners = Enumerable.Range(1, 4).Select(i => Runner(pool, name: $"ab-ci-vm03-{i}"))
+            .Concat([Release("ab-ci-rel-vm03-1", true, "Windows"), Release("ab-ci-rel-linux-vm03-1", true, "Linux"),
+                Release("ab-ci-rel-vm03-2", false, "Windows"), Release("ab-ci-rel-vm04-1", false, "Windows"), Release("ab-ci-rel-linux-vm04-1", false, "Linux")]).ToArray();
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
+        var result = RunPool(eventName, pages, scenario: new Dictionary<string, string> { ["POOL_JOBS"] = plan });
+        // vm03: the cap of 3 minus its 2 busy release runners admits 1 of its 4 idle runners; no release runner is idle capacity.
+        Assert.Equal(expected, result.Shards);
+        Assert.Equal("[]", result.UbuntuProduct);
+        Assert.Contains($"{pool}=4;", result.Summary, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(0, "[]")]
     [InlineData(1, "[2]")]
@@ -341,6 +385,8 @@ public class CiRunnerPoolTests
             start.Environment.Remove("GITHUB_TOKEN");
             start.Environment["POOL_JOBS"] = "";
             start.Environment["JOBS_FAIL"] = "0";
+            start.Environment["RELEASES"] = "";
+            start.Environment["RELEASES_FAIL"] = "0";
             start.Environment["EVENT"] = eventName;
             start.Environment["POOL_PAGES"] = pages;
             start.Environment["POOL_SCRIPT"] = Text(Step("runner-pool"), "run");
@@ -360,6 +406,9 @@ public class CiRunnerPoolTests
                 function gh {
                   if ('--paginate' -in $args -and '--slurp' -in $args) {
                     $global:LASTEXITCODE = if ($env:GH_TOKEN -eq 'pool-token') { [int]$env:POOL_FAIL } else { 1 }; $env:POOL_PAGES
+                  } elseif ("$args" -match 'actions/workflows/ci\.yml/runs\?event=workflow_dispatch&branch=main') {
+                    $global:LASTEXITCODE = if ($env:GH_TOKEN -eq 'run-token') { [int]$env:RELEASES_FAIL } else { 1 }
+                    if ($env:RELEASES) { $env:RELEASES -split '\|' }
                   } else {
                     $global:LASTEXITCODE = if ($env:GH_TOKEN -eq 'run-token') { [int]$env:JOBS_FAIL } else { 1 }
                     if ($env:POOL_JOBS) { $env:POOL_JOBS -split '\|' }

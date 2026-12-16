@@ -318,6 +318,7 @@ public sealed class McpServerTests
     [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","resume":"old-session"}""")]
     [InlineData("read_launch_result", "{}")]
     [InlineData("read_agent_usage", """{"x":1}""")]
+    [InlineData("launch_agent_session", """{"agent":"claude"}""")]
     [InlineData("end_agent_session", "{}")]
     [InlineData("end_agent_session", """{"session_id":"0123456789abcdef"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","request":"not-a-uuid"}""")]

@@ -99,7 +99,7 @@ public static partial class FleetListCommands
                 }
                 else
                 {
-                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}\t{build.HostVersion ?? "unknown"}\t{build.Status}\tminimum={minimum}");
+                    output.WriteLine($"{id}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}\t{build.HostVersion ?? "unknown"}\t{build.Status}\tminimum={minimum}{Build(health)}");
                     foreach (var row in sessions) { WriteSession(row, output); }
                 }
             }
@@ -107,6 +107,14 @@ public static partial class FleetListCommands
         }
         catch (Exception e) when (SessionsFindCommands.Failure(e))
         { return SessionsFindCommands.Report(stage, e, args.Contains("--json"), output, error, "fleet list"); }
+    }
+
+    // The host's channel and architecture from its roster health (MachineHealth.HostChannel, HostArch), as a trailing column; none when
+    // the roster has neither, so the columns before it keep their meaning.
+    static string Build(JsonElement health)
+    {
+        var h = health.ValueKind == JsonValueKind.Object ? MachineHealth.Read(health)?.Fresh(DateTimeOffset.UtcNow) : null;
+        return h?.HostChannel is null && h?.HostArch is null ? "" : $"\t{h?.HostChannel?.Value ?? "unknown"}/{h?.HostArch?.Value ?? "unknown"}";
     }
 
     internal static string Label(JsonElement row) => row.TryGetProperty("machineName", out var name) && name.ValueKind == JsonValueKind.String ? name.GetString()! : "";
