@@ -211,23 +211,7 @@
                     </ScrollViewer.Resources>
                     <Grid>
                         <StackPanel Padding="24,20,24,24" Spacing="12">
-                            <Grid ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Style="{StaticResource AbTypeTitle}" AutomationProperties.HeadingLevel="Level1" Text="Fleet" />
-                                <!-- Every machine listed, this one included (#51). -->
-                                <Button
-                                    Grid.Column="1"
-                                    VerticalAlignment="Center"
-                                    AutomationProperties.AutomationId="CheckAllUpdates"
-                                    AutomationProperties.Name="Check every machine for updates, this one included"
-                                    Content="Check all"
-                                    IsEnabled="{x:Bind ViewModel.CanCheckAll, Mode=OneWay}"
-                                    Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMachineUpdates), Mode=OneWay}"
-                                    Click="{x:Bind ViewModel.CheckAll}" />
-                            </Grid>
+                            <TextBlock Style="{StaticResource AbTypeTitle}" AutomationProperties.HeadingLevel="Level1" Text="Fleet" />
                             <Button x:Name="FleetGrantsButton" Content="Grants" AutomationProperties.AutomationId="FleetGrants" AutomationProperties.Name="Show fleet grants" Click="OnGrants" />
                             <TextBlock
                                 Style="{StaticResource AbTypeMeta}"
@@ -443,6 +427,21 @@
                                                         AutomationProperties.AutomationId="MachineUpdates"
                                                         Text="{x:Bind Updates, Mode=OneWay}"
                                                         Visibility="{x:Bind local:Ui.Some(Updates), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <!-- This machine's place in Update all machines, then what its last press came to (the press's own answer). -->
+                                                    <TextBlock
+                                                        Style="{StaticResource AbTypeMeta}"
+                                                        Foreground="{ThemeResource AbText2}"
+                                                        TextWrapping="Wrap"
+                                                        AutomationProperties.AutomationId="MachineUpdateTurn"
+                                                        Text="{x:Bind TurnLine, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Some(TurnLine), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <TextBlock
+                                                        Style="{StaticResource AbTypeMeta}"
+                                                        Foreground="{ThemeResource AbText2}"
+                                                        TextWrapping="Wrap"
+                                                        AutomationProperties.AutomationId="MachineUpdateNote"
+                                                        Text="{x:Bind Actions.Update.Note, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Some(Actions.Update.Note), Mode=OneWay, FallbackValue=Collapsed}" />
                                                     <!-- Diagnose (#802): read here, copied only once the person says they reviewed it. -->
                                                     <StackPanel Spacing="8" Margin="0,8,0,0" Tag="{x:Bind Actions, Mode=OneWay}" AutomationProperties.AutomationId="MachineDiagnosis" Visibility="{x:Bind local:Ui.Show(Actions.HasDiagnosis), Mode=OneWay, FallbackValue=Collapsed}" KeyDown="OnMachineDiagnosisKeyDown">
                                                         <TextBlock
@@ -492,7 +491,7 @@
                                                             AutomationProperties.AutomationId="InstallMachineUpdate"
                                                             AutomationProperties.Name="{x:Bind Actions.Update.UpdateNowName, Mode=OneWay}"
                                                             IsEnabled="{x:Bind Actions.Update.CanUpdateNow, Mode=OneWay, FallbackValue=False}"
-                                                            Visibility="{x:Bind local:Ui.Both(UpdatePending, Actions.HasUpdate), Mode=OneWay, FallbackValue=Collapsed}"
+                                                            Visibility="{x:Bind local:Ui.Both(UpdateNowAlone, Actions.HasUpdate), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnInstallMachine" />
                                                         <Button
                                                             Content="Diagnose"
@@ -739,6 +738,30 @@
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
+                            <!-- Under the grid (#6365): Update all machines in place of each card's Update now, its summary, then Check all. -->
+                            <Button
+                                AutomationProperties.AutomationId="UpdateAllMachines"
+                                AutomationProperties.Name="Update all machines now, without waiting for the update window"
+                                Content="{x:Bind ViewModel.UpdateAllText, Mode=OneWay}"
+                                IsEnabled="{x:Bind local:Ui.Not(ViewModel.UpdatingAll), Mode=OneWay}"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.UpdateAllShown), Mode=OneWay}"
+                                Click="OnUpdateAll" />
+                            <TextBlock
+                                Style="{StaticResource AbTypeMeta}"
+                                Foreground="{ThemeResource AbText2}"
+                                TextWrapping="Wrap"
+                                AutomationProperties.AutomationId="UpdateAllSummary"
+                                local:ReceiptMarkView.Announcement="{x:Bind ViewModel.UpdateAllSummary, Mode=OneWay}"
+                                Text="{x:Bind ViewModel.UpdateAllSummary, Mode=OneWay}"
+                                Visibility="{x:Bind local:Ui.Some(ViewModel.UpdateAllSummary), Mode=OneWay}" />
+                            <!-- Every machine listed, this one included (#51). -->
+                            <Button
+                                AutomationProperties.AutomationId="CheckAllUpdates"
+                                AutomationProperties.Name="Check every machine for updates, this one included"
+                                Content="Check all"
+                                IsEnabled="{x:Bind ViewModel.CanCheckAll, Mode=OneWay}"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMachineUpdates), Mode=OneWay}"
+                                Click="{x:Bind ViewModel.CheckAll}" />
                         </StackPanel>
                     </Grid>
                 </ScrollViewer>

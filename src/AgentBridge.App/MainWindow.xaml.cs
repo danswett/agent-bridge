@@ -393,6 +393,7 @@ public sealed partial class MainWindow : Window
     {
         if (RowOf(sender)?.Update is { } update) { await ViewModel.InstallMachineUpdateNowAsync(update, ConfirmMachineUpdateAsync); }
     }
+    async void OnUpdateAll(object sender, RoutedEventArgs e) => await ViewModel.UpdateAllAsync(ConfirmMachineUpdateAsync);
 
     async Task<bool> ConfirmMachineUpdateAsync(MachineUpdateNowPrompt prompt)
     {
