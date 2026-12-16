@@ -1640,12 +1640,12 @@ start within about a minute; a queue that grows is the signal to add runners or 
 
   **The one alternative to the guard: a run by hand on main.** `(<guard>) || github.event_name == 'workflow_dispatch' &&
   github.ref == 'refs/heads/main' && inputs.use_ab_ci` may also reach the pool, to try it before `AB_CI_SELF_HOSTED` flips,
-  and in `ci.yml` `product` and `product-complete`, so a release dispatch of main (`critical-release`, `release=dev|train`)
-  runs as a main push does (Chief ruling Dec 15): the Windows shards runner pool admits to idle `ab-ci-main` runners, and
-  product-complete, instead of queueing for hosted ones (Dec 15: a critical release's plan and shards waited over 20 minutes
-  for hosted runners); plan, Linux, signing, packing and publishing stay hosted. There `use_ab_ci` defaults to `true`, so
-  the 4-hour train's dispatch takes it too; unticking it runs the release all hosted, and with `AB_CI_SELF_HOSTED` off
-  runner pool admits nothing and `product` and `product-complete` check it directly, so the master switch still holds. Elsewhere it defaults to `false`.
+  and in `ci.yml`, so a release dispatch of main (`critical-release`, `release=dev|train`) runs its plan, every Windows product
+  shard, product-complete and the light jobs on the release pool, `ab-ci-release`, instead of queueing for hosted ones (Dec 15:
+  a critical release's plan and shards waited over 20 minutes for hosted runners); Ubuntu product shards, signing, packing
+  and publishing stay hosted (docs/design/ci-runners.md, "Release pool"). There `use_ab_ci` defaults to `true`, and the 4-hour
+  train's dispatch sets it; unticking it runs the release all hosted, and each release arm also checks `AB_CI_SELF_HOSTED`
+  directly, so the master switch still holds. Elsewhere it defaults to `false`.
   `use_ab_ci` must be declared as a **boolean** `workflow_dispatch` input; the lint
   fails a workflow that reads it otherwise, since a string `'false'` is non-empty and so true. Only people with write
   access can dispatch, and only main's workflow file runs.
