@@ -115,6 +115,47 @@ public partial class AgentLiteSenderTests
         Assert.Equal(5, calls);
     }
 
+    // The owner's case (Dec 16): a message to a busy session is answered "queued" at once and typed, or stopped, long after. Its
+    // sender can now ask what it became; before, only a send told unconfirmed was remembered, and a queued one was unknownRequest.
+    [Theory]
+    [InlineData("queued", "delivered", true, "delivered", null)]
+    [InlineData("queued", "unconfirmed", false, "unconfirmed", null)]
+    [InlineData("queued", "queued", false, "unknown", "lookup:unproven:queued")]
+    [InlineData("pending", "delivered", true, "delivered", null)]
+    public async Task A_send_the_receiver_took_but_had_not_delivered_can_be_asked_about_later(string told, string became, bool digest, string outcome, string? code)
+    {
+        using var r = new Rig();
+        const string request = "7947aaaa-0000-4000-8000-000000000001";
+        var calls = 0;
+        r.Link.Reply = (_, _) => Task.FromResult(Interlocked.Increment(ref calls) == 1
+            ? new LiteAck(told, "accepted; typing at next safe point", request, 0)
+            : new LiteAck("receipt", became, request, 0) { DataSha256 = digest ? EnvelopeBody.HashOf("hello"u8) : null });
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1));
+        var sent = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(told == "queued" ? LiteKind.Queued : LiteKind.Pending, sent.Kind);
+        // Told at once and nothing asked on its own: the one message so far is the send.
+        Assert.Equal(1, calls);
+
+        var reply = await sender.ReceiptAsync(Caller, request, default).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal((outcome, code, request), (reply!.Outcome, reply.Code, reply.Request));
+        Assert.Equal(2, calls);
+        // Another credential's ask about the same id learns nothing, as for an unconfirmed send.
+        Assert.Null(await sender.ReceiptAsync(Caller with { Id = "another-credential" }, request, default));
+    }
+
+    // A send told delivered has its answer already: nothing is kept for it, and an ask about it is an unknown request.
+    [Fact]
+    public async Task A_delivered_send_is_not_remembered()
+    {
+        using var r = new Rig();
+        const string request = "7947aaaa-0000-4000-8000-000000000002";
+        r.Link.Reply = (_, _) => Task.FromResult(new LiteAck("delivered", null, request, 0));
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1));
+        Assert.Equal(LiteKind.Delivered, (await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default).WaitAsync(TimeSpan.FromSeconds(5))).Kind);
+        Assert.Null(await sender.ReceiptAsync(Caller, request, default));
+    }
+
     // A reply send's receipt carries no reply marker, so even a matching digest proves nothing of it: asked later, it is unproven.
     [Fact]
     public async Task A_later_receipt_for_a_reply_send_is_never_told_delivered()

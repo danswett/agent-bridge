@@ -384,7 +384,7 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    legacy restart/reoffers without history, stay `unconfirmed`. An answer from the replay memory carries the first-seen signed
    `dataSha256`, unchanged by reoffers or completion; a durable-record answer carries it only as the durable answer below allows, and
    otherwise none. A sender must require it to match the text it sent, and never takes an answer without it as proof.
-4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed` (including an expects-reply send a receiver refused, which `agent.send` reports so), the sender's host must keep the request id, target
+4. **Sender B contract: a small record, not the envelope.** For a send whose end its caller was not told, that is one that ends `unconfirmed` (including an expects-reply send a receiver refused, which `agent.send` reports so) or one the receiver took but had not delivered (`queued` or `pending`), the sender's host must keep the request id, target
    machine, session, credential and the digest of the body it sealed (never the body; none for a reply send) in memory for 24 h, because the receiver's durable record answers long after its 150 s replay memory
    (at most 64 entries per credential, 256 total; all credentials' expired records pruned on insert/lookup, oldest evicted at capacity,
    all lost on restart) and serve `agent.receipt { request }` with one bounded probe (3 s) per ask. Caller rules are   `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are

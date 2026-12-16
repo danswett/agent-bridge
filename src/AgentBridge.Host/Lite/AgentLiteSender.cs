@@ -336,7 +336,7 @@ public sealed class AgentLiteSender(
         return Open() ? (ack, null) : (null, "off");
     }
 
-    // Sender B (docs/protocol/agent-lite.md): each credential's unconfirmed sends, so agent.receipt can ask about one later. No text;
+    // Sender B (docs/protocol/agent-lite.md): each credential's sends whose end it was not told (Uncertain), so agent.receipt can ask about one later. No text;
     // at most 64 per credential and 256 in all, oldest out first, kept a day (the receiver's durable record outlives its 150 s memory);
     // lost on restart.
     // DataSha256: the digest of the body this send sealed (never the body), so a later answer is believed only for this text, as the
@@ -351,9 +351,12 @@ public sealed class AgentLiteSender(
     // The receiver holds a delivered or queued message under this id, but not one it can show to be this text; the code ends with which.
     internal const string Unproven = "unproven";
 
-    // What the caller is told is unconfirmed: an unconfirmed send, or an expects-reply send a receiver refused (LiteAgentSend reports it so).
+    // What the caller is left not knowing the end of: an unconfirmed send, an expects-reply send a receiver refused (LiteAgentSend
+    // reports it unconfirmed), and a send the receiver took but has not delivered yet (queued, or pending). The last is the common one
+    // (owner, Dec 16): a message to a busy session answers "queued" at once, is typed minutes or an hour later, or stops unconfirmed
+    // in the receiver's lane, and its sender was never told which and had nothing to ask with.
     static bool Uncertain(LiteOutcome outcome, LiteSendInput input) =>
-        outcome.Kind == LiteKind.Unconfirmed || input.ExpectsReply && outcome is { Kind: LiteKind.Refused, NothingSent: false };
+        outcome.Kind is LiteKind.Unconfirmed or LiteKind.Queued or LiteKind.Pending || input.ExpectsReply && outcome is { Kind: LiteKind.Refused, NothingSent: false };
 
     void Remember(Retained sent, string request)
     {

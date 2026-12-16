@@ -39,7 +39,7 @@ public static class LiteAgentReceipt
             throw;
         }
         AppendTerminal(reply?.Outcome ?? "refused");
-        return reply ?? throw new ArgumentException("refused: unknownRequest: this credential has no unconfirmed send with that request id");
+        return reply ?? throw new ArgumentException("refused: unknownRequest: this credential has no unconfirmed or queued send with that request id");
 
         void AppendTerminal(string terminal)
         {
