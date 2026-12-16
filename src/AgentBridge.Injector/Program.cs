@@ -33,9 +33,12 @@ namespace AgentBridge.Injector;
 // "~<row>" shows none of the given parts (split at '·' and at runs of two or more spaces,
 // trimmed), "+<row>" contains one of the given texts, "-<row>" contains none of them, "_<row>"
 // is blank (ASCII spaces at most) and so is every row below it, "^<row>" starts, leading
-// spaces aside, with none of them; "!<row>" contains none ignoring case. With --screen
+// spaces aside, with none of them; "!<row>" contains none ignoring case; "@<row>" has the console's
+// cursor on that row of the window, at the column given (the cell an input box's caret is in, which tells an empty box
+// showing a hint from the same words typed: Claude Code 2.1.340 and Copilot CLI 1.0.103, seen live). With --screen
 // nothing is typed at all: it says "row <base64>" for each row
-// of the visible window, top to bottom, then "ok". With --widen nothing is typed either: only
+// of the visible window, top to bottom, then "cursor <column> <row>" when the cursor is inside the window (row counted
+// from its top, as the rows are), then "ok". With --widen nothing is typed either: only
 // while <pid> is still the process created at <created> (a FILETIME), held open throughout,
 // else "fail process <code>", the console's screen buffer is made at least <columns> wide
 // (SetConsoleScreenBufferSize, its
@@ -93,6 +96,8 @@ internal static unsafe partial class Program
     }
 
     sealed record KeySend(string Text, SubmitKey Submit, int EnterDelayMs, int PauseAfterMs, List<(int Row, string Text)> Expect, List<(char Kind, int Row, string[] Values)> Checks);
+    // The cursor's cell in the visible window, or null when it is outside it.
+    readonly record struct Cell(int Column, int Row);
 
     static List<KeySend>? Read(Stream input)
     {
@@ -119,7 +124,7 @@ internal static unsafe partial class Program
                 for (var k = 5; k < parts.Length; k += 2)
                 {
                     var value = Encoding.UTF8.GetString(Convert.FromBase64String(parts[k + 1]));
-                    if (parts[k].Length > 0 && parts[k][0] is '~' or '+' or '-' or '_' or '^' or '!') { checks.Add((parts[k][0], int.Parse(parts[k][1..], NumberStyles.None, CultureInfo.InvariantCulture), value.Split('\n'))); }
+                    if (parts[k].Length > 0 && parts[k][0] is '~' or '+' or '-' or '_' or '^' or '!' or '@') { checks.Add((parts[k][0], int.Parse(parts[k][1..], NumberStyles.None, CultureInfo.InvariantCulture), value.Split('\n'))); }
                     else { expect.Add((int.Parse(parts[k], NumberStyles.None, CultureInfo.InvariantCulture), value)); }
                 }
                 sends.Add(new KeySend(text, submit,
@@ -157,7 +162,7 @@ internal static unsafe partial class Program
             }
             if (send.Expect.Count > 0 || send.Checks.Count > 0)
             {
-                var (rows, failure) = Window();
+                var (rows, failure, cursor) = Window();
                 if (rows is null) { return failure; }
                 foreach (var (row, expected) in send.Expect)
                 {
@@ -165,7 +170,7 @@ internal static unsafe partial class Program
                 }
                 foreach (var (kind, row, values) in send.Checks)
                 {
-                    if (!Passes(rows, kind, row, values)) { return "fail screen 0"; }
+                    if (!Passes(rows, kind, row, values, cursor)) { return "fail screen 0"; }
                 }
             }
             if (send.Text.Length > 0)
@@ -264,7 +269,8 @@ internal static unsafe partial class Program
         Ignore();
         List<string>? rows;
         string? failure;
-        try { (rows, failure) = Window(); }
+        Cell? cursor;
+        try { (rows, failure, cursor) = Window(); }
         finally { FreeConsole(); }
         if (rows is null)
         {
@@ -272,6 +278,8 @@ internal static unsafe partial class Program
             return 3;
         }
         foreach (var row in rows) { Say("row " + Convert.ToBase64String(Encoding.UTF8.GetBytes(row))); }
+        // After the rows, so a host from before it (which reads only "row" and the last line) is unchanged.
+        if (cursor is { } at) { Say(string.Create(CultureInfo.InvariantCulture, $"cursor {at.Column} {at.Row}")); }
         Say("ok");
         return 0;
     }
@@ -377,15 +385,15 @@ internal static unsafe partial class Program
     // buffer's full width, as the agent draws to it: libuv takes a console's columns from its
     // buffer, so a window narrower than its buffer, clamped to the screen or scrolled, still
     // reads as drawn), with trailing spaces removed. Only read: nothing is written to CONOUT$.
-    static (List<string>? Rows, string? Failure) Window()
+    static (List<string>? Rows, string? Failure, Cell? Cursor) Window()
     {
         var screen = CreateFile("CONOUT$", GenericRead | GenericWrite, FileShareRead | FileShareWrite, 0, OpenExisting, 0, 0);
-        if (screen == -1) { return (null, $"fail output {Marshal.GetLastPInvokeError()}"); }
+        if (screen == -1) { return (null, $"fail output {Marshal.GetLastPInvokeError()}", null); }
         try
         {
-            if (!GetConsoleScreenBufferInfo(screen, out var info)) { return (null, $"fail output {Marshal.GetLastPInvokeError()}"); }
+            if (!GetConsoleScreenBufferInfo(screen, out var info)) { return (null, $"fail output {Marshal.GetLastPInvokeError()}", null); }
             var width = Math.Max((int)info.SizeX, info.WindowRight + 1);
-            if (width <= 0 || info.WindowBottom < info.WindowTop) { return (null, "fail output 0"); }
+            if (width <= 0 || info.WindowBottom < info.WindowTop) { return (null, "fail output 0", null); }
             var buffer = new char[width];
             var rows = new List<string>();
             for (var y = info.WindowTop; y <= info.WindowBottom; y++)
@@ -395,7 +403,7 @@ internal static unsafe partial class Program
                 {
                     if (!ReadConsoleOutputCharacterW(screen, first, (uint)width, new Coord { X = 0, Y = (short)y }, out read))
                     {
-                        return (null, $"fail output {Marshal.GetLastPInvokeError()}");
+                        return (null, $"fail output {Marshal.GetLastPInvokeError()}", null);
                     }
                 }
                 // Only the window's padding, which is ASCII spaces: a no-break or other Unicode
@@ -403,7 +411,11 @@ internal static unsafe partial class Program
                 // them (#843 review, Copilot 4477100469).
                 rows.Add(new string(buffer, 0, (int)read).TrimEnd(' '));
             }
-            return (rows, null);
+            // From the same buffer read as the rows' window, so the cell is in the rows' own coordinates. Outside the window
+            // (scrolled away) it is no cell of what was read.
+            Cell? cursor = info.CursorY >= info.WindowTop && info.CursorY <= info.WindowBottom && info.CursorX >= 0
+                ? new Cell(info.CursorX, info.CursorY - info.WindowTop) : null;
+            return (rows, null, cursor);
         }
         finally { CloseHandle(screen); }
     }
@@ -541,7 +553,10 @@ internal static unsafe partial class Program
     private static partial bool SetConsoleCtrlHandler(delegate* unmanaged<uint, int> handler, [MarshalAs(UnmanagedType.Bool)] bool add);
 
     // The same as AgentBridge.Host.Delivery's ScreenRowCheck.Passes, which writes the plan.
-    static bool Passes(List<string> rows, char kind, int row, string[] values) => kind == '_'
+    static bool Passes(List<string> rows, char kind, int row, string[] values, Cell? cursor) => kind == '@'
+        // Exactly one column, in plain digits: anything else names no cell, and nothing is typed.
+        ? cursor is { } at && at.Row == row && values is [var column] && int.TryParse(column, NumberStyles.None, CultureInfo.InvariantCulture, out var wanted) && at.Column == wanted
+        : kind == '_'
         ? rows.Skip(row).All(r => r.Trim(' ').Length == 0)
         : row < rows.Count && kind switch
     {
