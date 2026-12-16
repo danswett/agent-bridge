@@ -2233,13 +2233,13 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   ([ci-cluster.yml](../.github/workflows/ci-cluster.yml), CI cluster design, Dec 15). A failed pull_request run of CI
   wakes it, with a 30-minute schedule as the backstop; it checks out main, never the run's code, and only reads
   (`contents`, `actions` and `pull-requests: read`). The native `ci-cluster` command reads the open pull requests and
-  their head's checks in GraphQL pages (at most 5 of 100 pull requests, and 5 of 100 checks each), keeps the non-draft,
+  their head's checks in GraphQL pages (most recently updated first, at most 5 of 100 pull requests, and 5 of 100 checks each), keeps the non-draft,
   auto-merge-armed ones' failed `product (OS, K/N)` checks completed in the last 3 hours, and names each shard's failed
   tests from its `test-hang-OS-K` artifact (a missing or expired artifact names none). A test failing on 2 or more of
   those pull requests is a cluster, classified against main's newest 10 completed ci.yml push runs, newest first. In each
-  run a test's outcome is its worst across every shard: a failed run's every `test-hang-*` artifact is read first, then
-  `coverage-OS-K` until the test is found, and the run counts as incomplete when a read is capped, too large or fails, or
-  a failed product shard left no `test-hang`. **MAIN-RED**: main's newest run with the test failed it. **PR-LOCAL**: main
+  run a test's outcome is its worst across every shard: every `coverage-OS-K` TRX is read (`test-hang-OS-K` where a shard has
+  no coverage), a failure kept beside a passing retry in a green run counts as non-green, and the run counts as
+  incomplete when a read is capped, too large or fails, or a failed product shard left no artifact. **MAIN-RED**: main's newest run with the test failed it. **PR-LOCAL**: main
   passed it in a run created before the cluster's newest pull request failure whose commit is an ancestor of every
   clustered pull request's head (the compare API's `ahead` or `identical`, once per commit and head), with no newer
   non-green result. **UNKNOWN**: anything else, including a newer timeout, error or incomplete run, which is never walked
@@ -2248,7 +2248,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   through `XmlReader` in memory (no DTDs, nothing extracted). What goes unread is warned about and listed as "coverage
   incomplete". It writes a table to the job summary (test, class, pull requests, main's evidence run, first seen), one
   line per cluster, and with `--out FILE` a JSON file; test names and other read text are escaped for markdown and
-  stripped of line breaks and `::`, so they can't start a workflow command. Read failures warn and exit 0. Issues
+  stripped of line breaks, `::`, `##[` and `##vso[`, so they can't start a workflow command. Read failures warn and exit 0. Issues
   (`ci-cluster`, `fixes-main`, `pr-local`), pull request comments and the one rerun come in later slices. Command:
   `agent-bridge-quality ci-cluster [--repository OWNER/REPO] [--hours 3] [--out FILE]`, with offline `CiClusterTests`
   (catalog suite `ci-cluster`).

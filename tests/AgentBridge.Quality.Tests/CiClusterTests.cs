@@ -125,10 +125,12 @@ public sealed class CiClusterTests
 
         public void Main(params (long Id, double HoursAgo, (string Test, string Outcome)[] Results)[] runs)
         {
-            Runs([.. runs.Select(r => (r.Id, r.HoursAgo, "success"))]);
+            // A run with a result that isn't a pass failed, with its one product shard red.
+            Runs([.. runs.Select(r => (r.Id, r.HoursAgo, r.Results.All(x => x.Outcome == "Passed") ? "success" : "failure"))]);
             foreach (var (id, _, results) in runs)
             {
                 Rest[$"repos/{Repo}/actions/runs/{id}/artifacts?per_page=100"] = Artifacts(("coverage-ubuntu-latest-1", id + 1));
+                Rest[$"repos/{Repo}/actions/runs/{id}/jobs?filter=latest&per_page=100"] = Jobs(("product (ubuntu-latest, 1/4)", "failure"));
                 Zips[$"repos/{Repo}/actions/artifacts/{id + 1}/zip"] = Zip(results);
             }
         }
@@ -210,23 +212,28 @@ public sealed class CiClusterTests
     }
 
     [Theory]
-    [InlineData(true, "MAIN-RED T.X on PRs #1, #2; main run 900;")]
-    [InlineData(false, "UNKNOWN T.X on PRs #1, #2; main run 900;")]
-    public void A_linux_pass_never_hides_a_windows_failure_in_the_same_main_run(bool hangArtifact, string expected)
+    [InlineData("failed-run", "MAIN-RED T.X on PRs #1, #2; main run 900;")]
+    [InlineData("no-artifact", "UNKNOWN T.X on PRs #1, #2; main run 900;")]
+    [InlineData("green-retry", "UNKNOWN T.X on PRs #1, #2; main run 900;")]
+    public void A_linux_pass_never_hides_a_windows_failure_in_the_same_main_run(string run, string expected)
     {
         var f = new Fixture();
         f.Prs(f.Failed(1, ["T.X"]), f.Failed(2, ["T.X"]));
-        f.Runs((900, 2, "failure"));
-        f.Rest[$"repos/{Repo}/actions/runs/900/artifacts?per_page=100"] = hangArtifact
-            ? Artifacts(("coverage-ubuntu-latest-1", 901), ("coverage-windows-latest-2", 902), ("test-hang-windows-latest-2", 903))
-            : Artifacts(("coverage-ubuntu-latest-1", 901));
+        f.Main((900, 2, []), (800, 3, [("T.X", "Passed")]));
+        if (run != "green-retry") f.Runs((900, 2, "failure"), (800, 3, "success"));
+        f.Rest[$"repos/{Repo}/actions/runs/900/artifacts?per_page=100"] = run == "no-artifact"
+            ? Artifacts(("coverage-ubuntu-latest-1", 901))
+            : Artifacts(("coverage-ubuntu-latest-1", 901), ("coverage-windows-latest-2", 902), ("test-hang-windows-latest-2", 903));
         f.Rest[$"repos/{Repo}/actions/runs/900/jobs?filter=latest&per_page=100"] =
             Jobs(("plan", "success"), ("product (ubuntu-latest, 1/4)", "success"), ("product (windows-latest, 2/9)", "failure"));
         f.Zips[$"repos/{Repo}/actions/artifacts/901/zip"] = Zip(("T.X", "Passed"));
-        f.Zips[$"repos/{Repo}/actions/artifacts/902/zip"] = Zip(("T.X", "Failed"));
+        // A green run's Windows shard kept the failed first attempt beside the retry that passed (product-test-retry).
+        f.Zips[$"repos/{Repo}/actions/artifacts/902/zip"] = run == "green-retry" ? Zip(("T.X", "Failed"), ("T.X", "Passed")) : Zip(("T.X", "Failed"));
         f.Zips[$"repos/{Repo}/actions/artifacts/903/zip"] = Zip(("T.X", "Failed"));
         Assert.Contains(expected, f.Run(), StringComparison.Ordinal);
         Assert.Empty(f.Compares);
+        Assert.DoesNotContain(f.Calls, c => c[1] == $"repos/{Repo}/actions/runs/800/artifacts?per_page=100");
+        Assert.Equal(run == "no-artifact" ? 2 : 4, f.Downloads.Count);
     }
 
     [Fact]
@@ -297,6 +304,8 @@ public sealed class CiClusterTests
         f.Graphs["c1"] = Graph([f.Failed(2, ["T.X"])]);
         Assert.Contains("UNKNOWN T.X on PRs #1, #2", f.Run(), StringComparison.Ordinal);
         Assert.DoesNotContain("Coverage incomplete", f.Summary, StringComparison.Ordinal);
+        // Newest first, so the page cap drops the least recently updated pull requests.
+        Assert.Contains("pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC})", f.Calls[0][3], StringComparison.Ordinal);
 
         var many = new Fixture();
         many.Graphs[""] = Graph([], next: "c1");
@@ -324,14 +333,15 @@ public sealed class CiClusterTests
     [Fact]
     public void Untrusted_test_names_cannot_break_the_table_mention_anyone_or_start_a_workflow_command()
     {
-        const string evil = "Evil|`x`<b>@team\\\n::error::pwn [a](b)";
+        const string evil = "Evil|`x`<b>@team\\\n::error::pwn [a](b) ##[error]x ##VSO[task.setvariable]y";
         var f = new Fixture();
         f.Prs(f.Failed(1, [evil]), f.Failed(2, [evil]));
         var output = f.Run();
         Assert.DoesNotContain(output.Split('\n'), line => line.StartsWith("::", StringComparison.Ordinal) && !line.StartsWith("::warning::ci-cluster: ", StringComparison.Ordinal));
-        Assert.Contains("UNKNOWN Evil|`x`<b>@team\\ : :error: :pwn [a](b) on PRs #1, #2", output, StringComparison.Ordinal);
+        Assert.Contains("UNKNOWN Evil|`x`<b>@team\\ : :error: :pwn [a](b) # #[error]x # #VSO[task.setvariable]y on PRs #1, #2", output, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"(?i)##(vso)?\[", output);
         var row = f.Summary.Split('\n').Single(l => l.Contains("Evil", StringComparison.Ordinal));
-        Assert.StartsWith("| Evil&#124;&#96;x&#96;&lt;b&gt;&#64;team&#92; : :error: :pwn &#91;a&#93;(b) | UNKNOWN |", row, StringComparison.Ordinal);
+        Assert.StartsWith("| Evil&#124;&#96;x&#96;&lt;b&gt;&#64;team&#92; : :error: :pwn &#91;a&#93;(b) # #&#91;error&#93;x # #VSO&#91;task.setvariable&#93;y | UNKNOWN |", row, StringComparison.Ordinal);
         Assert.DoesNotContain("@", row, StringComparison.Ordinal);
     }
 

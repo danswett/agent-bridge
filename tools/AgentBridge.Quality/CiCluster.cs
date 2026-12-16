@@ -30,7 +30,7 @@ static partial class CiCluster
     internal const long MaxArtifactBytes = 25L << 20, MaxEntryBytes = 50L << 20, MaxTotalBytes = 100L << 20;
     const string Trx = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
     const string Checks = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name conclusion completedAt detailsUrl}}";
-    const string PrQuery = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$after){"
+    const string PrQuery = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){"
         + "pageInfo{hasNextPage endCursor} nodes{number isDraft autoMergeRequest{enabledAt} headRefOid commits(last:1){nodes{commit{oid "
         + "statusCheckRollup{id contexts(first:100){" + Checks + "}}}}}}}}}";
     const string ContextQuery = "query($id:ID!,$after:String){node(id:$id){... on StatusCheckRollup{contexts(first:100,after:$after){" + Checks + "}}}}";
@@ -223,8 +223,9 @@ static partial class CiCluster
 
     /// <summary>
     /// Walk main's newest completed push runs, newest first. In each run a test's outcome is its worst across every shard
-    /// (a failed run's every test-hang artifact is read first), and Incomplete when a read was capped, too large or failed,
-    /// or a failed product shard left no test-hang. The newest run with the test decides MAIN-RED when it failed there; any
+    /// (every shard's coverage TRX is read, a failure kept beside a passing retry in a green run counting as non-green),
+    /// and Incomplete when a read was capped, too large or failed, or a failed product shard left no artifact. The newest
+    /// run with the test decides MAIN-RED when it failed there; any
     /// other non-green or incomplete result there or after a pass is UNKNOWN, never walked past. A pass is PR-LOCAL only in
     /// a run created before the cluster's newest PR failure whose commit is an ancestor of every clustered PR's head (the
     /// compare API, once per commit and head); otherwise the walk goes on to older runs. Not resolved within 10 runs: UNKNOWN.
@@ -279,24 +280,23 @@ static partial class CiCluster
                 if (outcomes.TryGetValue(g.Test, out var o)) result[g.Test] = Worse(result.GetValueOrDefault(g.Test), o);
             return true;
         }
-        // A failed run's failures are in its failed shards' test-hang artifacts; a passing coverage TRX alone could hide one.
-        if (run.Conclusion != "success")
-        {
-            if (Unaccounted(run, artifacts, s)) complete = false;
-            foreach (var name in artifacts.Keys.Where(n => n.StartsWith("test-hang-", StringComparison.Ordinal)).Order(StringComparer.Ordinal))
-                if (!Take(name)) break;
-        }
-        var shards = open.SelectMany(g => g.Failures.Select(f => $"coverage-{f.Os}-{f.Shard}")).ToHashSet(StringComparer.Ordinal);
-        foreach (var name in artifacts.Keys.Where(n => n.StartsWith("coverage-", StringComparison.Ordinal))
-            .OrderBy(n => shards.Contains(n) ? 0 : 1).ThenBy(n => n, StringComparer.Ordinal))
-            if (!complete || open.All(g => result.ContainsKey(g.Test)) || !Take(name)) break;
+        // Every shard's results, so a pass on one platform can't hide a failure on another: each coverage TRX (passed and
+        // failed), and test-hang where a shard has no coverage. A failed run's failed shards must have left one of them.
+        if (run.Conclusion != "success" && Unaccounted(run, artifacts, s)) complete = false;
+        foreach (var name in artifacts.Keys.Where(n => n.StartsWith("coverage-", StringComparison.Ordinal)
+                || (n.StartsWith("test-hang-", StringComparison.Ordinal) && !artifacts.ContainsKey("coverage-" + n["test-hang-".Length..])))
+            .Order(StringComparer.Ordinal))
+            if (!complete || !Take(name)) break;
+        // A failure kept beside a passing retry (product-test-retry's known flake) left the run green; it isn't a pass, nor main red.
+        foreach (var g in open)
+            if (run.Conclusion == "success" && result.GetValueOrDefault(g.Test) == "Failed") result[g.Test] = "Retried";
         if (!complete)
             foreach (var g in open)
                 if (result.GetValueOrDefault(g.Test) is null or "Passed") result[g.Test] = "Incomplete";
         return result;
     }
 
-    /// <summary>Whether a product shard of the run failed (or wasn't seen) without the test-hang artifact that would name its failures.</summary>
+    /// <summary>Whether a product shard of the run failed (or wasn't seen) without a test-hang or coverage artifact that would name its failures.</summary>
     static bool Unaccounted(MainRun run, Dictionary<string, Artifact> artifacts, Session s)
     {
         var page = JsonSerializer.Deserialize<JsonElement>(s.Gh("api", $"repos/{s.Repository}/actions/runs/{run.Id}/jobs?filter=latest&per_page=100"));
@@ -307,7 +307,8 @@ static partial class CiCluster
             var name = job.GetProperty("name").GetString() ?? "";
             if (!name.StartsWith("product (", StringComparison.Ordinal) || job.GetProperty("conclusion").GetString() is "success" or "skipped") continue;
             var shard = ShardPattern().Match(name);
-            if (!artifacts.ContainsKey("test-hang-" + (shard.Success ? $"{shard.Groups["os"].Value}-{shard.Groups["k"].Value}" : name["product (".Length..^1] + "-1")))
+            var key = shard.Success ? $"{shard.Groups["os"].Value}-{shard.Groups["k"].Value}" : name["product (".Length..^1] + "-1";
+            if (!artifacts.ContainsKey("test-hang-" + key) && !artifacts.ContainsKey("coverage-" + key))
                 return true;
         }
         return false;
@@ -405,10 +406,10 @@ static partial class CiCluster
 
     static string Stamp(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture);
 
-    /// <summary>Untrusted text on one console line: no control characters, so no line can start a workflow command, and no "::".</summary>
+    /// <summary>Untrusted text on one console line: no control characters, so no line can start a workflow command, no "::", no "##[" or "##vso[".</summary>
     internal static string Plain(string text)
     {
-        var line = ControlPattern().Replace(text, " ").Replace("::", ": :", StringComparison.Ordinal);
+        var line = LegacyCommandPattern().Replace(ControlPattern().Replace(text, " ").Replace("::", ": :", StringComparison.Ordinal), "# #");
         return line.Length > 300 ? line[..300] + "..." : line;
     }
 
@@ -448,4 +449,6 @@ static partial class CiCluster
     [GeneratedRegex(@"\Aproduct \((?<os>[A-Za-z0-9_.-]+), (?<k>[1-9][0-9]?)/(?<n>[1-9][0-9]?)\)\z")] private static partial Regex ShardPattern();
     [GeneratedRegex(@"\Ahttps://github\.com/[^/]+/[^/]+/actions/runs/(?<run>[0-9]{1,19})/job/(?<job>[0-9]{1,19})")] private static partial Regex RunUrlPattern();
     [GeneratedRegex(@"[\p{Cc}\p{Zl}\p{Zp}]+")] private static partial Regex ControlPattern();
+    // The runner matches ##[command] and ##vso[command] anywhere in a line.
+    [GeneratedRegex(@"##(?=(?:vso)?\[)", RegexOptions.IgnoreCase)] private static partial Regex LegacyCommandPattern();
 }
