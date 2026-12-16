@@ -47,4 +47,25 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(LaneResult.Waiting, await f.Next());
         Assert.Equal(4, f.Dispatches);
     }
+
+    // #7939: a full count map once cleared itself, so with more senders typing nothing than it holds, each count started again and
+    // the sends were offered again forever. A full map of live counts now offers nothing more: that send ends unconfirmed.
+    [Fact]
+    public async Task A_full_count_map_never_resets_a_live_count_and_offers_no_send_again_uncounted()
+    {
+        using var f = new Fake(dispatch: true)
+        { DispatchResult = new(AnswerOutcome.Unconfirmed, "refused before keys") { KeyDisposition = ReplyKeyDisposition.NoKeysSent } };
+        f.Scheduler.MaxCounted = 2;
+        var agent = new DeliverySender("agent"); var third = Guid.NewGuid();
+        f.Scheduler.Offer(Guid.NewGuid(), "target", agent, "first", () => true);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", agent, "second", () => true);
+        f.Scheduler.Offer(third, "target", agent, "third", () => true);
+        for (var pass = 0; pass < 60; pass++)
+        {
+            if (await f.Next() == LaneResult.Waiting) { f.Clock.Advance(TimeSpan.FromMinutes(1)); } // past the agent typing rate
+        }
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal(4 + 4 + 1, f.Dispatches);
+        Assert.Contains(f.Causes, c => c == (third.ToString("D"), DeliveryNoticeCause.Unconfirmed));
+    }
 }
