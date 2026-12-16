@@ -70,6 +70,9 @@ namespace AgentBridge.App.Core
     {
         public ObservableCollection<FleetCardViewModel> FleetCards { get; } = [];
         public string FleetPageSummary { get; private set; } = "";
+        // The cards show once a roster has been read; until then the page keeps its machine rows. fleet.list admits only connections
+        // that passed agent.hello, which this app's does not yet (#7737 review), so a refusal must not empty the page.
+        public bool FleetCardsShown => fleetRoster is not null;
 
         // The last roster read whole, and whether the latest read was. A failed read keeps the machines, every figure unconfirmed.
         FleetRoster? fleetRoster;
@@ -109,9 +112,11 @@ namespace AgentBridge.App.Core
             }
             catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException or OperationCanceledException) { }
             finally { Volatile.Write(ref rosterReading, 0); }
+            var shown = FleetCardsShown;
             if (read is not null) { fleetRoster = read; }
             rosterCurrent = read is not null;
             SyncFleetCards();
+            if (shown != FleetCardsShown) { Raise(nameof(FleetCardsShown)); }
         }
 
         // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row.
@@ -134,7 +139,8 @@ namespace AgentBridge.App.Core
                 if (at < 0) { FleetCards.Insert(i, want[i]); }
                 else if (at != i) { FleetCards.Move(at, i); }
             }
-            if (FleetPageSummary != page.Summary) { FleetPageSummary = page.Summary; Raise(nameof(FleetPageSummary)); }
+            var summary = FleetCardsShown ? page.Summary : FleetSummary;
+            if (FleetPageSummary != summary) { FleetPageSummary = summary; Raise(nameof(FleetPageSummary)); }
         }
     }
 }
