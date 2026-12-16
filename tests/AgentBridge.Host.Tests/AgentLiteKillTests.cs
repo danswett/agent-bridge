@@ -628,7 +628,7 @@ public sealed class AgentLiteKillTests : IDisposable
         Assert.Contains("LiteKill = liteKill,", program);
         // The sender gets the kill switch and the fleet flags (liteMode, #6873) through the relay-messages seam (#5671), which is exactly ForHost while relayMessages is off.
         Assert.Contains("RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink,", program);
-        Assert.Contains("? AgentLiteSender.ForHost(folder, mode, link, credentials, staticPublic, outbox)",
+        Assert.Contains("? AgentLiteSender.ForHost(folder, mode, link, credentials, staticPublic, outbox, files",
             File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Lite", "RelayMessageComposition.cs")));
         // Kill and fleet flags pushes run on separate loops, so a slow flag peer never delays a kill (#6873).
         Assert.Contains("PushLoop.RunAsync(TimeSpan.FromSeconds(5), t => liteKill.PushAsync(relay, hub, t),", program);
