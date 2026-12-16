@@ -91,7 +91,7 @@ struct ConnectionView: View {
                 #if os(macOS)
                     MacLoginItemView().disabled(store.isFixture)
                 #endif
-                Section("About Agent Bridge") {
+                Section("About \(Brand.shortName)") {
                     if let version = bundleValue("CFBundleShortVersionString") {
                         LabeledContent("Version", value: version)
                     }

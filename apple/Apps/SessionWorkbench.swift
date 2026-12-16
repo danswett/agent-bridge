@@ -231,7 +231,7 @@ struct SessionWorkbench: View {
 
     private var emptyState: some View {
         ContentUnavailableView {
-            Label(store.isConnecting ? "Connecting" : store.isLive ? "No active sessions" : "Connect to Agent Bridge", systemImage: "terminal")
+            Label(store.isConnecting ? "Connecting" : store.isLive ? "No active sessions" : "Connect to \(Brand.shortName)", systemImage: "terminal")
         } description: {
             Text(store.isLive ? "Sessions appear when an agent starts on a connected machine." : "Follow your agents across your machines.")
         } actions: {

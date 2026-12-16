@@ -47,6 +47,9 @@ the connected host offers them, such as a capable remote Windows host.
   Question answers and notification replies have separate draft state. Replies
   check the complete encoded 48 KiB request budget before delivery; answers also
   check the host's 16 KiB budget using its pinned .NET 10 JSON escaping rules.
+- Session rows and details show sign-in, failed turns and unresponsive agents.
+  Finished notices are silent and respect the host’s notification class and
+  attention state. Older hosts retain the existing completion checks.
 - Files, PhotosPicker and Mac image paste, resizing when needed, removable staged
   attachments, bounded chunk uploads and encrypted blob uploads up to host limits.
 - Host-provided launch/resume choices, signed full-disclosure folder-trust answers,
@@ -94,3 +97,7 @@ operate while the app is open; background APNs needs provider and entitlement
 integration. Mac self-updates, host installation and the missing Mac host action backends remain
 separate platform work. Native login-item registration still needs OS acceptance. The Windows
 Task Scheduler/registry/Velopack implementations are not Apple platform APIs.
+
+## Checking the Slipgates branding
+
+After building both targets, run `bash apple/scripts/verify-brand.sh <Mac.app> <Simulator.app>` from the repository root. The check compares installed display names with the design token and checks bundle identifiers and icons. Inspect the Mac menu in light and dark mode with zero and twelve pending requests. Check the default, dark and tinted app icons on iPhone and iPad.

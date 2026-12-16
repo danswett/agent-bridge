@@ -98,7 +98,7 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
             guard token == permissionGeneration else { return }
             enabled = authorized
             defaults.set(authorized, forKey: "bridge.notifications.enabled")
-            status = authorized ? "Notifications are on." : "Allow notifications for Agent Bridge in System Settings to turn them on."
+            status = authorized ? "Notifications are on." : "Allow notifications for \(BridgeNotificationPlanner.displayName) in System Settings to turn them on."
             updateBadge()
         } catch {
             guard token == permissionGeneration else { return }
@@ -240,7 +240,7 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
         let content = UNMutableNotificationContent()
         content.title = notice.title
         content.body = notice.body
-        content.sound = .default
+        content.sound = notice.kind.sound
         content.threadIdentifier = "agentbridge.sessions"
         content.userInfo = ["machine": notice.machineID, "session": notice.sessionID, "notice": notice.id]
         if let binding = actionRegistry.bindings[notice.id] {
@@ -365,7 +365,17 @@ public final class BridgeNotificationManager: NSObject, UNUserNotificationCenter
         return await MainActor.run { [weak self] in
             guard let self, let noticeID, deliveryIdentifiers[noticeID] == identifier,
                   let notice = knownNotices[noticeID], canDeliver(notice, generation: generation) else { return [] }
-            return [.banner, .list, .sound]
+            return notice.kind.foregroundOptions
         }
+    }
+}
+
+extension BridgeSessionNotice.Kind {
+    var sound: UNNotificationSound? {
+        self == .question ? .default : nil
+    }
+
+    var foregroundOptions: UNNotificationPresentationOptions {
+        self == .question ? [.banner, .list, .sound] : [.banner, .list]
     }
 }

@@ -26,7 +26,7 @@ struct SettingsNotificationsView: View {
             }
             #if os(iOS)
                 Section {
-                    Text("Notifications are available while Agent Bridge is open. Background push notifications are not configured.")
+                    Text("Notifications are available while \(Brand.shortName) is open. Background push notifications are not configured.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

@@ -2,6 +2,7 @@ import AgentBridgeAppleCore
 @testable import AgentBridgeClientState
 import Foundation
 import Testing
+import UserNotifications
 
 private func noticeSession(id: String = "s", status: String = "waiting", question: String? = "q", message: String = "Secret prompt", background: Int = 0, version: String = "v1") throws -> BridgeSession {
     var json: [String: JSONValue] = ["id": .string(id), "title": .string("/private/workspace"), "agent": .string("codex"), "status": .string(status), "updatedAt": .string(version), "activity": .object(["response": .string("A completed turn."), "background": .object(["agents": .number(Double(background))])])]
@@ -15,7 +16,8 @@ private func noticeSession(id: String = "s", status: String = "waiting", questio
     let session = try noticeSession()
     let plan = BridgeNotificationPlanner.plan(machineID: "machine", machineName: "Private Mac", before: [], after: [session])
     let notice = try #require(plan.notices.first)
-    #expect(notice.title == "Agent Bridge")
+    #expect(notice.title == "Slipgates")
+    #expect(!notice.body.contains(session.title))
     #expect(!notice.body.contains("Secret"))
     #expect(!notice.body.contains("Private Mac"))
     #expect(!notice.id.contains("machine"))
@@ -66,6 +68,40 @@ private func noticeSession(id: String = "s", status: String = "waiting", questio
     #expect(endingPlan.waitingCount == 0)
     let done = try noticeSession(status: "idle", question: nil)
     #expect(BridgeNotificationPlanner.plan(machineID: "m", machineName: "Mac", before: [working], after: [done]).notices.first?.kind == .finished)
+}
+
+@Test func finishedNoticesRespectAttentionAndTierAtPlanningAndDelivery() throws {
+    let working = try noticeSession(status: "working", question: nil)
+    func snapshot(_ tier: String?, attention: String? = nil, status: String = "idle") throws -> BridgeSession {
+        var fields: [String: JSONValue] = ["id": .string("s"), "status": .string(status),
+                                           "activity": .object(["response": .string("Earlier reply")])]
+        fields["class"] = tier.map(JSONValue.string)
+        fields["attention"] = attention.map { .object(["kind": .string($0)]) }
+        return try #require(BridgeSession(json: .object(fields)))
+    }
+    func plan(_ session: BridgeSession) -> [BridgeSessionNotice] {
+        BridgeNotificationPlanner.plan(machineID: "m", machineName: "Mac", before: [working], after: [session]).notices
+    }
+    let done = try snapshot("done")
+    let notice = try #require(plan(done).first)
+    for eligible in try [done, snapshot(nil), snapshot("future")] {
+        #expect(plan(eligible).first?.kind == .finished)
+        #expect(BridgeNotificationPlanner.isCurrent(notice, session: eligible))
+    }
+    for blocked in try [snapshot("needsYou"), snapshot("fyi"), snapshot("done", attention: "signInNeeded"),
+                        snapshot(nil, attention: "unknown"), snapshot(nil, attention: "error"), snapshot(nil, status: "errored")]
+    {
+        #expect(plan(blocked).isEmpty)
+        #expect(!BridgeNotificationPlanner.isCurrent(notice, session: blocked))
+    }
+}
+
+@Test func finishedNotificationsAreSilentWhileQuestionsKeepTheirSound() {
+    #expect(BridgeSessionNotice.Kind.finished.sound == nil)
+    #expect(!BridgeSessionNotice.Kind.finished.foregroundOptions.contains(.sound))
+    #expect(BridgeSessionNotice.Kind.finished.foregroundOptions.contains(.list))
+    #expect(BridgeSessionNotice.Kind.question.sound != nil)
+    #expect(BridgeSessionNotice.Kind.question.foregroundOptions.contains(.sound))
 }
 
 @Test func optedInNotificationPreviewsAreShortAndContainNoControlCharacters() throws {

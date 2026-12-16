@@ -30,8 +30,13 @@ struct AgentBridgeApp: App {
             MenuBarExtra {
                 BridgeMenuView(store: store)
             } label: {
-                let waiting = store.entries.lazy.filter { $0.session.question != nil }.count
-                Label(waiting == 0 ? "Agent Bridge" : "\(waiting)", systemImage: "terminal")
+                let count = store.entries.lazy.filter { $0.session.question != nil }.count
+                HStack(spacing: 3) {
+                    Image("MenuBarIcon").renderingMode(.template)
+                    if count > 0 { Text("\(count)").monospacedDigit() }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(Brand.shortName). Needs you · \(count)")
             }
         #endif
     }
@@ -51,10 +56,10 @@ struct AgentBridgeApp: App {
                     NSApp.activate(ignoringOtherApps: true)
                 }
             }
-            Button("Open Agent Bridge") { openWindow(id: "workbench"); NSApp.activate(ignoringOtherApps: true) }
+            Button("Open \(Brand.shortName)") { openWindow(id: "workbench"); NSApp.activate(ignoringOtherApps: true) }
             Button("Reconnect", action: store.connect).disabled(store.isSample || store.isFixture)
             Divider()
-            Button("Quit Agent Bridge") { NSApp.terminate(nil) }
+            Button("Quit \(Brand.shortName)") { NSApp.terminate(nil) }
         }
     }
 #endif
