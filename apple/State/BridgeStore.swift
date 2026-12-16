@@ -197,6 +197,10 @@ final class BridgeStore {
     }
 
     func connect() {
+        connect(reusing: nil)
+    }
+
+    private func connect(reusing lookup: BridgeCredentials.SignInLookup?) {
         guard !isFixture, !suspended else { return }
         let previousScope = preferenceScope
         disconnect()
@@ -225,7 +229,7 @@ final class BridgeStore {
             relayAddress = try RelayAddress.validated(relayAddress).absoluteString
             UserDefaults.standard.set(relayAddress, forKey: "bridgeRelay")
             UserDefaults.standard.set(deviceName, forKey: "bridgeDeviceName")
-            account = try credentials.account(at: relayAddress)
+            account = try credentials.account(at: relayAddress, reusing: lookup)
             activeOrigin = relayAddress
             activeAccountID = account?.accountId
             if previousScope != preferenceScope {
@@ -307,12 +311,12 @@ final class BridgeStore {
                 let address = try RelayAddress.validated(address).absoluteString
                 // The settings sheet may point to a different, already signed-in
                 // relay. Never replace an unreadable or existing login.
-                if try credentials.account(at: address) != nil {
+                if let lookup = try credentials.signInLookup(at: address) {
                     guard token == signInGeneration else { return }
                     relayAddress = address
                     isSigningIn = false
                     signInStatus = nil
-                    connect()
+                    connect(reusing: lookup)
                     return
                 }
                 let flow = try RelaySignIn(relay: address)

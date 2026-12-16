@@ -62,19 +62,36 @@ final class BridgeCredentials {
         #endif
     }
 
+    /// Passed directly from Sign In into connect on the same main-actor turn.
+    /// Never keep this value on the store or reuse it after a suspension.
+    struct SignInLookup {
+        fileprivate let origin: String
+        fileprivate let account: RelayAccount
+    }
+
+    typealias Load = (String, BridgeKeychain.Store) throws -> Data?
+    private let loadAccount: Load
     typealias Insert = (Data, String, BridgeKeychain.Store) throws -> Bool
     let storage: Storage
     private let insert: Insert
     private var sessions: [String: (account: RelayAccount, identity: NoiseKeyPair)] = [:]
 
-    init(storage: Storage = .current, insert: @escaping Insert = BridgeKeychain.insert) {
+    init(storage: Storage = .current, insert: @escaping Insert = BridgeKeychain.insert,
+         loadAccount: @escaping Load = BridgeKeychain.load)
+    {
+        self.loadAccount = loadAccount
         self.storage = storage
         self.insert = insert
     }
 
-    func account(at origin: String) throws -> RelayAccount? {
+    func signInLookup(at origin: String) throws -> SignInLookup? {
+        try account(at: origin).map { SignInLookup(origin: origin, account: $0) }
+    }
+
+    func account(at origin: String, reusing lookup: SignInLookup? = nil) throws -> RelayAccount? {
+        if let lookup, lookup.origin == origin { return lookup.account }
         guard let store = storage.store else { return sessions[origin]?.account }
-        guard let data = try BridgeKeychain.load("account:\(origin)", in: store) else { return nil }
+        guard let data = try loadAccount("account:\(origin)", store) else { return nil }
         return try JSONDecoder().decode(RelayAccount.self, from: data)
     }
 
