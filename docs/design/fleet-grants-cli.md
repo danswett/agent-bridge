@@ -43,7 +43,10 @@ or mutation. A grant cannot call either. Phone issuance is a later slice.
 exact node (device) id, never a machine name; the local node id counts as local.
 They do not replace the person `stop <session> [--confirm <token>]` verb, which is
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
-fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
+fleet-grants.md for agent use. `--target` is never ignored: a `fleet launch`, with
+or without `--target` (the local node id or `auto` included), whose caller the host
+does not see as an agent with a live session credential is refused `scope`, and
+nothing starts locally. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
 Explicit remote launches refresh the same account-scoped native roster used by
 `fleet list` before sending. An offline or missing machine refuses `target-offline`;
@@ -107,8 +110,14 @@ error too, so an ordinary end never terminates a parked lane.
   (see [Uncertain outcomes](#uncertain-outcomes-never-auto-retry)). The same id with
   the same binding returns the recorded outcome and acts at most once.
 - Dedupe memory is bounded per owner: **30 days and 4096 ids** (owner decision,
-  Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full store
-  refuses new admissions `duplicate-store-full`; it never evicts an unexpired binding.
+  Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full grant counter store
+  refuses new admissions `duplicate-store-full`; it never evicts an unexpired binding. The host's
+  launch request store (`launch-requests.json`, ungranted and auto-placed launches) never refuses for
+  being full (owner, Dec 14, 2026: a launch is never refused for the host's own bookkeeping). At its
+  caps (1024 requests, 4096 ids) it keeps the newest: the oldest finished outcome becomes a used id early,
+  then the oldest finished id is forgotten, each with a host log line, and the launch goes ahead. A
+  forgotten id sent again would launch again. Queued or launching requests, and ids holding a kept
+  intent, are never dropped.
 - Remote envelopes differ: each carries a fresh nonce and short expiry, and a replay
   is refused even if the request id is remembered. A retry uses a new envelope with
   the same request id. Stop bindings last through grant expiry plus the envelope window.
@@ -333,7 +342,7 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `standing` | No longer sent (owner, Dec 15); an older host's `fleet end` of a worker not launched with `--end-when-idle` |
 | `working` | `fleet end` by the host's record (all-zero grant) of a working (mid-turn) session without `--force`; nothing was sent to it |
 | `audit-unavailable` | Exit 6. Audit intent could not be written; no action taken. Not a refusal for a started Phase 1 launch, which reports `"audit": "pending"` (above) |
-| `roster-unavailable` | Exit 6. The sending host could not read the fleet roster to check the target, twice within 30 s; nothing was sent. Retry with the same request id; with `--target auto`, use a new one (the auto request has already settled). A host older than this change reports it as `unavailable` |
+| `roster-unavailable` | Exit 6. The sending host could not read the fleet roster to check the target, twice within 30 s; nothing was sent. A sending host still publishing its own registry update, or whose registry is not yet ready (just restarted or updated), is waited out, a read every 250 ms within the same 30 s, not counted as a failure. Retry with the same request id; with `--target auto`, use a new one (the auto request has already settled). A host older than this change reports it as `unavailable`. The sending host's log line (`fleet remote launch: … cause=`; the receipt keeps `roster-unavailable` alone) says which refusal it was, as one fixed word: `roster-off` (own-account messaging off or killed on the sending host), `roster-notConnected` or `roster-disconnected` (no relay connection), `roster-notSameAccount`, `roster-connectionChanged`, `roster-accountChanged`, `roster-publicationPending` or `roster-registryUnavailable` (still so at the 30 s deadline), `roster-membershipChanged`, `roster-retainedChanged`, else the exception's type |
 | `warming-up` | The target host started in the last 2.5 minutes and its restart replay warm-up refuses every verified launch envelope ([fleet-grants.md](fleet-grants.md), "Restart replay"); nothing was started. The sending host retries it automatically with fresh envelopes and the same request id for up to 180 s, so a caller sees it only if the target was still warming up when that budget ran out. Retry with the same request id after the window. A host older than this change reports it as `policy` |
 | `busy` | The target held the launch: its session discovery is waiting, it is waiting on another launch's question, or it is preparing a departure; nothing was started; try again in a minute or two |
 | `start-failed` | The target's launch service could not start the session (its console runtime is unavailable, its process could not be started, or the session closed before it started); nothing is running |

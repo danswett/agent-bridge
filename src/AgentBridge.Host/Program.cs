@@ -231,6 +231,8 @@ var serveFolder = command == "serve" ? Identity.PrepareFolder(Option("--profile"
 // A fresh install starts with lane delivery on: the default profile only, before its device key exists, so an upgrade or
 // an added profile is never written (#5883).
 if (command == "serve") { FreshInstallConfig.SeedForServe(Option("--profile"), serveFolder!, Log); }
+// The retired Home Assistant connector's section and token go before the settings are read (#7684).
+if (command == "serve") { RetiredConnector.Migrate(serveFolder!, Log); }
 var (settings, settingsProblem) = serveFolder is not null
     ? HostSettings.Load(serveFolder)
     : command is "usage" or "devbox" && Identity.IsValidProfile(Option("--profile") ?? "default")
@@ -1257,7 +1259,7 @@ async Task<int> ServeAsync(HostHandover handover)
         remoteLaunch = new AgentBridge.Host.Lite.FleetRemoteLaunchSender(liteLink, grantCredentials, liteMode, hostSigner, audit: agentAudit)
             { AvailabilityRoster = liteFleetRoster, SlotResponder = slotResponder, Log = Log };
         var (grantRequests, grantRequestsProblem) = homeAssistant is { } ha ? (ha.LaunchRequests, ha.LaunchRequestsProblem)
-            : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, TimeProvider.System);
+            : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, TimeProvider.System, Log);
         grantPipe = new AgentPipeLaunch(identity.Folder, grantCredentials, service, agentAudit, grantRequests, grantRequestsProblem,
             fleetGrants: new FleetGrantLaunch(identity.Folder, identity.Key, () => identity.Account?.AccountId,
                 Wire.DeviceId(identity.Key.Public), grantCredentials, launcher) { Log = Log }) { Log = Log };
@@ -1267,7 +1269,7 @@ async Task<int> ServeAsync(HostHandover handover)
         var placementFolder = Path.Combine(identity.Folder, "fleet-placement");
         try { Directory.CreateDirectory(placementFolder); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"fleet placement ledger unavailable: {e.GetType().Name}"); }
-        var (placementRequests, placementProblem) = AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(placementFolder, TimeProvider.System);
+        var (placementRequests, placementProblem) = AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(placementFolder, TimeProvider.System, Log);
         try { FleetAutoLaunch.Restore(placementRequests); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { placementRequests = null; }
         if (placementProblem is not null || placementRequests is null) { Log("fleet placement ledger could not be opened; auto placement is refused"); }

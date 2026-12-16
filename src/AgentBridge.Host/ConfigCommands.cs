@@ -22,7 +22,7 @@ namespace AgentBridge.Host;
 // of it. serve reads it when it starts: restart it to apply a change.
 public static class ConfigCommands
 {
-    static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    internal static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     // Settable keys, by dotted path. Anything else is refused, so a typo is never written.
     static readonly string[] Keys =
