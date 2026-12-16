@@ -75,12 +75,27 @@ public struct BridgeLaunchOptions: Sendable, Equatable {
     public let defaults: JSONValue?
     public let busy: String?
 
+    /// A draft can name every setting explicitly, and a transfer can reuse
+    /// these rows. Never expose a partial offer when permissions are unknown.
     public init(json: JSONValue) {
+        busy = json["busy"]?.string
+        guard let defaults = Self.validatedDefaults(in: json) else {
+            agents = []
+            workspaces = []
+            resumable = []
+            defaults = nil
+            return
+        }
         agents = (json["agents"]?.array ?? []).compactMap(BridgeLauncher.init)
         workspaces = (json["workspaces"]?.array ?? []).compactMap(BridgeLaunchWorkspace.init)
         resumable = (json["resumable"]?.array ?? []).compactMap(BridgeResumableSession.init)
-        defaults = json["defaults"]
-        busy = json["busy"]?.string
+        self.defaults = defaults
+    }
+
+    public static func validatedDefaults(in json: JSONValue) -> JSONValue? {
+        guard let defaults = json["defaults"], let mode = defaults["permissions"]?.string,
+              ["ask", "allowAll"].contains(mode) else { return nil }
+        return defaults
     }
 
     public static func operation(capabilities: Set<String>) throws -> BridgeOperation {
@@ -108,6 +123,7 @@ public struct BridgeLaunchDraft: Sendable, Equatable {
         if let busy = options.busy, !busy.isEmpty { // host text: never shown, only its presence counts
             throw BridgeOperationError("This machine is busy. Try again in a moment.")
         }
+        guard options.defaults != nil else { throw BridgeOperationError("Refresh launch options to check the machine’s permission mode.") }
         guard resume == nil || workspace == nil else { throw BridgeOperationError("A resumed session reopens in its own folder. Choose a workspace or a session to resume.") }
         let resumed = options.resumable.first { $0.id == resume }
         if resume != nil, resumed == nil {

@@ -56,7 +56,7 @@ private let commandNow = Date(timeIntervalSince1970: 1_793_300_000)
 @Test func transferredLaunchBindsTheSourceAndTargetWithoutRequiringANewPrompt() throws {
     let sourceKey = try P256.KeyAgreement.PrivateKey(rawRepresentation: commandMachineKey).publicKey.x963Representation
     let session = try #require(BridgeResumableSession(json: .object(["id": .string("source-session"), "agent": .string("codex"), "launcher": .string("codex")])))
-    let options = BridgeLaunchOptions(json: .object(["agents": .array([.object(["id": .string("codex"), "kind": .string("codex"), "needsPrompt": .bool(true)])]), "workspaces": .array([.object(["label": .string("Bridge"), "path": .string("/workspace/bridge")])])]))
+    let options = BridgeLaunchOptions(json: .object(["defaults": .object(["permissions": .string("ask")]), "agents": .array([.object(["id": .string("codex"), "kind": .string("codex"), "needsPrompt": .bool(true)])]), "workspaces": .array([.object(["label": .string("Bridge"), "path": .string("/workspace/bridge")])])]))
     var draft = BridgeLaunchDraft()
     draft.agent = "codex"
     draft.workspace = "Bridge"
@@ -72,4 +72,62 @@ private let commandNow = Date(timeIntervalSince1970: 1_793_300_000)
     #expect(body["request"] == operation.data["request"])
     draft.workspace = nil
     #expect(throws: BridgeOperationError.self) { try BridgeTransfer.launch(draft: draft, sourceSession: session, sourcePublicKey: sourceKey, targetMachineID: "00112233445566778899aabbccddeeff", signerPrivateKey: commandPhoneKey, options: options, capabilities: ["sessions.launch", "sessions.transfer"], sourceCapabilities: ["sessions.transfer.serve"], isLocal: false) }
+}
+
+@Test func strictLaunchDefaultsApplyBeforePreparingOrdinaryAndTransferredLaunches() throws {
+    let vectors = try ProtocolVectors("launch")
+    let sourceKey = try P256.KeyAgreement.PrivateKey(rawRepresentation: commandMachineKey).publicKey.x963Representation
+    let session: JSONValue = .object(["id": .string("source-session"), "agent": .string("codex"), "launcher": .string("codex")])
+    let source = try #require(BridgeResumableSession(json: session))
+    func offered(_ defaults: JSONValue?) -> BridgeLaunchOptions {
+        var row: [String: JSONValue] = [
+            "agents": .array([.object(["id": .string("codex"), "kind": .string("codex")])]),
+            "workspaces": .array([.object(["label": .string("Bridge"), "path": .string("/workspace/bridge")])]),
+            "resumable": .array([session]),
+        ]
+        row["defaults"] = defaults
+        return BridgeLaunchOptions(json: .object(row))
+    }
+    var draft = BridgeLaunchDraft()
+    draft.agent = "codex"
+    draft.workspace = "Bridge"
+    draft.permissions = "ask"
+    func transfer(_ options: BridgeLaunchOptions) throws -> BridgeOperation {
+        try BridgeTransfer.launch(draft: draft, sourceSession: source, sourcePublicKey: sourceKey,
+                                  targetMachineID: "00112233445566778899aabbccddeeff", signerPrivateKey: commandPhoneKey,
+                                  options: options, capabilities: ["sessions.launch", "sessions.transfer"],
+                                  sourceCapabilities: ["sessions.transfer.serve"], isLocal: false, requestID: commandRequest, now: commandNow)
+    }
+    var malformed: [JSONValue?] = [nil, .null, .string("ask")]
+    try malformed.append(contentsOf: vectors.cases("LaunchDefaults", "refused").values.map(Optional.some))
+    for value in [JSONValue.bool(false), .number(1), .null, .array([]), .object([:]), .string(""), .string("future")] {
+        malformed.append(.object(["permissions": value]))
+    }
+    for defaults in malformed {
+        let options = offered(defaults)
+        #expect(options.agents.isEmpty && options.workspaces.isEmpty && options.resumable.isEmpty)
+        #expect(options.defaults == nil)
+        #expect(throws: BridgeOperationError.self) { _ = try draft.operation(options: options, capabilities: ["sessions.launch"]) }
+        #expect(throws: BridgeOperationError.self) { _ = try transfer(options) }
+    }
+    for (_, defaults) in try vectors.cases("LaunchDefaults", "valid") {
+        let options = offered(defaults)
+        #expect(try draft.operation(options: options, capabilities: ["sessions.launch"]).op == "session.launch")
+        #expect(try transfer(options).op == "session.launch")
+    }
+}
+
+@Test func strictLaunchDefaultsRejectTheWholeOfferAndPreserveKnownModes() throws {
+    let vectors = try ProtocolVectors("launch")
+    for (_, raw) in try vectors.cases("LaunchOptions", "refused") {
+        let options = BridgeLaunchOptions(json: raw)
+        #expect(options.agents.isEmpty && options.workspaces.isEmpty && options.resumable.isEmpty)
+        #expect(options.defaults == nil)
+    }
+    for (_, raw) in try vectors.cases("LaunchOptions", "valid") {
+        let options = BridgeLaunchOptions(json: raw)
+        #expect(options.defaults == raw["defaults"])
+        #expect(options.agents.count == raw["agents"]?.array?.count ?? 0)
+        #expect(options.workspaces.count == raw["workspaces"]?.array?.count ?? 0)
+    }
 }
