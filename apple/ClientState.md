@@ -37,3 +37,9 @@ is live. The iOS app group snapshot holds counts, time and an optional demo
 flag. Its contents become stale after five minutes. Session links can open
 only the complete or waiting list. The Needs You filter remembers answered
 rows in memory until cleared and drops offline and ended sessions.
+
+## Dictation input
+
+The OS 26 audio tap uses a bounded stream and stops on input changes.
+Only the unchanged draft can receive text. A stale caret falls back to
+the end of the draft. Invalid ranges cannot split a character.
