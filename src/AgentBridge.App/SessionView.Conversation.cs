@@ -89,10 +89,15 @@ public sealed partial class SessionView
         if (!reset && retained && !ReferenceEquals(leading, blocks.FirstOrDefault()) && !atEnd && !pinEnd && reading is null) { responseAnchors++; }
         anchor = null;
         DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, TakeAnchor);
-        // A new reply, not the one shown growing: another turn's, or with no turn to go by, one that kept nothing of the last.
+        // A new reply, not the one shown growing or redrawn: only by its turn. With no turn to go by nothing is an arrival
+        // and the end is followed as before: "kept nothing of the last reply" is also what the same reply looks like when
+        // its text is replaced by the stored copy as history loads, and taking that for an arrival let go of the end while
+        // a session was still opening (hosted scroll-preserve, the first app-ring run of this change).
         var turn = card?.Session.Activity.ResponseTurn ?? card?.Session.Activity.Turn;
-        var arrived = !reset && sameCard && atEnd && next.Count > 0 && (turn is null ? !retained && leading is not null : turn != replyTurn);
-        replyTurn = turn;
+        var arrived = !reset && sameCard && atEnd && next.Count > 0 && turn is not null && turn != replyTurn;
+        // The turn of the reply last shown: none once another session is shown, until a reply of it is drawn.
+        if (reset) { replyTurn = null; }
+        if (next.Count > 0 && turn is not null) { replyTurn = turn; }
         // A reply arriving or growing under a view still at the end (#1646); a view a key or focus moved away is left.
         // Retained blocks keep the list's own item anchoring when no stored turn is in view: restoring the
         // pre-trim offset would move the reader on in the response, even if queued before this update (#3576).

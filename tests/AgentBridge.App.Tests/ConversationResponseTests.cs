@@ -139,10 +139,16 @@ public sealed class ConversationResponseTests
                     Show("First reply.", "t1"); Expect(false, "the first reply shown for a card");
                     Show("A wholly different second reply.", "t2"); Expect(true, "another turn's reply");
                     Show("A wholly different second reply.\n\nAnd a line more.", "t2"); Expect(false, "the same turn growing");
-                    Show("A third.", null); Expect(true, "no turn to go by, nothing kept");
+                    // The same reply redrawn from its stored copy keeps nothing of what was shown, and is no arrival.
+                    Show("The second reply as its stored copy words it.", "t2"); Expect(false, "the same turn redrawn whole");
+                    Show("A third.", null); Expect(false, "no turn to go by, nothing kept");
                     Show("A third.\n\nGrowing.", null); Expect(false, "no turn to go by, the reply growing");
+                    // A reply drawn for a turn that had none shown yet is one: the turn was seen, the reply was not.
+                    Show("A reply for the next turn.", "t3"); Expect(true, "the first reply of a later turn");
+                    // A turn seen with nothing to show yet (the prompt just sent) has not been shown: its reply is still an arrival.
+                    Show("", "t4"); Show("The reply the fourth turn ends in.", "t4"); Expect(true, "the reply of a turn first seen empty");
                     pane.atEnd = false; pane.reading = ("row", 10);
-                    Show("A fourth, while the reader is back.", "t4"); Expect(false, "a reader not at the end");
+                    Show("A fifth, while the reader is back.", "t5"); Expect(false, "a reader not at the end");
                 }
                 public static void Run() {
                     var pane = new Probe();
