@@ -89,21 +89,25 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
-    public void The_session_ceiling_counts_progress_and_retained_progress_evidence_and_cancels_carry_no_body()
+    // §4: live work fills the session's 2 MiB; acknowledged answers leave it, so sequential questions keep cycling on a full session, and
+    // their retained evidence is bounded by the host metadata cap until GC.
+    public void The_session_ceiling_counts_live_work_and_acked_progress_evidence_is_bounded_by_the_host_and_cancels_carry_no_body()
     {
-        using var s = Open();
+        using var s = Open(limits: StoreLimits.Default with { Metadata = 2L << 20 });
         var seq = 1L;
         Assert.Equal(["cancel-body", "ok"], new[] { R(s, E(seq, "x", Verb.CancelTurn)), R(s, E(seq++, "", Verb.CancelTurn)) });
         while (R(s, E(seq, Big(256))) == "ok") { seq++; }
         var (cycles, refused) = (0, "ok");
-        for (; cycles < 100; cycles++, seq++)
+        Assert.Equal("backpressure: session", R(s, E(seq, "x")));
+        for (; cycles < 200; cycles++, seq++)
         {
             var answer = E(seq, Big(200), Verb.Answer);
             if ((refused = R(s, answer)) != "ok") { break; }
             Settle(s, answer);
         }
-        Assert.Equal("backpressure: session", refused);
-        Assert.InRange(cycles, 2, 99);
+        Assert.Equal("backpressure: metadata", refused);
+        Assert.InRange(cycles, 2, 199);
+        Assert.Equal("backpressure: session", R(s, E(seq, "x")));
     }
 
     [Fact]

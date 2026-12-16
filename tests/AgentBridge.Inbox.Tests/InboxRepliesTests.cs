@@ -110,6 +110,26 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal(new AnswerResult(AnswerOutcome.Refused, "identity-conflict"), replies.Answered(changed, "phone", firstQuestion));
     }
 
+    // §4: replies to a long-lived session are acknowledged once settled, so the session takes far more than its 128 live/unacknowledged
+    // records over its life; unsettled ones still count, and a full session is backpressured, never evicted.
+    [Fact]
+    public async Task Settled_replies_free_their_slots_so_a_long_lived_session_keeps_taking_replies()
+    {
+        var replies = Replies();
+        for (var i = 0; i < 400; i++)
+        {
+            var request = Request($"reply {i}");
+            Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:queued"), await replies.ReplyAsync(request, "phone", default));
+            var id = Guid.Parse(request.Request);
+            Assert.Null(store!.Transition(id, store.Outcome(id)!.Value.Revision, new(ReceiptState.Processed)));
+        }
+        var unsettled = 0;
+        ReplyResult last;
+        while ((last = await replies.ReplyAsync(Request($"waiting {unsettled}"), "phone", default)).Outcome == AnswerOutcome.Queued) { unsettled++; }
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "backpressure: session"), last);
+        Assert.InRange(unsettled, 1, 120);
+    }
+
     // Attachments the host staged go as an InboxPrompt body naming them, words optional; the files must be the request's, one for one.
     [Fact]
     public async Task A_reply_with_staged_files_appends_them_with_its_words_and_needs_no_words()

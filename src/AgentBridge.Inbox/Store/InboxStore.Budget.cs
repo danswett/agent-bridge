@@ -20,8 +20,9 @@ public sealed class StoreBackpressureException(string reason) : IOException(reas
 // holds both through measurement, reservation and commit; usage is always remeasured from disk and durable rows, so an abandoned mutex
 // needs no ledger repair. Admission refuses with named backpressure and never evicts; progress writers (transitions, acks) wait for WAL
 // headroom, retrying the checkpoint on a timer. Readings: each session with unacknowledged work holds its protected answer/cancel/gap
-// reserve against the host payload, metadata and DB caps and its own 2 MiB; a progress record stays charged to the metadata reserve after
-// its ack, as its retained tombstone, until GC (slots replenish at ack; beyond the reserve it draws general bytes). DB usage is the logical
+// reserve against the host payload, metadata and DB caps and its own 2 MiB, which counts only live and unacknowledged operations: an acked
+// (settled) record leaves the session's bytes and slots but stays charged to host metadata and DB, and a progress record to the metadata
+// reserve, as its retained tombstone, until GC (beyond the reserve it draws general bytes). DB usage is the logical
 // size, WAL-resident pages included. WAL completion headroom is the gap between the 8 MiB admission threshold and the 16 MiB cap.
 // Deferred: GC and 24 h retention, CloseGap use of the gap reserve, principal quotas, store-path-synced.
 public sealed partial class InboxStore
@@ -148,7 +149,7 @@ public sealed partial class InboxStore
         if (u.Wal + AdmissionWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
         var (answer, progress) = (f.Verb == Verb.Answer, f.Verb is Verb.Answer or Verb.CancelTurn);
         var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged) = Rows("SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3)), 0), coalesce(sum(r.acked = 0" +
-            " AND o.verb = $1), 0), coalesce(sum(o.payload_bytes + o.meta_bytes), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
+            " AND o.verb = $1), 0), coalesce(sum(CASE WHEN r.acked = 0 THEN o.payload_bytes + o.meta_bytes END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
             " coalesce(sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0), coalesce(sum(CASE WHEN o.verb IN (2, 3)" +
             " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0) FROM operations o JOIN receipts r" +
             " ON r.op = o.id WHERE o.session = $0", r => (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5),
