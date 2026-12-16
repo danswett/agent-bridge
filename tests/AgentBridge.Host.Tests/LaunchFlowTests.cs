@@ -1529,6 +1529,23 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Single(starter.Specs);
     }
 
+    // Owner (Dec 15, Phase 1): an agent's ungranted fleet launch reopens a stored session in its own folder, as a person's resume does (no fresh
+    // worktree is asked for); one that is live is refused, saying so.
+    [Fact]
+    public async Task An_agents_fleet_launch_resumes_a_stored_session_in_place_and_never_a_live_one()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575757";
+        Resumable(Id, app, "Ship the release");
+        var launcher = Launcher(Config());
+        LaunchRequest Resume() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" };
+        var started = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, Id), (started.Outcome, started.Session));
+        Assert.Equal((app, Id), (starter.Specs[0].WorkingDirectory, starter.Specs[0].Arguments[1]));
+        var again = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "that session is already running; two agents on one session would corrupt it"), (again.Outcome, again.Reason));
+        Assert.Single(starter.Specs);
+    }
+
     [Fact]
     public async Task An_inbox_owned_session_is_not_resumed_into_a_console()
     {

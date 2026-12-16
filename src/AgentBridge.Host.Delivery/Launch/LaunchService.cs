@@ -1780,7 +1780,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Owner, Dec 13 16:24 (Phase 1): an ungranted fleet worker may start new in an approved plain workspace, as a person's launch does.
             // No worktree is made there, so none is checked; a grant's and every other agent launch still needs a fresh isolated worktree.
             var plainWorker = worker && plan.Isolated is null && plan.Resume is null && plan.Transfer is null;
-            if (agentPrincipal is not null && !fleetResume && !plainWorker && (plan.Isolated is null || plan.Resume is not null || plan.Transfer is not null))
+            // Owner (Dec 15, Phase 1): an ungranted fleet launch may also reopen a stored session in its own folder, which Settle has held to an
+            // approved workspace and the check above to one that is not live.
+            var workerResume = worker && plan.Resume is not null && plan.Isolated is null && plan.Transfer is null;
+            if (agentPrincipal is not null && !fleetResume && !plainWorker && !workerResume && (plan.Isolated is null || plan.Resume is not null || plan.Transfer is not null))
             {
                 return RefuseAgentWorktree(key, agentPrincipal, "Agent launches require a fresh isolated worktree; existing sessions and trees cannot be reused.");
             }
