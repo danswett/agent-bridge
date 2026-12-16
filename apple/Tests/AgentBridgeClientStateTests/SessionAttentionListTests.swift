@@ -6,7 +6,8 @@ import Testing
                                        ending: Bool = false, signIn: Bool = false, askedAt: String? = nil) throws -> SessionEntry
 {
     var fields: [String: JSONValue] = ["id": .string(id), "status": .string(ending ? "ending" : "idle")]
-    fields["question"] = question.map { .object(["id": .string($0), "askedAt": askedAt.map(JSONValue.string) ?? .null]) }
+    fields["question"] = question.map { .object(["id": .string($0), "kind": .string("form"), "message": .string("Ready?"),
+                                                 "askedAt": askedAt.map(JSONValue.string) ?? .null]) }
     if signIn { fields["attention"] = .object(["kind": .string("signInNeeded")]) }
     return try SessionEntry(session: #require(BridgeSession(json: .object(fields))), host: host)
 }
@@ -64,4 +65,27 @@ import Testing
     #expect(many.waiting.count == 11)
     #expect(many.menuEntries.map(\.id) == ["a:oldest", "a:same", "b:same", "b:0", "b:1", "b:2", "b:3", "b:4"])
     #expect(SessionAttentionList(rows).menuEntries.isEmpty)
+}
+
+@MainActor @Test func waitingSessionNavigationReachesTheNinthQuestionAndWraps() throws {
+    let entries = try (1 ... 9).reversed().map { try attentionEntry("row\($0)", askedAt: "2026-12-01T00:00:0\($0)Z") }
+    let list = SessionAttentionList(entries, samples: true)
+    #expect(list.menuEntries.count == 8)
+    #expect(list.nextWaitingID(after: nil) == entries.last?.id)
+    #expect(list.nextWaitingID(after: list.menuEntries.last?.id) == entries.first?.id)
+    #expect(list.nextWaitingID(after: entries.first?.id) == entries.last?.id)
+    #expect(list.nextWaitingID(after: "gone") == entries.last?.id)
+}
+
+@MainActor @Test func waitingSessionNavigationRespectsMachinesAndOmitsUnavailableQuestions() throws {
+    let a = HostStore(id: "a", name: "A", isLocal: false) { throw RelayError.disconnected }
+    let b = HostStore(id: "b", name: "B", isLocal: false) { throw RelayError.disconnected }
+    let rows = try [attentionEntry("same", host: b), attentionEntry("same", host: a),
+                    attentionEntry("ended", host: b, ending: true), attentionEntry("sign-in", host: b, signIn: true)]
+    let both = SessionAttentionList(rows, isLive: { _ in true })
+    #expect(both.nextWaitingID(after: rows[1].id) == rows[0].id)
+    let second = SessionAttentionList(rows, isLive: { _ in true }, includes: { $0.host === b })
+    #expect(second.nextWaitingID(after: nil) == rows[0].id)
+    #expect(second.nextWaitingID(after: rows[0].id) == rows[0].id)
+    #expect(SessionAttentionList(rows).nextWaitingID(after: nil) == nil)
 }

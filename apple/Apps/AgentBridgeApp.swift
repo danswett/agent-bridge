@@ -15,6 +15,7 @@ struct AgentBridgeApp: App {
         #if os(macOS)
         .defaultSize(width: 1080, height: 760)
         #endif
+        .commands { WaitingSessionCommands() }
         .onChange(of: scenePhase) { _, phase in
             store.notifications.setForeground(phase == .active)
             #if os(iOS)
@@ -63,3 +64,26 @@ struct AgentBridgeApp: App {
         }
     }
 #endif
+
+private struct WaitingSessionKey: FocusedValueKey {
+    typealias Value = @MainActor () -> Void
+}
+
+extension FocusedValues {
+    var nextWaitingSession: (@MainActor () -> Void)? {
+        get { self[WaitingSessionKey.self] }
+        set { self[WaitingSessionKey.self] = newValue }
+    }
+}
+
+private struct WaitingSessionCommands: Commands {
+    @FocusedValue(\.nextWaitingSession) private var next
+
+    var body: some Commands {
+        CommandMenu("Sessions") {
+            Button("Next Waiting Session") { next?() }
+                .keyboardShortcut("j", modifiers: [.command, .shift])
+                .disabled(next == nil)
+        }
+    }
+}
