@@ -428,11 +428,15 @@ public sealed partial class HostManager
     // review, Copilot 4487576706).
     public Task StartAsync(CancellationToken ct = default) => StartAsync(null, ct);
 
-    async Task StartAsync(UpdateRecovery? update, CancellationToken ct = default)
+    // A Start asked for before it can run (the launch's, behind its setup, #7703 P25): stopsSeen is Stops when it was
+    // asked for, so a Stop since then cancels it, checked under the same lock as one queued in time would be.
+    public Task StartAsync(int stopsSeen, CancellationToken ct = default) => StartAsync(null, ct, stopsSeen);
+
+    async Task StartAsync(UpdateRecovery? update, CancellationToken ct = default, int? stopsSeen = null)
     {
         while (true)
         {
-            try { await StartOnceAsync(update, ct); return; }
+            try { await StartOnceAsync(update, ct, stopsSeen); return; }
             catch (Exception e) when (update?.Stopped is { Marker: not null } stopped && RetryableStartFailure(e))
             {
                 using var waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, stopped.Cancellation);
@@ -462,13 +466,14 @@ public sealed partial class HostManager
             && e is IOException or TimeoutException or COMException or System.ComponentModel.Win32Exception or InvalidOperationException;
     }
 
-    async Task StartOnceAsync(UpdateRecovery? update, CancellationToken ct)
+    async Task StartOnceAsync(UpdateRecovery? update, CancellationToken ct, int? stopsSeen = null)
     {
         CancellationToken stop;
         CancellationTokenSource both;
         Task turn;
         lock (lifecycle)
         {
+            if (stopsSeen is { } seen && seen != stops) { throw new OperationCanceledException(StoppedWhileStarting); }
             stop = update?.Stopped?.Cancellation ?? startsCancel.Token;
             both = CancellationTokenSource.CreateLinkedTokenSource(ct, stop);
             turn = lifecycle.WaitAsync(both.Token);

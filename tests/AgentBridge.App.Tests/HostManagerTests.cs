@@ -321,6 +321,21 @@ public sealed partial class HostManagerTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task A_start_asked_for_before_a_stop_that_finished_first_starts_nothing()
+    {
+        processes.OnStart = () => host.Start();
+        var asked = manager.Stops;
+        await manager.StopAsync();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => manager.StartAsync(asked));
+        Assert.Empty(processes.Started);
+
+        await manager.StartAsync(manager.Stops);
+        Assert.Single(processes.Started);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task Starting_a_running_host_starts_nothing_more()
     {
         host.Start();

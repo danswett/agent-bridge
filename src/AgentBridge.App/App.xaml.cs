@@ -375,7 +375,9 @@ public partial class App : Application
         }
 
         if (!options.Background && !options.ToastActivated) { window.Activate(); }
-        _ = StartupChores.RunAsync(setUp, options.Demo ? null : StartHostAsync, AppLog.Write);
+        // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
+        var stopsSeen = manager.Stops;
+        _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
 
         // Updates without being asked (AutoUpdater): any installed copy of the real app, whatever
         // its profile, never the demo or a development copy. The first start after one says what
@@ -437,10 +439,10 @@ public partial class App : Application
     // The app starts the host when it is not running: at first run, after an update, or after
     // someone stopped it and opened the app again. Also while agent-ha-bridge runs: the host
     // then only watches, and says why.
-    async Task StartHostAsync()
+    async Task StartHostAsync(int stopsSeen)
     {
         if (manager is null || !manager.HostInstalled) { return; }
-        try { await manager.StartAsync(); }
+        try { await manager.StartAsync(stopsSeen); }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             AppLog.Write($"the host did not start: {e.Message}");

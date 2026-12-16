@@ -555,7 +555,9 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   process just after the run can still be cleared by it as older. The app runs one Start or
   Stop at a time: a Stop cancels a Start that is under way or waiting before
   it writes its marker, so the Start pressed at launch never starts a launcher after a Stop
-  pressed meanwhile, and a Start asked for after a Stop runs once that Stop is done (#478). A
+  pressed meanwhile, and a Start asked for after a Stop runs once that Stop is done (#478). The
+  Start at launch waits for the sign-in setup off the UI thread, but counts as asked for at
+  launch: a Stop that finished meanwhile cancels it too (#7703 P25). A
   launcher looks for the marker again
   before every start of the host, once its record is held, so a Stop that came just after it
   cleared the last one is honoured even when the app could not find it yet.   Every host the launcher
