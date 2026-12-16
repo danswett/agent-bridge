@@ -52,6 +52,25 @@ for (const width of [390, 1024]) {
       expect(sample.arrivals).toBe(1);
       expect(sample.burstFrom).not.toBe('none');
     });
+    test('a content update measures no row, and a row that grows on it eases the rows below (#7703 P12)', async ({ page }) => {
+      const r = await page.evaluate(async () => {
+        const d = window.agentBridgeDemo, [grown, below] = document.querySelectorAll('#session-list > .session');
+        const rect = Element.prototype.getBoundingClientRect;
+        let measured = 0;
+        Element.prototype.getBoundingClientRect = function () { if (this.closest?.('#session-list')) { measured++; } return rect.call(this); };
+        const s = d.host.get(grown.dataset.id);
+        d.client.store.upsert({ ...s, activity: { ...s.activity, response: 'One streamed word more.' } });
+        d.page.view.render();
+        Element.prototype.getBoundingClientRect = rect;
+        grown.append(Object.assign(document.createElement('div'), { style: 'height: 24px' }));
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        const shift = below.getAnimations().find((a) => a.id === 'ab-motion-shift');
+        return { measured, from: shift?.effect.getKeyframes()[0].transform ?? null };
+      });
+      expect(r.measured).toBe(0);
+      expect(r.from).toMatch(/^translate\(0px, -2[34](\.\d+)?px\)$/);
+    });
     test('a row-menu move eases both neighbours and a second change retargets from the drawn place on the token curve', async ({ page }) => {
       const result = await page.evaluate(async () => {
         const { flip } = await import('./js/ui/motion.js');

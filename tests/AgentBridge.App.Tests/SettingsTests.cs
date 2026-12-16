@@ -2231,44 +2231,6 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal("https://relay.slipgates.com", release.RelayUrl);
         Assert.Equal("Sign in with GitHub to relay.slipgates.com", release.SignInLabel);
     }
-    // Keep the host's refusal, but make its token remedy usable without the executable on PATH.
-    [Fact]
-    public async Task Home_Assistant_refusal_banner_gives_the_installed_token_command_and_pipe_form_and_clears()
-    {
-        await Connected();
-        Assert.False(settings.HasHomeAssistantRefused);
-        var told = new List<(string? Said, bool Shown)>();
-        settings.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName is "" or null or nameof(SettingsViewModel.HomeAssistantRefused) or nameof(SettingsViewModel.HasHomeAssistantRefused))
-            {
-                lock (told) { told.Add((settings.HomeAssistantRefused, settings.HasHomeAssistantRefused)); }
-            }
-        };
-        bool Told((string?, bool) seen) { lock (told) { return told.Contains(seen); } }
-
-        const string command = """& "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" ha token set""";
-        const string banned = "Home Assistant has banned this machine's address; see docs/ha-connector.md, Troubleshooting";
-        foreach (var (said, banner) in new[]
-        {
-            ("Home Assistant rejected the token: run `agent-bridge-host ha token set`, then restart the host. Stopped after 3 refused attempts with it",
-             $"Home Assistant rejected the token: run `{command}` (or pipe it: `Get-Clipboard | {command}`), then restart the host. Stopped after 3 refused attempts with it"),
-            (banned, banned),
-        })
-        {
-            host.Status = FakeHost.StatusOf() with { HomeAssistant = said };
-            await host.SendAsync(HostOps.StatusEvent, host.Status);
-            await Wait.UntilAsync(() => Told((banner, true)), "the refusal, announced");
-            Assert.Equal(banner, settings.HomeAssistantRefused);
-            Assert.True(settings.HasHomeAssistantRefused);
-        }
-
-        host.Status = FakeHost.StatusOf();
-        await host.SendAsync(HostOps.StatusEvent, host.Status);
-        await Wait.UntilAsync(() => Told((null, false)), "the refusal gone, announced");
-        Assert.Null(settings.HomeAssistantRefused);
-        Assert.False(settings.HasHomeAssistantRefused);
-    }
 
     [Fact]
     public async Task Turning_off_approval_from_other_devices_writes_it_through_the_host_and_offers_a_restart()

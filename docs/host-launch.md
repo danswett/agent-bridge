@@ -43,7 +43,7 @@ only rows at least 15 minutes old expire. Records are principal/request keyed; a
 UUID query returns unknown. Invalid status records are logged, never abort launch completion.
 Corruption reads empty with a log warning. Deduplication, provenance and authorization
 are unchanged; unknown never authorizes a relaunch.
-The launch ledger retains used request IDs for 30 days (4096 entries); at capacity it refuses new IDs rather than evicting unexpired ones.
+The launch ledger retains used request IDs for 30 days (4096 entries). It never refuses a launch for being full (owner, Dec 14, 2026): at capacity the oldest finished outcome becomes a used ID early, then the oldest finished ID is forgotten, each with a host-log line. Queued, launching and intent-held IDs are never dropped; a forgotten ID sent again launches again.
 
 ## Opt-in one-shot Copilot launches
 
@@ -175,6 +175,17 @@ before dispatch, then binds it to the discovered session and exact process/start
 Ordinary launches and older unattributed records never acquire that grant. Origin
 proof survives reopening the store, but conflicting person/process records, unfinished
 launches and corrupt storage fail closed. Names and caller-supplied fields are not proof.
+One exception keeps headless launches from blocking every end on the host: a headless launch whose keeper
+has not yet named its session (up to the 10-minute follow, or for as long as a running keeper stays unnamed)
+does not refuse a session whose exact process another record already binds. A headless record binds only a
+session whose process runs under its own keeper, so it cannot be that process. It still refuses every
+process no record holds, so the keeper's own registered but unbound Copilot is never adopted or ended as a
+worker. Reads by session alone (fleet launch, role, scope, `--chief-override`) still refuse in that window.
+Any other unfinished launch with no session yet is treated the same way once no follow can bind it: one an earlier
+host run prepared (nothing resumes it after a restart) or one older than the 40-minute longest follow window.
+Such a row stays, so the process it may have started is never adopted, but it no longer refuses every worker on
+the host, nor any session's read by session alone, since it can never name one (a row left by a launch
+interrupted on Nov 22 had silently stopped every `--end-when-idle` and reviewer idle end, and every resume).
 This reconciles the predecessor provenance work for
 [agent stopping](https://github.com/danswett/agent-bridge/issues/2741) with the current
 host-owned fleet grant; it does not itself enable fleet launch admission.
@@ -207,7 +218,14 @@ session's folder, once per request, and does not end on uncommitted or untracked
 on any local branch that has not been pushed, a local branch with no upstream, or git that cannot be read
 or does not finish, pipes included, inside one 5 s deadline for the whole check (the git process tree is killed, and the refusal is the answer).
 A folder git itself says is in no repository (exit 128, "not a git repository") has no git work to lose and is not refused for it
-(Chief ruling, Dec 15: reviewers run in a plain workspace folder); any other git failure still refuses. An open pull request is GitHub's to say and the host
+(Chief ruling, Dec 15: reviewers run in a plain workspace folder); any other git failure still refuses. Its result keeps the one code
+`policy`, but the host log names the check behind it, for example `end when idle: … kept (policy: stash)`: `settings`, or for work
+`uncommitted`, `stash`, `unpushed`, `upstream-gone`, `no-upstream`, `head-unproven` and `git-unreadable`. A `fleet end` refused `policy`
+(the wire keeps the one code older clients know) is logged the same way, for example `fleet end 2837ae68: refused policy (settings)`; its
+checks are `settings`, `caller-credential`, `caller-scope` (a caller whose credential is not a session's, or, with restrictions on, is
+nested, adopted or lacks the launch scope), `remote-caller`, `restrictions-caller` and `stop-refused`. Every end of one session this host
+checks (a single `fleet end` or each target of a batch) that does not end is logged with its code; a refusal of a whole batch, or of a
+remote request before it reaches those checks, is not. An open pull request is GitHub's to say and the host
 makes no GitHub call, so the caller checks it first: `agent-bridge-quality end-check --repository OWNER/REPO
 --folder PATH` reads the folder's branch and its upstream name, asks GitHub in one GraphQL read for open pull
 requests headed by either name from any fork, and exits 0 only when there are none (a detached HEAD owns no branch).
@@ -602,7 +620,7 @@ the primary checkout.
 | A live session, of any agent, works in it or below it (physically, links resolved) | `a live session is working in it` |
 | A session waiting to be restored after a reboot or a crash worked in it or below it, or the host's record of those cannot be read, which keeps every one ([below](#restoring-after-a-reboot-or-a-crash)) | `a live session is working in it`, or `the sessions waiting to be restored cannot be read` |
 | Its git common folder is not the repository's | `which repository it belongs to is uncertain` |
-| It is locked (`git worktree lock`): a launch still starting, or anyone's lock | `it is locked (…)` |
+| It is locked (`git worktree lock`): a launch still starting, or anyone's lock. A launch lock this host process is not starting and that is over 40 minutes old was left by a host restarted mid-launch (#7790): it is unlocked and the rows below decide | `it is locked (…)` |
 | A tracked entry is a link, a submodule or a conflict; a path in it is a junction or symlink; a tracked file is missing | `it holds a link, a submodule, a conflict, or a tracked file that is missing or unreadable` |
 | Any uncommitted or untracked file | `it has uncommitted or untracked files` |
 | Any ignored file except the build outputs named below | `it has ignored files, which may be someone's local data` |
