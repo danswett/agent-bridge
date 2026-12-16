@@ -51,16 +51,17 @@ public sealed class CiClusterMainTests
     [InlineData("failed-run", "MAIN-RED")]
     [InlineData("no-artifact", "UNKNOWN")]
     [InlineData("green-retry", "UNKNOWN")]
+    [InlineData("green-missing", "UNKNOWN")] // a green Windows shard published no coverage: its result is unknown
     public void A_linux_pass_never_hides_a_windows_failure_in_the_same_main_run(string run, string expected)
     {
         var f = TwoPrs();
         f.Main((900, 2, []), (800, 3, [("T.X", "Passed")]));
-        if (run != "green-retry") f.Runs((900, 2, "failure"), (800, 3, "success"));
-        f.Rest[$"repos/{Repo}/actions/runs/900/artifacts?per_page=100"] = run == "no-artifact"
+        if (run is not ("green-retry" or "green-missing")) f.Runs((900, 2, "failure"), (800, 3, "success"));
+        f.Rest[$"repos/{Repo}/actions/runs/900/artifacts?per_page=100"] = run is "no-artifact" or "green-missing"
             ? Artifacts(("coverage-ubuntu-latest-1", 901))
             : Artifacts(("coverage-ubuntu-latest-1", 901), ("coverage-windows-latest-2", 902), ("test-hang-windows-latest-2", 903));
         f.Rest[$"repos/{Repo}/actions/runs/900/jobs?filter=latest&per_page=100"] =
-            Jobs(("plan", "success"), ("product (ubuntu-latest, 1/4)", "success"), ("product (windows-latest, 2/9)", "failure"));
+            Jobs(("plan", "success"), ("product (ubuntu-latest, 1/4)", "success"), ("product (windows-latest, 2/9)", run.StartsWith("green", StringComparison.Ordinal) ? "success" : "failure"));
         f.Zips[$"repos/{Repo}/actions/artifacts/901/zip"] = CiClusterTrxTests.Zip(("T.X", "Passed"));
         // A green run's Windows shard kept the failed first attempt beside the retry that passed (product-test-retry).
         f.Zips[$"repos/{Repo}/actions/artifacts/902/zip"] = run == "green-retry"
@@ -70,7 +71,7 @@ public sealed class CiClusterMainTests
         Assert.Equal((expected, (long?)900), (finding.Class, finding.MainRun));
         Assert.Empty(f.Compares);
         Assert.DoesNotContain(f.Calls, c => c[1] == $"repos/{Repo}/actions/runs/800/artifacts?per_page=100");
-        Assert.Equal(run == "no-artifact" ? 2 : 4, f.Downloads.Count);
+        Assert.Equal(run is "no-artifact" or "green-missing" ? 2 : 4, f.Downloads.Count);
     }
 
     [Fact]
@@ -79,6 +80,7 @@ public sealed class CiClusterMainTests
         var f = TwoPrs();
         f.Main((900, 2, [("Else", "Passed")]), (800, 3, [("T.X", "Passed")]));
         f.Rest[$"repos/{Repo}/actions/runs/900/artifacts?per_page=100"] = Artifacts([.. Enumerable.Range(1, 45).Select(n => ($"coverage-windows-latest-{n}", (long)n))]);
+        f.Rest[$"repos/{Repo}/actions/runs/900/jobs?filter=latest&per_page=100"] = Jobs([.. Enumerable.Range(1, 45).Select(n => ($"product (windows-latest, {n}/45)", "success"))]);
         foreach (var n in Enumerable.Range(1, 45)) f.Zips[$"repos/{Repo}/actions/artifacts/{n}/zip"] = CiClusterTrxTests.Zip(("Else", "Passed"));
         var (findings, s) = f.Classify();
         Assert.Equal(("UNKNOWN", (long?)900), (findings[0].Class, findings[0].MainRun));
