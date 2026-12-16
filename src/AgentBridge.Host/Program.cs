@@ -1289,7 +1289,7 @@ async Task<int> ServeAsync(HostHandover handover)
                     catch (InvalidOperationException) { return false; }
                 },
                 observed => FleetStopCommands.IdleEndVeto(identity.Folder, observed),
-                () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: { Enabled: true, EndWhenIdleEnabled: true } },
+                IdleEndOn,
                 (request, dispatch) => fleetStopper.StopAuditedAsync(request, dispatch, principal: EndWhenIdleService.Principal, personConfirmation: false),
                 agentAudit, hostMeter.Time.For("EndWhenIdleService"), Log,
                 // As above: that agent launch request binds the current process (never a resume or a person's coordinator launch).
@@ -1302,7 +1302,8 @@ async Task<int> ServeAsync(HostHandover handover)
                     }
                     catch (InvalidOperationException) { return false; }
                 },
-                reviewersOn: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: var agents } && !(agents.EndWhenIdleSet && !agents.EndWhenIdleEnabled));
+                reviewersOn: IdleEndOn);
+            bool IdleEndOn() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.IdleEndOn: true };
             _ = endWhenIdle.RunAsync(stop.Token);
         }
         // Resume in place for a coordinator (#4318): the launch record decides who is a coordinator and what the session was.
