@@ -22,13 +22,12 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, checkLaunch } from '../launch.js';
+import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, checkLaunch } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
 import { TUNING, goneNote, recall, remember } from '../launch-memory.js';
 import { LINGER_READ_MS } from './receipt.js';
 
-export const APPROVE_HINT = 'agent-bridge-host workspace add <folder>';
 export const RESUMABLE_INCOMPLETE_NOTE = "Some sessions weren't checked in time. Reload choices to try again.";
 const AGENT_DEFAULT = '';
 
@@ -747,7 +746,7 @@ export class LaunchPanel {
     e.note.textContent = noAgent
       ? `No agent is installed on ${name}: install Copilot, Claude or Codex there.`
       : noWorkspace
-        ? `No folder on ${name} is approved for launching yet. At the machine, run: ${APPROVE_HINT}`
+        ? `No approved folders on ${name}. ${sentence(approveRoute(name, this.#target?.os).replace(/^./, (c) => c.toUpperCase()))}`
         : resume?.remote
           ? `This copies the session's whole conversation, with its checkpoints and files, from ${resume.remote.machineName} to ${name}, where it opens as a new session in the workspace picked. It stays on ${resume.remote.machineName} as it was.`
           : resume ? 'A resumed session reopens in its own folder.' : '';
@@ -815,7 +814,7 @@ export class LaunchPanel {
     const agent = this.#agent(launch.agent);
     const problem = (!launch.agent ? 'no agent is installed on this machine' : null)
       ?? (!launch.resume && !launch.workspace
-        ? this.#options.workspaces.length ? 'pick a workspace' : `no workspace is approved on this machine yet; approve one at the machine (${APPROVE_HINT})`
+        ? this.#options.workspaces.length ? 'pick a workspace' : `no approved folder on ${target.machineName || 'this machine'}; ${approveRoute(target.machineName || 'this machine', target.os)}`
         : null)
       ?? (launch.transfer && !target.transfers ? `this machine does not take sessions from other machines` : null)
       ?? (launch.transfer ? null : checkLaunch(launch))

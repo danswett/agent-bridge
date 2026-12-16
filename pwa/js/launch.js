@@ -4,6 +4,7 @@
 // wording, so a launch the machine would refuse is never sent.
 import { readAgent } from './protocol.js';
 import { INVISIBLE } from './answers.js';
+import { BRAND } from './brand.js';
 
 export const LAUNCH = Object.freeze({
   capability: 'sessions.launch',
@@ -15,6 +16,11 @@ export const LAUNCHERS = Object.freeze(['agency', 'copilot', 'claude', 'codex'])
 export const ASK = 'ask';
 export const ALLOW_ALL = 'allowAll';
 export const MAX_PROMPT = 16 * 1024;
+// ui.md 6.15 rule 7: where a machine's folders are approved. No client approves one remotely: a
+// Windows host's in its app's Settings, any other at its terminal.
+export const approveRoute = (name, os) => (os === 'windows'
+  ? `approve a folder at ${name}, in the ${BRAND.name} app's Settings`
+  : `at ${name}, run: agent-bridge-host workspace add <folder>`);
 const MAX_NAME = 256;
 const MAX_ATTACHMENTS = 10;
 const MAX_COMMAND_BODY = 2048;

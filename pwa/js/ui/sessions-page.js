@@ -1146,6 +1146,7 @@ export class SessionsPage {
     const base = {
       hostId: id,
       machineName: name,
+      os: link?.machine?.os ?? null,
       held,
       // Through the cache: one ask at a time per machine, and its answer is kept for the next time the page shows.
       load: ({ fresh = false } = {}) => this.launchOptions.ask(id, () => this.#askMachine(id), { fresh }),

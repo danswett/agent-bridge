@@ -428,13 +428,14 @@ test.describe('on a phone', () => {
     await expect(tick).toBeChecked();
   });
 
-  test('a machine with no approved folder says how to approve one at the machine', async ({ page }) => {
+  test('a machine with no approved folder says to approve one at it, never here', async ({ page }) => {
     await openDemo(page);
     await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, workspaces: [], resumable: [] }; });
     await openPanel(page);
-    await expect(panel(page).locator('.launch-note')).toHaveText('No folder on Demo machine is approved for launching yet. At the machine, run: agent-bridge-host workspace add <folder>');
+    await expect(panel(page).locator('.launch-note')).toHaveText("No approved folders on Demo machine. Approve a folder at Demo machine, in the Slipgates app's Settings.");
     await launchButton(page).tap();
-    await expect(status(page)).toHaveText('Not launched: no workspace is approved on this machine yet; approve one at the machine (agent-bridge-host workspace add <folder>).');
+    await expect(status(page)).toHaveText("Not launched: no approved folder on Demo machine; approve a folder at Demo machine, in the Slipgates app's Settings.");
+    await expect(panel(page).getByRole('button', { name: /approve/i })).toHaveCount(0);
     expect(await log(page)).toEqual([]);
   });
 

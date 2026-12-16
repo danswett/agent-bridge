@@ -9,7 +9,7 @@ import { ago } from '../../js/ui/time.js';
 import { LINGER_READ_MS } from '../../js/ui/receipt.js';
 import { LaunchService } from '../../js/launch-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
-import { checkLaunch, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, MAX_PROMPT } from '../../js/launch.js';
+import { approveRoute, checkLaunch, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, MAX_PROMPT } from '../../js/launch.js';
 import { describeLaunch, describeTrust, launchPending, RESUMABLE_INCOMPLETE_NOTE } from '../../js/ui/launch-view.js';
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -453,4 +453,10 @@ test('a visible jump succeeds on first try with no timer', (t) => {
   assert.equal(s.jumps, 1);
   assert.equal(s.pending.size, 0);
   assert.equal(s.listeners.size, 0);
+});
+
+test("a folder is approved at its machine: in the app's Settings on Windows, else at its terminal", () => {
+  assert.equal(approveRoute('Desk', 'windows'), "approve a folder at Desk, in the Slipgates app's Settings");
+  assert.equal(approveRoute('Desk', 'linux'), 'at Desk, run: agent-bridge-host workspace add <folder>');
+  assert.equal(approveRoute('Desk', null), 'at Desk, run: agent-bridge-host workspace add <folder>');
 });
