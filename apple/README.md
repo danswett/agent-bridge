@@ -37,6 +37,13 @@ the connected host offers them, such as a capable remote Windows host.
   state, recently ended sessions, Markdown, reasoning and recent tools. Delegate
   details show task/latest text, reasoning, tool durations, nesting and finished
   groups; a stop request prepares an ID-only reply without sending it.
+- Paste a session ID or its first four or more hexadecimal digits to search
+  across machines. Matching IDs appear above matching titles. Case and hyphens
+  do not matter for IDs. Shorter and multi-word queries search the usual fields.
+- Needs you filters the existing list. The count spans connected machines.
+  Answered rows remain in the filtered list until you close the filter.
+  Search always shows global results. The Mac menu uses the same count and
+  opens the eight oldest waiting sessions, with undated questions last.
 - Both approval views show the literal message, including Markdown fences.
   Hidden characters and right-to-left text appear as escapes. A CRLF still
   triggers the hidden-character warning. PowerShell look-alikes stay visible.

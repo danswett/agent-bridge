@@ -133,3 +133,24 @@ private func session(_ source: String) throws -> BridgeSession {
     #expect(SessionPresentation.reset(now, now: now) == "Reset due")
     #expect(SessionPresentation.reset(now.addingTimeInterval(20), now: now) == "Resets in 1m")
 }
+
+@Test func searchRanksDashedIDPrefixesBeforeNewerTitlesAndKeepsMachineIdentity() throws {
+    let target = try session(#"{"id":"ABcd-12ef","title":"Investigate","updatedAt":"2026-11-01"}"#)
+    let title = try session(#"{"id":"ffff","title":"ab-CD steps","updatedAt":"2026-11-02"}"#)
+    let entries = [("z", target), ("b", title), ("a", target)]
+    let matches = SessionPresentation.search(entries: entries, query: "  ab-CD\n", session: { $0.1 },
+                                             machineName: { $0.0 }, identity: { $0.0 + ":" + $0.1.id })
+    #expect(matches.map { $0.0 } == ["a", "z", "b"])
+    #expect(SessionPresentation.search(sessions: [title, target], query: "abcd12EF").map(\.id) == [target.id])
+}
+
+@Test func searchExcludesShortInteriorAndMultiwordIDFragmentsButRetainsTextMatches() throws {
+    let target = try session(#"{"id":"ab-cd12ef","title":"Investigate"}"#)
+    let text = try session(#"{"id":"ffff","title":"ABC test","branch":"cd12"}"#)
+    for query in ["abc", "cd12", "abc cd12"] {
+        #expect(SessionPresentation.search(sessions: [text, target], query: query).map(\.id) == [text.id])
+    }
+    for query in ["a-b-c", "ab-cd investigate", "ab-cd!", "----"] {
+        #expect(SessionPresentation.search(sessions: [target], query: query).isEmpty)
+    }
+}

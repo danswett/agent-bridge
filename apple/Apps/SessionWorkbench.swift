@@ -9,6 +9,7 @@ struct SessionWorkbench: View {
     @State private var showingActions = false
     @State private var showingLaunch = false
     @State private var needsOnly = false
+    @State private var retained: [String] = []
     @FocusState private var searchFocused: Bool
     @Environment(\.openWindow) private var openWindow
 
@@ -16,57 +17,55 @@ struct SessionWorkbench: View {
         (store.entries + store.endedEntries).first { $0.id == store.selectedSessionID }
     }
 
-    private var needsYou: [SessionEntry] {
-        store.entries.filter { $0.session.question != nil }.sorted {
-            ($0.session.question?["askedAt"]?.string ?? $0.session.updatedAt ?? "") < ($1.session.question?["askedAt"]?.string ?? $1.session.updatedAt ?? "")
-        }
+    private var searching: Bool {
+        !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var filtered: [SessionEntry] {
-        let terms = search.split(whereSeparator: \.isWhitespace).map(String.init)
-        let matched = store.entries.filter { entry in
-            if !terms.isEmpty {
-                let fields = [entry.session.title, entry.session.agent, entry.session.repository ?? "", entry.session.branch ?? "", entry.session.cwd ?? "", entry.machineName]
-                return terms.allSatisfy { term in fields.contains { $0.localizedCaseInsensitiveContains(term) } }
-            }
-            return store.includesSelectedMachine(entry.host) && (!needsOnly || entry.session.question != nil)
-        }
-        if !terms.isEmpty {
-            let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return matched.sorted {
-                let leftPrefix = $0.session.title.lowercased().hasPrefix(query)
-                let rightPrefix = $1.session.title.lowercased().hasPrefix(query)
-                if leftPrefix != rightPrefix {
-                    return leftPrefix
-                }
-                if $0.session.updatedAt != $1.session.updatedAt {
-                    return ($0.session.updatedAt ?? "") > ($1.session.updatedAt ?? "")
-                }
-                return $0.id < $1.id
-            }
-        }
-        return store.sorted(matched)
+    private func matches(_ entries: [SessionEntry]) -> [SessionEntry] {
+        guard searching else { return store.sorted(entries.filter { store.includesSelectedMachine($0.host) }) }
+        return SessionPresentation.search(entries: entries, query: search, session: { $0.session },
+                                          machineName: { $0.machineName }, identity: { $0.id })
     }
 
     var body: some View {
+        let entries = store.entries
+        let attention = SessionAttentionList(entries, samples: store.isSample, includes: { store.includesSelectedMachine($0.host) })
+        let filtering = needsOnly && !searching
+        let matches = matches(entries)
+        let filtered = filtering ? attention.rows(in: matches, retaining: retained) : matches
+        let count = attention.waiting.count
         NavigationSplitView {
             List(selection: $store.selectedSessionID) {
-                if search.isEmpty, !needsOnly, !needsYou.isEmpty {
-                    Section("Needs you · \(needsYou.count)") { ForEach(needsYou) { entry in row(entry) } }
+                #if os(macOS)
+                    if !searching, count > 0 || needsOnly {
+                        Toggle(isOn: $needsOnly) {
+                            Label("Needs you · \(count)", systemImage: "questionmark.bubble")
+                        }
+                        .toggleStyle(.button)
+                    }
+                #endif
+                if !filtered.isEmpty {
+                    Section(searching ? "Results across all machines" : filtering ? "Needs you · \(attention.scoped.count)" : "Sessions") {
+                        ForEach(filtered) { entry in row(entry) }
+                    }
                 }
-                Section(needsOnly ? "Needs you" : search.isEmpty ? "Sessions" : "Search results") {
-                    ForEach(filtered) { entry in row(entry) }
+                if filtering {
+                    if attention.elsewhere > 0 {
+                        Button("\(attention.elsewhere) more on other machines") { store.selectedMachine = nil }
+                    } else if count == 0 {
+                        Text("Nothing else needs you").foregroundStyle(.secondary)
+                    }
                 }
-                if search.isEmpty, !needsOnly, !store.endedEntries.isEmpty {
+                if !searching, !needsOnly, !store.endedEntries.isEmpty {
                     Section("Recently ended") {
                         ForEach(store.endedEntries.filter { store.includesSelectedMachine($0.host) }) { entry in row(entry).opacity(0.6) }
                     }
                 }
             }
             .overlay {
-                if store.entries.isEmpty, store.endedEntries.isEmpty {
+                if !filtering, !searching, entries.isEmpty, store.endedEntries.isEmpty {
                     emptyState
-                } else if filtered.isEmpty, !search.isEmpty {
+                } else if filtered.isEmpty, searching {
                     ContentUnavailableView.search(text: search)
                 }
             }
@@ -80,9 +79,10 @@ struct SessionWorkbench: View {
                 .toolbar {
                     ToolbarItem {
                         Menu {
+                            Toggle("Needs you · \(count)", isOn: $needsOnly)
+                                .disabled(searching)
                             Button("Search Sessions", systemImage: "magnifyingglass") { searchFocused = true }
                                 .keyboardShortcut("k", modifiers: .command)
-                            Toggle("Needs you", isOn: $needsOnly)
                             Picker("Order", selection: $store.sortOrder) {
                                 Text("Your order").tag("manual"); Text("Most recent").tag("recent"); Text("Machine").tag("machine")
                             }
@@ -95,8 +95,17 @@ struct SessionWorkbench: View {
                             Button("Reconnect", systemImage: "arrow.clockwise", action: store.connect).disabled(store.isSample || store.isFixture)
                             Button("Launch or Resume", systemImage: "plus") { showingLaunch = true }
                                 .disabled(!store.hosts.contains { $0.can("sessions.launch") || $0.capabilities.contains("launch.trust") || $0.attempts["launch"] != nil })
-                        } label: { Image(systemName: "line.3.horizontal.decrease") }
-                            .accessibilityLabel("Session filters and connections")
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: needsOnly && !searching ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+                                #if os(iOS)
+                                    if count > 0 || needsOnly {
+                                        Text("\(count)").monospacedDigit()
+                                    }
+                                #endif
+                            }
+                        }
+                        .accessibilityLabel("Session filters and connections. Needs you · \(count)")
                     }
                     ToolbarItem {
                         Button("Machines", systemImage: "desktopcomputer") { showingMachines = true }
@@ -109,6 +118,14 @@ struct SessionWorkbench: View {
                 ContentUnavailableView("Select a session", systemImage: "terminal", description: Text("Activity and questions appear here."))
             }
         }
+        .onChange(of: filtering ? attention.retainedIDs(visible: filtered, previous: retained) : [], initial: true) { _, ids in
+            if filtering { retained = ids }
+        }
+        .onChange(of: needsOnly) {
+            if !needsOnly { retained = [] }
+        }
+        .onChange(of: store.activeOrigin) { retained = [] }
+        .onChange(of: store.activeAccountID) { retained = [] }
         .safeAreaInset(edge: .bottom) { connectionFooter }
         .tint(.teal)
         .sheet(isPresented: $showingConnection) { ConnectionView(store: store) }
