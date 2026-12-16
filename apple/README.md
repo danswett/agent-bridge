@@ -53,6 +53,10 @@ the connected host offers them, such as a capable remote Windows host.
   check the host's 16 KiB budget using its pinned .NET 10 JSON escaping rules.
 - Files, PhotosPicker and Mac image paste, resizing when needed, removable staged
   attachments, bounded chunk uploads and encrypted blob uploads up to host limits.
+  Reconnecting drops staged file references even with the reply sheet closed.
+  Typed drafts survive. The sheet prompts you to reattach affected files.
+  Cancel Upload stops an import or upload in a reply or launch sheet. The
+  composer remains locked while the current request settles and cleans up.
 - Host-provided launch/resume choices, signed full-disclosure folder-trust answers,
   and signed copy-and-resume between remote machines. Local targets use an
   authenticated relay connection for signed operations.

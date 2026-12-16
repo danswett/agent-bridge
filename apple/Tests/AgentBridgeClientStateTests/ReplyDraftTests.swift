@@ -469,3 +469,48 @@ func replyReceiptsSettleWithoutReplayAndLeaveTheSessionAvailable(outcome: String
     receipt.result = .object(["outcome": .string("unconfirmed"), "stage": .string("queued")])
     #expect(receipt.queuedReplyMessage == nil)
 }
+
+@MainActor @Test func closedReplyDraftLosesOnlyFilesOnTransportFailure() async throws {
+    let peer = ReplyDraftHost()
+    let host = try await connectedDraftHost(peer)
+    defer { host.stop() }
+    let old = host.connectionID
+    let file = UUID()
+    host.replyDrafts["s1"] = "Review"
+    host.setReplyAttachments([(file, "saved")], for: "s1", on: old)
+    #expect(host.replyAttachments(for: "s1", on: old).first?.0 == file)
+    await peer.close()
+    try await awaitDraftState { host.connectionID != old }
+    #expect(host.attachmentDrafts.isEmpty)
+    #expect(host.needsReattachment.contains("s1"))
+    let replacement = ReplyDraftHost()
+    host.reconnect { await replacement.transport() }
+    try await awaitDraftState { host.isLive }
+    #expect(host.replyDrafts["s1"] == "Review")
+    #expect(host.needsReattachment.contains("s1"))
+    let fresh = UUID()
+    host.setReplyAttachments([(fresh, "new")], for: "s1", on: host.connectionID)
+    host.setReplyAttachments([(file, "stale")], for: "s1", on: old)
+    #expect(host.replyAttachments(for: "s1", on: old).isEmpty)
+    #expect(host.replyAttachments(for: "s1", on: host.connectionID).first?.0 == fresh)
+    #expect(!host.needsReattachment.contains("s1"))
+    #expect(throws: BridgeOperationError.self) { try host.sendDraft(sessionID: "s1", connection: old) }
+    #expect(host.attempts["session:s1"] == nil)
+    #expect(await replacement.replyRequests.isEmpty)
+}
+
+@MainActor @Test func deliveredReplyClearsOnlySubmittedFilesEvenWithoutAnEditor() async throws {
+    let peer = ReplyDraftHost(.held)
+    let host = try await connectedDraftHost(peer)
+    defer { host.stop() }
+    let connection = host.connectionID
+    let file = UUID()
+    let later = UUID()
+    host.setReplyAttachments([(file, "saved")], for: "s1", on: connection)
+    try host.sendDraft(sessionID: "s1", connection: connection)
+    try await awaitDraftState { await peer.isPending }
+    host.setReplyAttachments([(file, "saved"), (later, "later")], for: "s1", on: connection)
+    await peer.finish()
+    try await awaitDraftState { host.attempts["session:s1"]?.isSending == false }
+    #expect(host.replyAttachments(for: "s1", on: connection).map(\.0) == [later])
+}
