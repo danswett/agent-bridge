@@ -1674,11 +1674,14 @@ asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts 
 as a launch and resumes it headless in the same folder with the same model. Allow all
 carries over only if this host launched the session with it; a session started by hand asks.
 
-Result is `{ "outcome", "reason"? }` (`ToHeadlessResult`): `converted` once the keeper
+Result is `{ "outcome", "reason"?, "exited"? }` (`ToHeadlessResult`): `converted` once the keeper
 loaded the session, or `refused` with a reason. A reason from before `/exit` (such as
 `in-turn`, `asking` or `headless-unavailable`) means the session is untouched; one saying
-its console exited means it has ended and is resumed at the machine. Unknown outcomes read
-as `refused`.
+its console exited means it has ended and is resumed at the machine. A refusal also says
+`exited`: `false` when the console was left alone, `true` when it had already exited (a resume
+that failed after it, whatever its reason's words), so a client keeps the "look at it on the
+machine" warning without parsing the reason; an older host leaves it out, which a client reads
+as unknown. Unknown outcomes read as `refused`.
 
 ### `push.subscribe`
 

@@ -10811,6 +10811,14 @@
           }
         },
         {
+          "name": "refused-after-its-console-exited",
+          "json": {
+            "outcome": "refused",
+            "reason": "its keeper could not be started",
+            "exited": true
+          }
+        },
+        {
           "name": "an-unknown-outcome-reads-as-refused",
           "json": {
             "outcome": "future",

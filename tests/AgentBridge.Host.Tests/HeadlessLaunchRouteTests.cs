@@ -164,15 +164,15 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     // Convert to headless: a typed session is resumed by a keeper in its own folder, with its model, Allow all only as asked, at the depth
     // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on and the account passes; the exit adopts it; a console that stays is not resumed.
     [Theory]
-    [InlineData("resumed", null)]
-    [InlineData("account", "no premium interactions left")]
-    [InlineData("off", "headless-unavailable")]
-    [InlineData("disabled", "kill-switch")]
-    [InlineData("stays", "console-did-not-exit")]
-    [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine")]
-    [InlineData("resume-fails", "its keeper ended without loading the session")]
-    [InlineData("held-at-load", "its console exited but another process may hold it (other-holder); resume it at the machine")]
-    public async Task A_typed_session_converts_to_headless_through_its_console_exit_and_a_resume(string how, string? expected)
+    [InlineData("resumed", null, null)]
+    [InlineData("account", "no premium interactions left", false)]
+    [InlineData("off", "headless-unavailable", false)]
+    [InlineData("disabled", "kill-switch", false)]
+    [InlineData("stays", "console-did-not-exit", false)]
+    [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine", true)]
+    [InlineData("resume-fails", "its keeper ended without loading the session", true)]
+    [InlineData("held-at-load", "its console exited but another process may hold it (other-holder); resume it at the machine", true)]
+    public async Task A_typed_session_converts_to_headless_through_its_console_exit_and_a_resume(string how, string? expected, bool? exited)
     {
         const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
         var events = f.CopilotSession(Typed, 7200, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
@@ -196,7 +196,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             return Task.FromResult(new HeadlessExit(true, adopt()));
         }, CancellationToken.None);
 
-        Assert.Equal(expected, result);
+        Assert.Equal(expected is null ? new(ToHeadlessOutcome.Converted) : new ToHeadlessResult(ToHeadlessOutcome.Refused, expected, exited), result);
         Assert.Equal(how is "account" or "off" or "disabled" ? 0 : 1, exits.Count);
         Assert.Equal(how is "account" or "off" or "disabled" or "stays" ? 0 : 1, converting.Adopted.Count);
         if (converting.Adopted is [var adopted]) { Assert.Equal(new HeadlessSuspended(exits[0], Typed, app, "gpt-6.1-sol", false, 1), adopted); }

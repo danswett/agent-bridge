@@ -53,26 +53,48 @@ public sealed class SessionHeadlessViewModelTests
         Assert.Equal(notice is null ? null : (notice, tone), said);
     }
 
-    // The reply can beat the removal (the console exits as the host answers): a result asking for recovery after the console exited follows
-    // the card into the notice once; a success, a refusal that left the console, a card never removed or one that only lost the capability
+    // The reply can beat the removal (the console exits as the host answers): a result that did not convert follows the card into the
+    // notice exactly once, whether or not its words name the exit (a resume that failed after it), unless the machine said its console
+    // was left alone; an older host that does not say is kept. A success, a card never removed or one that only lost the capability
     // leaves the notice alone.
     [Theory]
-    [InlineData("refused", "its console exited but it was not adopted (x); resume it at the machine", "removed",
+    [InlineData("refused", "its keeper could not be started", true, "removed", "Fix the build: Not converted: its keeper could not be started.")]
+    [InlineData("refused", "its console exited but it was not adopted (x); resume it at the machine", true, "removed",
         "Fix the build: Not converted: its console exited but it was not adopted (x); resume it at the machine.")]
-    [InlineData("refused", "its console exited but it was not adopted (x); resume it at the machine", "stays", null)]
-    [InlineData("refused", "in-turn", "capability-lost", null)]
-    [InlineData("refused", "in-turn", "removed", null)]
-    [InlineData("converted", null, "removed", null)]
-    public async Task A_reply_that_comes_before_the_card_goes_is_moved_to_the_notice_when_it_asks_for_something(string outcome, string? reason, string card, string? notice)
+    [InlineData("refused", "in-turn", null, "removed", "Fix the build: Not converted: it is in a turn; try again once it is between turns.")]
+    [InlineData("refused", "its keeper could not be started", true, "stays", null)]
+    [InlineData("refused", "its keeper could not be started", true, "capability-lost", null)]
+    [InlineData("refused", "in-turn", false, "removed", null)]
+    [InlineData("converted", null, null, "removed", null)]
+    public async Task A_reply_that_comes_before_the_card_goes_is_moved_to_the_notice_once_unless_the_console_was_left_alone(string outcome, string? reason,
+        bool? exited, string card, string? notice)
     {
         var said = new List<(string, Tone)>();
-        var model = new SessionHeadlessViewModel(() => Task.FromResult(JsonSerializer.SerializeToElement(new { outcome, reason })), () => true, () => "Test PC",
-            () => "Fix the build", (t, k) => said.Add((t, k)));
+        var model = new SessionHeadlessViewModel(() => Task.FromResult(JsonSerializer.SerializeToElement(new { outcome, reason, exited })), () => true,
+            () => "Test PC", () => "Fix the build", (t, k) => said.Add((t, k)));
         await model.PressAsync();
         Assert.Empty(said);
         if (card == "removed") { model.Removed(); model.Removed(); }
         if (card == "capability-lost") { model.Dispose(); model.Removed(); }
         Assert.Equal(notice is null ? [] : [(notice, Tone.Warn)], said);
+    }
+
+    // A host error is Bad and says nothing of the console: it follows the card into the notice once, whichever comes first.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_host_error_reaches_the_notice_once_whether_the_card_goes_before_or_after_it(bool removedFirst)
+    {
+        var reply = new TaskCompletionSource<JsonElement>();
+        var said = new List<(string, Tone)>();
+        var model = new SessionHeadlessViewModel(() => reply.Task, () => true, () => "Test PC", () => "Fix the build", (t, k) => said.Add((t, k)));
+        var press = model.PressAsync();
+        if (removedFirst) { model.Removed(); }
+        reply.SetException(new AgentBridge.Local.HostErrorException("its resume stopped"));
+        await press;
+        model.Removed();
+        model.Removed();
+        Assert.Equal([("Fix the build: Not converted: its resume stopped", Tone.Bad)], said);
     }
 
     // A later press refused at once does not replace the recovery the card is holding for the notice.
