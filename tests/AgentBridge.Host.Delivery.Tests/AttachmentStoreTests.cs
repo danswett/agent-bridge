@@ -499,6 +499,24 @@ public sealed class AttachmentStoreTests : IDisposable
         Assert.DoesNotContain(unreachable.Blob!.Id, blobs.Forgotten);
     }
 
+    // gpt review of D2: a sender seals afresh on every attempt, so a re-offer of what is held, from another blob, is the held file:
+    // fetched once, from the first blob. A start that differs in content is still refused.
+    [Fact]
+    public async Task A_file_offered_again_from_another_blob_is_the_one_held_and_fetched_once()
+    {
+        var blobs = new FakeBlobs();
+        using var s = WithBlobs(blobs);
+        var photo = Png(400_000);
+        var first = FromBlob(photo, blobs);
+        var again = first with { Blob = FromBlob(photo, blobs).Blob };
+
+        s.Start(Phone, first);
+        Assert.Equal(new AttachmentState(photo.Length, true), await FetchedAsync(s, again));
+        await UntilAsync(() => { lock (blobs.Forgotten) { return blobs.Forgotten.Count == 1; } }, "the blob to be deleted from the store");
+        Assert.Equal([first.Blob!.Id], blobs.Forgotten);
+        Assert.Throws<ArgumentException>(() => s.Start(Phone, again with { Sha256 = Attachments.Base64Url(SHA256.HashData(Png(400_001))) }));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
