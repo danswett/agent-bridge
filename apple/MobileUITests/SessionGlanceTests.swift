@@ -325,6 +325,33 @@
             assertPendingOnly()
         }
 
+        func testComposerTargetsRemainSeparateAndReachableWhileEditing() {
+            continueAfterFailure = false
+            let app = XCUIApplication()
+            app.launchArguments = ["--ui-fixture", "--preview-chat"]
+            app.launch()
+            let input = app.descendants(matching: .any)["conversation.input"]
+            XCTAssertTrue(input.wait(for: \.isHittable, toEqual: true, timeout: 15))
+            input.tap()
+            input.typeText("Check the latest build")
+            let addFile = app.buttons["Add attachment"]
+            let dictate = app.buttons["conversation.dictate"]
+            let send = app.buttons["conversation.send"]
+            XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 8))
+            for button in [addFile, dictate, send] {
+                XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 5))
+                XCTAssertGreaterThanOrEqual(button.frame.width, 44)
+                XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+            }
+            XCTAssertLessThanOrEqual(addFile.frame.maxX, dictate.frame.minX)
+            XCTAssertLessThanOrEqual(dictate.frame.maxX, send.frame.minX)
+            XCTAssertEqual(input.value as? String, "Check the latest build")
+            let image = XCTAttachment(screenshot: app.screenshot())
+            image.name = "Composer-glass"
+            image.lifetime = .keepAlways
+            add(image)
+        }
+
         func testInlineDraftStaysWithItsSessionAndOnlySendsAfterReturning() {
             continueAfterFailure = false
             let app = XCUIApplication()

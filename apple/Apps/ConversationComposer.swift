@@ -62,8 +62,13 @@ struct ConversationComposer<Extras: View, Leading: View, Trailing: View>: View {
                 Spacer(minLength: 0)
                 trailing()
                 if showsSend {
-                    microphone
-                    SendMessageButton(enabled: canSend && !dictation.active, sending: sending, action: send)
+                    HStack(spacing: 0) {
+                        microphone
+                        SendMessageButton(enabled: canSend && !dictation.active, sending: sending, action: send)
+                    }
+                    .padding(.horizontal, 3)
+                    .padding(.vertical, 2)
+                    .modifier(ComposerButtonSurface())
                 }
             }
             .font(.callout)
@@ -190,6 +195,23 @@ struct ConversationComposer<Extras: View, Leading: View, Trailing: View>: View {
                 }
                 focused = true
             #endif
+        }
+    }
+}
+
+private struct ComposerButtonSurface: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        // Only the controls receive glass. Keep a solid backing behind the cursor and draft.
+        content.background {
+            if ComposerControls.usesGlass(reduceTransparency: reduceTransparency, increasedContrast: contrast == .increased) {
+                Capsule().fill(.clear).glassEffect(.regular, in: .capsule)
+            } else {
+                Capsule().fill(.background)
+                    .overlay { Capsule().strokeBorder(.primary.opacity(contrast == .increased ? 0.7 : 0.32), lineWidth: 1) }
+            }
         }
     }
 }

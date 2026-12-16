@@ -67,3 +67,7 @@ On Mac, press **Command-,** or use **Settings** in the menu bar. General contain
 ## Reading
 
 In **Reading**, choose System, Rounded or Serif. Use the preview to check **Extra line spacing**. Both settings apply to conversation text across current replies, earlier messages and local chats. Code blocks stay monospaced. Approval disclosures use their own literal formatting.
+
+## Conversation controls
+
+Dictate and Send share a Liquid Glass capsule. Turn on Reduce Transparency or Increase Contrast for an opaque group with an outline. The text field keeps a solid background. On iPhone and iPad, Add and Remove attachment targets measure at least 44 points in both directions.

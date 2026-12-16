@@ -103,7 +103,7 @@ struct AttachmentChips: View {
             Image(systemName: "xmark.circle.fill")
                 .font(.system(size: overImage ? 19 : 15, weight: .medium))
                 .foregroundStyle(overImage ? Color.white : Color.secondary, overImage ? Color.black.opacity(0.72) : Color.secondary.opacity(0.15))
-                .frame(minWidth: 32, minHeight: 32)
+                .frame(minWidth: ComposerControls.attachmentTarget, minHeight: ComposerControls.attachmentTarget)
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -136,7 +136,7 @@ struct AttachmentMenu: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.body.weight(.medium))
-                        .frame(minWidth: 32, minHeight: 32)
+                        .frame(minWidth: ComposerControls.attachmentTarget, minHeight: ComposerControls.attachmentTarget)
                         .contentShape(.rect)
                 }
                 .menuIndicator(.hidden)
