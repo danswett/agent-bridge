@@ -123,11 +123,12 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (reserved)
             {
                 try { requests!.Refuse(key, reason); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { reason = "audit-unavailable"; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: refused {reason}; its fence was not settled ({e.GetType().Name})"); }
             }
+            // Owner (Dec 14): nothing is sent either way, so an unwritten record or refusal row is logged and the refusal keeps its own reason.
             try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch,
                 JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-            catch (InvalidOperationException) { reason = "audit-unavailable"; }
+            catch (InvalidOperationException) { log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
             return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason)
                 with { Target = target, PlacementReason = placement };
         }
@@ -222,7 +223,12 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 || FleetPlacement.Recommend([fresh], true, Limits, time.GetUtcNow()).DeviceId != target)
             { requests.Refuse(key, "policy"); return Refuse("policy"); }
             if (!audit.Append(new("local", input.Request.ToString("D"), credentials.PrincipalOf(caller), caller.Chain,
-                Op, target, "selected", placement))) { return Refuse("audit-unavailable"); }
+                Op, target, "selected", placement)))
+            {
+                // Owner (Dec 14): an ungranted (Phase 1) launch is never refused for the host's own bookkeeping; the placement fence still holds.
+                if (!FleetGrantLaunch.Ungranted(input)) { return Refuse("audit-unavailable"); }
+                log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: selected row not written; sending without it");
+            }
             if (!requests.Begin(key)) { return Refuse("audit-unavailable"); }
             sent = true;
             var receipt = await dispatch(caller, input with { Target = target });

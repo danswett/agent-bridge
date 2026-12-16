@@ -101,7 +101,7 @@ public sealed class AgentPipeLaunch
     internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
     {
         try { LocalApi.AuditRefusal(AgentProtocol.Principal(device, "unmatched"), [], LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-        catch (InvalidOperationException) { return "audit-unavailable"; }
+        catch (InvalidOperationException) { Log?.Invoke($"fleet launch {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
         return reason;
     }
     async Task<FleetLaunchReceipt> GrantedAsync(LaunchCaller caller, JsonElement data,
@@ -125,7 +125,8 @@ public sealed class AgentPipeLaunch
             var reason = e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "policy";
             if (e is not FleetLaunchDenied && reason == "policy") { Log?.Invoke($"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused policy ({e.Message})"); }
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
-            catch (InvalidOperationException) { reason = "audit-unavailable"; }
+            // Owner (Dec 14): nothing launches either way, so an unwritten refusal row is logged and the refusal keeps its own reason.
+            catch (InvalidOperationException) { Log?.Invoke($"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused {reason}; its refusal audit row was not written"); }
             return context?.Admitted == true ? fleetGrants!.Finish(context, new(LaunchOutcome.Refused, reason))
                 : FleetGrantLaunch.Receipt(context, new(LaunchOutcome.Refused), input, reason);
         }

@@ -778,9 +778,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
         finally { Directory.Delete(empty, true); }
     }
 
-    // #7524: before anything starts, an ungranted launch whose audit intent cannot be written is still refused, and starts nothing.
+    // Owner (Dec 14, superseding #7524's refusal): an ungranted launch whose audit cannot be read or written is never refused for it. It starts
+    // through the same audited launcher call and reports started with the audit-pending note.
     [Fact]
-    public async Task A_launch_with_no_grant_and_unwritable_audit_intent_is_refused_before_start()
+    public async Task A_launch_with_no_grant_and_an_unusable_audit_still_starts_with_the_audit_pending_note()
     {
         using var key = P256KeyPair.Generate();
         var source = new FleetPublisherTests.Source();
@@ -790,9 +791,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         File.WriteAllText(Path.Combine(folder, AgentAuditLog.FolderName, $"launches-{DateTime.UtcNow:yyyy-MM-dd}.jsonl"), "{ damaged");
         var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
             "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
-        Assert.Equal((false, "audit-unavailable"), (receipt.Registered, receipt.Reason));
-        Assert.NotEqual(LaunchOutcome.Started, receipt.Result.Outcome);
-        Assert.Equal(0, launcher.Launches);
+        Assert.Equal((true, FleetGrantLaunch.AuditPending, LaunchOutcome.Started), (receipt.Registered, receipt.Reason, receipt.Result.Outcome));
+        Assert.Equal(1, launcher.Launches);
     }
 
     // Phase 1 has no live quota, including while a worker's process is still live or cannot be observed.
@@ -2539,14 +2539,14 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Fact]
-    public async Task An_unwritable_audit_is_the_audit_unavailable_refusal_and_nothing_is_sent()
+    public async Task An_unwritable_refusal_audit_keeps_the_refusal_reason_and_nothing_is_sent()
     {
         using var key = P256KeyPair.Generate();
         var s = OpenSender(key, mode: new Mode(false), audited: true);
         await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
         using var blocked = new BlockedAuditFile(Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl").Single());
         var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
-        Assert.Equal((LaunchOutcome.Refused, "audit-unavailable", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
+        Assert.Equal((LaunchOutcome.Refused, "kill-switch", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
     }
 
     [Theory]
