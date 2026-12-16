@@ -3883,7 +3883,10 @@ only, the same fields and rules; the native form is that track's decision.
      never refuses a launch (agent-accounts.md).
    - **Profile** has no control on the form. A profile is not an account (owner, Dec 13): an
      Agency session starts with the machine's default profile (`agents[].defaults.profile`), and
-     the protocol's `profile` stays for the callers that send it. The account the launch bills is
+     the protocol's `profile` stays for the callers that send it. That default is set at the machine
+     (`launch.defaultProfile`, [host-config.md](../host-config.md)), not on the form. A launch never
+     switches profile silently: neither the form, a remembered choice nor an Account pick sends a
+     `profile`, so the session gets the default the machine shows. The account the launch bills is
      the one picked here.
    - **Reconciling #7207 (app), #7208 (PWA) and #7209 (Apple)** on #7206: they are this picker, not
      a competitor. #7720 rebases them and adds credits and the removal of Profile. Their rule that
