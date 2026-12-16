@@ -452,7 +452,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 return;
             }
             questions[qid] = new(id, toolCall, turn, new(qid, title, kind ?? "", [.. options.Select(x => new AcpOption(x.Id!, x.Name ?? x.Id!, x.Kind ?? ""))]));
-            Emit("question", current, null, qid);
+            Emit("question", current ?? writing, null, qid);
         }
     }
     // elicitation/create (https://agentclientprotocol.com/rfds/elicitation), which Copilot's ask_user sends once forms are offered, becomes
@@ -489,7 +489,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 return;
             }
             questions[qid] = new(id, toolCall, turn, new(qid, message, "form", [], schema));
-            Emit("question", current, null, qid);
+            Emit("question", current ?? writing, null, qid);
         }
     }
     // The question a form for this tool call is, in this session: what the host names when it answers the ask_user it read from the events.

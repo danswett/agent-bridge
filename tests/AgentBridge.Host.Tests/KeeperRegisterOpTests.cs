@@ -73,6 +73,47 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal([(request, KeeperSessionOp.SessionNamed)], revoked);
     }
 
+    // keeper.question (headless ask_user Q3): only the keeper that named the session says what form it asks, and its epoch and turn.
+    [Fact]
+    public async Task Only_the_sessions_keeper_reports_its_open_form_and_the_host_keeps_its_epoch_and_turn()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var (question, epoch) = (Guid.NewGuid(), Guid.NewGuid());
+        JsonElement Asked(string session = Session) => JsonSerializer.SerializeToElement(new
+        { request = request.ToString("D"), session, question = question.ToString("D"), epoch = epoch.ToString("D"), turn = "acp-turn-1" });
+        var questions = new KeeperQuestions();
+
+        var unnamed = new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), Asked());
+        Assert.Equal(("refused", "wrong-keeper"), (Of(unnamed, "result"), Of(unnamed, "reason")));
+        new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request));
+        var other = new KeeperQuestionOp(() => launch, questions, _ => Keeper with { Pid = 4343 }).Handle(new Chan(), Asked());
+        var otherSession = new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), Asked("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d"));
+        var extra = new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), JsonSerializer.SerializeToElement(new
+        { request = request.ToString("D"), session = Session, question = question.ToString("D"), epoch = epoch.ToString("D"), turn = "t", more = 1 }));
+        Assert.Equal(("refused", "wrong-keeper"), (Of(other, "result"), Of(other, "reason")));
+        Assert.Equal(("refused", "wrong-keeper"), (Of(otherSession, "result"), Of(otherSession, "reason")));
+        Assert.Equal(("refused", "bad-argument"), (Of(extra, "result"), Of(extra, "reason")));
+        Assert.Null(questions.Find(Session, question));
+
+        Assert.Equal("recorded", Of(new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), Asked()), "result"));
+        Assert.Equal(new KeeperQuestions.Asked(epoch, "acp-turn-1"), questions.Find(Session, question));
+    }
+
+    [Fact]
+    public void The_hosts_open_forms_are_bounded_oldest_first_and_a_form_reported_again_is_replaced()
+    {
+        var questions = new KeeperQuestions();
+        var first = Guid.NewGuid();
+        questions.Open("s", first, Guid.NewGuid(), "t1");
+        var epoch = Guid.NewGuid();
+        questions.Open("s", first, epoch, "t2");
+        Assert.Equal(new KeeperQuestions.Asked(epoch, "t2"), questions.Find("s", first));
+        for (var i = 0; i < KeeperQuestions.Capacity; i++) { questions.Open("s", Guid.NewGuid(), epoch, "t"); }
+        Assert.Null(questions.Find("s", first));
+    }
+
     [Fact]
     public async Task Keeper_session_takes_exactly_a_request_and_a_session_and_refuses_naming_the_setting_before_it_is_composed()
     {
