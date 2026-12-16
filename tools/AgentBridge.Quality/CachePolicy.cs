@@ -41,7 +41,7 @@ static partial class CachePolicy
     // ci.yml plan and quality-gate changes must deliberately re-review this no-build-server contract before updating a fingerprint.
     static readonly HashSet<string> PlanningScripts = [
         "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release)
-        "49714FF5CBD75180316456DDA64B9700111258D8302DBFCDE97660BB2BF1C7EC", // Manual admission (bash)
+        "8838E78E6BCE872FA4EA9D0EC6AD2F0B8B007A214891BD12116DE5B15C14DF6A", // Manual admission (bash)
         "107DA710AB2FA8AF98E6C24BB2849F8C344CE6DF6548AAB48C66DCFB82F67766", // PR tree equality
         "04CAAA104AA3E38D1B94033C76BFF204C5E06D39EED3850B156183FF8C9F0498", // Isolation
         "D707CE4D2557A4C8F8B6211A6B3CA3B33323E6E2CFBBA63C93984F7A4F41EBA1", // Mirror bootstrap

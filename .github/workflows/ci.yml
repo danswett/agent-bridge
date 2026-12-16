@@ -165,7 +165,16 @@ jobs:
           # R1 coalesces, so its run is found by the commit its title names (release-full-run's rule), past skipped and cancelled runs.
           r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=main&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
           [ "$r1" = success ] || fail "R1 (full.yml, Full $SHA) is $r1, not green; release=$mode publishes only a validated commit"
-          daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0].conclusion // "none"') || unread "the daily ring"
+          daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0] // {} | "\(.id // "none") \(.conclusion // "none")"') || unread "the daily ring"
+          read -r daily_id daily <<< "$daily"
+          # The permanent win-arm64 waiver (#2454; Arm64Waiver.Waivable, which a test pins this list to): a daily ring red only on
+          # those legs isn't red. Dec 15: one app-installer (win-arm64) failure held every train release for 20 hours.
+          if [ "$daily" = failure ]; then
+            [[ "$daily_id" =~ ^[0-9]+$ ]] || fail "unexpected daily run id '$daily_id'"
+            failed=$(gh api "repos/$REPO/actions/runs/$daily_id/jobs?filter=latest&per_page=100" --paginate --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name') || unread "the daily ring's jobs"
+            others=$(printf '%s\n' "$failed" | grep -vxF -e 'app (win-arm64)' -e 'app-installer (win-arm64)' -e 'product (windows-11-arm)' | grep -c . || true)
+            if [ -n "$failed" ] && [ "$others" = 0 ]; then daily=waived; fi
+          fi
           [ "$daily" != failure ] && [ "$daily" != timed_out ] || fail "the latest daily whole ring is $daily; release=$mode waits for it to pass (critical-release is the fix lane)"
           latest=$(gh api "repos/$REPO/releases?per_page=100" --jq '[.[] | select(.draft == false) | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | sort_by(ltrimstr("v") | split(".") | map(tonumber)) | last // ""') || unread "the releases"
           if [ -n "$latest" ]; then
