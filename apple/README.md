@@ -28,6 +28,18 @@ The credential store distinguishes a missing item from denied access or a
 locked device. Device identity creation uses insert-only writes. If another
 instance creates the identity first, the client reuses the saved key.
 
+iPhone, iPad and provisioned Macs use the data protection Keychain. Ad hoc
+Mac builds and local development builds with `AGENT_BRIDGE_LOCAL_MAC` and no
+Keychain entitlement use the separate login Keychain. If access is denied,
+allow it on **Reconnect**. **Disconnect** keeps the login. **Sign Out**
+removes the login for that relay and keeps the device key for the next sign-in
+with the same account.
+
+Opening GitHub can interrupt sign-in. The app retries a temporary network
+failure with the original device code until it expires. On iPhone and iPad,
+a sign-in completed in the background waits for the app to return before
+saving the account and connecting.
+
 The app does not install, restart, migrate or reconfigure a local host. Mac/Linux
 hosts currently advertise read-only session capabilities. Actions work only when
 the connected host offers them, such as a capable remote Windows host.

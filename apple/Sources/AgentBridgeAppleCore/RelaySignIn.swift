@@ -76,6 +76,10 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
 }
 
 public struct RelaySignIn: Sendable {
+    private static let transientPollErrors: Set<URLError.Code> = [
+        .networkConnectionLost, .notConnectedToInternet, .timedOut, .cannotConnectToHost, .dnsLookupFailed, .cannotFindHost,
+    ]
+
     private let base: URL
     private let session: URLSession
     private let now: @Sendable () -> ContinuousClock.Instant
@@ -113,18 +117,30 @@ public struct RelaySignIn: Sendable {
 
     public func wait(for code: RelayDeviceCode) async throws -> RelayAccount {
         let deadline = now().advanced(by: .seconds(code.expiresIn))
+        let body = try JSONEncoder().encode(["deviceCode": code.deviceCode])
         var interval = code.interval
+        var retryDelay = 0
         while now() < deadline {
-            try await sleep(min(.seconds(interval), now().duration(to: deadline)))
+            let delay = max(interval, retryDelay)
+            try await sleep(min(.seconds(delay), now().duration(to: deadline)))
             try Task.checkCancellation()
             guard now() < deadline else { break }
-            let body = try JSONEncoder().encode(["deviceCode": code.deviceCode])
-            let (data, response) = try await post("v1/auth/token", body: body)
+            let (data, response): (Data, HTTPURLResponse)
+            do {
+                (data, response) = try await post("v1/auth/token", body: body)
+            } catch let error as URLError where Self.transientPollErrors.contains(error.code) {
+                // Opening GitHub can interrupt a poll on iOS. Back off without
+                // issuing another device code or extending the original deadline.
+                try Task.checkCancellation()
+                retryDelay = min(delay, 30) * 2
+                continue
+            }
             try Task.checkCancellation()
             // A response can arrive after the code expired, even if its request
             // began on time. Never turn that late response into a signed-in account.
             guard now() < deadline else { break }
             if response.statusCode == 202 {
+                retryDelay = 0
                 if let json = try? JSONDecoder().decode(JSONValue.self, from: data),
                    let next = json["interval"]?.number, next.isFinite, next >= 1, next <= 60
                 {

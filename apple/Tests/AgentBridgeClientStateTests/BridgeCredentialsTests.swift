@@ -45,6 +45,22 @@
             #expect(BridgeCredentials.Storage.temporary.store == nil)
         }
 
+        @Test func aSignInCompletedElsewhereCannotBeOverwrittenByALateResponse() {
+            for storage: BridgeCredentials.Storage in [.keychain, .macLogin] {
+                var attempts = 0
+                let credentials = BridgeCredentials(storage: storage) { _, name, store in
+                    attempts += 1
+                    #expect(name == "account:\(first)")
+                    #expect(store == storage.store)
+                    return false
+                }
+                #expect(throws: RelayError.refused("A sign-in is already saved for this relay. Reconnect to load it.")) {
+                    try credentials.save(account("one"), at: first)
+                }
+                #expect(attempts == 1)
+            }
+        }
+
         @Test func aTemporarySignInSurvivesReconnectAndUsesTheSameKeyForSigning() throws {
             let store = BridgeCredentials(storage: .temporary)
             let signedIn = account("one")
