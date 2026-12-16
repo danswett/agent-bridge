@@ -3,8 +3,14 @@ import SwiftUI
 
 struct SessionWorkbench: View {
     @Bindable var store: BridgeStore
-    @State private var focusRequest = UUID()
     @State private var search = ""
+    @State private var focusRequest = UUID()
+    #if os(macOS)
+        @State private var localChats: [MacChat] = [MacChat()]
+        @State private var showSearch = false
+    #else
+        @Environment(\.horizontalSizeClass) private var horizontalSize
+    #endif
     @State private var showingConnection = false
     @State private var showingMachines = false
     @State private var showingActions = false
@@ -17,8 +23,19 @@ struct SessionWorkbench: View {
     #if os(iOS)
         @Environment(\.scenePhase) private var phase
         @Environment(SessionGlances.self) private var glances
+        @State private var pendingDestination: SessionDestination?
+
+        private var availableDestination: SessionDestination? {
+            guard store.hasStarted, !showingActions, !showingConnection, !showingMachines, !showingLaunch, renameDraft == nil else { return nil }
+            return pendingDestination
+        }
+
         private var feed: SessionFeed { SessionFeed(store) }
     #endif
+
+    private var selected: SessionEntry? {
+        (store.entries + store.endedEntries).first { $0.id == store.selectedSessionID }
+    }
 
     private var waiting: Set<String> {
         Set(store.entries.compactMap { $0.needsYou ? $0.id : nil })
@@ -54,16 +71,6 @@ struct SessionWorkbench: View {
         }
     }
 
-    private var selected: SessionEntry? {
-        (store.entries + store.endedEntries).first { $0.id == store.selectedSessionID }
-    }
-
-    private var needsYou: [SessionEntry] {
-        store.entries.filter { $0.session.question != nil }.sorted {
-            ($0.session.question?["askedAt"]?.string ?? $0.session.updatedAt ?? "") < ($1.session.question?["askedAt"]?.string ?? $1.session.updatedAt ?? "")
-        }
-    }
-
     private var filtered: [SessionEntry] {
         let terms = search.split(whereSeparator: \.isWhitespace).map(String.init)
         let matched = store.entries.filter { entry in
@@ -90,69 +97,234 @@ struct SessionWorkbench: View {
         return store.sorted(matched)
     }
 
-    var body: some View {
-        NavigationSplitView {
+    private func focusSearch() {
+        #if os(macOS)
+            showSearch = true
+        #endif
+        searchFocused = true
+    }
+
+    private var filters: some View {
+        Menu {
+            if !searching {
+                attentionToggle
+            }
+            Button("Search Sessions", systemImage: "magnifyingglass", action: focusSearch)
+                .keyboardShortcut("k", modifiers: .command)
+            Divider()
+            Picker("Order", selection: $store.sortOrder) {
+                Text("Your order").tag("manual"); Text("Most recent").tag("recent"); Text("Machine").tag("machine")
+            }
+            Picker("Machine", selection: $store.selectedMachine) {
+                Text("All machines").tag(String?.none)
+                ForEach(store.canonicalHosts) { host in Text(host.name).tag(Optional(host.id)) }
+            }
+            Divider()
+            Button("Machines", systemImage: "desktopcomputer") { showingMachines = true }
+            Button("Connection Settings", systemImage: "network") { showingConnection = true }
+            Button("Reconnect", systemImage: "arrow.clockwise", action: store.connect).disabled(store.isSample || store.isFixture)
+        } label: { Image(systemName: attention.isOn || store.selectedMachine != nil ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease") }
+            .accessibilityLabel("Session filters and connections")
+    }
+
+    #if os(macOS)
+        private func selectBlankChat() {
+            let chat = localChats.first(where: \.isBlank) ?? MacChat()
+            if !localChats.contains(where: { $0 === chat }) { localChats.insert(chat, at: 0) }
+            store.selectedSessionID = chat.id
+        }
+
+        private func newChat() {
+            selectBlankChat()
+            attention = NeedsYouFilter()
+            store.selectedMachine = nil
+            search = ""
+            showSearch = false
+        }
+
+        private var visibleChats: [MacChat] {
+            localChats.filter {
+                !$0.isBlank && (searching ? $0.title.localizedCaseInsensitiveContains(search) : !attention.isOn && store.selectedMachine == nil)
+            }
+        }
+
+        private var sidebarHeader: some View {
+            VStack(alignment: .leading, spacing: 15) {
+                HStack(spacing: 14) {
+                    Text("Slipgates").font(.title2.bold())
+                    Spacer(minLength: 4)
+                    filters.menuIndicator(.hidden).menuStyle(.button).fixedSize()
+                    Button("Search sessions", systemImage: "magnifyingglass", action: focusSearch)
+                        .labelStyle(.iconOnly)
+                        .help("Search sessions (⌘K)")
+                }
+                if showSearch || searching {
+                    HStack {
+                        TextField("Search all machines", text: $search).textFieldStyle(.plain)
+                            .focused($searchFocused)
+                            .onAppear { searchFocused = true }
+                        Button("Close search", systemImage: "xmark.circle.fill") { search = ""; showSearch = false }
+                            .labelStyle(.iconOnly).foregroundStyle(.secondary)
+                    }
+                    .padding(7).background(.quaternary, in: .rect(cornerRadius: 9))
+                }
+                HStack {
+                    Button("New chat", systemImage: "square.and.pencil", action: newChat)
+                        .font(.system(size: 14))
+                        .help("Start a local chat on this Mac")
+                        .keyboardShortcut("n", modifiers: .command)
+                    Spacer()
+                    Menu {
+                        launchButton
+                        NewLocalAgentButton()
+                    } label: { Image(systemName: "chevron.down") }
+                        .accessibilityLabel("More ways to start a session")
+                        .menuIndicator(.hidden).menuStyle(.button).fixedSize()
+                }
+                if canLaunch {
+                    Button("Launch or Resume", systemImage: "desktopcomputer") { showingLaunch = true }
+                        .font(.system(size: 14))
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 18).padding(.vertical, 12)
+        }
+
+        private func close(_ chat: MacChat) {
+            guard chat.running == nil else { return }
+            localChats.removeAll { $0 === chat }
+            if localChats.isEmpty { localChats.append(MacChat()) }
+            if store.selectedSessionID == chat.id { store.selectedSessionID = nil }
+        }
+
+        private func stopLocalChats() {
+            for chat in localChats { chat.stop() }
+        }
+    #endif
+
+    private var sidebar: some View {
+        let sessions = filtered
+        let ended = searching || attention.isOn ? [] : store.endedEntries.filter { store.includesSelectedMachine($0.host) }
+        let pinned = searching ? [] : sessions.filter { store.pinned.contains($0.id) }
+        let rest = searching ? sessions : sessions.filter { !store.pinned.contains($0.id) }
+        return VStack(spacing: 0) {
+            #if os(macOS)
+                sidebarHeader
+            #endif
             List(selection: $store.selectedSessionID) {
-                if search.isEmpty, !attention.isOn, !needsYou.isEmpty {
-                    Section("Needs you · \(needsYou.count)") { ForEach(needsYou) { entry in row(entry) } }
+                if !searching, !waiting.isEmpty || attention.isOn, !sessions.isEmpty || !ended.isEmpty {
+                    attentionToggle.toggleStyle(.button)
                 }
-                Section(attention.isOn ? "Needs you" : search.isEmpty ? "Sessions" : "Search results") {
-                    ForEach(filtered) { entry in row(entry) }
+                if !pinned.isEmpty {
+                    Section("Pinned") {
+                        ForEach(pinned) { entry in row(entry) }
+                    }
                 }
-                if search.isEmpty, !attention.isOn, !store.endedEntries.isEmpty {
+                #if os(macOS)
+                    if !visibleChats.isEmpty {
+                        Section("On this Mac") {
+                            ForEach(visibleChats) { chat in
+                                NavigationLink(value: chat.id) {
+                                    Label(chat.title, systemImage: chat.running == nil ? "bubble.left" : "circle.dashed")
+                                        .font(.system(size: 14)).lineLimit(1)
+                                }
+                                .contextMenu {
+                                    Button("Rename…", systemImage: "pencil") {
+                                        renameDraft = RenameDraft(title: chat.title, hasCustomTitle: chat.displayTitle != nil, machine: "This Mac") { value in
+                                            let title = try SessionTitle.normalized(value)
+                                            chat.displayTitle = title.isEmpty ? nil : title
+                                        }
+                                    }
+                                    .accessibilityIdentifier("session.rename")
+                                    Button("Close Chat", systemImage: "xmark") { close(chat) }.disabled(chat.running != nil)
+                                }
+                            }
+                        }
+                    }
+                #endif
+                if !rest.isEmpty {
+                    Section(searching ? "Search results" : "Sessions") {
+                        ForEach(rest) { entry in row(entry) }
+                    }
+                }
+                if !sessions.isEmpty {
+                    if !searching, attention.isOn, waiting.isEmpty {
+                        Text("Nothing else needs you").foregroundStyle(.secondary)
+                    }
+                    otherQuestions
+                }
+                if !ended.isEmpty {
                     Section("Recently ended") {
-                        ForEach(store.endedEntries.filter { store.includesSelectedMachine($0.host) }) { entry in row(entry).opacity(0.6) }
+                        ForEach(ended) { entry in row(entry).opacity(0.6) }
                     }
                 }
             }
             .overlay {
-                if store.entries.isEmpty, store.endedEntries.isEmpty {
-                    emptyState
-                } else if filtered.isEmpty, !search.isEmpty {
-                    ContentUnavailableView.search(text: search)
+                if sessions.isEmpty, ended.isEmpty {
+                    #if os(macOS)
+                        if visibleChats.isEmpty { emptyState }
+                    #else
+                        emptyState
+                    #endif
                 }
             }
-            .navigationTitle("Sessions")
-            .navigationSplitViewColumnWidth(min: 260, ideal: 330, max: 440)
-            #if os(macOS)
-                .frame(minWidth: 260)
-            #endif
-                .searchable(text: $search, prompt: "Search all machines")
-                .searchFocused($searchFocused)
-                .toolbar {
-                    ToolbarItem {
-                        Menu {
-                            Button("Search Sessions", systemImage: "magnifyingglass") { searchFocused = true }
-                                .keyboardShortcut("k", modifiers: .command)
-                            attentionToggle
-                            Picker("Order", selection: $store.sortOrder) {
-                                Text("Your order").tag("manual"); Text("Most recent").tag("recent"); Text("Machine").tag("machine")
-                            }
-                            Picker("Machine", selection: $store.selectedMachine) {
-                                Text("All machines").tag(String?.none)
-                                ForEach(store.canonicalHosts) { host in Text(host.name).tag(Optional(host.id)) }
-                            }
-                            Button("Machines", systemImage: "desktopcomputer") { showingMachines = true }
-                            Button("Connection Settings", systemImage: "network") { showingConnection = true }
-                            Button("Reconnect", systemImage: "arrow.clockwise", action: store.connect).disabled(store.isSample || store.isFixture)
-                            Button("Launch or Resume", systemImage: "plus") { showingLaunch = true }
-                                .disabled(!store.hosts.contains { $0.can("sessions.launch") || $0.capabilities.contains("launch.trust") || $0.attempts["launch"] != nil })
-                        } label: { Image(systemName: "line.3.horizontal.decrease") }
-                            .accessibilityLabel("Session filters and connections")
-                    }
-                    ToolbarItem {
-                        Button("Machines", systemImage: "desktopcomputer") { showingMachines = true }
-                    }
-                }
+            connectionFooter
+        }
+        #if os(macOS)
+        .navigationSplitViewColumnWidth(min: 236, ideal: 260, max: 420)
+        #else
+        .navigationTitle("Sessions")
+        .navigationSplitViewColumnWidth(min: 260, ideal: 310, max: 440)
+        .searchable(text: $search, prompt: "Search all machines")
+        .searchFocused($searchFocused)
+        .toolbar {
+            ToolbarItem { filters }
+            ToolbarItem(placement: .primaryAction) { launchButton }
+        }
+        #endif
+    }
+
+    var body: some View {
+        NavigationSplitView {
+            sidebar
         } detail: {
             if let entry = selected {
                 detail(entry)
             } else {
-                ContentUnavailableView("Select a session", systemImage: "terminal", description: Text("Activity and questions appear here."))
+                #if os(macOS)
+                    if let chat = localChats.first(where: { $0.id == store.selectedSessionID }) {
+                        MacChatView(store: store, chat: chat).id(chat.id)
+                    } else if store.selectedSessionID == nil {
+                        Color.clear.task {
+                            guard store.selectedSessionID == nil else { return }
+                            selectBlankChat()
+                        }
+                    } else {
+                        ContentUnavailableView {
+                            Label("Session unavailable", systemImage: "bubble.left")
+                        } description: {
+                            Text("Choose another session or start a chat on this Mac.")
+                        } actions: {
+                            Button("New chat", action: newChat).buttonStyle(.glass)
+                        }
+                    }
+                #else
+                    ContentUnavailableView("Select a session", systemImage: "bubble.left.and.bubble.right",
+                                           description: Text("Activity and questions appear here."))
+                #endif
             }
         }
-        .safeAreaInset(edge: .bottom) { connectionFooter }
-        .tint(.teal)
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("Machines", systemImage: "desktopcomputer") { showingMachines = true }
+                    .help("Machines")
+            }
+        }
+        .onDisappear { stopLocalChats() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in stopLocalChats() }
+        #endif
+        .tint(Color.accentColor)
         .sheet(item: $renameDraft) { RenameSessionView(draft: $0) }
         .sheet(isPresented: $showingConnection) { ConnectionView(store: store) }
         .sheet(isPresented: $showingMachines) { MachinesView(store: store) }
@@ -183,12 +355,36 @@ struct SessionWorkbench: View {
             guard phase == .active, store.hasStarted else { return }
             await glances.refresh(feed)
         }
+        .onOpenURL { url in
+            guard let destination = SessionDestination(url: url) else { return }
+            pendingDestination = destination
+        }
+        .onChange(of: availableDestination) { _, destination in
+            guard let destination else { return }
+            pendingDestination = nil
+            search = ""
+            store.selectedMachine = nil
+            store.selectedSessionID = nil
+            attention.set(destination == .waiting, waiting: waiting)
+        }
+        .alert("Session updates", isPresented: Binding(get: { glances.problem != nil }, set: { if !$0 { glances.problem = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(glances.problem ?? "")
+        }
         #endif
         .onChange(of: waiting) { _, ids in attention.remember(ids) }
         .onChange(of: store.activeOrigin) { previous, _ in
             if previous != nil { attention = NeedsYouFilter() }
         }
-        .onChange(of: store.account?.accountId) { store.selectedSessionID = nil; attention = NeedsYouFilter() }
+        .onChange(of: store.account?.accountId) { previous, _ in
+            #if os(macOS)
+                if !localChats.contains(where: { $0.id == store.selectedSessionID }) { store.selectedSessionID = nil }
+            #else
+                store.selectedSessionID = nil
+            #endif
+            if previous != nil { attention = NeedsYouFilter() }
+        }
     }
 
     private func row(_ entry: SessionEntry) -> some View {
@@ -241,6 +437,11 @@ struct SessionWorkbench: View {
         #endif
         .id(entry.id)
         .toolbar {
+            #if os(iOS)
+                if horizontalSize == .compact {
+                    ToolbarItem { activityButton }
+                }
+            #endif
             if let host = entry.host, !entry.ended,
                entry.session.question != nil || host.can("sessions.stop") || host.attempts["session:\(entry.session.id)"] != nil || host.attempts["stop:\(entry.session.id)"] != nil
             {
@@ -290,7 +491,7 @@ struct SessionWorkbench: View {
                   session.delegates.contains(where: { $0.id == id && $0.status != "ended" }),
                   let draft = BridgeDelegatePresentation.stopDraft(delegateID: id, existing: host.replyDrafts[session.id] ?? "") else { return }
             host.replyDrafts[session.id] = draft
-            showingActions = true
+            focusRequest = UUID()
         }
     }
 

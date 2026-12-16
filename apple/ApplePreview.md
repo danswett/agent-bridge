@@ -39,3 +39,7 @@ In Connection Settings, start or end a Live Activity. Only counts and their upda
 ## Finding a connection
 
 When a filter hides every session, clear the filter or switch to the other machines with pending questions. The footer opens connection settings and shows action receipts and discovery notices. The Live Activity control is available when there are synchronized counts to share.
+
+## The sidebar
+
+Search across machines with Command-K. The sidebar separates pinned, other active and ended sessions. On Mac, New Chat opens a local draft and local conversations stay in that window. The mobile widget opens either all sessions or waiting questions. Links never submit an action.
