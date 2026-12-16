@@ -191,7 +191,7 @@ public enum SessionPresentation {
     public static func usage(report: JSONValue, now: Date = .now) -> [UsageAllowance] {
         var groups: [String: [JSONValue]] = [:]
         for value in report["agents"]?.array ?? [] {
-            guard case .object = value else { continue }
+            guard case .object = value, BridgeAgentUsage.validReader(in: value) else { continue }
             let agent = value["agent"]?.string ?? "unknown"
             let account = value["accountKey"]?.string ?? value["account"]?.string?.lowercased() ?? ""
             groups[agent + "\n" + account, default: []].append(value)
@@ -212,9 +212,11 @@ public enum SessionPresentation {
                     && (date(value["measuredAt"]?.string) ?? .distantPast) > (measuredAt ?? .distantPast)
             }
             let account = reading["account"]?.string ?? reading["accountKey"]?.string.map { "#" + $0.prefix(4) }
+            let reader = reading["readBy"]
+            let readerName = reader?["id"]?.string == nil ? nil : reader?["name"]?.string ?? "Unknown machine"
             return UsageAllowance(id: key, label: reading["label"]?.string ?? reading["agent"]?.string?.capitalized ?? "Agent",
                                   account: account, plan: reading["plan"]?.string, source: reading["source"]?.string,
-                                  measuredAt: measuredAt, readBy: reading["readBy"]?["name"]?.string, windows: parsedWindows,
+                                  measuredAt: measuredAt, readBy: readerName, windows: parsedWindows,
                                   error: parsedWindows.isEmpty || stale ? failure?["error"]?.string ?? reading["error"]?.string : nil,
                                   isStale: stale)
         }.sorted {

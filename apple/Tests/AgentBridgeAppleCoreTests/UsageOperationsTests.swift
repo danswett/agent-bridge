@@ -29,3 +29,27 @@ import Testing
     #expect(try BridgeUsageReport.operation(subscribe: true, capabilities: ["usage", "usage.shared"]).data["shared"] == .bool(true))
     #expect(throws: BridgeOperationError.self) { try BridgeUsageReport.operation(capabilities: []) }
 }
+
+@Test func strictFeedRecordsDiscardUnreadableUsageReadersBeforeCachingOrPresentation() throws {
+    let vectors = try ProtocolVectors("usage")
+    let now = try #require(SessionPresentation.date("2026-10-28T04:30:00Z"))
+    let local: JSONValue = .object(["agent": .string("copilot"), "measuredAt": .string("2026-10-28T04:30:00Z")])
+    let valid = try vectors.cases("UsageReader", "valid")
+    let peer = try #require(valid["another-machine"])
+    let refused = try vectors.cases("UsageReader", "refused")
+    for reader in Array(refused.values) + [.array([]), .object([:]), .object(["id": .null]), .object(["id": .string("")])] {
+        let invalid: JSONValue = .object(["agent": .string("codex"), "measuredAt": .string("2026-10-28T04:30:00Z"), "readBy": reader])
+        let report = JSONValue.object(["agents": .array([invalid, local])])
+        #expect(BridgeAgentUsage(json: invalid) == nil)
+        #expect(BridgeUsageReport(json: report).agents.map(\.agent) == ["copilot"])
+        #expect(SessionPresentation.usage(report: report, now: now).map(\.label) == ["Copilot"])
+    }
+    for reader in [peer, .null, .object(["id": .string("peer")])] {
+        let entry = JSONValue.object(["measuredAt": .string("2026-10-28T04:30:00Z"), "readBy": reader])
+        let reading = try #require(BridgeAgentUsage(json: entry))
+        #expect(reading.readByID == reader["id"]?.string)
+        let report = JSONValue.object(["agents": .array([entry])])
+        let row = try #require(SessionPresentation.usage(report: report, now: now).first)
+        #expect(row.readBy == (reader == .null ? nil : reader["name"]?.string ?? "Unknown machine"))
+    }
+}

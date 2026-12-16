@@ -33,6 +33,9 @@ the connected host offers them, such as a capable remote Windows host.
 - Local and encrypted remote fleet feeds; reconnect, snapshots and sequence-gap
   recovery; usage/update snapshots and events retain wire order during recovery
   and manual refresh; explicit offline state and canonical local/remote identity.
+- An unreadable discovery update preserves the previous hold. An invalid
+  snapshot end triggers a fresh subscription without replacing the last valid
+  list. Shared usage readings with unreadable reader IDs are discarded.
 - Global search, Needs You, pins, persistent manual/recent/machine order, unread
   state, recently ended sessions, Markdown, reasoning and recent tools. Delegate
   details show task/latest text, reasoning, tool durations, nesting and finished

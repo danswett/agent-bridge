@@ -73,8 +73,13 @@ public struct BridgeAgentUsage: Identifiable, Sendable, Equatable {
         windows.map(\.percent).max()
     }
 
+    /// Only a missing or null reader identifies the reporting host.
+    static func validReader(in json: JSONValue) -> Bool {
+        json.validIfPresent("readBy") { $0["id"]?.string?.isEmpty == false }
+    }
+
     public init?(json: JSONValue) {
-        guard let measuredAt = BridgeUsageDate.parse(json["measuredAt"]?.string) else { return nil }
+        guard Self.validReader(in: json), let measuredAt = BridgeUsageDate.parse(json["measuredAt"]?.string) else { return nil }
         let rawAgent = json["agent"]?.string ?? "unknown"
         agent = ["copilot", "claude", "codex"].contains(rawAgent) ? rawAgent : "unknown"
         label = json["label"]?.string ?? rawAgent
