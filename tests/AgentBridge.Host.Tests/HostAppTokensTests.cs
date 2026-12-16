@@ -26,20 +26,26 @@ public sealed class HostAppTokensTests
         var appDevice = Wire.DeviceId(appKey.Public);
 
         // Not connected yet: the app asks again.
-        await Assert.ThrowsAsync<InvalidOperationException>(() => appTokens.ForAsync(credential, appDevice, default));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => appTokens.ForAsync(credential, appKey.Public, default));
         await using var host = await RelayClient.ConnectAsync(relay.Url, credential.Token, hostKey, "vm", "host", boundTokens: true);
         live = host;
-        var forApp = await appTokens.ForAsync(credential, appDevice.ToUpperInvariant(), default);
+        var forApp = await appTokens.ForAsync(credential, appKey.Public, default);
         Assert.Equal(appDevice, RelayToken.Device(forApp.Token));
         Assert.Equal((credential.Relay, credential.AccountId), (forApp.Relay, forApp.AccountId));
         await using (var app = await RelayClient.ConnectAsync(relay.Url, forApp.Token, appKey, "app", "app")) { Assert.Equal("91", app.AccountId); }
 
         // Kept without asking the relay, until the host's own token changes.
         live = null;
-        Assert.Equal(forApp.Token, (await appTokens.ForAsync(credential, appDevice, default)).Token);
+        Assert.Equal(forApp.Token, (await appTokens.ForAsync(credential, appKey.Public, default)).Token);
         var renewed = credential with { Token = tokens.Issue(account, renewed: true, device: Wire.DeviceId(hostKey.Public)).Token };
-        await Assert.ThrowsAsync<InvalidOperationException>(() => appTokens.ForAsync(renewed, appDevice, default));
-        // An app that gives no device id gets nothing it could not use.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => appTokens.ForAsync(renewed, appKey.Public, default));
+        // A changed app key is a different device: it gets a fresh token of its own, never the old key's (Eng m210 (4)).
+        live = host;
+        using var newKey = P256KeyPair.Generate();
+        var fresh = await appTokens.ForAsync(credential, newKey.Public, default);
+        Assert.Equal(Wire.DeviceId(newKey.Public), RelayToken.Device(fresh.Token));
+        live = null;
+        // An app that gives no key gets nothing it could not use.
         await Assert.ThrowsAsync<InvalidOperationException>(() => appTokens.ForAsync(credential, null, default));
 
         var unbound = credential with { Token = tokens.Issue(account).Token };

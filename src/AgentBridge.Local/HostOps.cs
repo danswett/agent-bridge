@@ -149,7 +149,8 @@ public sealed record RelayAccount(string Relay, string Token, string AccountId, 
 // host.relay.account's request: the app's own device id, when it says it (#801). The host then
 // refuses manage.* through the relay from that key: the app manages its own machine from Settings,
 // and an agent here could use its key as the same user. Absent from an older app.
-public sealed record RelayAccountRequest(string? Device = null);
+// Pub: the app's public key (hex), from which the host derives that device id and gets the app a token of its own (A3; Eng m210).
+public sealed record RelayAccountRequest(string? Device = null, string? Pub = null);
 
 [UnknownAs(Off)]
 public enum RelayState { Off, SignedOut, Connecting, Connected, Refused }

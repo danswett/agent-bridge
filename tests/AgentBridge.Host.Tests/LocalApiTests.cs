@@ -50,7 +50,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     string? haRefused;
     Func<Uri, Action<string, string>, CancellationToken, Task<SignInResult>> signIn = (_, _, _) => Task.FromException<SignInResult>(new InvalidOperationException("no relay in these tests"));
     (SignInResult Account, Uri Relay)? saved;
-    Func<RelayAccount, string?, CancellationToken, Task<RelayAccount>> appCredential = (account, _, _) => Task.FromResult(account);
+    Func<RelayAccount, byte[]?, CancellationToken, Task<RelayAccount>> appCredential = (account, _, _) => Task.FromResult(account);
     RelayAccount? credential;
     string? probesFinishing;
     IReadOnlyList<JsonElement> crashes = [];
@@ -109,7 +109,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             HomeAssistant = () => Volatile.Read(ref haRefused),
             Relay = () => new Uri("https://relay.example/"),
             Credential = () => credential,
-            AppCredential = (account, device, ct) => appCredential(account, device, ct),
+            AppCredential = (account, pub, ct) => appCredential(account, pub, ct),
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
             Stop = () => Interlocked.Increment(ref stops),
@@ -1112,10 +1112,19 @@ public sealed class LocalApiTests : IAsyncLifetime
 
         Assert.Equal(new RelayAccount("https://relay.example/", "token-1", "acct-1", "octo"), account);
 
-        // A3: what the app connects with is the host's choice for that app's device (HostAppTokens).
-        appCredential = (a, device, _) => Task.FromResult(a with { Token = $"app-token-for-{device}" });
-        var device = new string('a', 32);
-        Assert.Equal($"app-token-for-{device}", (await ch.CallAsync<RelayAccount>(HostOps.RelayAccount, new RelayAccountRequest(device))).Token);
+        // A3: what the app connects with is the host's choice for that app's key (HostAppTokens), whose device id is the key's (Eng m210).
+        appCredential = (a, pub, _) => Task.FromResult(a with { Token = $"app-token-for-{(pub is null ? "none" : Wire.DeviceId(pub))}" });
+        using var appKey = P256KeyPair.Generate();
+        var device = Wire.DeviceId(appKey.Public);
+        Assert.Equal($"app-token-for-{device}", (await ch.CallAsync<RelayAccount>(HostOps.RelayAccount, new RelayAccountRequest(device, Wire.Hex(appKey.Public)))).Token);
+        Assert.Equal($"app-token-for-{device}", (await ch.CallAsync<RelayAccount>(HostOps.RelayAccount, new RelayAccountRequest(Pub: Wire.Hex(appKey.Public)))).Token);
+        Assert.Equal("app-token-for-none", (await ch.CallAsync<RelayAccount>(HostOps.RelayAccount, new RelayAccountRequest(device))).Token);
+        // A device id that is not the key's, or a key that is not one, is refused rather than believed.
+        using var other = P256KeyPair.Generate();
+        var mismatch = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync<RelayAccount>(HostOps.RelayAccount, new RelayAccountRequest(Wire.DeviceId(other.Public), Wire.Hex(appKey.Public))));
+        Assert.Equal("the app's device id is not its key's", mismatch.Message);
+        var bad = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync<RelayAccount>(HostOps.RelayAccount, new RelayAccountRequest(Pub: "04" + new string('0', 128))));
+        Assert.Equal("the app's public key is not one", bad.Message);
     }
 
     [Theory]

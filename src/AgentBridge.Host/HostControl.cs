@@ -25,7 +25,7 @@ public sealed class HostControlOptions
     public Func<RelayAccount?> Credential { get; init; } = () => null;
     // What the app beside this host connects with, given the host's credential and the app's device id: the host's own, or, once the
     // host's token is bound to it, a token of the app's own (HostAppTokens; A3).
-    public Func<RelayAccount, string?, CancellationToken, Task<RelayAccount>> AppCredential { get; init; } = (account, _, _) => Task.FromResult(account);
+    public Func<RelayAccount, byte[]?, CancellationToken, Task<RelayAccount>> AppCredential { get; init; } = (account, _, _) => Task.FromResult(account);
     // The device id the app beside this host gives when it reads the relay account (#801).
     public Action<string?>? LocalAppDevice { get; init; }
     // host.crashes (#742): the host's newest crash records, closed fields only (HostCrashes). Null where there is no journal.
@@ -320,11 +320,11 @@ public sealed class HostControl
             case HostOps.Settings:
                 return Settings(Read<SettingsRequest>(data) ?? new SettingsRequest());
             case HostOps.RelayAccount:
-                var device = Read<RelayAccountRequest>(data)?.Device;
+                var (device, appPub) = AppKey(Read<RelayAccountRequest>(data));
                 options.LocalAppDevice?.Invoke(device);
                 // Its own row in Who can sign Copilot in says so from then on.
                 if (device is not null && TransferProtocol.IsDeviceId(device) && Interlocked.Exchange(ref appDevice, device) != device) { Changed(); }
-                return await RelayAccountAsync(device);
+                return await RelayAccountAsync(appPub);
             case HostOps.Stop:
                 log("stopping: asked by the app");
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
@@ -506,12 +506,25 @@ public sealed class HostControl
 
     // Only ever with the relay that issued the account, so the app never sends the token
     // anywhere else.
-    async Task<RelayAccount> RelayAccountAsync(string? device)
+    async Task<RelayAccount> RelayAccountAsync(byte[]? appPub)
     {
         if (options.LocalOnly) { throw new InvalidOperationException("this host was started with --local-only and does not use the relay"); }
         if (options.Credential() is not { } account) { throw new InvalidOperationException("this host is not signed in to the relay"); }
         log("relay account read by the app");
-        return await options.AppCredential(account, device, CancellationToken.None);
+        return await options.AppCredential(account, appPub, CancellationToken.None);
+    }
+
+    // The app's device id is its key's when it gives its key (Eng m210 (1)); a key not on the curve, or a device id that is not that
+    // key's, is refused rather than believed.
+    static (string? Device, byte[]? Pub) AppKey(RelayAccountRequest? request)
+    {
+        if (request?.Pub is not { } hex) { return (request?.Device, null); }
+        byte[] pub;
+        try { pub = Wire.Unhex(hex); P256KeyPair.AssertOnCurve(pub); }
+        catch (Exception e) when (e is FormatException or System.Security.Cryptography.CryptographicException) { throw new InvalidOperationException("the app's public key is not one"); }
+        var device = Wire.DeviceId(pub);
+        if (request.Device is { } said && !string.Equals(said, device, StringComparison.OrdinalIgnoreCase)) { throw new InvalidOperationException("the app's device id is not its key's"); }
+        return (device, pub);
     }
 
     async Task<SignInStatus> SignInAsync(SignInRequest request)
