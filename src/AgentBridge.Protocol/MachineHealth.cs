@@ -15,13 +15,31 @@ public sealed record LaneDeliveryStop(string Value, DateTimeOffset Since, DateTi
     public static string Text(string reason, DateTimeOffset since) => "lane delivery stopped: " + reason + " since " + since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
 }
 
-// Informational only: never a grant or an update command.
-public sealed record MachineHealth(HealthObservation? HostVersion, HealthObservation? UpdateState, LaneDeliveryStop? LaneDelivery = null, HealthObservation? DevBoxKeepAwake = null)
+// The host has held its discovery since Since (DiscoveryHeld: an agent session it could not read, a process it did not recognise); the
+// roster says only that, never the reasons, which name processes. Value is always "held".
+public sealed record HeldSince(string Value, DateTimeOffset Since, DateTimeOffset ObservedAt);
+
+// Informational only: never a grant or an update command. HostChannel: release or dev (the host's build); HostArch: x64, arm64 or x86
+// (owner, Dec 15: the fleet view shows each machine's host version, channel and architecture, from the roster only).
+public sealed record MachineHealth(HealthObservation? HostVersion, HealthObservation? UpdateState, LaneDeliveryStop? LaneDelivery = null, HealthObservation? DevBoxKeepAwake = null,
+    HealthObservation? HostChannel = null, HealthObservation? HostArch = null, HealthObservation? ViewOnly = null, HeldSince? DiscoveryHeld = null)
 {
+    // ViewOnly: why this host takes no answers, replies or launches from other devices, as a fixed code (ViewOnlyCodes); absent when
+    // it does. DiscoveryHeld: see HeldSince. Both for the Fleet page, from the roster only (owner, Dec 15).
+    public static readonly string[] ViewOnlyCodes = ["config", "config-problem", "agent-ha-bridge"];
+    // Older relays refuse unknown health members, and older readers drop the whole block on one: rosterHostStateV1, and dark until
+    // every host reads them (as PublishHostBuild).
+    public const string HostStateCapability = "rosterHostStateV1";
+    public const bool PublishHostState = false;
     public const string RelayCapability = "rosterMachineHealthV1";
     // Older relays refuse an unknown health member, so the host sends laneDelivery only to relays that offer this.
     public const string LaneDeliveryCapability = "rosterLaneDeliveryV1";
     public const string DevBoxKeepAwakeCapability = "rosterDevBoxKeepAwakeV1";
+    // Older relays refuse the unknown hostChannel and hostArch members, so the host sends them only to relays that offer this.
+    public const string HostBuildCapability = "rosterHostBuildV1";
+    // Dark until every host reading the roster has this reader: an older reader drops the whole health block (version, update state,
+    // lane and Dev Box warnings) on an unknown member. Turned on in a later release, as the reader floor allows.
+    public const bool PublishHostBuild = false;
     public static readonly TimeSpan LiveWindow = TimeSpan.FromSeconds(60);
 
     public static bool IsVersion(string value) => value.Length <= 64 && Regex.IsMatch(value,
@@ -36,11 +54,21 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
     static MachineHealth? Check(JsonElement value)
     {
         if (value.ValueKind != JsonValueKind.Object) { return null; }
-        HealthObservation? version = null, update = null, devBox = null;
+        HealthObservation? version = null, update = null, devBox = null, channel = null, arch = null, viewOnly = null;
         LaneDeliveryStop? lane = null;
+        HeldSince? held = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var p in value.EnumerateObject())
         {
+            if (p.Name == "discoveryHeld")
+            {
+                if (!seen.Add(p.Name) || p.Value.ValueKind != JsonValueKind.Object
+                    || !p.Value.EnumerateObject().Select(f => f.Name).Order(StringComparer.Ordinal).SequenceEqual(["observedAt", "since", "value"])
+                    || p.Value.GetProperty("value") is not { ValueKind: JsonValueKind.String } heldWord || heldWord.GetString() != "held"
+                    || Stamp(p.Value.GetProperty("since")) is not { } heldSince || Stamp(p.Value.GetProperty("observedAt")) is not { } heldSeen) { return null; }
+                held = new("held", heldSince, heldSeen);
+                continue;
+            }
             if (p.Name == "laneDelivery")
             {
                 if (!seen.Add(p.Name) || p.Value.ValueKind != JsonValueKind.Object
@@ -50,7 +78,7 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
                 lane = new(reason.GetString()!, since, observed);
                 continue;
             }
-            if (!seen.Add(p.Name) || p.Name is not ("hostVersion" or "updateState" or "devBoxKeepAwake")
+            if (!seen.Add(p.Name) || p.Name is not ("hostVersion" or "updateState" or "devBoxKeepAwake" or "hostChannel" or "hostArch" or "viewOnly")
                 || p.Value.ValueKind != JsonValueKind.Object
                 || !p.Value.EnumerateObject().Select(f => f.Name).Order(StringComparer.Ordinal).SequenceEqual(["observedAt", "value"])
                 || p.Value.GetProperty("value") is not { ValueKind: JsonValueKind.String } text
@@ -67,13 +95,28 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
                 if (word is not ("current" or "pending" or "failed")) { return null; }
                 update = new(word, at);
             }
+            else if (p.Name == "hostChannel")
+            {
+                if (word is not ("release" or "dev")) { return null; }
+                channel = new(word, at);
+            }
+            else if (p.Name == "viewOnly")
+            {
+                if (!ViewOnlyCodes.Contains(word)) { return null; }
+                viewOnly = new(word, at);
+            }
+            else if (p.Name == "hostArch")
+            {
+                if (word is not ("x64" or "arm64" or "x86")) { return null; }
+                arch = new(word, at);
+            }
             else
             {
                 if (word != "may-hibernate") { return null; }
                 devBox = new(word, at);
             }
         }
-        return seen.Count == 0 ? null : new(version, update, lane, devBox);
+        return seen.Count == 0 ? null : new(version, update, lane, devBox, channel, arch, viewOnly, held);
     }
 
     static DateTimeOffset? Stamp(JsonElement stamp) =>
@@ -84,7 +127,9 @@ public sealed record MachineHealth(HealthObservation? HostVersion, HealthObserva
         HealthObservation? Keep(HealthObservation? observation) =>
             observation is not null && (observation.ObservedAt - now).Duration() <= LiveWindow ? observation : null;
         var lane = LaneDelivery is not null && (LaneDelivery.ObservedAt - now).Duration() <= LiveWindow ? LaneDelivery : null;
-        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane, Keep(DevBoxKeepAwake));
-        return fresh.HostVersion is null && fresh.UpdateState is null && fresh.LaneDelivery is null && fresh.DevBoxKeepAwake is null ? null : fresh;
+        var held = DiscoveryHeld is not null && (DiscoveryHeld.ObservedAt - now).Duration() <= LiveWindow ? DiscoveryHeld : null;
+        var fresh = new MachineHealth(Keep(HostVersion), Keep(UpdateState), lane, Keep(DevBoxKeepAwake), Keep(HostChannel), Keep(HostArch), Keep(ViewOnly), held);
+        return fresh.HostVersion is null && fresh.UpdateState is null && fresh.LaneDelivery is null && fresh.DevBoxKeepAwake is null
+            && fresh.HostChannel is null && fresh.HostArch is null && fresh.ViewOnly is null && fresh.DiscoveryHeld is null ? null : fresh;
     }
 }

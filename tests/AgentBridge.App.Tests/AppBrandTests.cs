@@ -63,6 +63,7 @@ public class AppBrandTests
     [InlineData("AgentBridge.HostLauncher", "agent-bridge-hostw", "host launcher", " [slot-apply-v1] [slot-entry-v1] [coordinator-v1]")]
     [InlineData("AgentBridge.Injector", "agent-bridge-injector", "typing helper", "")]
     [InlineData("AgentBridge.Hook", "agent-bridge-host-hook", "agent hook", "")]
+    [InlineData("AgentBridge.McpShim", "agent-bridge-mcp", "MCP shim", "")]
     public void The_hosts_executables_carry_the_products_name_and_keep_their_file_names(string project, string file, string role, string modes)
     {
         var csproj = XDocument.Load(Path.Combine(Root, "src", project, $"{project}.csproj"));

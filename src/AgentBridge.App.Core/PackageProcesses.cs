@@ -39,8 +39,8 @@ public static partial class PackageProcesses
             if (kind is null) { continue; }
             if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
                 && !stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
-            // The exact stdio MCP child is a stateless agent client, not a profile's serving host.
-            if (kind == "host" && NativeHostProcesses.IsMcpClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
+            // A CLI run (send, inbox read, fleet list, mcp) is a client of a host, not a profile's serving host.
+            if (kind == "host" && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
             // Its pipe, not whether this process may look at it, says whose host it is: the update
             // holds and then restores it as one of the installation's transaction.
             if (kind == "host" && p.StartedAt is { } at && proven.TryGetValue(p.Pid, out var by) && by.Started == at) { continue; }
@@ -56,6 +56,23 @@ public static partial class PackageProcesses
                 + (p.Image is null || p.StartedAt is null ? "runs and cannot be looked at" : "runs from this installation");
         }
         return null;
+    }
+
+    // CLI runs of this installation other than mcp children (which live as long as their session): a
+    // bounded wait for them to end lets a send or inbox read finish before Update.exe ends the package.
+    public static async Task ClientsEndedAsync(TimeSpan most, CancellationToken ct = default)
+    {
+        var until = DateTimeOffset.UtcNow + most;
+        while (Clients(AppContext.BaseDirectory, Environment.ProcessId, NativeHostProcesses.Running()).Any() && DateTimeOffset.UtcNow < until)
+        { await Task.Delay(TimeSpan.FromMilliseconds(250), ct); }
+    }
+
+    internal static IEnumerable<int> Clients(string appFolder, int ownPid, IEnumerable<NativeHostProcesses.Observed> running)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
+        return running.Where(p => p.Pid != ownPid && p.Image is not null && p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+            && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine) && NativeHostProcesses.PlainArguments(p.CommandLine)?.FirstOrDefault() != "mcp")
+            .Select(p => p.Pid);
     }
 
     // #7004: the profiles of this installation's other running apps, by their own command line;

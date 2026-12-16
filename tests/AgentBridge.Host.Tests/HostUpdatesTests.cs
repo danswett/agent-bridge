@@ -21,14 +21,16 @@ public sealed class HostUpdatesTests : IDisposable
     }
 
     [Fact]
-    public async Task The_host_update_gate_exempts_only_readable_canonical_mcp_clients()
+    public async Task The_host_update_gate_exempts_only_readable_cli_clients()
     {
         NativeHostProcesses.Observed mcp = new(8181, Path.Combine(root, "agent-bridge-host.exe"),
             "\"agent-bridge-host.exe\" mcp", DateTimeOffset.UnixEpoch);
         Assert.Null(await HostUpdateGate.ReadyAsync(() => HostUpdateGate.OtherHosts(root, 1, [mcp]), null, CancellationToken.None));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = null }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { StartedAt = null }]));
-        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe inbox read --session-id 0123456789abcdef" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe keeper --profile work" }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe serve --profile work" }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = Path.Combine(root + "-other", "host.exe") }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1,
@@ -242,6 +244,41 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Equal(2, github.Requests);
         Assert.Equal("https://api.github.com/repos/danswett/agent-bridge/releases?per_page=10&page=1", github.Url);
     }
+
+    // C5: once slots are in use or the setting is on, a host-side native install would replace root\current under them,
+    // so it is refused before anything is stopped or applied; otherwise the legacy install goes on as before.
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("active-slot.json", true)]
+    [InlineData("stable-entry.json", true)]
+    [InlineData("slot-activation.json", true)]
+    public async Task A_native_install_is_refused_once_slots_are_in_use_or_the_setting_is_on(string? file, bool refused)
+    {
+        var packages = Directory.CreateDirectory(Path.Combine(root, "packages")).FullName;
+        if (file is not null) { File.WriteAllText(Path.Combine(root, file), """{"On":true,"ChangedAt":"2026-12-13T16:00:00+00:00"}"""); }
+        var stopped = false;
+        var updates = new VelopackHostUpdates(root, "default", () => stopped = true, _ => { },
+            new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, root, null, "win"));
+        var release = new UpdateRelease("0.1.601", null, null);
+
+        var sync = Assert.Throws<InvalidOperationException>(() => updates.ApplyAndRestart(release));
+        var async = await Assert.ThrowsAsync<InvalidOperationException>(() => updates.ApplyAndRestartAsync(release));
+
+        foreach (var why in new[] { sync.Message, async.Message })
+        {
+            Assert.Equal(refused, why.Contains("install from the app", StringComparison.Ordinal));
+        }
+        Assert.False(stopped);
+    }
+
+    [Theory]
+    [InlineData(@"C:\AgentBridge\slots\0.1.2-abc\agent-bridge-host.exe", true)]
+    [InlineData(@"C:\AgentBridge\current\agent-bridge-host.exe", false)]
+    [InlineData(@"C:\slots\current\agent-bridge-host.exe", false)]
+    [InlineData(@"C:\AgentBridge\agent-bridge-host.exe", false)]
+    [InlineData(null, false)]
+    public void Only_a_host_running_from_a_slot_uses_the_slot_locator(string? image, bool slot) =>
+        Assert.Equal(slot, VelopackHostUpdates.RunsFromSlot(OperatingSystem.IsWindows() || image is null ? image : image.Replace('\\', '/')));
 
     // #3441: a press from Home Assistant must not be answered from the shared list a background
     // check would reuse.

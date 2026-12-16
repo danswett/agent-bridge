@@ -235,6 +235,8 @@ module blobStore 'blob-store.bicep' = if (blobsOn) {
     name: blobStorageName
     relayPrincipalId: identity.properties.principalId
     feedbackReaderIdentityName: app.?feedbackReaderIdentityName ?? ''
+    feedbackRetentionLocked: app.?feedbackRetentionLocked ?? false
+    feedbackAccessName: app.?feedbackAccessName ?? ''
     allowedOrigins: allowedOrigins
     tags: tags
   }

@@ -148,7 +148,7 @@ mailbox acknowledgement still waits for the MCP result to flush.
 | `list_agent_sessions` | `sessions.list` | cwd hidden by default; `scope: "fleet"` is PR5 |
 | `read_agent_session` | `session.get` | |
 | `reply_to_agent_session` | `session.reply` | retired from the .NET server (#6401); agents use `send_to_agent_session` |
-| `launch_agent_session` | `session.launch` | .NET sends the native Phase 1 envelope with empty grant, required agent/workspace and optional name; preserves native outcome/registration and exposes `launch_request` for `wait_for_launch`. No HA fallback; role/resume arguments rejected. Legacy Node still sends `default` when role is omitted (README). |
+| `launch_agent_session` | `session.launch` | .NET sends the native Phase 1 envelope with empty grant, required agent/workspace and optional name; preserves native outcome/registration and exposes `launch_request` for `wait_for_launch`. Held for the host's answer as `fleet launch` is, then an `unconfirmed` result is followed by request id for up to 90 s (`fleet.launch.watch`, which never launches). No HA fallback; role is a catalog class. `resume` (a stored session id, with no workspace) reopens that session in its own folder (owner, Dec 15), refused only while it is live. Legacy Node still sends `default` when role is omitted (README). |
 | `read_launch_result` | MCP-local result ledger | Returns only a launch made through this server; no host call. |
 | `get_launch_options` | `launch.options` | |
 | `read_agent_usage` | `usage.get` | only with the exact `usage` capability |
@@ -178,7 +178,7 @@ Each slice ships off or behind its gate and is under the 400-line cap against it
 into the tool surface and the stdio server. PR4 can start once this design merges. **PR3 registers a server in the agent CLIs' own
 configuration**, which changes what every agent session can do and edits files those CLIs own, so it waits for the Chief's or owner's
 approval as well as for the .NET server. It writes no token or credential into the registration (the token stays the session's
-`AGENT_BRIDGE_TOKEN`), and it respects `launch.workerMcp` (launched workers keep no MCP server unless listed). PR4's control only chooses
+`AGENT_BRIDGE_TOKEN`), and it respects `launch.workerMcp` (launched workers keep no MCP server unless listed, except `slipgates` itself, which every worker keeps). PR4's control only chooses
 between `same-person` and `off`; it needs the app's `host.settings` path extended to this key, which PR4 names.
 
 ## 7. Tests first (what each slice proves)

@@ -82,7 +82,7 @@ public sealed partial class SessionsPage : UserControl
     {
         if (ready || readying || viewModel is null) { return; }
         // Not queued (the dispatcher shutting down): the next layout asks again.
-        readying = DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        readying = DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             readying = false;
             ready = IsLoaded && viewModel.Sessions.Count > 0 && ListPane.Visibility == Visibility.Visible && List.ActualHeight > 0;
@@ -103,7 +103,7 @@ public sealed partial class SessionsPage : UserControl
             Layout.Moved += OnMoved;
             Layout.PropertyChanged += OnLaneShown;
             value.PropertyChanged += OnMain;
-            value.AfterEvents = then => DispatcherQueue.TryEnqueue(() => then());
+            value.AfterEvents = then => DispatcherQueue.TryEnqueueGuarded(() => then());
             value.Machines.CollectionChanged += (_, _) => BuildMachineTabs();
             value.Sessions.CollectionChanged += OnSessionsChanged;
             value.NeedsYou.CollectionChanged += OnLaneChanged;
@@ -144,7 +144,7 @@ public sealed partial class SessionsPage : UserControl
         if (e.PropertyName == nameof(MainViewModel.RowFocusRow) && viewModel?.RowFocusRow is { } target) { List.ScrollIntoView(target); }
         if (e.PropertyName == nameof(MainViewModel.WantsNewFocus) && viewModel is { WantsNewFocus: true } main)
         {
-            DispatcherQueue.TryEnqueue(() =>
+            DispatcherQueue.TryEnqueueGuarded(() =>
             {
                 if (ReferenceEquals(viewModel, main))
                 {
@@ -218,7 +218,7 @@ public sealed partial class SessionsPage : UserControl
         // place. The lane takes no click for a moment (AnswerGuard).
         GuardLane();
         // A focused entry that goes may raise nothing here: focus is read again once the lane has changed.
-        DispatcherQueue.TryEnqueue(HoldListFocus);
+        DispatcherQueue.TryEnqueueGuarded(HoldListFocus);
         if (!ready || viewModel is null || Layout?.ShowList != true || e.Action != NotifyCollectionChangedAction.Add) { return; }
         foreach (NeedsYouEntry entry in e.NewItems ?? Array.Empty<object>())
         {
@@ -287,7 +287,7 @@ public sealed partial class SessionsPage : UserControl
         // The list lets go of its selection as rows move (a reorder is a remove and an insert), and
         // on Ctrl+click: the session stays open. Only Back, its end or its machine's tab closes it
         // (MainViewModel.Selected).
-        if (viewModel.Selected is not null) { DispatcherQueue.TryEnqueue(SyncList); }
+        if (viewModel.Selected is not null) { DispatcherQueue.TryEnqueueGuarded(SyncList); }
     }
 
     readonly SelectionTracker<SessionCardViewModel> pillSelection = new();
@@ -365,7 +365,7 @@ public sealed partial class SessionsPage : UserControl
             }
         }
         if (e.Action is NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Move) { return; }
-        DispatcherQueue.TryEnqueue(ReleaseUnlisted);
+        DispatcherQueue.TryEnqueueGuarded(ReleaseUnlisted);
     }
 
     void ReleaseUnlisted()
@@ -402,7 +402,7 @@ public sealed partial class SessionsPage : UserControl
         if (!alt && e.Key is VirtualKey.Up or VirtualKey.Down or VirtualKey.Home or VirtualKey.End or VirtualKey.PageUp or VirtualKey.PageDown)
         {
             // After the list has moved focus for the key, in its own handler.
-            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowFocus);
+            DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowFocus);
             return;
         }
         if (e.Key is not (VirtualKey.Up or VirtualKey.Down)) { return; }
@@ -572,7 +572,7 @@ public sealed partial class SessionsPage : UserControl
     {
         if (arrangeQueued) { return; }
         arrangeQueued = true;
-        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { arrangeQueued = false; ArrangeMachineTabs(); })) { arrangeQueued = false; }
+        if (!DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { arrangeQueued = false; ArrangeMachineTabs(); })) { arrangeQueued = false; }
     }
 
     // Which tabs the bar holds, from their names' widths and the bar's own, and which it selects.
@@ -806,12 +806,12 @@ public sealed partial class SessionsPage : UserControl
         {
             laneTimer = DispatcherQueue.CreateTimer();
             laneTimer.IsRepeating = false;
-            laneTimer.Tick += (t, _) =>
+            laneTimer.Tick += UiCallbacks.Ticks((t, _) =>
             {
                 var left = laneGuard.Remaining(DateTimeOffset.UtcNow);
                 if (left > TimeSpan.Zero) { t.Interval = left; t.Start(); return; }
                 LaneItems.IsHitTestVisible = true;
-            };
+            });
         }
         laneTimer.Interval = laneGuard.Remaining(DateTimeOffset.UtcNow);
         laneTimer.Start();

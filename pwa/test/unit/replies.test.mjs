@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ReplyLimits, checkReply, replyRequest, typedForm } from '../../js/replies.js';
+import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, typedForm } from '../../js/replies.js';
 import { ReplyService } from '../../js/reply-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 
@@ -181,4 +181,25 @@ test('a queued host reply reaches the service without becoming unconfirmed or a 
   service.ready();
   await flush();
   assert.equal(sent.length, 1);
+});
+
+// ---- longReply (owner u69): text over the limit goes whole as reply.md ----
+
+test('text within the limit goes as it is; over it, whole as reply.md with a note', async () => {
+  assert.deepEqual(await longReply('x'.repeat(ReplyLimits.text)), { text: 'x'.repeat(ReplyLimits.text), file: null });
+  const text = '/start ' + 'é'.repeat(20_000);
+  const long = await longReply(text, { uuid: () => REQUEST });
+  assert.equal(long.text, longReplyNote(40_007));
+  assert.equal(long.text, 'My reply is 39 KiB, too long to send as text, so it is attached whole as reply.md. Read it in full.');
+  assert.equal(checkReply(reply(long.text, { attachments: [{ id: long.file.id }] })), null);
+  assert.deepEqual([long.file.id, long.file.name, long.file.type, long.file.size, long.file.large], [REQUEST, LongReply.name, 'text/markdown', 40_007, false]);
+  assert.equal(new TextDecoder().decode(long.file.bytes), text);
+  const big = await longReply('y'.repeat(300_000), { largeMax: 1024 * 1024 });
+  assert.equal(big.file.large, true);
+});
+
+test('a long reply is refused where it cannot go as a file', async () => {
+  const over = 'x'.repeat(ReplyLimits.text + 1);
+  await assert.rejects(longReply(over, { files: 10 }), { message: 'This reply is over 16 KiB, so it goes as a file, and a reply carries at most 10 attachments. Remove one first.' });
+  await assert.rejects(longReply('x'.repeat(300_000)), { message: 'This reply is 293 KiB, over the 256 KiB limit for an attachment.' });
 });

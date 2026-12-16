@@ -66,7 +66,8 @@ export class SessionListView {
   // sessions: { list() -> [{ hostId, session }], onChange } (HostSession.sessions).
   // fetchDetail(hostId, id) -> Promise<Session|null>; fetchDelegate(hostId, id, agent) ->
   // Promise<Subagent|null>, one delegate's own words; machine(hostId) -> { name, show }: what to
-  // call the machine, and whether its rows say so (with every machine shown).
+  // call the machine, and whether its rows say so (with every machine shown). machineNameOf(id) ->
+  // any known machine's name, or null: an agent's prompt names the machine it came from.
   // answering(hostId) -> { service, replies, stops, hostId, capabilities, readOnly } | null.
   // order: the person's order (SessionOrder). shows(hostId): whether a machine is shown.
   // settled(hostId): whether a machine has sent its whole list yet. views: where the sessions'
@@ -76,8 +77,8 @@ export class SessionListView {
   // heading() -> the list's heading, where focus goes when a session that had it ends with no
   // row left to take it.
   // history: the HistoryStore the cards draw their earlier conversation from, or null.
-  constructor(container, sessions, { history = null, fetchDetail, fetchDelegate = null, machine = () => ({ name: '', show: false }), answering = () => null, order = new SessionOrder(), shows = () => true, settled = () => true, views = null, layout = () => ({ inspector: false }), viewing = () => true, stale = () => null, heading = () => null, awake = () => globalThis.document?.hasFocus?.() !== false, showEmptyGroups = () => true, timers = null } = {}) {
-    Object.assign(this, { container, sessions, history, fetchDetail, fetchDelegate, machine, answering, order, shows, settled, layout, viewing, stale, heading, awake, showEmptyGroups });
+  constructor(container, sessions, { history = null, fetchDetail, fetchDelegate = null, machine = () => ({ name: '', show: false }), machineNameOf = () => null, answering = () => null, order = new SessionOrder(), shows = () => true, settled = () => true, views = null, layout = () => ({ inspector: false }), viewing = () => true, stale = () => null, heading = () => null, awake = () => globalThis.document?.hasFocus?.() !== false, showEmptyGroups = () => true, timers = null } = {}) {
+    Object.assign(this, { container, sessions, history, fetchDetail, fetchDelegate, machine, machineNameOf, answering, order, shows, settled, layout, viewing, stale, heading, awake, showEmptyGroups });
     // A session is read once open, visible and focused for about a second (session-order-roaming.md section 8).
     this.dwell = new ReadDwell({ mark: (key, at) => { this.order.markSeen(key, at); this.render(); }, timers });
     for (const [target, event] of [[globalThis.window, 'focus'], [globalThis.window, 'blur'], [globalThis.document, 'visibilitychange']]) { target?.addEventListener?.(event, () => this.schedule()); }
@@ -234,7 +235,7 @@ export class SessionListView {
           card = new SessionCard(s, {
             hostId, history: this.history, fetchDetail: (id) => this.fetchDetail(hostId, id),
             fetchDelegate: this.fetchDelegate ? (id, agent) => this.fetchDelegate(hostId, id, agent) : null,
-            machineName: m.name, labelled: m.show, answering: () => this.answering(hostId),
+            machineName: m.name, machineNameOf: (id) => this.machineNameOf(id), labelled: m.show, answering: () => this.answering(hostId),
             stale: this.stale(hostId),
             onSelect: (c) => this.onSelect?.(c),
             onPin: (c, pinned) => this.#pin(c, pinned, c.els.pin),

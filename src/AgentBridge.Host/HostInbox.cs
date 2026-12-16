@@ -6,6 +6,7 @@ namespace AgentBridge.Host;
 // opened for the signed-in account's keeper.session write (L3c-2, through OrCreate).
 // Owns fails closed (§6): a folder it cannot list, a store it cannot open, or another account's store (its keepers outlive a sign-out) throws,
 // and ownership refuses typing. With no store on disk (a host that never ran the pilot) every session is legacy and nothing is opened.
+// Only folders shaped as stores (InboxStore.IsStoreFolder) count: the keeper's drain-locks beside them is not another account's store.
 internal sealed class HostInbox(string root, Func<string?> account, Func<DateTimeOffset> clock) : IDisposable
 {
     readonly Lock gate = new();
@@ -15,7 +16,7 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
     public bool Owns(string session)
     {
         string[] stores;
-        try { stores = Directory.GetDirectories(root); }
+        try { stores = [.. Directory.GetDirectories(root).Where(d => InboxStore.IsStoreFolder(Path.GetFileName(d)))]; }
         catch (DirectoryNotFoundException) { return false; }
         if (stores.Length == 0) { return false; }
         var now = account();
