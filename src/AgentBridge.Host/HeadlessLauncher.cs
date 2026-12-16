@@ -247,7 +247,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
-        if (waiting.Resume is null) { KeepSpawn(start); }
+        if (waiting.Resume is null) { KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth); }
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
@@ -257,16 +257,39 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // the account's token and the agent credential are made again then, never written). Best effort: one not kept is not resumed.
     string SpawnFile(Guid key) => Path.Combine(root, "launches", key.ToString("N") + ".json");
 
-    void KeepSpawn(HeadlessStart start)
+    bool KeepSpawn(Guid key, string directory, string? model, bool allowAll, int depth)
     {
         try
         {
             Directory.CreateDirectory(Path.Combine(root, "launches"));
-            var json = new JsonObject { ["cwd"] = start.Directory, ["model"] = start.Model, ["allowAll"] = start.AllowAll, ["depth"] = start.Depth };
-            File.WriteAllText(SpawnFile(start.Key), json.ToJsonString());
+            var json = new JsonObject { ["cwd"] = directory, ["model"] = model, ["allowAll"] = allowAll, ["depth"] = depth };
+            File.WriteAllText(SpawnFile(key), json.ToJsonString());
+            return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        { log($"launch {start.Key.ToString("D")[..8]}: its spawn settings could not be kept, so an app update cannot resume it: {e.GetType().Name}"); }
+        {
+            log($"launch {key.ToString("D")[..8]}: its spawn settings could not be kept, so it cannot be resumed: {e.GetType().Name}");
+            return false;
+        }
+    }
+
+    // Convert to headless (inbox-contract §7.6): a typed session whose console has exited becomes a launch born suspended, its input the
+    // inbox's, with s kept as its spawn settings for the resume that follows. Null, or why not: then nothing is kept and its input is unchanged.
+    public string? Adopt(HeadlessSuspended s)
+    {
+        string? refused;
+        try
+        {
+            if (Compose() is null || Existing() is not { } current) { return "no inbox store is open"; }
+            refused = KeepSpawn(s.Key, s.Directory, s.Model, s.AllowAll, s.Depth)
+                ? current.Adopt(s.Key, Guid.NewGuid(), s.Session) : "its spawn settings could not be kept";
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { refused = $"the inbox store could not adopt it ({e.GetType().Name})"; }
+        if (refused is not null)
+        {
+            try { File.Delete(SpawnFile(s.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        return refused;
     }
 
     HeadlessSuspended? ReadSpawn(Guid key, string session)

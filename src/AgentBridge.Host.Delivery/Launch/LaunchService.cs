@@ -1320,7 +1320,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (options.Headless is { } headless) { _ = Task.Run(() => ResumeSuspendedAsync(headless, ct)); }
     }
 
-    // After an app update (inbox-contract �7.6): each headless launch whose keeper the update suspended between turns is resumed, one at a
+    // After an app update (inbox-contract §7.6): each headless launch whose keeper the update suspended between turns is resumed, one at a
     // time, by a keeper that loads its session. The session's environment is made again as at its launch: the account checked now, and a new
     // agent credential at the launch's depth, bound to the new keeper and named to the session once it is named again (it replaces the old
     // keeper's). One that cannot be resumed is given up, and the account's devices told.
@@ -1330,7 +1330,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             foreach (var s in headless.Suspended())
             {
-                try { await ResumeOneAsync(headless, s, ct); }
+                try { await ResumeOneAsync(headless, s, "after an app update", ct); }
                 catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
                 { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
             }
@@ -1338,10 +1338,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
     }
 
-    async Task ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, CancellationToken ct)
+    // Null once the keeper loaded the session; otherwise why not, and the launch was given up.
+    async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct)
     {
         var account = await CheckAccount(s.Key, ct);
-        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return; }
+        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null);
         environment[Launchers.SessionVariable] = "launched";
@@ -1359,10 +1360,31 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
             Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
         };
-        log($"launch {Short(s.Key)}: resuming its headless session after an app update");
+        log($"launch {Short(s.Key)}: resuming its headless session {why}");
         string? failed = "its resume stopped";
         try { failed = await headless.ResumeAsync(start, s.Session, ct); }
         finally { if (failed is not null) { DropCredential(s.Key, failed, provisional); } }
+        return failed;
+    }
+
+    // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
+    // loads it, in the folder and with the model it ran with, Allow all only as allowAll says (what this host launched it with; a session
+    // started by hand asks), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
+    // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
+    // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
+    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised).
+    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct)
+    {
+        if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
+        if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
+        if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
+        var key = Guid.NewGuid();
+        if ((await CheckAccount(key, ct)).Refusal is { } refused) { return refused; }
+        var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
+        var exited = await exit(key, () => headless.Adopt(settings));
+        if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
+        if (exited.Refusal is { } notAdopted) { return $"its console exited but it was not adopted ({notAdopted}); resume it at the machine"; }
+        return await ResumeOneAsync(headless, settings, "converted from its console", ct);
     }
 
     bool KeeperAlive(IHeadlessLauncher headless, Guid key)

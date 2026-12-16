@@ -23,13 +23,16 @@ public interface IHeadlessLauncher
     // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
     bool Composed { get; }
 
-    // After an app update (inbox-contract ง7.6): the launches whose keepers it suspended, with what each was spawned with.
+    // After an app update (inbox-contract ยง7.6): the launches whose keepers it suspended, with what each was spawned with.
     IReadOnlyList<HeadlessSuspended> Suspended() => [];
     // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
     // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume).
     Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
     // A suspended launch that is not resumed: marked resume-failed, logged with a fixed code, and the session raises an error.
     void GiveUpResume(Guid key, string session, string reason) { }
+    // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the
+    // inbox's. Null, or why not (then nothing is kept).
+    string? Adopt(HeadlessSuspended s) => "unsupported";
 }
 
 // A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.
