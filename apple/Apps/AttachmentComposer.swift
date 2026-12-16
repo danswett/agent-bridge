@@ -124,7 +124,9 @@ struct AttachmentMenu: View {
     let expanded: Bool
     let available: Bool
     let disabled: Bool
+    let acceptDrop: ([NSItemProvider]) -> Bool
     let select: (Source) -> Void
+    @State private var targeted = false
 
     var body: some View {
         if available {
@@ -143,7 +145,11 @@ struct AttachmentMenu: View {
                 .menuStyle(.button)
                 .buttonStyle(.plain)
                 .accessibilityLabel("Add attachment")
-                .help("Add attachment")
+                .help("Add attachment or drop one photo here")
+                .overlay {
+                    if targeted { Circle().strokeBorder(.tint, lineWidth: 2).allowsHitTesting(false) }
+                }
+                .onDrop(of: [.image], isTargeted: $targeted, perform: acceptDrop)
                 .disabled(disabled)
             }
         }
@@ -168,6 +174,7 @@ struct InlineAttachments<Content: View>: View {
     var expanded = false
     @ViewBuilder let content: (AttachmentChips, AttachmentMenu) -> Content
 
+    @State private var pendingPhoto: PhotoDrop?
     @State private var uploader = BridgeAttachmentUploader()
     @State private var thumbnails: [UUID: CGImage] = [:]
     @State private var importing = false
@@ -186,7 +193,7 @@ struct InlineAttachments<Content: View>: View {
                                     progress: busy ? message : nil, fraction: fraction, error: error, remove: remove,
                                     canCancel: phase.canCancel, cancel: cancelUpload)
         let actions = AttachmentMenu(expanded: expanded, available: host.can("sessions.attach"),
-                                     disabled: disabled || busy || attachments.count >= 10)
+                                     disabled: disabled || busy || attachments.count >= 10, acceptDrop: offerPhoto)
         { source in
             pickerConnection = host.connectionID
             switch source {
@@ -198,6 +205,15 @@ struct InlineAttachments<Content: View>: View {
             }
         }
         content(files, actions)
+            .alert("Upload photo?", isPresented: Binding(
+                get: { pendingPhoto != nil },
+                set: { if !$0 { pendingPhoto = nil } }
+            ), presenting: pendingPhoto) { offer in
+                Button("Upload Photo") { confirmPhoto(offer) }
+                Button("Cancel", role: .cancel) { offer.cancel() }
+            } message: { offer in
+                Text("The photo will be uploaded to \(offer.machine) now. Your reply will stay in the composer.")
+            }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
                 guard pickerConnection == host.connectionID else { return }
                 switch result {
@@ -219,6 +235,8 @@ struct InlineAttachments<Content: View>: View {
                 thumbnails = thumbnails.filter { ids.contains($0.key) }
             }
             .onChange(of: host.connectionID) {
+                pendingPhoto?.cancel()
+                pendingPhoto = nil
                 pickerConnection = nil
                 importing = false
                 pickingPhoto = false
@@ -228,9 +246,45 @@ struct InlineAttachments<Content: View>: View {
                 error = nil
             }
             .onDisappear {
+                pendingPhoto?.cancel()
+                pendingPhoto = nil
                 pickerConnection = nil
                 cancelUpload()
             }
+    }
+
+    private var acceptsPhoto: Bool {
+        !expanded && !disabled && !busy && !importing && !pickingPhoto && host.isLive && host.can("sessions.attach")
+    }
+
+    private func offerPhoto(_ providers: [NSItemProvider]) -> Bool {
+        guard pendingPhoto == nil else { return false }
+        guard let offer = PhotoDrop(providers, connection: host.connectionID, selection: store.selectedSessionID,
+                                    machine: host.name, enabled: acceptsPhoto, count: attachments.count)
+        else {
+            if acceptsPhoto { error = "Drop one photo at a time with space for another attachment." }
+            return false
+        }
+        pendingPhoto = offer
+        return true
+    }
+
+    private func confirmPhoto(_ offer: PhotoDrop) {
+        guard let provider = offer.confirm(connection: host.connectionID, selection: store.selectedSessionID,
+                                           machine: host.name, enabled: acceptsPhoto, count: attachments.count)
+        else {
+            error = "The conversation changed. Drop the photo again."
+            return
+        }
+        let loader = DroppedPhotoLoader(provider)
+        start {
+            let photo = try await loader.load()
+            guard PhotoDrop.isImageFile(photo.url) else {
+                photo.removeTemporaryFile()
+                throw BridgeOperationError("Drop an image file or use the photo picker.")
+            }
+            return photo
+        }
     }
 
     private func endpoint(connection: UUID) -> BridgeAttachmentUploadEndpoint {
@@ -379,6 +433,52 @@ private struct ImportedPhoto: Transferable, Sendable {
             do { try FileManager.default.copyItem(at: received.file, to: file) }
             catch { try? FileManager.default.removeItem(at: directory); throw error }
             return ImportedPhoto(url: file, directory: directory)
+        }
+    }
+}
+
+/// The provider may finish copying after a reconnect or after Cancel Upload.
+/// Resume once and dispose of any late temporary file without staging it.
+@MainActor
+private final class DroppedPhotoLoader {
+    private let provider: NSItemProvider
+    private var progress: Progress?
+    private var completion: CheckedContinuation<ImportedAttachment, Error>?
+
+    init(_ provider: NSItemProvider) {
+        self.provider = provider
+    }
+
+    func load() async throws -> ImportedAttachment {
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                completion = continuation
+                progress = provider.loadTransferable(type: ImportedPhoto.self) { result in
+                    Task { @MainActor in self.finish(result) }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.progress?.cancel()
+                self.completion?.resume(throwing: CancellationError())
+                self.completion = nil
+            }
+        }
+    }
+
+    private func finish(_ result: Result<ImportedPhoto, Error>) {
+        defer { progress = nil; completion = nil }
+        switch result {
+        case let .success(photo):
+            let imported = ImportedAttachment(url: photo.url, temporaryDirectory: photo.directory)
+            if let completion {
+                completion.resume(returning: imported)
+            } else {
+                imported.removeTemporaryFile()
+            }
+        case .failure:
+            completion?.resume(throwing: BridgeOperationError("Couldn’t import this photo. Use the photo picker instead."))
         }
     }
 }
