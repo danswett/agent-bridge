@@ -9,13 +9,14 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-public sealed record FleetStopInput(int Version, Guid Request, Guid Grant, string Session, string? Target = null, bool? ChiefOverride = null);
+// Force (owner, Dec 15): end a working (mid-turn) session too; only an end by the host's record (no grant) takes it.
+public sealed record FleetStopInput(int Version, Guid Request, Guid Grant, string Session, string? Target = null, bool? ChiefOverride = null, bool? Force = null);
 public sealed record FleetStopReceipt(Guid Request, Guid Grant, long Generation, string Outcome, string? Reason,
     string? SessionId = null, GrantUsage? Usage = null, GrantCaps? Caps = null);
 
 public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Func<string?> account, string device,
     AgentCredentials credentials, SessionService sessions, ISessionSource source, StopService stops,
-    Func<int, GrantProcessObservation>? inspect = null, Func<string, bool>? unpushed = null, AgentAuditLog? stopAudit = null, Func<string, bool>? oneShot = null)
+    Func<int, GrantProcessObservation>? inspect = null, AgentAuditLog? stopAudit = null)
 {
     public const string Op = "fleet.end";
     // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
@@ -124,6 +125,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             input = data.Deserialize<FleetStopInput>(Json);
             if (input is null || input.Version != 1 || input.Request == Guid.Empty
                 || input.ChiefOverride is not null && (input.ChiefOverride != true || input.Grant != Guid.Empty)
+                || input.Force is not null && (input.Force != true || input.Grant != Guid.Empty)
                 || input.Grant == Guid.Empty && !FleetSessionId.IsCanonical(input.Session)
                 || !(FleetSessionId.IsCanonical(input.Session) || input.Session is { Length: 16 }
                     && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
@@ -219,22 +221,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (settings.Agents.Excludes(subject.Session) || settings.Agents.Excludes(session)) { return ("scope", null, null); }
                 return (null, agent, approved);
             }
-            // One git read per request: prepare and dispatch share it.
-            bool? pending = null;
-            // The Chief (#6860): agents.chiefRole, set by a person, names the role only a person's launch records on the caller's own session.
-            bool Chief()
-            {
-                try
-                {
-                    return caller.Credential is { Kind: "session", Scope: AgentProtocol.ScopeReadReplyLaunch } c && c.LaunchId != AgentCredentials.AdoptedLaunch
-                        && credentials.IsLive(c) && HostSettings.Load(folder) is ({ Agents.ChiefRole: { } chief }, null) && sessions.IsChief(c, chief);
-                }
-                catch (InvalidOperationException) { return false; }
-            }
-            // The caller's own launch started this exact process: its terminal session.launch row names the caller, the session and the process.
-            bool Launcher(StopTarget found) => rows.Any(r => r.Action == "session.launch" && r.Outcome == "started" && r.Principal == principal
-                && string.Equals(r.Target, found.Session, StringComparison.OrdinalIgnoreCase) && r.Gate is { Phase: "terminal", LaunchProcess: { } launched } && launched == found.ProcessInstance);
-            // No grant: the launch record must show an agent started this exact process; no record, or one that cannot be read, refuses.
+            // No grant (owner, Dec 15, Phase 1): any agent of this account ends any session here whose process the host knows; no launch
+            // record, role, workspace, standing or provenance is asked for. Only a working (mid-turn) session is refused, unless forced; a hung or
+            // errored one (StopService.Recoverable) is not mid-turn, and is recovered as before.
             string? ByRecord(bool rootExited = false)
             {
                 // A held tree's recovery whose root has exited (proven on its held handle) keeps the exact target it bound.
@@ -243,21 +232,8 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                     || string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase) || !FleetGrantLaunch.Local(input.Target, device)) { return "scope"; }
                 target = found;
                 if (Machine() is { } machine) { return machine; }
-                if (Placed(found.Session, rootExited).Denied is { } placed) { return placed; }
-                try { if (!sessions.IsFleetWorker(found)) { return "scope"; } }
-                catch (InvalidOperationException) { return "scope"; }
-                // Phase 1 is grantless (owner, Dec 13): a standing worker (#6860) is ended by the agent whose launch started this very process,
-                // or by the Chief, with no flag; any other agent is refused. A lead is never a fleet worker, so only a person ends one.
-                if (input.ChiefOverride == true && !Chief()) { chiefDenied = true; return "person-required"; }
-                if (chiefOverride = oneShot?.Invoke(found.Session) != true)
-                {
-                    if (input.ChiefOverride != true && Launcher(found)) { standingBy = "launcher"; }
-                    else if (input.ChiefOverride == true || Chief()) { standingBy = "chief-override"; }
-                    else { return "standing"; }
-                }
-                // Uncommitted or unpushed work in its folder is never ended over; an unreadable folder counts as pending.
-                return (source.GetForStop(found.Session) ?? (rootExited ? recoverySession : null))?.Cwd is { } cwd
-                    && !(pending ??= (unpushed ?? UnpushedWork.Pending)(cwd)) ? null : "policy";
+                return input.Force != true && (source.GetForStop(found.Session) ?? (rootExited ? recoverySession : null)) is { Status: SessionStatus.Working } busy && !StopService.Recoverable(busy)
+                    ? "working" : null;
             }
             string? Check(GrantStore.State state, bool rootExited = false)
             {
@@ -300,6 +276,16 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             if (!prepared.Usable || denial is not null) { return Refused(denial ?? FleetGrantLaunch.StoreReason(prepared.Problem)); }
             recoverySession = source.GetForStop(target!.Session);
             recovery = recoverySession is { } observed && StopService.Recoverable(observed);
+            // A recovery holds the tree in the session's own launch record; a session with none (a person's, or an unrecorded launch) is
+            // ended by the record path as a forced end instead (terminated, nothing typed).
+            if (recovery && byRecord)
+            {
+                try { recovery = sessions.IsAgentLaunched(target!); }
+                catch (InvalidOperationException) { recovery = false; }
+            }
+            // Past the rule above, an agent's end by the record (agentEnd) is held only while the session is working, and not even then when the
+            // caller said force; nothing is typed into a session that is not idle. A recovery keeps its own path.
+            var forced = byRecord && !recovery && input.Force == true;
             var heldBefore = false;
             bool Dispatch(int pid, DateTimeOffset at, bool rootExited)
             {
@@ -343,7 +329,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             var result = await stops.StopAuditedAsync(new() { Id = target!.Session, Request = input.Request.ToString() },
                 (pid, at) => Dispatch(pid, at, false), principal: principal, onReplay: () => replayed = true,
-                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void);
+                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery);
             var uncertainRecovery = recovery && intent is not null && result.Outcome != StopOutcome.Ended;
             var reason = uncertainRecovery ? denial == "audit-unavailable" ? denial : "still-running"
                 : denial ?? (result.Outcome == StopOutcome.Confirm || result.Reason == StopService.ComposerRefusal ? "person-required"

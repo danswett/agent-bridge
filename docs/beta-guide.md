@@ -319,12 +319,11 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
 
    An agent cannot use the person `session.stop` path. `fleet.end` requires an authorized,
    live depth-zero `read+reply+launch` caller, `agents.enabled`, the host's `launch.enabled`,
-   allowed workspace and caller/target exclusions (`agents.launch.enabled` is not an end gate),
-   normally with a person-issued grant. The local no-grant exception requires the host's
-   exact proof of an agent-started fleet worker (not itself/person-started), its full UUID,
-   and no dirty/unpushed work;
-   MCP `end_agent_session` uses only that narrow local route. Remote ending and errored/hung
-   recovery require a grant; healthy busy sessions still need a person. Unconfirmed is not ended.
+   and `launch.enabled` (`agents.launch.enabled` is not an end gate). Without a grant (owner,
+   Dec 15) it ends any session on the host by its full UUID, whoever started it; a working
+   (mid-turn) one is refused `working` unless `--force` is given, and nothing is typed into a
+   session that is not idle. MCP `end_agent_session` uses only the narrow local route for now.
+   Remote ending requires a grant. Unconfirmed is not ended.
    **Resume remains on HOLD:** leave `agents.resume.roles` absent/empty; no enabling steps
    are authorized. None of this lifts the invitation or diagnostics holds.
 
