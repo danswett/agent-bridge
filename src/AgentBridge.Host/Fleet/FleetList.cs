@@ -465,7 +465,13 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     // Notification only: the required audit append succeeds before this hook or any roster read.
     public Action<string>? AuditFleetList { get; set; }
 
-    public async Task<object?> HandleAsync(IProtocolChannel channel, JsonElement data, CancellationToken ct = default, AgentAuditLog? auditLog = null)
+    // Who reads: an agent connection's credential, or the person in the local app (Chief ruling (A), Dec 15: read-only, the same projection,
+    // include, paging and audit; no write or launch rights). LocalApi decides person; a person read has no credential to complete or keep live.
+    internal sealed record Reader(AgentCredential? Agent, string Principal, string Key);
+    internal const string PersonPrincipal = "person:local";
+
+    public async Task<object?> HandleAsync(IProtocolChannel channel, JsonElement data, CancellationToken ct = default, AgentAuditLog? auditLog = null,
+        bool person = false)
     {
         var laps = new Laps(time ?? TimeProvider.System);
         var mode = "list";
@@ -473,15 +479,15 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         try
         {
             // The audit append is the only disk write a listing makes.
-            AgentCredential caller;
-            try { caller = Authorize(channel, Op, auditLog ?? audit); }
+            Reader caller;
+            try { caller = Authorize(channel, Op, auditLog ?? audit, person); }
             finally { laps.Lap("audit"); }
             // Only include, fresh and page are read; a principal or account in the body is ignored. Names are what a
             // person typed, so they come only when asked for (design §5.8).
             var withNames = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("include", out var inc) && inc.ValueKind == JsonValueKind.String && inc.GetString() == "content";
             // A fresh name fence needs the latest fully published local stream, never a network get.
             using var fresh = RegistryReads.Scope(IsFresh(data));
-            AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
+            AuditFleetList?.Invoke(caller.Principal);
             object? result;
             if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("launchOptions", out var target))
             { mode = "launchOptions"; result = await LaunchOptionsAsync(data, target, caller, ct); }
@@ -540,9 +546,10 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     // Only the exact-ID branch routes. An own-account lite match is
     // routing metadata, never roster verification; its distinct trust is for messaging only.
-    public async Task<object?> FindAsync(IProtocolChannel channel, JsonElement data, CancellationToken ct = default, AgentAuditLog? auditLog = null)
+    public async Task<object?> FindAsync(IProtocolChannel channel, JsonElement data, CancellationToken ct = default, AgentAuditLog? auditLog = null,
+        bool person = false)
     {
-        var caller = Authorize(channel, FindOp, auditLog ?? audit);
+        var caller = Authorize(channel, FindOp, auditLog ?? audit, person);
         var discovery = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("displayRole", out _) ? ReadDiscovery(data) : null;
         var sessionId = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("sessionId", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
         // A role is checked here with the other selectors; its seat is read only once every other input has passed.
@@ -559,7 +566,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 throw new InvalidOperationException($"refused: fleet.find sessionId {target}: machine must be an exact device ID");
             }
         }
-        AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
+        AuditFleetList?.Invoke(caller.Principal);
         TimeSpan? wait = null;
         if (data.TryGetProperty("waitMs", out var w))
         {
@@ -627,7 +634,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                         }
                         else { await UntilGone((LookupRetryDelay ?? Task.Delay)(TimeSpan.FromSeconds(1 << attempt), gone.Token)); }
                         // A credential revoked or ended during backoff gets no further reads.
-                        if (!credentials!.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
+                        if (caller.Agent is { } agent && !credentials!.IsLive(agent)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
                         continue;
                     }
                     outcome = e.Message switch
@@ -739,8 +746,20 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     // Verified or not, a reader may only refuse on it, never allow (docs/design/session-role.md).
     static string? RoleTrust(FleetMachine machine, string? role) => role is null ? null : machine.Verified ? "verified" : "untrusted";
 
-    AgentCredential Authorize(IProtocolChannel channel, string op, AgentAuditLog? auditLog)
+    Reader Authorize(IProtocolChannel channel, string op, AgentAuditLog? auditLog, bool person = false)
     {
+        if (person)
+        {
+            if (!PlatformSupported) { throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
+            // Audited as every agent read is: the attempt is written before any roster read, or the read is refused.
+            var entry = new AgentAuditEntry("local", Guid.NewGuid().ToString("D"), PersonPrincipal, [], op, "fleet", "attempted");
+            bool written;
+            try { written = (auditLog ?? audit)?.Append(entry) == true; }
+            catch (Exception) { written = false; }
+            if (!written) { throw new InvalidOperationException($"refused: {op} could not be audited"); }
+            if (RoutingRoster is null) { throw new InvalidOperationException($"refused: {op} has no session registry on this host"); }
+            return new(null, PersonPrincipal, PersonPrincipal);
+        }
         credentials?.CheckScriptOperation(channel, op);
         if (credentials is null || !PlatformSupported) { throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
         if (credentials.Of(channel) is not { } caller)
@@ -753,15 +772,19 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         }
         LocalApi.AuditAgentAction(credentials, caller, op, "fleet", "attempted", auditLog);
         if (RoutingRoster is null) { throw new InvalidOperationException($"refused: {op} has no session registry on this host"); }
-        return caller;
+        return new(caller, credentials.PrincipalOf(caller), caller.Id);
     }
 
-    object Complete(AgentCredential caller, object result) { credentials!.CompleteFleetRead(caller, result); return result; }
+    object Complete(Reader caller, object result)
+    {
+        if (caller.Agent is { } agent) { credentials!.CompleteFleetRead(agent, result); }
+        return result;
+    }
 
     async Task<FleetRosterSnapshot> ReadAsync(CancellationToken ct) => RoutingRoster is IScopedFleetRoster scoped ? await scoped.ReadDisplayAsync(ct)
         : new FleetRosterSnapshot("", await RoutingRoster!.ReadAsync(ct));
 
-    async Task<object> ListAsync(bool withNames, AgentCredential caller, Laps laps, CancellationToken ct)
+    async Task<object> ListAsync(bool withNames, Reader caller, Laps laps, CancellationToken ct)
     {
         var snapshot = await ReadAsync(ct);
         laps.Lap("read");

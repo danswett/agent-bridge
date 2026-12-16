@@ -114,34 +114,47 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => opened.Contains("new-1"), "the new session's card to open");
     }
 
-    // ACP pilot: the Headless tick shows only while the host offers it, for a new Copilot session. It sends headless only when ticked, never
-    // into a new worktree (the host refuses that), and is off again after a launch.
+    // The Headless tick shows only while the host offers it, for a new Copilot session in a plain workspace: a new worktree hides it and is
+    // launched as a console session. Owner decision (Dec 15): ticked by default, and ticked again after a launch starts.
     [Fact]
-    public async Task The_headless_tick_follows_the_host_and_sends_headless_only_when_ticked_into_a_plain_workspace()
+    public async Task The_headless_tick_is_ticked_by_default_follows_the_host_and_hides_for_a_new_worktree()
     {
         Assert.False(launch.ShowHeadless);
+        Assert.True(launch.Headless);
         options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
         await launch.RefreshAsync();
-        Assert.True(launch.ShowHeadless);
         ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
         Assert.False(launch.ShowHeadless);
-        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Headless = true; launch.Prompt = "go"; launch.Launch(); });
-        Assert.Contains("not a new worktree", launch.Problem);
-        Assert.Empty(Sent());
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        Assert.False(launch.ShowHeadless); // the first workspace is a new worktree
+        Assert.Null(launch.Settings().Headless);
 
-        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Launch(); });
+        Assert.True(launch.ShowEffort); // a console launch into the new worktree keeps its effort
+
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Effort = Pick(launch.Efforts, "high"); });
+        Assert.Contains(nameof(launch.ShowHeadless), changed);
+        // Ticked, the effort is hidden and not sent (the headless runtime applies only the model); unticked, it is back as picked.
+        Assert.False(launch.ShowEffort);
+        Assert.Null(launch.Settings().Effort);
+        ui.Post(() => launch.Headless = false);
+        Assert.True(launch.ShowEffort);
+        Assert.Equal("high", launch.Settings().Effort);
+        Assert.Contains(nameof(launch.ShowEffort), changed);
+        ui.Post(() => { launch.Headless = true; launch.Prompt = "go"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         var sent = Assert.Single(Sent());
         Assert.True(sent.GetProperty("headless").GetBoolean());
         Assert.Equal("plain", sent.GetProperty("workspace").GetString());
-        Assert.False(launch.Headless);
+        Assert.True(launch.Headless);
         ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
         Assert.False(launch.ShowHeadless);
         Assert.Null(launch.Settings().Headless);
     }
 
-    // #7218 gpt F2: a headless session takes no agent launch scope (the host refuses one). With both host switches on, ticking Headless hides
-    // the default-ticked May start agents and sends no agentScope; unticking Headless shows it again, still ticked.
+    // #7218 gpt F2: a headless session takes no agent launch scope (the host refuses one). With both host switches on, Headless (ticked by
+    // default, Dec 15) hides the default-ticked May start agents and sends no agentScope; unticking Headless shows it again, still ticked.
     [Fact]
     public async Task Headless_hides_may_start_agents_and_sends_no_agent_scope_when_both_switches_are_on()
     {
@@ -150,13 +163,12 @@ public sealed class LaunchTests : IAsyncLifetime
         var changed = new List<string?>();
         launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
-        Assert.True(launch.ShowMayStartAgents);
+        Assert.True(launch.Headless);
+        Assert.False(launch.ShowMayStartAgents);
         Assert.True(launch.MayStartAgents);
 
-        ui.Post(() => launch.Headless = true);
-        Assert.False(launch.ShowMayStartAgents);
-        Assert.Contains(nameof(launch.ShowMayStartAgents), changed);
         ui.Post(() => launch.Headless = false);
+        Assert.Contains(nameof(launch.ShowMayStartAgents), changed);
         Assert.True(launch.ShowMayStartAgents);
         Assert.True(launch.MayStartAgents);
 
@@ -577,6 +589,27 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.ShowResend, "the failure");
         Assert.False(launch.MayStartAgents);
         Assert.False(Assert.Single(Sent()).TryGetProperty("agentScope", out _));
+    }
+
+    // #7636 follow-up: a refused ticked launch (a full headless store, before the host's options catch up) leaves Headless unticked, so the
+    // next press is typed; a start ticks it again.
+    [Fact]
+    public async Task A_refused_headless_launch_unticks_headless_so_the_next_press_is_typed()
+    {
+        options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        Assert.True(launch.ShowHeadless);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "the headless launch store has no room");
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.False(launch.Headless);
+
+        outcome = _ => new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.False(Sent()[^1].TryGetProperty("headless", out _));
+        Assert.True(launch.Headless);
     }
 
     [Fact]

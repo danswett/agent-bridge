@@ -140,8 +140,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (requests is null) { return Refuse("audit-unavailable"); }
             // Fence the original auto request before observing targets; a repeat never chooses another host.
             var held = requests.Enqueue(key, JsonSerializer.Serialize(input, ProtocolJson.Options));
-            if (held.Status != EnqueueStatus.Added)
-            { return Refuse(held.Status == EnqueueStatus.Full ? "duplicate-store-full" : "duplicate-id"); }
+            if (held.Status != EnqueueStatus.Added) { return Refuse("duplicate-id"); }
             reserved = true;
             var account = link.Account;
             var self = link.Self;

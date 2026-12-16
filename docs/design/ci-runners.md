@@ -3,8 +3,9 @@
 Windows main product pushes require `[self-hosted, windows, x64, ab-ci, ab-ci-main]`;
 same-repository PR Windows shards require the disjoint `ab-ci-pr` label only while
 `AB_CI_PR_SHARDS` is `true`: with `AB_CI_RUNNER_POOLS` on, whichever shards the PR pool's idle runners
-admit, lightest first like a push; with it off, shards 8-9 (of nine). Other PR shards, forks, manual runs,
-Arm64 and app jobs stay hosted; `AB_CI_SELF_HOSTED` not `true` sends everything hosted.
+admit, lightest first like a push; with it off, shards 8-9 (of nine). A release dispatch of main with `use_ab_ci`
+(on by default) takes the [release pool](#release-pool-ab-ci-release) instead. Other PR shards, forks, other manual runs, Arm64 and app jobs stay hosted;
+`AB_CI_SELF_HOSTED` not `true` sends everything hosted.
 
 Main push planning and Merge rule's main-sourced backstop also use `ab-ci-main`
 ([control-plane priority](https://github.com/danswett/agent-bridge/issues/6146)), independently of
@@ -55,7 +56,7 @@ or set it to `false`; already queued jobs retain their selected runner.
 On a push to main, with `AB_CI_SELF_HOSTED` and `AB_CI_LINUX_PRODUCT` both `true`, `light-node`, `light-dotnet` and
 `light-pwa` run on `[self-hosted, linux, x64, ab-ci-linux]` (Engineering ruling, Dec 14). They sat up to 26 minutes in
 the hosted queue during a merge burst, on R0's path. Every pull request, fork and dispatched run keeps them on
-`ubuntu-latest`, and `ha-integration` always stays hosted: it runs Docker, which these runners don't offer.
+`ubuntu-latest` (a release dispatch with `use_ab_ci` takes the release pool, below), and `ha-integration` always stays hosted: it runs Docker, which these runners don't offer.
 They hold no secret beyond the read-only `github.token` and run only main's code.
 Each sets npm's, NuGet's and .NET's folders under `RUNNER_TEMP` and cleans its workspace first, restores NuGet through
 the runner's mirror and stops its build servers last, as product's self-hosted legs do (`CachePolicy`).
@@ -93,7 +94,7 @@ with warnings for unavailable inventory.
 
 Each VM takes at most `AB_CI_PER_VM_CAP` (default 3, 1-16) CI jobs at once, Windows and Linux together. The check admits,
 per VM named in a Windows runner's name (`ab-ci-vmN-*`), at most the cap minus that VM's busy runners of any pool, Linux
-(`ab-ci-linux-vmN-*`) included; Linux shards then take only what the VM has left after those busy runners and the Windows
+(`ab-ci-linux-vmN-*`) and release (`ab-ci-rel-vmN-*`, `ab-ci-rel-linux-vmN-*`) included; Linux shards then take only what the VM has left after those busy runners and the Windows
 shards just admitted (#7594: one VM's Linux runners timed out Host.Tests beside its Windows runners). A main push with static
 shard lists skips this check (#7498), so a pull request's Linux shards cannot shut a push out. Above about 3 jobs on
 one VM, a shard took about twice as long as hosted (Dec 14, 683 shards: `Chief\builder-status\CI-SPEED-20261213.txt`).
@@ -158,6 +159,24 @@ To take a Windows runner out of rotation, the owner/SRE removes its `ab-ci` labe
 Both the capacity check and job labels require it. Keep the pool labels disjoint
 when returning a runner. For Linux, remove `ab-ci-linux` instead.
 No machine is hardcoded; the inventory is GitHub's.
+
+### Release pool (ab-ci-release)
+
+Release dispatches (`release=dev|train` or `critical-release`) queued for hosted runners behind PR and main CI, so the
+Chief and owner approved a pool only they use. Windows runners `ab-ci-rel-vmN-*` carry `[self-hosted, windows, x64,
+ab-ci-release]` and Linux runners `ab-ci-rel-linux-vmN-*` carry `[self-hosted, linux, x64, ab-ci-release]`, with no
+`ab-ci`, `ab-ci-main`, `ab-ci-pr` or `ab-ci-linux` label: `ab-ci-smoke.yml` (bare `ab-ci`) and every push and pull
+request never select them, and `runner-pool` never admits them. A dispatch takes the pool only with the boolean input
+`use_ab_ci` ticked (the routing guard's one alternative; on by default, and `publish-pending`'s train sets it) and
+`AB_CI_SELF_HOSTED` `true`; otherwise the run is all hosted. Then `plan`, `product-complete` and every Windows product
+shard run on the Windows runners, with no idle check (the run skips `runner-pool` and `main-spill`) or per-VM cap (a shard
+queues for the pool, never falls back to hosted or `ab-ci-main`), and `light-node`, `light-dotnet` and `light-pwa` on the
+Linux runner, whatever `AB_CI_LINUX_PRODUCT` says. The Ubuntu product shards, Windows on Arm, `ha-integration`, the app
+jobs, the gates, `sign`, `publish`, `attest`, `relay-image-sarif` and `ring-drift` stay hosted: what ships, and the
+signing identity, are built and held only on fresh machines. The runners need what `ab-ci-main` and `ab-ci-linux` have
+(`gh`, Git's bash, `AGENT_BRIDGE_NUGET_SOURCE`). To take one out of rotation, remove its `ab-ci-release` label. With none
+online a ticked dispatch waits, the train's too: cancel it and dispatch `dev` without `use_ab_ci`. They run on the same
+VMs as the other pools, so a busy release runner counts against its VM's `AB_CI_PER_VM_CAP`.
 
 ## Owner enablement and rollback checklist
 
