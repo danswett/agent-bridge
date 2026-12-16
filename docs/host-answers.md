@@ -904,7 +904,15 @@ In order, for every answer:
    recording the outcome, a resend of that request within 15 minutes is `unconfirmed`:
    keys may have gone, and the host must not say it refused or type them again.
    A failed write is retryable: it refuses that request, the next one re-reads the file and keeps every
-   claim held in memory, and only a corrupt file latches refusal until restart. The ledger's
+   claim held in memory. A file that is not a ledger this build can read (not JSON, an unknown
+   version, an invalid entry) is different: it refuses every answer on every session, each
+   question reading `answerAtMachine`, and a restart does not clear it, because the next start
+   reads the same file and refuses again (#7828). The host log names the file ("the record of
+   answers already typed (...) could not be read, so nothing is typed"). The file is left byte for
+   byte as it is, on purpose: an unknown version may be a newer build's ledger after a rollback,
+   and nothing in it is guessed. Until it is repaired or taken away by hand nothing is typed from
+   another device; taking it away forgets every claim in it, so a prompt that was claimed and
+   perhaps half typed could then be answered a second time. The ledger's
    refusal reasons can name a question's label or field names (never answer text), and its folder's
    ACL lets the Codex sandbox group read it; the ledger holds no answer's words. Each claim and
    receipt keeps the sender, session and question it was admitted for (step 3), and a claim keeps
