@@ -15,6 +15,7 @@ struct ConnectionView: View {
     @State private var deviceName: String
     @State private var profile: String
     @State private var copiedCode = false
+    @AppStorage(AppAppearance.preference) private var appearance = AppAppearance.system.rawValue
     @AppStorage("bridge.reading.showDetails") private var showDetails = true
 
     init(store: BridgeStore) {
@@ -103,6 +104,7 @@ struct ConnectionView: View {
                         Text("Only session counts and the update time are shared. Counts refresh while the app is open and expire after five minutes. Start a Live Activity when sessions are connected.")
                     }
                 #endif
+                AppearanceSettings()
                 Section("Reading") {
                     Toggle("Show reasoning and tool history", isOn: $showDetails)
                 }
@@ -143,8 +145,9 @@ struct ConnectionView: View {
             .navigationTitle("Connection")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
+        .preferredColorScheme(AppAppearance.saved(appearance).scheme)
         #if os(macOS)
-        .frame(minWidth: 480, idealWidth: 540, minHeight: 560, idealHeight: 700)
+            .frame(minWidth: 480, idealWidth: 540, minHeight: 560, idealHeight: 700)
         #endif
     }
 
