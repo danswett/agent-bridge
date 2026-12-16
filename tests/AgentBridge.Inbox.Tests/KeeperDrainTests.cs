@@ -23,11 +23,11 @@ public sealed class KeeperDrainTests : IDisposable
     KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
         KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
 
-    Envelope E(string session = "ls")
+    Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary)
     {
         var bytes = Encoding.UTF8.GetBytes("hi " + ++seq);
         return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, Verb.Append, MessageClass.Normal,
-            Schedule.NextEligibleBoundary, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            schedule, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
             new(OriginKind.Agent, "pc", "s1"));
     }
 
@@ -55,9 +55,10 @@ public sealed class KeeperDrainTests : IDisposable
         using var drain = Drain(Store())!;
         await drain.StartAsync();
         var q = Guid.NewGuid();
+        (runtime.Boundary, runtime.Query) = (false, true); // as ACP: prompts are next-turn only; an answer has no schedule capability to need
         runtime.Open.Add(q);
         var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        var a = Admit(host, E());
+        var a = Admit(host, E(schedule: Schedule.NextTurn));
         var pass = drain.DrainAsync();
         await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var (answer, closed) = (Admit(host, Answer(q)), Admit(host, Answer(Guid.NewGuid())));
@@ -473,6 +474,7 @@ public sealed class KeeperDrainTests : IDisposable
         public TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int FailNegotiations;
         public bool Query;
+        public bool Boundary = true; // off: next-eligible-boundary unsupported, as ACP declares it
         public int FailQueries;
         public int Sends(Guid id) { lock (sends) { return sends.GetValueOrDefault(id); } }
         public readonly HashSet<Guid> Open = [];
@@ -480,7 +482,7 @@ public sealed class KeeperDrainTests : IDisposable
         public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Interlocked.Decrement(ref FailNegotiations) >= 0
             ? Task.FromException<Negotiation>(new IOException("runtime not ready"))
             : Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
-            .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>(Open))));
+            .Where(c => (Query || c != Cap.DurableIngestionQuery) && (Boundary || c != Cap.NextEligibleBoundary)).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>(Open))));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
             lock (sends) { sends[e.Fields.OperationId] = sends.GetValueOrDefault(e.Fields.OperationId) + 1; Order.Add(e.Fields.OperationId); }

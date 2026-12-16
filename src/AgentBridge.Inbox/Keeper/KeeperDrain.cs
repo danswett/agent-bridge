@@ -61,7 +61,8 @@ public sealed class KeeperDrain : IDisposable
         // #7218 F1: a running pass can wait long on one admission (ACP holds a prompt until the running turn ends), so a call meanwhile persists
         // the progress of work already handed off now; the pass's own claim is live and skipped. Headless ask_user Q2: that call also dispatches
         // queued answers, since the turn holding the prompt may be waiting on one of them (contract §2: answers go ahead of blocked next-turn appends).
-        if (pass.CurrentCount == 0 && await ReconcileAsync(ct)) { await AnswersAsync(ct); }
+        // Answers never wait on reconciliation: each is fenced to its own open question, and a retained uncertain claim is never queued.
+        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); await AnswersAsync(ct); }
         while (Volatile.Read(ref again) == 1 && await pass.WaitAsync(0, ct))
         {
             try
@@ -70,8 +71,9 @@ public sealed class KeeperDrain : IDisposable
                 Fault?.Invoke();
                 // Retained claims the start could not reconcile (its negotiation or a query failed) are retried first; an unreachable runtime
                 // hands nothing off this pass, so a later pass retries both.
-                if (!await ReconcileAsync(ct)) { continue; }
+                var reconciled = await ReconcileAsync(ct);
                 await AnswersAsync(ct);
+                if (!reconciled) { continue; }
                 foreach (var id in Queued(answers: false))
                 {
                     ct.ThrowIfCancellationRequested();
