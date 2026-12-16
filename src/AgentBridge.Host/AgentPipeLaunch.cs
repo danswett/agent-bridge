@@ -180,7 +180,8 @@ public sealed class AgentPipeLaunch
         // Ungranted (restrictions off): FleetGrantLaunch.Subject already checked the credential and dispatch checks the workspace.
         if (!ungranted && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
-        if (ungranted && request.Agent is not null && !approved.Contains(request.Workspace, StringComparer.Ordinal))
+        // A resume reopens in the session's own folder, which the launch service holds to an approved workspace.
+        if (ungranted && request.Agent is not null && request.Resume is null && !approved.Contains(request.Workspace, StringComparer.Ordinal))
         { throw new FleetLaunchDenied("workspace"); }
         if (ungranted ? request.Agent is null
             : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
@@ -204,7 +205,7 @@ public sealed class AgentPipeLaunch
             {
                 EnqueueStatus.Conflict => "requestReused: this request id was used already for a different launch; nothing was launched",
                 EnqueueStatus.Used => "requestUsed: this request id was used already and its outcome is no longer kept; it is not launched again",
-                _ => "busy: too many launch requests are kept on this machine; try again in a moment",
+                _ => "the launch request id is not valid; nothing was launched",
             });
         }
         var verdict = ungranted ? gate.CheckPolicy() : gate.CheckLaunch(principal, request.Request, binding);

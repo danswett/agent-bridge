@@ -151,6 +151,25 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(FleetLaunchCommands.FollowWait + AgentBridge.Host.Lite.FleetRemoteLaunchSender.RequestWait, channel.Timeouts[FleetLaunchCommands.WatchOp]);
     }
 
+    // Owner (Dec 15): --resume reopens a stored session in its own folder: no --workspace, and --name is optional (never a fleet name).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Resume_sends_the_session_with_no_workspace_and_refuses_one_given(bool withWorkspace)
+    {
+        var resumed = Guid.NewGuid().ToString("D");
+        string[] flags = ["fleet", "launch", "--request", Request.ToString(), "--agent", "claude", "--permissions", "ask", "--resume", resumed,
+            .. withWorkspace ? new[] { "--workspace", "repo" } : []];
+        FleetLaunchInput? sent = null;
+        var result = await Run(flags, (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty, Generation = 0, Caps = null, Usage = null }) : new { }, ProtocolJson.Options));
+        });
+        if (withWorkspace) { Assert.Equal((2, (FleetLaunchInput?)null), (result.Exit, sent)); return; }
+        Assert.Equal((resumed, "", "resume " + resumed), (sent!.Resume, sent.Workspace, sent.Name));
+    }
+
     [Theory]
     [InlineData(true, 7)]
     [InlineData(false, 7)]
@@ -1185,5 +1204,36 @@ public sealed class FleetLaunchCommandsTests
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
         Assert.False(result.Json.TryGetProperty("remaining", out _));
         Assert.DoesNotContain("fixture-secret-do-not-print", result.Error);
+    }
+
+    // Chief P0 (Dec 14): a fleet launch, targeted or local, the host's grant paths do not take (here a host CLI caller) comes back refused, read as a
+    // receipt (no JsonException, exit 5), and nothing starts on the host it reached.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task A_fleet_launch_from_a_caller_the_grant_paths_skip_is_refused_and_starts_nothing_locally(bool grantless, bool targeted)
+    {
+        var launcher = new CountingLauncher();
+        var host = LocalApi.Handler(new SessionService(null!, new MachineInfo("machine1", "Test", "windows", "0.1.0"), launcher: launcher),
+            null!, new FixedCallerGuard(new Caller(CallerKind.HostCli, "fixture")));
+        var flags = grantless ? Flags.Select(f => f == Grant.ToString() ? Guid.Empty.ToString() : f).ToArray() : Flags;
+        var result = await Run(targeted ? [.. flags, "--target", new string('b', 32)] : flags, async (op, data) => op is Ops.Hello or AgentProtocol.Hello
+            ? JsonSerializer.SerializeToElement(new { })
+            : JsonSerializer.SerializeToElement(await host(null!, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options));
+
+        Assert.Equal(5, result.Exit);
+        Assert.Equal(("refused", "scope"), (result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("reason").GetString()));
+        Assert.DoesNotContain("JsonException", result.Error);
+        Assert.Equal(0, launcher.Calls);
+    }
+
+    sealed class CountingLauncher : ISessionLauncher
+    {
+        public int Calls;
+        public bool Available => true;
+        public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default)
+        { Calls++; return Task.FromResult(new LaunchResult(LaunchOutcome.Started)); }
     }
 }

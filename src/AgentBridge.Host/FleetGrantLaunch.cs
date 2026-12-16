@@ -19,7 +19,10 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     // Omitted when null, so a launch without one binds and serializes exactly as before.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SeatRole = null,
     // A headless Copilot worker (docs/design/session-adoption.md section 4): ungranted, plain workspace only. Omitted when null.
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Headless = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Headless = null,
+    // A stored session to reopen in its own folder (owner, Dec 15, Phase 1): ungranted only; no workspace, fleet name, role or end-when-idle.
+    // Refused only while it is live. Omitted when null, so a launch without one binds and serializes exactly as before.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Resume = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -82,7 +85,10 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)) { throw new FleetLaunchDenied("bad-argument"); }
         var input = data.Deserialize<FleetLaunchInput>(Json);
         if (input is null || input.Version != 1 || input.Request == Guid.Empty || input.WatchUntil is not null && input.Grant != Guid.Empty
-            || string.IsNullOrWhiteSpace(input.Name) || string.IsNullOrWhiteSpace(input.Workspace)
+            || string.IsNullOrWhiteSpace(input.Name) || input.Resume is null && string.IsNullOrWhiteSpace(input.Workspace)
+            || input.Resume is not null && (input.Grant != Guid.Empty || input.Workspace.Length != 0 || input.Isolated || input.Headless is not null
+                || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null
+                || input.Resume.Length is 0 or > 128 || input.Resume.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
             || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
@@ -130,7 +136,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 Admission(context, session);
             }
             return context with { Request = new LaunchRequest { Request = input.Request.ToString("D"), Agent = input.Agent,
-                Workspace = input.Workspace, FleetName = input.Name, Model = input.Model, Effort = input.Effort, Context = input.Context,
+                Workspace = input.Resume is null ? input.Workspace : null, FleetName = input.Resume is null ? input.Name : null, Resume = input.Resume,
+                Model = input.Model, Effort = input.Effort, Context = input.Context,
                 Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
                 DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
                 FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole,
@@ -213,6 +220,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || context.Ungranted && input.Agent == "agency" && input.LaunchProfile is { } profile
                 && inbound?.Profiles.Contains(profile, StringComparer.Ordinal) != true
             || settings.Agents.Excludes(session)
+            // The session to resume (owner, Dec 15) is held to the person's exclusions too.
+            || input.Resume is { } resumed && settings.Agents.Excludes(resumed)
             || settings.Agents.ExcludedWorkspaces.Contains(input.Workspace)) { throw new FleetLaunchDenied("scope"); }
         if (!Local(input.Target, device)) { throw new FleetLaunchDenied("target-offline"); }
         return settings;

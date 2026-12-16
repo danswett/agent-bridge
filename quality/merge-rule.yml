@@ -12,11 +12,18 @@ base: main
 # WHOLE is additions + deletions in the merge-base...head comparison, not commit totals.
 # Non-sensitive trial to Dec 8; Quality's decision changes only these values.
 size_cap:
-  # Owner Dec 10 07:1x PT (card): fix rounds on PRs already open may reach 600 WHOLE; new sensitive PRs stay at 460 by builder packet.
-  sensitive: { soft: 400, hard: 600 }
+  # Owner Dec 15 17:2x PT (Chief S54 m166, size-cap analysis): sensitive hard cap 600 -> 520, builder target 460; PRs open at that ruling over 520 are grandfathered below at their current head.
+  sensitive: { soft: 400, hard: 520 }
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 7566, head: 074ae9f4ddc9bb97ead75f8f5bcd46482611bc17, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 563 WHOLE, exact head only, void on growth" }
+    - { pr: 6292, head: f39ec37dfd34ec1432ecca5b9604fec2a1b32ad2, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 560 WHOLE, exact head only, void on growth" }
+    - { pr: 5860, head: 4ebdeea9123b545701dc4c3b81ce481e14e1c94a, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 558 WHOLE, exact head only, void on growth" }
+    - { pr: 4493, head: 7e2ecfcbfe6c41d5a04d431b791693c5d1965657, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 590 WHOLE, exact head only, void on growth" }
+    - { pr: 2981, head: ab2513a2aa7fb53e66421ba3195fff60215921d6, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 546 WHOLE, exact head only, void on growth" }
+    - { pr: 7772, head: c310c7185c6645b84c3d20c757b34c43c06fbe34, reason: "Chief S54 Dec 15 size grant (relayed by Quality 20:37 PT; replaces the 97553212b grant) for the exact head: pure deletion, +10/-1913 (HA retire H6a: delete the rehearsal soak driver and its host script): 1923 WHOLE, exact head only, void on growth" }
+    - { pr: 7780, head: ab02b56cd16510f0565c81aa81419178e5daeb72, reason: "Chief S54 Dec 15 size grant (relayed by Quality 20:37 PT) for the exact head: pure deletion, +27/-9222 (HA retire: delete the host shadow comparison and its tooling): 9249 WHOLE, exact head only, void on growth" }
     - { pr: 7543, head: 8d44e1afda1141dedc64d40af972753a57fe172e, reason: "Chief S54 05:23 PT Dec 15 size grant for the exact head (sensitive; u69 PR2a: long agent sends go whole as a saved file to a session on this host): 873 WHOLE, exact head only, void on growth" }
     - { pr: 7547, head: dd929ea347b060b000da1d56c21fd72a12ed1dbb, reason: "Chief S54 02:59 PT Dec 15 size grant for the final head (sensitive; both families clean in full; P0 #7455, no split): 934 WHOLE, exact head only, void on growth" }
     - { pr: 7587, head: 6f364d22d64c57d70b0e9640b6337c136704801c, reason: "Chief S54 06:38 PT Dec 15 size grant (re-pointed from 476 WHOLE at 4f7435d3; valid only with both families clean) for the CI fix-round head (machine names out, protocol vectors regenerated; sensitive; #7427 part 1: attribute unlaunched Copilot sessions by process ancestry): 515 WHOLE, exact head only, void on growth" }

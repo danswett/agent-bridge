@@ -13,6 +13,9 @@ public sealed class CardContext
     public Func<string?> MachineName { get; init; } = () => null;
     // Whether a card names its machine: once the app shows more than one.
     public Func<bool> ShowMachine { get; init; } = () => false;
+    // The name the app shows for a machine, by its relay device id or a unique start of it (an agent's message names
+    // its sender's machine by id); null for one it does not know.
+    public Func<string, string?> MachineNameOf { get; init; } = _ => null;
     public Func<string?> ReadOnlyWhy { get; init; } = () => null;
     public Func<bool> ShowDetail { get; init; } = () => true;
     public Func<bool> ReturnSends { get; init; } = () => false;
@@ -128,6 +131,8 @@ public sealed partial class SessionCardViewModel : Observable
     public string AgentName => AgentNames.GetValueOrDefault(session.Agent, "Agent");
     public bool HasDisplayTitle => !string.IsNullOrWhiteSpace(session.DisplayTitle);
     public string Title => HasDisplayTitle ? session.DisplayTitle! : string.IsNullOrWhiteSpace(session.Title) ? "Untitled session" : session.Title;
+    public string? MachineNameOf(string id) => ctx.MachineNameOf(id);
+
     public string Meta => string.Join(" · ", new[] { ctx.ShowMachine() ? ctx.MachineName() : null, AgentName, session.Repository ?? Words.LastSegment(session.Cwd), session.Branch, session.Model }.Where(s => !string.IsNullOrEmpty(s)));
 
     public async Task<string> RenameAsync(string? title, string? initialTitle = null)
@@ -454,15 +459,34 @@ public sealed partial class SessionCardViewModel : Observable
 
     void RefreshPrompt()
     {
+        var shown = Shown();
+        promptSeen = prompts.Observe(shown);
+        prompt = PromptOrigin.Of(shown, promptSeen.Repeat, ctx.MachineNameOf);
+        if (promptSeen.Fresh || promptTurn != shown.Activity.Turn) { promptOpen = false; }
+        promptTurn = shown.Activity.Turn;
+    }
+
+    Session Shown()
+    {
         var shown = session;
         if (string.IsNullOrEmpty(shown.Activity.UserMessage) && stored?.PromptFor(shown.Activity.Turn) is { } held)
         {
             shown = shown with { Activity = shown.Activity with { UserMessage = held.Text, UserMessageFrom = held.From, UserMessageLabel = held.Label } };
         }
-        promptSeen = prompts.Observe(shown);
-        prompt = PromptOrigin.Of(shown, promptSeen.Repeat);
-        if (promptSeen.Fresh || promptTurn != shown.Activity.Turn) { promptOpen = false; }
-        promptTurn = shown.Activity.Turn;
+        return shown;
+    }
+
+    // Bumped when the machines' names change, so history drawn with the old names is drawn again.
+    public int MachineNames { get; private set; }
+
+    // A machine arrived or was named since this card's prompt was read: an agent's message from it names it now. The prompt is not
+    // observed again, which would count it as a repeat.
+    public void MachineNamesChanged()
+    {
+        prompt = PromptOrigin.Of(Shown(), promptSeen.Repeat, ctx.MachineNameOf);
+        MachineNames++;
+        Raise(nameof(MachineNames));
+        foreach (var name in ConversationProperties) { Raise(name); }
     }
 
     void OnStoredChanged() => (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>

@@ -504,6 +504,12 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   or extra fields reject the record. A reader from before them drops the whole health block, so hosts read them now and publish
   them only once `MachineHealth.PublishHostBuild` is turned on in a later release, after every host reads them. `fleet.list`
   carries them in `health`, and its text line appends `<channel>/<arch>` after `minimum=` when the roster has either.
+  Optional `viewOnly` (`{value, observedAt}`) says why the host takes no answers, replies or launches from other devices, as
+  one fixed code: `config` (`readOnly` in its config), `config-problem` (its config could not be read) or
+  `agent-ha-bridge` (agent-ha-bridge runs beside it), as its hello's `readOnly`; absent when it does. Optional
+  `discoveryHeld` (`{value: "held", since, observedAt}`) says its session discovery has been held since `since`, never why
+  (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published dark
+  (`MachineHealth.PublishHostState`) until every host reads them, like `hostChannel`.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

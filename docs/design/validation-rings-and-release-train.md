@@ -367,6 +367,9 @@ timing for now, not its design. With the variable unset, nothing changes.
   --release-train true` (the variable's value) dispatches it at main's head only when that head would pass the guard,
   no release run is going and no train for that head got past the guard (a
   refused one, as when main moved after the check, may go again after an hour); it wakes on its schedule and when CI or Full finishes on main.
+  The train sets `use_ab_ci`, so its plan, Windows product shards, product-complete and light jobs run on the dedicated
+  release pool (`ab-ci-release`, docs/design/ci-runners.md) instead of queueing behind PR and main CI; packing, signing and
+  publishing stay on fresh hosted runners.
 - **The release ring's x64 evidence** (part E; Quality, Dec 15: option (i) strict, critical releases keep the whole
   ring). A main push's plan records `plan-ring` (`whole-ring=true|false`) beside `plan-base`. A `dev` or `train` dispatch's
   plan runs `release-evidence`: an x64 family (product's ubuntu and windows shards, light-node, light-dotnet, light-pwa,

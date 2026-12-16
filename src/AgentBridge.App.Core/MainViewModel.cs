@@ -286,6 +286,19 @@ public sealed partial class MainViewModel : Observable
     // minutes (#1064); there is no banner. The row is drawn again when the hold starts or ends.
     public Machine? MachineOf(string? key) => machines.FirstOrDefault(m => m.Key == (key ?? Machine.LocalKey));
 
+    // The name shown for a machine by its relay device id, or by a start of it of at least 8 characters that only one
+    // machine's id has (an agent's message label cuts the id short); null for one this app does not list.
+    // Each machine's device id and name, as cards last drew agents' messages with them.
+    string? machineNames;
+
+    public string? MachineNameOf(string id)
+    {
+        if (id.Length < 8) { return null; }
+        var named = machines.Select(m => (Id: m.IsLocal ? LocalMachineId : m.Key, m.Name))
+            .Where(m => m.Id is { } i && i.StartsWith(id, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(m.Name)).Take(2).ToList();
+        return named.Count == 1 ? named[0].Name : null;
+    }
+
     // Adds a machine and its cards; on the UI thread.
     public void Add(Machine m)
     {
@@ -403,6 +416,12 @@ public sealed partial class MainViewModel : Observable
 
     void RefreshLabels()
     {
+        var names = string.Join('\n', machines.Select(m => $"{(m.IsLocal ? LocalMachineId : m.Key)}\t{m.Name}"));
+        if (names != machineNames)
+        {
+            machineNames = names;
+            foreach (var c in byId.Values) { c.MachineNamesChanged(); }
+        }
         foreach (var choice in Machines)
         {
             if (choice.Key is null) { choice.Label = "All machines"; choice.Short = "All"; continue; }
