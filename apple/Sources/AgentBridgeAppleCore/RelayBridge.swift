@@ -11,27 +11,58 @@ public struct RelayMachine: Identifiable, Sendable, Equatable {
 
 public enum RelayEvent: Sendable {
     case presence([RelayMachine])
+    case pendingApproval
+}
+
+/// The relay closes the WebSocket directly for these refusals. Match
+/// CloseCodes in Wire.cs to keep the server’s free-form reason off screen.
+public enum RelayCloseError: Int, BridgeFixedSentenceError, Sendable {
+    case protocolError = 4000
+    case authFailed = 4001
+    case proofFailed = 4003
+    case replaced = 4009
+    case tooLarge = 4013
+    case tooManyDevices = 4029
+    case removed = 4030
+
+    public var sentence: String {
+        switch self {
+        case .protocolError: "The relay rejected the app’s connection request."
+        case .authFailed: "The relay rejected your saved sign-in. Sign out and sign in again."
+        case .proofFailed: "The relay couldn’t verify this device’s identity."
+        case .replaced: "Another connection replaced this device’s connection."
+        case .tooLarge: "The relay rejected a message that was too large."
+        case .tooManyDevices: "The account reached its device connection limit. Disconnect another device and try again."
+        case .removed: "This device was removed from the account."
+        }
+    }
 }
 
 enum RelaySocketMessage: Sendable { case text(String), data(Data) }
 
 protocol RelaySocket: Sendable {
+    var closeCode: Int? { get }
     func send(_ message: RelaySocketMessage) async throws
     func receive() async throws -> RelaySocketMessage
     func ping() async throws
     func close() async
 }
 
+extension RelaySocket {
+    var closeCode: Int? { nil }
+}
+
 private actor FoundationRelaySocket: RelaySocket {
     let session: URLSession
     let task: URLSessionWebSocketTask
+    nonisolated var closeCode: Int? { task.closeCode.rawValue }
 
     init(url: URL) {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
         task = session.webSocketTask(with: url)
-        task.maximumMessageSize = 65561
+        task.maximumMessageSize = RelayWire.maximumFrameSize
         task.resume()
     }
 
@@ -310,7 +341,7 @@ public actor RelayBridge {
     private func enqueueControl(_ json: JSONValue) {
         do {
             let data = try JSONEncoder().encode(json)
-            guard data.count <= 4096, let string = String(data: data, encoding: .utf8) else { throw RelayError.invalidMessage }
+            guard data.count <= RelayWire.maximumControlSize, let string = String(data: data, encoding: .utf8) else { throw RelayError.invalidMessage }
             enqueue(.text(string))
         } catch { Task { await finish(error) } }
     }
@@ -336,7 +367,7 @@ public actor RelayBridge {
         sendTail = next
         Task {
             do { try await next.value; queuedSends -= 1 }
-            catch { await finish(error) }
+            catch { await socketFailed(error) }
         }
     }
 
@@ -350,12 +381,16 @@ public actor RelayBridge {
                 case let .data(data): try receiveFrame(data)
                 }
             }
-        } catch { await finish(error) }
+        } catch { await socketFailed(error) }
     }
 
     private func receiveControl(_ text: String) throws {
-        guard text.utf8.count <= 4096 else { throw RelayError.invalidMessage }
+        // Presence can precede ready. Its online and remembered machines
+        // together can exceed the smaller handshake message limit.
+        let size = text.utf8.count
+        guard size <= RelayWire.maximumFrameSize else { throw RelayError.invalidMessage }
         let json = try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+        guard size <= RelayWire.maximumControlSize || json["t"] == .string("presence") else { throw RelayError.invalidMessage }
         switch json["t"]?.string {
         case "challenge":
             guard !proved, !authenticated, let eph = json["eph"]?.string,
@@ -376,10 +411,12 @@ public actor RelayBridge {
             opening = nil
             heartbeat = Task { await keepAlive() }
         case "presence":
-            guard proved, let devices = json["devices"]?.array else { throw RelayError.invalidMessage }
-            let online = Set(devices.compactMap { $0["id"]?.string })
+            guard proved, let devices = json["devices"]?.array, json["pending"] == nil || json["pending"]?.bool != nil else { throw RelayError.invalidMessage }
+            let pending = json["pending"] == .bool(true)
+            let online = pending ? [] : Set(devices.compactMap { $0["id"]?.string })
+            let listed = pending ? [] : devices + (json["known"]?.array ?? [])
             var seen = Set<String>()
-            let machines = try (devices + (json["known"]?.array ?? [])).compactMap { value -> RelayMachine? in
+            let machines = try listed.compactMap { value -> RelayMachine? in
                 guard let id = value["id"]?.string, let name = value["name"]?.string, let kind = value["kind"]?.string,
                       id.count == 32, (try? RelayWire.unhex(id).count) == 16 else { throw RelayError.invalidMessage }
                 guard kind == "host", id != identity.deviceID, seen.insert(id).inserted else { return nil }
@@ -388,7 +425,7 @@ public actor RelayBridge {
             for key in Array(channels.keys) where !online.contains(channels[key]!.peerID) {
                 closeChannel(key, error: RelayError.disconnected)
             }
-            if case .dropped = events?.yield(.presence(machines)) {
+            if case .dropped = events?.yield(pending ? .pendingApproval : .presence(machines)) {
                 throw RelayError.overflow
             }
         case "undeliverable":
@@ -466,8 +503,17 @@ public actor RelayBridge {
             }
         } catch {
             if !Task.isCancelled {
-                await finish(error)
+                await socketFailed(error)
             }
+        }
+    }
+
+    private func socketFailed(_ error: any Error) async {
+        // A write or heartbeat can observe the same closure before receive.
+        if let code = socket.closeCode, let refusal = RelayCloseError(rawValue: code) {
+            await finish(refusal)
+        } else {
+            await finish(error)
         }
     }
 

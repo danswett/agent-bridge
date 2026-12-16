@@ -40,6 +40,12 @@ failure with the original device code until it expires. On iPhone and iPad,
 a sign-in completed in the background waits for the app to return before
 saving the account and connecting.
 
+Connection settings show the relay and each running host separately. A
+signed-in device can still be waiting for approval or have no online hosts.
+If the relay refuses the connection, the app shows a local explanation
+without displaying the server's close reason. Resolve the problem before
+using **Reconnect**.
+
 The app does not install, restart, migrate or reconfigure a local host. Mac/Linux
 hosts currently advertise read-only session capabilities. Actions work only when
 the connected host offers them, such as a capable remote Windows host.
