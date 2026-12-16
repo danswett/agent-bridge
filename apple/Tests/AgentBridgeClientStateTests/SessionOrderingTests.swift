@@ -1,5 +1,6 @@
 import AgentBridgeAppleCore
 @testable import AgentBridgeClientState
+import Foundation
 import Testing
 
 @MainActor private func orderingEntry(_ id: String, updatedAt: String? = nil, host: HostStore? = nil) throws -> SessionEntry {
@@ -31,4 +32,29 @@ import Testing
     let entries = try [orderingEntry("a", host: second), orderingEntry("a", host: first), orderingEntry("b", host: first)]
     let sorted = SessionOrdering.sorted(entries, pinned: [], manualOrder: ["second:a", "first:b", "first:a"], sortOrder: "machine")
     #expect(sorted.map(\.id) == ["first:b", "first:a", "second:a"])
+}
+
+@MainActor @Test func pinningARepeatedSessionIDChangesOnlyTheChosenMachineAndRespectsPreviewMode() throws {
+    let suite = "PinOrdering.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = BridgeStore(listDefaults: defaults)
+    let first = HostStore(id: "first", name: "A", isLocal: false) { throw RelayError.disconnected }
+    let second = HostStore(id: "second", name: "B", isLocal: false) { throw RelayError.disconnected }
+    let a = try orderingEntry("same", host: first)
+    let b = try orderingEntry("same", host: second)
+    store.setListMode(.live)
+    store.togglePin(b.id)
+    #expect(store.pinned == ["second:same"])
+    #expect(store.sorted([a, b]).map(\.id) == [b.id, a.id])
+    store.setListMode(.samples)
+    store.togglePin(a.id)
+    #expect(store.pinned == ["first:same"])
+    store.togglePin(a.id)
+    #expect(store.pinned.isEmpty)
+    store.setListMode(.live)
+    #expect(store.pinned == [b.id])
+    store.togglePin(b.id)
+    #expect(store.sorted([a, b]).map(\.id) == [a.id, b.id])
+    #expect(defaults.stringArray(forKey: "bridge.local.local.pins") == [])
 }

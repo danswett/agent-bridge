@@ -3,6 +3,11 @@ import SwiftUI
 
 struct SessionDetail: View {
     let session: BridgeSession
+    let readTarget: VisibleReply?
+    let onRead: (VisibleReply) -> Void
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.appearsActive) private var activeWindow
+    @State private var replyVisible = false
     var readOnlyReason: String?
     var machineName: String?
     var canAnswer = false
@@ -53,6 +58,16 @@ struct SessionDetail: View {
                 Section("\(session.agent.capitalized) response") {
                     if let response = session.response, !response.isEmpty {
                         BridgeMarkdown(response)
+                            .overlay(alignment: .bottom) {
+                                // The end of a long reply can be well below the viewport.
+                                Color.clear.frame(height: 2)
+                                    .onScrollVisibilityChange { visible in replyVisible = visible }
+                                    .allowsHitTesting(false)
+                            }
+                            .task(id: reading) {
+                                guard let reading, await VisibleReply.waitUntilRead() else { return }
+                                onRead(reading)
+                            }
                     }
                     if session.responseTruncated {
                         Text(session.response?.isEmpty == false ? "Earlier response text was omitted by the host." : "The main agent’s response was omitted by the host’s message limit.")
@@ -149,6 +164,11 @@ struct SessionDetail: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+    }
+
+    private var reading: VisibleReply? {
+        guard phase == .active, activeWindow, replyVisible, selectedDelegate == nil else { return nil }
+        return readTarget
     }
 
     private func selectDelegate(_ id: String) {
