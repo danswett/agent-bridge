@@ -843,7 +843,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    Green evaluator/bot credit is insufficient; missing proof holds the PR.
    Reader requirements below describe policy, not complete technical enforcement.
    - **PR size cap (machine-enforced):** `size_cap` in [`merge-rule.yml`](merge-rule.yml)
-     sets sensitive soft/hard 400/460 and non-sensitive 800/920 WHOLE (trial to Dec 8).
+     sets sensitive soft/hard 400/520 and non-sensitive 800/920 WHOLE (owner Dec 15: sensitive
+     builders target 460 and aim for 250-400; do not split below 200; grants only for
+     deletion-heavy or mechanical changes).
      WHOLE is additions plus deletions against the merge base, including tests/docs/carried
      unmerged work, not per-push totals. Main-merge lines are excluded by the three-dot
      comparison; the body must separate them and readers read the own delta.
