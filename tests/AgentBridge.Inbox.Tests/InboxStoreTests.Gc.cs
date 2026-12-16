@@ -63,43 +63,41 @@ public sealed partial class InboxStoreTests
         Assert.True(s.Outcome(young.Fields.OperationId)!.Value.Acked);
     }
 
-    // One full GC batch of worst-case rows (largest envelope, every revision with the longest reason), then its vacuum step, stays inside the
-    // maintenance WAL reservation; more than a batch is collected across batches, and the store's metadata and outbox are released.
+    // Every GC transaction (each batch and each vacuum step) stays inside the maintenance WAL reservation in the worst layout: largest envelopes,
+    // every revision with the longest reason, written round-robin so each operation's history and outbox rows are spread across the pages every
+    // other operation wrote, and a third of the results left unacknowledged so the vacuum steps must move live pages. Measured per transaction
+    // with no checkpoint in between, so WAL growth is exactly the frames each wrote.
     [Fact]
-    public void Collection_runs_in_batches_inside_the_maintenance_wal_reservation()
+    public void Every_gc_transaction_stays_inside_the_maintenance_wal_reservation_with_interleaved_rows()
     {
         var loose = StoreLimits.Default with { Wal = 1L << 30, WalBackpressure = 1L << 30, CheckpointAbove = 1L << 30, SessionBytes = 64L << 20 };
         using var s = Open(limits: loose);
-        var reason = new string('r', InboxStore.MaxReasonBytes);
-        var k = InboxStore.MaxEnvelopeBytes;
-        void Settle(int i, bool worst)
+        var (reason, k, n) = (new string('r', InboxStore.MaxReasonBytes), InboxStore.MaxEnvelopeBytes, 12 * InboxStore.GcBatch);
+        var ops = new List<Envelope>();
+        for (var i = 0; i < n; i++)
         {
             var e = E(i + 1, session: $"s{i % 4}");
-            if (worst)
-            {
-                while (R(s, e = Envelope.Create(e.Fields with { CorrelationId = new string('c', k) }, e.Origin)) is not "ok" and var why)
-                { Assert.Equal("field-too-long", why); k -= 8; }
-            }
-            else { Assert.Equal("ok", R(s, e)); }
-            var id = e.Fields.OperationId;
-            for (var revision = 1; revision < InboxStore.MaxRevisions; revision++)
-            {
-                var next = revision + 1 < InboxStore.MaxRevisions ? new Receipt(S.Queued, true, reason) : new Receipt(S.Processed, false, reason);
-                Assert.Null(s.Transition(id, revision, next));
-            }
-            Assert.True(s.AckOutcome(id, e.Fingerprint, InboxStore.MaxRevisions));
+            while (R(s, e = Envelope.Create(e.Fields with { CorrelationId = new string('c', k) }, e.Origin)) is not "ok" and var why)
+            { Assert.Equal("field-too-long", why); k -= 8; }
+            ops.Add(e);
         }
-        for (var i = 0; i < InboxStore.MigrationBatch; i++) { Settle(i, true); }
+        for (var revision = 1; revision < InboxStore.MaxRevisions; revision++)
+        {
+            var next = revision + 1 < InboxStore.MaxRevisions ? new Receipt(S.Queued, true, reason) : new Receipt(S.Processed, false, reason);
+            foreach (var e in ops) { Assert.Null(s.Transition(e.Fields.OperationId, revision, next)); }
+        }
+        for (var i = 0; i < n; i++) { if (i % 3 != 2) { Assert.True(s.AckOutcome(ops[i].Fields.OperationId, ops[i].Fingerprint, InboxStore.MaxRevisions)); } }
         now += InboxStore.Retention;
         s.Pragma("wal_checkpoint(TRUNCATE)");
         var wal = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single() + "-wal";
-        Assert.Equal(InboxStore.MigrationBatch, s.Collect());
-        Assert.InRange(new FileInfo(wal).Length, 1, InboxStore.MaintenanceWal);
-
-        var more = 2 * InboxStore.MigrationBatch + 3;
-        for (var i = 0; i < more; i++) { Settle(InboxStore.MigrationBatch + i, false); }
-        now += InboxStore.Retention;
-        Assert.Equal(more, s.Collect());
-        Assert.Equal((0L, 0), (s.Usage().Metadata, s.Outbox(0).Count));
+        var (last, steps) = (0L, new List<(string Point, long Bytes)>());
+        s.Fault = point => { var size = new FileInfo(wal).Length; steps.Add((point, size - last)); last = size; };
+        var collected = s.Collect();
+        s.Fault = null;
+        Assert.Equal(n - n / 3, collected);
+        Assert.Equal(collected / InboxStore.GcBatch, steps.Count(x => x.Point == "gc-batch"));
+        Assert.Contains(steps, x => x.Point == "gc-vacuum" && x.Bytes > 0);
+        Assert.All(steps, x => Assert.InRange(x.Bytes, 0, InboxStore.MaintenanceWal));
+        Assert.Equal((n / 3 * InboxStore.MetaPerOp, n / 3 * InboxStore.MaxRevisions), (s.Usage().Metadata, s.Outbox(0).Count));
     }
 }

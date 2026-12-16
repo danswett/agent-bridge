@@ -6,26 +6,29 @@ namespace AgentBridge.Inbox.Store;
 public sealed partial class InboxStore
 {
     internal static readonly TimeSpan Retention = TimeSpan.FromHours(24);
-    // One idle incremental vacuum step: 128 pages (512 KiB) freed from the file's end; moving the live pages it finds there, with their parent
-    // and pointer-map pages, stays inside the maintenance WAL reservation (pinned by a test).
-    internal const int VacuumPages = 128;
+    // Each GC transaction must fit the 2 MiB maintenance WAL reservation (§4), so both are bounded by the pages they can dirty, not by rows.
+    // A collected operation's rows are not clustered: its revisions and outbox rows were written interleaved with every other operation's, so
+    // each can sit on its own table page (12 history and 12 outbox pages, plus its operations, receipts, keeper and index entries and their
+    // free-list bookkeeping). 8 operations dirty at most about 300 pages (1.2 MiB). A vacuum step of 64 pages moves at most 64 live pages from
+    // the file's end, each with its parent, pointer-map and free-list pages. Both are pinned by an interleaved worst-case test.
+    internal const int GcBatch = 8, VacuumPages = 64;
 
     static string Due => $"SELECT r.op FROM receipts r JOIN receipt_history h ON h.op = r.op AND h.revision = r.revision" +
         $" WHERE r.acked = 1 AND r.state NOT IN ({Live}) AND h.at <= $0 ORDER BY h.at LIMIT $1";
 
-    // Collects every due operation in MigrationBatch transactions, each under the host gate with the maintenance WAL reservation free (a busy
-    // checkpoint stops the sweep; the next one resumes it), then takes one vacuum step. Returns how many operations it deleted.
+    // Collects every due operation in GcBatch transactions, each under the host gate with the maintenance WAL reservation free (a busy
+    // checkpoint stops the sweep; the next one resumes it), each followed by one vacuum step that returns free pages from the file's end.
+    // Returns how many operations it deleted.
     public int Collect()
     {
         var total = 0;
         while (true)
         {
-            lock (gate) { if (disposed || Rows(Due, r => r.GetGuid(0), Cutoff(), 1).Count == 0) { break; } }
             var deleted = CollectBatch();
             if (deleted <= 0) { break; }
             total += deleted;
+            Vacuum();
         }
-        if (total > 0) { Vacuum(); }
         return total;
     }
 
@@ -38,7 +41,7 @@ public sealed partial class InboxStore
         {
             if (disposed || !MaintenanceFree()) { return 0; }
             using var t = Begin();
-            var ids = Rows(Due, r => r.GetGuid(0), Cutoff(), MigrationBatch);
+            var ids = Rows(Due, r => r.GetGuid(0), Cutoff(), GcBatch);
             if (ids.Count == 0) { return 0; }
             // One statement per table for the batch: outbox has no op index, so a per-operation delete would scan it once per operation.
             var set = string.Join(", ", ids.Select((_, i) => "$" + i));
@@ -46,6 +49,7 @@ public sealed partial class InboxStore
             foreach (var (table, column) in new[] { ("bodies", "op"), ("keeper_submissions", "op"), ("outbox", "op"), ("receipt_history", "op"), ("receipts", "op"), ("operations", "id") })
             { Exec($"DELETE FROM {table} WHERE {column} IN ({set})", args); }
             Commit();
+            Fault?.Invoke("gc-batch");
             return ids.Count;
         }
     }
@@ -57,6 +61,7 @@ public sealed partial class InboxStore
         {
             if (disposed || Scalar<long>("PRAGMA freelist_count") == 0 || !MaintenanceFree()) { return; }
             Exec($"PRAGMA incremental_vacuum({VacuumPages})");
+            Fault?.Invoke("gc-vacuum");
             AfterCommit();
         }
     }
