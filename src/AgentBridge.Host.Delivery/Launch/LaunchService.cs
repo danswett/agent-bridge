@@ -3204,6 +3204,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // ready, or its process started but no session appeared in time. A receipt carries them in place of the free text.
     public const string NotReadyCode = "target-not-ready";
     public const string NotRegisteredCode = "target-not-registered";
+    // #7799: an unconfirmed answer for a request this host is still queueing or starting; a repeat of the same id is not launched again.
+    public const string StartingCode = "starting";
     // The fixed codes of a refusal whose text a fleet receipt cannot carry: the machine could not start the session, no worker
     // credential was issued, launching is off, the workspace or its worktree failed, or the prompt is too long. A busy result is "busy".
     public const string BusyCode = "busy";

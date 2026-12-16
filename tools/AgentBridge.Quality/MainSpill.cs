@@ -96,8 +96,11 @@ static class MainSpill
 
     /// <summary>
     /// A run holds the pool until its plan has finished (its shards and product-complete aren't queued yet) and while any
-    /// job labelled ab-ci-main hasn't finished. A run that didn't spill also holds it while any product shard is unfinished:
-    /// its product-complete runs there (if: always(), so a cancelled run's too) and isn't listed until every shard finishes.
+    /// job labelled ab-ci-main hasn't finished. A run that didn't spill also holds it while its unfinished product shards
+    /// have all started: its product-complete runs there (if: always(), so a cancelled run's too) and isn't listed until
+    /// every shard finishes. A shard still waiting for a runner puts that product-complete far off, so the run
+    /// doesn't count (Dec 16: such runs held the count at the threshold while hosted runners were saturated, every newer
+    /// run spilled onto that same hosted queue and ab-ci-main sat idle).
     /// Plan's <see cref="Marker"/> step succeeds only in a run that spilled, whose remaining hosted jobs don't hold the pool.
     /// A run whose plan ran hosted (self-hosted CI off) never holds it.
     /// </summary>
@@ -116,6 +119,7 @@ static class MainSpill
         if (!Done(plan) || all.Any(j => !Done(j) && OnPool(j))) return true;
         var spilled = plan.TryGetProperty("steps", out var steps) && steps.ValueKind == JsonValueKind.Array
             && steps.EnumerateArray().Any(s => s.GetProperty("name").GetString() == Marker && s.GetProperty("conclusion").GetString() == "success");
-        return !spilled && all.Any(j => j.GetProperty("name").GetString()?.StartsWith("product (", StringComparison.Ordinal) == true && !Done(j));
+        var shards = all.Where(j => j.GetProperty("name").GetString()?.StartsWith("product (", StringComparison.Ordinal) == true && !Done(j)).ToList();
+        return !spilled && shards.Count > 0 && shards.All(j => j.GetProperty("status").GetString() == "in_progress");
     }
 }

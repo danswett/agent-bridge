@@ -87,10 +87,21 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
 - **C2** with the setting on, the app applies through the coordinator and slots, not `InPlaceHandoff`.
 - **C3** with the setting on, D3c preserves the hosts (no stop) and bypasses the legacy file-replacement and departure gates.
 - **C4** with the setting on, a running slot reports its own version, so app and host may differ until the host restarts onto the installed files.
-- **C5** host-side native install refuses when the setting is on or a slot layout exists; keyed to
-  those, never to the marker alone. Implemented by `SlotLayout.RefusesNativeApply` (AgentBridge.Local, which also
+- **C5** host-side native install refuses when the setting is on or a slot is active (`active-slot.json`);
+  keyed to those, never to the marker alone, and not to the bootstrap ledger (`stable-entry.json`)
+  alone, because with no pointer the root aliases resolve `current\`, which is then what runs
+  (#7820). Implemented by `SlotLayout.RefusesNativeApply` (AgentBridge.Local, which also
   holds the setting's one reader) in both of `HostUpdates`' apply paths.
 - **C6** the activation setting itself.
+- **Turning it off** (#7820) is `HostManager.DeactivateSlotsAsync`, behind the same person-only
+  guard as turning it on, and refused while an update transaction is recorded or unreadable. It
+  turns the setting off first, so no slot install begins; removes the pointer as the recovery's
+  legacy rollback does (`SlotPointer.RestoreLegacy`, its generation kept as the high-water mark);
+  and restarts each profile's running host through the root alias, which now resolves `current\`.
+  The logon tasks and the Run entry already go through the root aliases, so nothing is
+  re-registered. The ledger and the aliases stay, so turning it on again needs no new bootstrap.
+  A host that cannot be restarted is reported and moves at its next restart. The app itself moves
+  at its next restart; the person-facing switch calls this and then restarts the app.
 
 Convergence of a running host onto newer installed files is `VersionSkewHeal`, not section E (E
 is the retry only): detection #2888, the pure decision #3981, the banner #4078 (merged Nov 23),
