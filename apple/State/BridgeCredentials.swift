@@ -62,11 +62,14 @@ final class BridgeCredentials {
         #endif
     }
 
+    typealias Insert = (Data, String, BridgeKeychain.Store) throws -> Bool
     let storage: Storage
+    private let insert: Insert
     private var sessions: [String: (account: RelayAccount, identity: NoiseKeyPair)] = [:]
 
-    init(storage: Storage = .current) {
+    init(storage: Storage = .current, insert: @escaping Insert = BridgeKeychain.insert) {
         self.storage = storage
+        self.insert = insert
     }
 
     func account(at origin: String) throws -> RelayAccount? {
@@ -77,7 +80,10 @@ final class BridgeCredentials {
 
     func save(_ account: RelayAccount, at origin: String) throws {
         if let store = storage.store {
-            try BridgeKeychain.save(JSONEncoder().encode(account), name: "account:\(origin)", in: store)
+            // Another window may finish signing in while GitHub is open.
+            guard try insert(JSONEncoder().encode(account), "account:\(origin)", store) else {
+                throw RelayError.refused("A sign-in is already saved for this relay. Reconnect to load it.")
+            }
         } else {
             let existing = sessions[origin]
             let identity = existing?.account.accountId == account.accountId ? existing?.identity : nil
@@ -106,7 +112,7 @@ final class BridgeCredentials {
         if let existing = try identity(at: origin, accountID: accountID) { return existing }
         guard let store = storage.store else { throw RelayError.disconnected }
         let fresh = NoiseKeyPair()
-        if try BridgeKeychain.insert(fresh.rawRepresentation, name: "identity:\(origin):\(accountID)", in: store) {
+        if try insert(fresh.rawRepresentation, "identity:\(origin):\(accountID)", store) {
             return fresh
         }
         guard let saved = try identity(at: origin, accountID: accountID) else { throw RelayError.disconnected }

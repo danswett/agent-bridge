@@ -40,8 +40,15 @@ private struct SignInReply: Sendable {
     let status: Int
     let body: Data
     let location: URL?
+    let failure: URLError.Code?
     init(_ status: Int, _ body: String, location: URL? = nil) {
         self.status = status; self.body = Data(body.utf8); self.location = location
+        failure = nil
+    }
+
+    init(failure: URLError.Code) {
+        self.failure = failure
+        status = 0; body = Data(); location = nil
     }
 }
 
@@ -132,6 +139,10 @@ private final class SignInURLProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL)); return
         }
         let reply = fixture.next(request)
+        if let failure = reply.failure {
+            client?.urlProtocol(self, didFailWithError: URLError(failure))
+            return
+        }
         let headers = reply.location.map { ["Location": $0.absoluteString] }
         let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: headers)!
         if let location = reply.location {
@@ -172,6 +183,41 @@ private func pollingCode(interval: Int = 2, expiresIn: Int = 30) throws -> Relay
     for body in http.bodies.dropFirst() {
         #expect(try JSONDecoder().decode(JSONValue.self, from: body) == .object(["deviceCode": .string("fixture-device-code")]))
     }
+}
+
+@Test func signInRecoversTheSameDeviceCodeAfterInterruptedPollsAndResumesTheRelayInterval() async throws {
+    let clock = SignInClock()
+    let http = SignInHTTP([.init(202, #"{"interval":7}"#), .init(failure: .networkConnectionLost),
+                           .init(failure: .notConnectedToInternet), .init(202, "{}"), .init(200, validAccount)])
+    let (client, session) = try http.client(clock)
+    defer { session.invalidateAndCancel(); SignInURLProtocol.fixtures.remove(http) }
+    let account = try await client.wait(for: pollingCode(expiresIn: 90))
+    #expect(account.accountId == "github:fixture")
+    #expect(clock.sleeps == [.seconds(2), .seconds(7), .seconds(14), .seconds(28), .seconds(7)])
+    #expect(http.requests.count == 5)
+    #expect(http.requests.allSatisfy { $0.url?.path == "/v1/auth/token" })
+    #expect(Set(http.bodies).count == 1)
+}
+
+@Test func signInRetryStopsAtTheOriginalExpiry() async throws {
+    let clock = SignInClock()
+    let http = SignInHTTP([.init(failure: .timedOut), .init(200, validAccount)])
+    let (client, session) = try http.client(clock)
+    defer { session.invalidateAndCancel(); SignInURLProtocol.fixtures.remove(http) }
+    await #expect(throws: RelayError.refused("The code expired. Start sign-in again.")) {
+        try await client.wait(for: pollingCode(expiresIn: 5))
+    }
+    #expect(clock.sleeps == [.seconds(2), .seconds(3)])
+    #expect(http.requests.count == 1)
+}
+
+@Test(arguments: [URLError.Code.cancelled, .secureConnectionFailed])
+func signInDoesNotRetryCancelledOrInsecureRequests(_ failure: URLError.Code) async throws {
+    let http = SignInHTTP([.init(failure: failure), .init(200, validAccount)])
+    let (client, session) = try http.client(SignInClock())
+    defer { session.invalidateAndCancel(); SignInURLProtocol.fixtures.remove(http) }
+    await #expect(throws: URLError.self) { try await client.wait(for: pollingCode()) }
+    #expect(http.requests.count == 1)
 }
 
 @Test func cancellingSignInDuringThePollDelaySendsNoTokenRequest() async throws {

@@ -1,6 +1,7 @@
 import AgentBridgeAppleCore
 import Foundation
 import Observation
+import SwiftUI
 
 @MainActor
 struct SessionEntry: Identifiable {
@@ -58,6 +59,14 @@ final class BridgeStore {
     private(set) var pinned: Set<String> = []
     private(set) var manualOrder: [String] = []
     private(set) var readVersions: [String: String] = [:]
+
+    private let credentials = BridgeCredentials()
+    #if os(macOS)
+        var usesLoginKeychain: Bool { credentials.storage == .macLogin }
+    #endif
+
+    private var deferredSignIn = DeferredRelaySignIn()
+    var suspended: Bool { deferredSignIn.suspended }
 
     @ObservationIgnored private var relay: RelayBridge?
     @ObservationIgnored private var relayTask: Task<Void, Never>?
@@ -174,7 +183,7 @@ final class BridgeStore {
     }
 
     func connect() {
-        guard !isFixture else { return }
+        guard !isFixture, !suspended else { return }
         let previousScope = preferenceScope
         disconnect()
         isSample = false
@@ -203,11 +212,7 @@ final class BridgeStore {
             relayAddress = try RelayAddress.validated(relayAddress).absoluteString
             UserDefaults.standard.set(relayAddress, forKey: "bridgeRelay")
             UserDefaults.standard.set(deviceName, forKey: "bridgeDeviceName")
-            if let data = try BridgeKeychain.load("account:\(relayAddress)") {
-                account = try JSONDecoder().decode(RelayAccount.self, from: data)
-            } else {
-                account = nil
-            }
+            account = try credentials.account(at: relayAddress)
             activeOrigin = relayAddress
             activeAccountID = account?.accountId
             if previousScope != preferenceScope {
@@ -270,6 +275,12 @@ final class BridgeStore {
         }
     }
 
+    func updateSignInPhase(_ phase: ScenePhase) -> Bool {
+        guard let (account, address) = deferredSignIn.transition(to: phase) else { return false }
+        completeSignIn(account, at: address)
+        return true
+    }
+
     func signIn() {
         guard !isFixture else { return }
         cancelSignIn()
@@ -280,6 +291,16 @@ final class BridgeStore {
         signInTask = Task {
             do {
                 let address = try RelayAddress.validated(address).absoluteString
+                // The settings sheet may point to a different, already signed-in
+                // relay. Never replace an unreadable or existing login.
+                if try credentials.account(at: address) != nil {
+                    guard token == signInGeneration else { return }
+                    relayAddress = address
+                    isSigningIn = false
+                    signInStatus = nil
+                    connect()
+                    return
+                }
                 let flow = try RelaySignIn(relay: address)
                 let code = try await flow.start()
                 guard token == signInGeneration else { return }
@@ -288,13 +309,15 @@ final class BridgeStore {
                 let signedIn = try await flow.wait(for: code)
                 try Task.checkCancellation()
                 guard token == signInGeneration else { return }
-                try BridgeKeychain.save(JSONEncoder().encode(signedIn), name: "account:\(address)")
-                relayAddress = address
-                account = signedIn
-                isSigningIn = false
                 signInCode = nil
-                signInStatus = "Signed in as \(signedIn.login)"
-                connect()
+                // GitHub opens outside the app. The Keychain can be locked
+                // while away, and resume owns the next foreground socket.
+                if suspended {
+                    deferredSignIn.pending = (signedIn, address)
+                    signInStatus = "Finishing sign-in…"
+                } else {
+                    completeSignIn(signedIn, at: address)
+                }
             } catch {
                 guard token == signInGeneration else { return }
                 isSigningIn = false
@@ -304,8 +327,22 @@ final class BridgeStore {
         }
     }
 
+    private func completeSignIn(_ signedIn: RelayAccount, at address: String) {
+        deferredSignIn.pending = nil
+        isSigningIn = false
+        do {
+            try credentials.save(signedIn, at: address)
+            relayAddress = address
+            signInStatus = nil
+            connect()
+        } catch {
+            signInStatus = BridgeShownError.signInSentence(for: error)
+        }
+    }
+
     func cancelSignIn() {
         signInGeneration = UUID()
+        deferredSignIn.pending = nil
         signInTask?.cancel()
         signInTask = nil
         isSigningIn = false
@@ -320,9 +357,13 @@ final class BridgeStore {
         disconnect()
         do {
             if let activeOrigin {
-                try BridgeKeychain.remove("account:\(activeOrigin)")
+                try credentials.signOut(at: activeOrigin)
             }
-        } catch { remoteStatus = BridgeShownError.sentence(for: error); return }
+        } catch {
+            remoteStatus = BridgeShownError.sentence(for: error)
+            signInStatus = "Couldn’t remove your saved sign-in. Try signing out again."
+            return
+        }
         account = nil
         activeAccountID = nil
         roster = []
@@ -354,16 +395,20 @@ final class BridgeStore {
         let address = relayAddress
         let name = deviceName
         relayTask = Task {
+            guard !Task.isCancelled, token == generation else { return }
+            // Keychain failures need an explicit retry. Repeating the access
+            // request on network backoff can keep prompting after a denial.
+            let identity: NoiseKeyPair
+            do {
+                identity = try credentials.identityForConnection(at: address, accountID: account.accountId)
+            } catch {
+                remoteStatus = BridgeShownError.sentence(for: error)
+                relayTask = nil
+                return
+            }
             var delay = 1
             while !Task.isCancelled, token == generation {
                 do {
-                    let identity: NoiseKeyPair
-                    if let bytes = try BridgeKeychain.load("identity:\(address):\(account.accountId)") {
-                        identity = try NoiseKeyPair(rawRepresentation: bytes)
-                    } else {
-                        identity = NoiseKeyPair()
-                        try BridgeKeychain.save(identity.rawRepresentation, name: "identity:\(address):\(account.accountId)")
-                    }
                     let kind = "app"
                     let connection = try RelayBridge(relay: address, account: account, identity: identity, name: name, kind: kind)
                     relay = connection
@@ -432,6 +477,8 @@ final class BridgeStore {
     }
 
     func showSamples() {
+        // A pending device code must not take the app out of offline preview.
+        cancelSignIn()
         notifications.clearAll()
         usageLifecycle.deactivate()
         cachedUsage = nil
@@ -482,11 +529,11 @@ final class BridgeStore {
         guard !host.isLocal, host.isLive, let key = host.peerKey,
               try RelayWire.deviceID(publicKey: key) == host.id,
               let activeOrigin, let activeAccountID, account?.accountId == activeAccountID,
-              let identity = try BridgeKeychain.load("identity:\(activeOrigin):\(activeAccountID)")
+              let identity = try credentials.identity(at: activeOrigin, accountID: activeAccountID)
         else {
             throw BridgeOperationError("Connect this machine through the signed-in relay before sending a signed command.")
         }
-        return identity
+        return identity.rawRepresentation
     }
 
     func uploadBlob(_ url: URL, type: String?, to host: HostStore, onlyOn connection: UUID) async throws -> UUID {

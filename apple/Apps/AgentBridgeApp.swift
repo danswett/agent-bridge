@@ -16,6 +16,13 @@ struct AgentBridgeApp: App {
         .defaultSize(width: 1080, height: 760)
         #endif
         .onChange(of: scenePhase) { _, phase in
+            #if os(iOS)
+                // Finishing a sign-in already establishes the foreground connection.
+                if store.updateSignInPhase(phase) {
+                    store.notifications.setForeground(true)
+                    return
+                }
+            #endif
             store.notifications.setForeground(phase == .active)
             #if os(iOS)
                 if phase == .background {

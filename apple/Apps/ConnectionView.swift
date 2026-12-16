@@ -60,6 +60,14 @@ struct ConnectionView: View {
                             store.signIn()
                         }
                     }
+                    #if os(macOS)
+                        if store.usesLoginKeychain, !store.isFixture {
+                            Label(store.account == nil
+                                ? "Keychain will remember you on this Mac."
+                                : "Sign-in saved in this Mac’s Keychain.", systemImage: "key")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    #endif
                     if let status = store.signInStatus {
                         Text(status).font(.callout).foregroundStyle(.secondary)
                     }
