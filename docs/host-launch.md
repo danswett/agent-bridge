@@ -43,7 +43,7 @@ only rows at least 15 minutes old expire. Records are principal/request keyed; a
 UUID query returns unknown. Invalid status records are logged, never abort launch completion.
 Corruption reads empty with a log warning. Deduplication, provenance and authorization
 are unchanged; unknown never authorizes a relaunch.
-The launch ledger retains used request IDs for 30 days (4096 entries); at capacity it refuses new IDs rather than evicting unexpired ones.
+The launch ledger retains used request IDs for 30 days (4096 entries). It never refuses a launch for being full (owner, Dec 14, 2026): at capacity the oldest finished outcome becomes a used ID early, then the oldest finished ID is forgotten, each with a host-log line. Queued, launching and intent-held IDs are never dropped; a forgotten ID sent again launches again.
 
 ## Opt-in one-shot Copilot launches
 

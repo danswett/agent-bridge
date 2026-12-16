@@ -117,14 +117,17 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, FleetGrantLaunch.Ungranted(input)); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         HashSet<string>? available = null;
+        string? unread = null;
         var source = link.Self;
         if (AvailabilityRoster is { } roster)
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
             using var fresh = RegistryReads.Scope(true);
-            // Eng (#7524 follow-up): a failed roster read is read once more within the same 30 s, then refused with the roster's own code.
-            for (var read = 1; available is null; read++)
+            // Eng (#7524 follow-up): a failed roster read is read once more within the same 30 s. Owner (Dec 14): a launch is never refused for the
+            // host's own bookkeeping, so a roster that still can't be read only skips this precheck. The target must still be a present host, and an
+            // offline one answers target-offline from the send itself.
+            for (var read = 1; available is null && unread is null; read++)
             {
                 try
                 {
@@ -137,9 +140,12 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException
                     or InvalidOperationException or TimeoutException or OperationCanceledException)
                 {
-                    if (read == 2 || deadline.IsCancellationRequested) { cause.Value = "roster-" + e.GetType().Name; return Refuse("roster-unavailable"); }
+                    if (ct.IsCancellationRequested) { return Refuse("unavailable"); }
+                    if (read == 2 || deadline.IsCancellationRequested) { unread = "roster-" + e.GetType().Name; }
                 }
             }
+            if (unread is not null)
+            { Log?.Invoke($"fleet remote launch: request={input.Request:D} target={Short(input.Target)} roster unread cause={unread}; sent without the availability precheck"); }
             // A fresh roster read may wait for a reconnect; authority and presence must still be current afterward.
             if (!On()) { return Refuse("kill-switch"); }
             if (link.Account != account || link.Self != source) { return Refuse("policy"); }
