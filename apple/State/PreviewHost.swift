@@ -72,7 +72,7 @@
                 }
             case "launch.options": result = .object(["agents": .array([.object(["id": .string("codex"), "kind": .string("codex"), "label": .string("Codex"), "models": .array([.string("default")])])]),
                                                      "workspaces": .array([.object(["label": .string("Example project"), "path": .string("/example/project")])]),
-                                                     "defaults": .object(["agent": .string("codex"), "workspace": .string("Example project")])])
+                                                     "defaults": .object(["agent": .string("codex"), "workspace": .string("Example project"), "permissions": .string("ask")])])
             case "session.launch": result = .object(["outcome": .string("started"), "session": .string("preview-new"), "reason": .string("Simulated launch. No process was started.")])
             case "session.stop":
                 result = request.data["confirm"] == nil ? .object(["outcome": .string("confirm"), "confirm": .string("preview-confirm"), "confirmSeconds": .number(30)]) : .object(["outcome": .string("ended"), "reason": .string("Simulated stop. No process was stopped.")])

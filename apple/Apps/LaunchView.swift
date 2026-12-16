@@ -324,6 +324,7 @@ struct LaunchView: View {
             let result = try await Task { try await host.call(operation.op, data: operation.data, timeout: .seconds(90)) }.value
             guard generation == loadGeneration, selected == machineID, !Task.isCancelled else { return }
             let parsed = BridgeLaunchOptions(json: result)
+            guard parsed.defaults != nil else { throw BridgeOperationError("Refresh launch options to check the machine’s permission mode.") }
             options = parsed
             draft.agent = parsed.defaults?["agent"]?.string ?? parsed.agents.first(where: \.supported)?.id
             draft.workspace = parsed.defaults?["workspace"]?.string ?? parsed.workspaces.first?.label
@@ -336,7 +337,9 @@ struct LaunchView: View {
                 if host.isLocal {
                     let remote = try await Task { try await via.call("launch.options", timeout: .seconds(90)) }.value
                     guard generation == loadGeneration, selected == machineID, !Task.isCancelled else { return }
-                    trustQuestions = remote["trust"]?.array?.compactMap(BridgeTrustQuestion.init) ?? trustQuestions
+                    if BridgeLaunchOptions.validatedDefaults(in: remote) != nil {
+                        trustQuestions = remote["trust"]?.array?.compactMap(BridgeTrustQuestion.init) ?? trustQuestions
+                    }
                 }
                 if via.can("sessions.transfer") {
                     for source in store.hosts where !source.isLocal && source.id != via.id && source.can("sessions.transfer.serve") {

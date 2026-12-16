@@ -60,7 +60,8 @@ the connected host offers them, such as a capable remote Windows host.
   attachments, bounded chunk uploads and encrypted blob uploads up to host limits.
 - Host-provided launch/resume choices, signed full-disclosure folder-trust answers,
   and signed copy-and-resume between remote machines. Local targets use an
-  authenticated relay connection for signed operations.
+  authenticated relay connection for signed operations. Offers must declare
+  an Ask or Allow all default before launch, resume or transfer is available.
 - Usage and machine updates, confirmed offline-machine Forget, account-scoped
   usage retention, opt-in notifications, quiet/private previews, a Mac menu,
   local host diagnostics and an explicit Open at Login preference. Notification
