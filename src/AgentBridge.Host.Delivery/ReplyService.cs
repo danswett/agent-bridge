@@ -1225,7 +1225,8 @@ public sealed partial class ReplyService : ISessionReplier
     // than given up on.
     async Task SubmitAsync(string sessionId, AgentKind agent, int pid, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Func<string?>? fence = null, string? before = null)
     {
-        // A box that already held words shows them and the reply together, and Claude records both as one prompt.
+        // A box that already held words shows them and the reply together, and Claude records both as one prompt; a
+        // suggestion in that box is replaced by the reply instead, so the box may hold the reply alone.
         var shows = before is null ? plan.Composed : before + plan.Composed;
         bool Says(AgentPrompt p) => plan.Says(p) || before is not null && plan.SaysAfter(p, before);
         var pressed = 0;
@@ -1260,8 +1261,8 @@ public sealed partial class ReplyService : ISessionReplier
                 // Why not, for the log; never the words on screen.
                 var why = screen.Rows is not { } rows ? "its screen could not be read"
                     : Find(agent, rows) is not { } found ? "its input box is not on screen"
-                    : found.Empty || found.Begins(shows) ? null
-                    : !found.Holds(shows) ? $"its input box holds other words ({found.Content.Length} characters, not {shows.Length})"
+                    : found.Empty || found.Begins(shows) || found.Begins(plan.Composed) ? null
+                    : !found.Holds(shows) && !found.Holds(plan.Composed) ? $"its input box holds other words ({found.Content.Length} characters, not {shows.Length})"
                     : "";
                 if (why is null) { continue; }
                 if (why.Length > 0)
