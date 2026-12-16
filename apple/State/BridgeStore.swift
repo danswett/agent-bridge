@@ -1,6 +1,7 @@
 import AgentBridgeAppleCore
 import Foundation
 import Observation
+import SwiftUI
 
 @MainActor
 struct SessionEntry: Identifiable {
@@ -50,7 +51,8 @@ final class BridgeStore {
     var selectedMachine: String?
     var selectedSessionID: String?
     var launchDrafts: [String: BridgeLaunchDraft] = [:]
-    private(set) var hasStarted = false
+    private var hasStarted = false
+    @ObservationIgnored private var mobileLifecycle = MobileConnectionLifecycle()
     var sortOrder = UserDefaults.standard.string(forKey: "bridgeSort") ?? "manual" {
         didSet { UserDefaults.standard.set(sortOrder, forKey: "bridgeSort") }
     }
@@ -244,6 +246,11 @@ final class BridgeStore {
     }
 
     func disconnect() {
+        mobileLifecycle = MobileConnectionLifecycle()
+        stopConnections()
+    }
+
+    private func stopConnections() {
         generation = UUID()
         relayTask?.cancel()
         relayTask = nil
@@ -256,17 +263,11 @@ final class BridgeStore {
         remoteStatus = "Disconnected"
     }
 
-    func suspend() {
-        notifications.setForeground(false)
-        if !isSample, !isFixture {
-            disconnect()
-        }
-    }
-
-    func resume() {
-        notifications.setForeground(true)
-        if !isSample, !isFixture {
-            connect()
+    func mobilePhaseChanged(_ phase: ScenePhase) {
+        switch mobileLifecycle.transition(to: phase, started: hasStarted, preview: isSample || isFixture) {
+        case .suspend: stopConnections()
+        case .resume: connect()
+        case .none: break
         }
     }
 
