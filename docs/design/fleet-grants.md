@@ -600,8 +600,7 @@ wired, reachable from the relay channel only.
 Sender gates (G9c2), copied from `AgentLiteSender`, not a new check. The sending host checks `ILiteMode.On` (it reads the `agentMessaging.remote` setting and any
 recorded lite kill, the same switch lite messaging uses) before AND after signing, and rechecks the agent credential after the signer returns, so a kill, the setting
 turned off or a lapsed caller signs and sends nothing. A kill while waiting for the reply, or a cancel, after the send is `unconfirmed` (exit 7), never a refusal and
-never a resend. A remote end does the same, and a Chief's `chiefOverride` is re-read after the signer returns (a role withdrawn meanwhile is refused
-`person-required`, nothing sent) and while the relay opens or the answer is awaited (withdrawn then, the end is cancelled and `unconfirmed`). An end
+never a resend. A remote end does the same (it carries no Chief attestation). An end
 cancelled, killed or no longer held by the time its answer is back is `unconfirmed` even if the link completed it. The source host audits its own refusals before anything is sent, with the same row and hourly limiter as every other refused launch or stop (the caller is the local agent principal; the receiver's own refusal row belongs to #4170, not this slice), and the refusal is
 `audit-unavailable` if it cannot be written. The peer's receipt is rebuilt from fixed fields only: a reason outside the CLI refusal table becomes the one generic code `policy`, and no free-text reason, peer cwd or trust question is shown.
 
