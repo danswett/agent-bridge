@@ -14,6 +14,12 @@ struct SessionWorkbench: View {
     @FocusState private var searchFocused: Bool
     @Environment(\.openWindow) private var openWindow
 
+    #if os(iOS)
+        @Environment(\.scenePhase) private var phase
+        @Environment(SessionGlances.self) private var glances
+        private var feed: SessionFeed { SessionFeed(store) }
+    #endif
+
     private var selected: SessionEntry? {
         (store.entries + store.endedEntries).first { $0.id == store.selectedSessionID }
     }
@@ -138,6 +144,12 @@ struct SessionWorkbench: View {
                 store.markRead(selected)
             }
         }
+        #if os(iOS)
+        .task(id: phase == .active && store.hasStarted ? feed : nil) {
+            guard phase == .active, store.hasStarted else { return }
+            await glances.refresh(feed)
+        }
+        #endif
         .onChange(of: store.account?.accountId) { store.selectedSessionID = nil }
     }
 

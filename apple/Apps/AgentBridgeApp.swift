@@ -5,27 +5,47 @@ struct AgentBridgeApp: App {
     @State private var store = BridgeStore()
     @Environment(\.scenePhase) private var scenePhase
 
-    var body: some Scene {
-        WindowGroup(id: "workbench") {
-            SessionWorkbench(store: store)
-            #if os(macOS)
-                .frame(minWidth: 720, minHeight: 480)
+    #if os(iOS)
+        @State private var glances = SessionGlances()
+    #endif
+
+    #if os(macOS)
+        private var workbenchSize: CGSize {
+            #if DEBUG
+                if CommandLine.arguments.contains("--ui-fixture"), CommandLine.arguments.contains("--compact-workbench") {
+                    return CGSize(width: 720, height: 480)
+                }
             #endif
+            return CGSize(width: 1106, height: 860)
         }
+    #endif
+
+    var body: some Scene {
         #if os(macOS)
-        .defaultSize(width: 1080, height: 760)
-        #endif
-        .onChange(of: scenePhase) { _, phase in
-            store.notifications.setForeground(phase == .active)
-            #if os(iOS)
+            // The store has one selection. Opening another workbench must never
+            // replace a draft in the first window with another chat's controls.
+            Window("Slipgates", id: "workbench") {
+                SessionWorkbench(store: store).frame(minWidth: 720, minHeight: 480)
+            }
+            .windowToolbarStyle(.unified)
+            .defaultSize(workbenchSize)
+            .onChange(of: scenePhase) { _, phase in
+                store.notifications.setForeground(phase == .active)
+            }
+        #else
+            WindowGroup(id: "workbench") {
+                SessionWorkbench(store: store).environment(glances)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                store.notifications.setForeground(phase == .active)
                 if phase == .background {
                     store.suspend()
                 }
                 if phase == .active, store.hasStarted {
                     store.resume()
                 }
-            #endif
-        }
+            }
+        #endif
         #if os(macOS)
             WindowGroup("Local Agent", id: "local-agent") {
                 MacAgentView(store: store)
@@ -38,8 +58,13 @@ struct AgentBridgeApp: App {
             MenuBarExtra {
                 BridgeMenuView(store: store)
             } label: {
-                let waiting = store.entries.lazy.filter { $0.session.question != nil }.count
-                Label(waiting == 0 ? "Agent Bridge" : "\(waiting)", systemImage: "terminal")
+                let waiting = store.entries.filter(\.needsYou).count
+                HStack(spacing: 4) {
+                    Image("MenuBarIcon").accessibilityLabel("Slipgates")
+                    if waiting > 0 {
+                        Text("\(waiting)").accessibilityLabel("\(waiting) sessions need you")
+                    }
+                }
             }
         #endif
     }
@@ -62,17 +87,20 @@ struct AgentBridgeApp: App {
         var body: some View {
             Text(store.connectionStatus)
             Divider()
-            ForEach(Array(store.entries.filter { $0.session.question != nil }.prefix(8))) { entry in
+            ForEach(store.entries.filter(\.needsYou).sorted {
+                ($0.session.question?["askedAt"]?.string ?? $0.session.updatedAt ?? "") < ($1.session.question?["askedAt"]?.string ?? $1.session.updatedAt ?? "")
+            }.prefix(8)) { entry in
                 Button("\(entry.machineName): \(entry.session.title)") {
                     store.selectedSessionID = entry.id
                     openWindow(id: "workbench")
                     NSApp.activate(ignoringOtherApps: true)
                 }
             }
-            Button("Open Agent Bridge") { openWindow(id: "workbench"); NSApp.activate(ignoringOtherApps: true) }
+            NewLocalAgentButton()
+            Button("Open Slipgates") { openWindow(id: "workbench"); NSApp.activate(ignoringOtherApps: true) }
             Button("Reconnect", action: store.connect).disabled(store.isSample || store.isFixture)
             Divider()
-            Button("Quit Agent Bridge") { NSApp.terminate(nil) }
+            Button("Quit Slipgates") { NSApp.terminate(nil) }
         }
     }
 #endif
