@@ -1565,9 +1565,13 @@ unset or non-`true` keeps all Ubuntu shards hosted without changing Windows rout
 No variable or provisioning is changed here. Windows on Arm and the entire `app` job stay hosted.
 
 **Main control-plane priority** ([issue 6146](https://github.com/danswett/agent-bridge/issues/6146)):
-main push `plan` and Merge rule's `backstop` require
+main push `plan`, `quality-gate` and Merge rule's `backstop` require
 `[self-hosted, windows, x64, ab-ci, ab-ci-main]` when `AB_CI_SELF_HOSTED=true`.
-They do not wait for hosted PR capacity or the hosted inventory job. PR planning stays hosted;
+They do not wait for hosted PR capacity or the hosted inventory job. `quality-gate` holds only `github.token`
+(Eng, Dec 14: a self-hosted job holds no secret and runs only for a push to main); before that move it queued
+about 27 min behind a merge burst's hosted jobs while `main_green` waited on it. Its steps are pwsh, which both
+pools have. On main's pool a failure builds the waiver in a clean workspace through the runner's NuGet mirror.
+PR gates and `app-gate` stay hosted. PR planning stays hosted;
 the App-key-bearing `evaluate` job also stays on a fresh GitHub-hosted `ubuntu-latest` machine.
 Runner labels do not prevent same-repository PR workflows from selecting persistent runners.
 Main-only checkout, workspace cleaning and the protected environment do not remove earlier job state.
@@ -1594,6 +1598,7 @@ shell settings in `CachePolicy.PlanningScripts`. Those scripts disable servers o
 entrypoint and invoke only the prebuilt Quality DLL afterwards. New or modified scripts, including
 variable-held executables without literal `dotnet` text, require cleanup until the whole script is
 reviewed and its fingerprint deliberately updated. Line endings and outer whitespace are normalized.
+`quality-gate` (a push to main) follows the same contract, with its scripts fingerprinted beside planning's.
 Other reused jobs still require final cleanup.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a

@@ -31,6 +31,7 @@ public class CiMainPriorityTests
 
     [Theory]
     [InlineData("plan")]
+    [InlineData("quality-gate")]
     public void Main_control_jobs_do_not_wait_for_hosted_PR_capacity(string name)
     {
         var job = Job("ci.yml", name);
@@ -96,13 +97,15 @@ public class CiMainPriorityTests
 
     [Theory]
     [InlineData("ci.yml", "plan")]
+    [InlineData("ci.yml", "quality-gate")]
     [InlineData("merge-rule.yml", "backstop")]
     public void Reused_control_runners_isolate_state_without_stopping_other_jobs_build_servers(string file, string name)
     {
         var steps = ((YamlSequenceNode)Job(file, name)["steps"]).Children.Cast<YamlMappingNode>().ToList();
         var init = steps.FindIndex(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("NUGET_PACKAGES=", StringComparison.Ordinal));
         Assert.True(init >= 0);
-        Assert.Equal("runner.environment == 'self-hosted'", steps[init]["if"].ToString());
+        // The gate checks out, and so builds, only to explain a failure.
+        Assert.Equal((name == "quality-gate" ? "contains(needs.*.result, 'failure') && " : "") + "runner.environment == 'self-hosted'", steps[init]["if"].ToString());
         Assert.Equal("pwsh", steps[init]["shell"].ToString());
         foreach (var setting in new[] { "RUNNER_TEMP", "NUGET_HTTP_CACHE_PATH=", "NUGET_PLUGINS_CACHE_PATH=", "DOTNET_CLI_HOME=", "MSBUILDDISABLENODEREUSE=1",
             "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1", "git clean -ffdx" })

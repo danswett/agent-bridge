@@ -2107,7 +2107,7 @@ jobs:
       - name: Connector read-contract mock
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'connector-conformance')) }}
         run: node --test tools/connector-conformance/mock-host.test.mjs
-      - name: Selected package gates evaluate the actual jq query
+      - name: Selected package gates evaluate the actual gate step
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'ci-gate')) }}
         run: node --test tools/ci-gate/gate.test.mjs
       - name: The MCP server's packages
@@ -2407,7 +2407,10 @@ jobs:
     name: ${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}
     needs: [plan, runner-pool, product, product-complete, ha-integration, light-node, light-dotnet, light-pwa]
     if: always()
-    runs-on: ubuntu-latest
+    # main_green waits on this seconds-long job, which queued behind every hosted job of a merge burst (Dec 14: the burst's
+    # main pushes each held about 160 hosted job-minutes). A push to main runs it on main's own pool, as plan and
+    # product-complete do; everything else, app-gate included, stays hosted.
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       # Only the waiver step reads this run's jobs, which needs can't show: a matrix is one result.
@@ -2422,91 +2425,117 @@ jobs:
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
           persist-credentials: false
+      # Only a failure builds anything. On main's own pool (a push to main) it builds in a clean workspace through the runner's
+      # NuGet mirror and starts no build server, as plan does; a hosted gate skips both.
+      - name: Isolate reused main runner state
+        if: contains(needs.*.result, 'failure') && runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1", "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
           dotnet-version: '10.0.404'
+      - name: Main runner NuGet mirror
+        if: contains(needs.*.result, 'failure') && runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release --disable-build-servers -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
       - name: Build the native waiver
         if: ${{ contains(needs.*.result, 'failure') }}
-        run: dotnet build tools/AgentBridge.Quality -c Release
+        run: dotnet build tools/AgentBridge.Quality -c Release --disable-build-servers
+      # The check steps are pwsh, which both a hosted Ubuntu runner and main's Windows pool have (jq is not on the pool).
       - name: Waive the failed win-arm64 legs (permanent, #2454)
         id: waiver
         if: ${{ contains(needs.*.result, 'failure') }}
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           NEEDS: ${{ toJSON(needs) }}
         run: |
-          printf '%s' "$NEEDS" > "$RUNNER_TEMP/needs.json"
-          fetched=
-          for attempt in 1 2 3; do
-            if gh api --paginate --slurp "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" > "$RUNNER_TEMP/jobs.json"; then
-              fetched=yes
-              break
-            fi
-            sleep $((attempt * 5))
-          done
-          if [ -z "$fetched" ]; then
-            echo "::warning title=quality-gate::the jobs API failed 3 times, so no win-arm64 failure is waived"
+          $needsFile = Join-Path $env:RUNNER_TEMP 'needs.json'
+          $jobsFile = Join-Path $env:RUNNER_TEMP 'jobs.json'
+          $waivedFile = Join-Path $env:RUNNER_TEMP 'waived.json'
+          [IO.File]::WriteAllText($needsFile, $env:NEEDS)
+          $fetched = $false
+          foreach ($attempt in 1..3) {
+            $pages = gh api --paginate --slurp "repos/$env:REPO/actions/runs/$env:RUN_ID/jobs?filter=latest&per_page=100"
+            if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($jobsFile, ($pages -join "`n")); $fetched = $true; break }
+            Start-Sleep -Seconds ($attempt * 5)
+          }
+          if (-not $fetched) {
+            '::warning title=quality-gate::the jobs API failed 3 times, so no win-arm64 failure is waived'
             exit 0
-          fi
-          dotnet run --project tools/AgentBridge.Quality -c Release --no-build -- arm64-waiver --needs "$RUNNER_TEMP/needs.json" --jobs "$RUNNER_TEMP/jobs.json" --out "$RUNNER_TEMP/waived.json" --summary "$GITHUB_STEP_SUMMARY"
-          waived=$(cat "$RUNNER_TEMP/waived.json")
-          if [ "$waived" != "[]" ]; then
-            echo "Run: [$RUN_ID](https://github.com/$REPO/actions/runs/$RUN_ID)." >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning title=quality-gate win-arm64 waiver::Run $RUN_ID; waived job ids: $waived. Raw failed jobs remain red."
-            effective=$(echo "$NEEDS" | jq -c --argjson w "$waived" 'with_entries(.key as $k | if ($w | any(. == $k)) then .value.result = "success" else . end)')
-            echo "needs=$effective" >> "$GITHUB_OUTPUT"
-          fi
+          }
+          dotnet run --project tools/AgentBridge.Quality -c Release --no-build --disable-build-servers -- arm64-waiver --needs $needsFile --jobs $jobsFile --out $waivedFile --summary $env:GITHUB_STEP_SUMMARY
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $waived = [IO.File]::ReadAllText($waivedFile).TrimEnd("`r", "`n")
+          if ($waived -ne '[]') {
+            "Run: [$env:RUN_ID](https://github.com/$env:REPO/actions/runs/$env:RUN_ID)." | Add-Content $env:GITHUB_STEP_SUMMARY
+            "::warning title=quality-gate win-arm64 waiver::Run $env:RUN_ID; waived job ids: $waived. Raw failed jobs remain red."
+            $ids = @($waived | ConvertFrom-Json)
+            $effective = $env:NEEDS | ConvertFrom-Json -AsHashtable
+            foreach ($key in @($effective.Keys)) { if ($ids -ccontains $key) { $effective[$key].result = 'success' } }
+            "needs=$(ConvertTo-Json -InputObject $effective -Depth 20 -Compress)" | Add-Content $env:GITHUB_OUTPUT
+          }
       - name: The app's result, waiver-adjusted (an Arm64 leg may be red, x64 may not)
         id: app
+        shell: pwsh
         env:
           NEEDS: ${{ steps.waiver.outputs.needs || toJSON(needs) }}
-        run: echo "result=$(echo "$NEEDS" | jq -r '.app.result')" >> "$GITHUB_OUTPUT"
+        run: '"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? ''null'')" | Add-Content $env:GITHUB_OUTPUT'
       - name: Every job the plan selected passed, and none failed
+        shell: pwsh
         env:
           # The waiver's needs when it waived something, otherwise the real ones.
           NEEDS: ${{ steps.waiver.outputs.needs || toJSON(needs) }}
           # Whole jobs the catalog makes post-merge: they skip pull requests, which aren't gated on them.
           PR_OFF: ${{ github.event_name == 'pull_request' && 'app-installer' || '' }}
         run: |
-          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          bad=$(echo "$NEEDS" | jq -r '[to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key] | join(", ")')
-          if [ -n "$bad" ]; then
-            echo "::error title=quality-gate::failed or cancelled: $bad"
+          $needs = ConvertFrom-Json $env:NEEDS -AsHashtable
+          foreach ($job in $needs.GetEnumerator()) { "$($job.Key): $($job.Value.result ?? 'null')" }
+          $bad = @($needs.GetEnumerator() | Where-Object { $_.Value.result -cin 'failure', 'cancelled' } | ForEach-Object Key) -join ', '
+          if ($bad) {
+            "::error title=quality-gate::failed or cancelled: $bad"
             exit 1
-          fi
+          }
           # A plan that passed gives whole-ring and every job here exactly true or false. Anything
           # else, an output renamed or lost, would leave a job unselected without a word, and main
           # no longer runs every job regardless.
-          unknown=$(echo "$NEEDS" | jq -r '
-            (.plan.outputs // {}) as $plan
-            | if .plan.result != "success" then "" else
-                [("whole-ring", (keys[] | select(. != "plan" and . != "runner-pool" and . != "product-complete")))
-                  | select(($plan[.] // "") as $v | $v != "true" and $v != "false")]
-                | join(", ") end')
-          if [ -n "$unknown" ]; then
-            echo "::error title=quality-gate::the plan gave no true or false for: $unknown"
+          $plan = if ($needs.plan.outputs) { $needs.plan.outputs } else { @{} }
+          $unknown = ''
+          if ($needs.plan.result -ceq 'success') {
+            [string[]] $named = @($needs.Keys | Where-Object { $_ -cnotin 'plan', 'runner-pool', 'product-complete' })
+            [Array]::Sort($named, [StringComparer]::Ordinal)
+            $unknown = @(@('whole-ring') + $named | Where-Object { $plan[$_] -cnotin 'true', 'false' }) -join ', '
+          }
+          if ($unknown) {
+            "::error title=quality-gate::the plan gave no true or false for: $unknown"
             exit 1
-          fi
+          }
           # Selected: every job when the whole ring runs, otherwise those the plan gave true.
           # App packaging and both test paths always use their own outputs, on main too (#1910).
           # Each selected job must have succeeded; a skipped one was meant to run and didn't.
           # Except runner-pool: it has no needs, so only its own if skips it (static main-push admission), whole ring or not.
-          missing=$(echo "$NEEDS" | jq -r --arg off "$PR_OFF" '
-            (.plan.outputs // {}) as $plan
-            | ($plan["whole-ring"] == "true") as $all
-            | ($off | split(" ")) as $off
-            | [to_entries[] | select(.key == "plan" or .key == "runner-pool" or .key == "product-complete" or ($all and .key != "app-pack" and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
-                | select(.key != "runner-pool" or .value.result != "skipped")
-                | select(.key | IN($off[]) | not)
-                | select(.value.result != "success") | "\(.key) (\(.value.result))"]
-            | join(", ")')
-          if [ -n "$missing" ]; then
-            echo "::error title=quality-gate::selected but did not succeed: $missing"
+          $all = $plan['whole-ring'] -ceq 'true'
+          $off = @("$env:PR_OFF".Split(' ') | Where-Object { $_ })
+          $missing = @($needs.GetEnumerator() | Where-Object {
+              ($_.Key -cin 'plan', 'runner-pool', 'product-complete' -or ($all -and $_.Key -cnotin 'app-pack', 'app', 'app-installer') -or $plan[$_.Key] -ceq 'true') -and
+                -not ($_.Key -ceq 'runner-pool' -and $_.Value.result -ceq 'skipped') -and
+                $_.Key -cnotin $off -and $_.Value.result -cne 'success'
+            } | ForEach-Object { "$($_.Key) ($($_.Value.result ?? 'null'))" }) -join ', '
+          if ($missing) {
+            "::error title=quality-gate::selected but did not succeed: $missing"
             exit 1
-          fi
+          }
       # A green draft is a green fast ring, not a green PR gate; its check is named apart (above).
       - name: A draft's result is partial
         if: github.event_name == 'pull_request' && github.event.pull_request.draft
