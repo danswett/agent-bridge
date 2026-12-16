@@ -7,3 +7,7 @@ The composer reserves its session before starting a send. A reply cannot move to
 ## Queue copies
 
 A session can keep its accepted messages in memory while the host holds them. Queue reads are scoped to the current connection. Reading a preview or removing a local copy never sends or withdraws a message.
+
+## Conversation input
+
+Return sends on Mac and Shift-Return inserts a line. Return adds a line on iPad and iPhone. Command-Return sends on both platforms. The microphone writes only to the current, unchanged draft. Stop inserts words. Cancel discards them. The composer is connected to sessions in a separate change.
