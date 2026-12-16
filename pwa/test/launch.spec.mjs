@@ -74,12 +74,13 @@ test.describe('on a phone', () => {
     await expect(field(page, 'workspace')).toHaveValue('agent-bridge');
     await expect(field(page, 'model')).toHaveValue('claude-opus-5.5');
     await expect(field(page, 'effort')).toHaveValue('');
-    await expect(field(page, 'permissions')).toHaveValue('ask');
+    // Allow all unless Ask was picked (ui.md 6.15 rule 4), whatever the host's default.
+    await expect(field(page, 'permissions')).toHaveValue('allowAll');
     await expect(field(page, 'resume')).toHaveValue('');
 
     await field(page, 'model').selectOption('gpt-6-sol');
     await field(page, 'effort').selectOption('high');
-    await field(page, 'permissions').selectOption('allowAll');
+    await field(page, 'permissions').selectOption('ask');
     // Far past the old card's 255 characters, with a line break the machine flattens.
     const prompt = `Read docs/design.md first.\n${'Then implement the next slice carefully. '.repeat(20)}`;
     await field(page, 'prompt').fill(prompt);
@@ -90,7 +91,7 @@ test.describe('on a phone', () => {
     const [sent] = await log(page);
     expect(sent).toEqual({
       request: expect.stringMatching(UUID), agent: 'copilot', workspace: 'agent-bridge',
-      model: 'gpt-6-sol', effort: 'high', context: '', permissions: 'allowAll', prompt,
+      model: 'gpt-6-sol', effort: 'high', context: '', permissions: 'ask', prompt,
     });
     const id = await page.evaluate(() => window.agentBridgeDemo.launches.get('demo').detail.session);
     // Jumped to: its session's view, pushed on a phone (#179).
@@ -115,12 +116,12 @@ test.describe('on a phone', () => {
 
     await panel(page).locator('.launch-more > summary').tap();
     await field(page, 'model').selectOption('gpt-6-sol');
-    await field(page, 'permissions').selectOption('allowAll');
+    await field(page, 'permissions').selectOption('ask');
     await panel(page).locator('.launch-more > summary').tap();
-    await expect(summary).toHaveText('Model gpt-6-sol · Allow all');
-    await expect(panel(page).locator('#launch-more-description')).toHaveText('Model gpt-6-sol · Allow all');
+    await expect(summary).toHaveText('Model gpt-6-sol · Ask permission');
+    await expect(panel(page).locator('#launch-more-description')).toHaveText('Model gpt-6-sol · Ask permission');
     await field(page, 'model').evaluate((s) => { s.value = 'claude-opus-5.5'; s.dispatchEvent(new Event('change', { bubbles: true })); });
-    await expect(summary).toHaveText('Allow all');
+    await expect(summary).toHaveText('Ask permission');
 
     await page.reload();
     await page.waitForSelector('html[data-demo-ready]');
@@ -131,6 +132,42 @@ test.describe('on a phone', () => {
     await page.waitForSelector('html[data-demo-ready]');
     await go(page, 'launch');
     await expect(more).toHaveAttribute('open');
+  });
+
+  // ui.md 6.15 rule 4 (#7711): what is picked is remembered on the machine, tuning by agent; one no longer offered falls back to the
+  // default with a note at its control, and is never sent.
+  test('Launch remembers what was picked on the machine and says when a remembered choice is gone', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'model').selectOption('gpt-6-sol');
+    await field(page, 'effort').selectOption('high');
+    await field(page, 'permissions').selectOption('ask');
+    const reopen = async () => { await page.reload(); await page.waitForSelector('html[data-demo-ready]'); await openPanel(page); };
+    await reopen();
+    await expect(field(page, 'model')).toHaveValue('gpt-6-sol');
+    await expect(field(page, 'effort')).toHaveValue('high');
+    await expect(field(page, 'permissions')).toHaveValue('ask');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveCount(0);
+
+    await page.evaluate(() => {
+      const all = JSON.parse(localStorage.getItem('agent-bridge.app.launchChoices'));
+      const [id] = Object.keys(all);
+      all[id].workspace = 'retired-folder';
+      all[id].agents.copilot.model = 'retired-model';
+      localStorage.setItem('agent-bridge.app.launchChoices', JSON.stringify(all));
+    });
+    await reopen();
+    await expect(field(page, 'workspace')).toHaveValue('agent-bridge');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveText([
+      'retired-folder is no longer offered on Demo machine. Using the default.',
+      'retired-model is no longer offered on Demo machine. Using the default.',
+    ]);
+    await field(page, 'model').selectOption('gpt-6-sol');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveCount(1);
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ workspace: 'agent-bridge', model: 'gpt-6-sol', effort: 'high', permissions: 'ask' });
   });
 
   test('Resume a session opens More options at Resume, and a session picked is named beside it once closed', async ({ page }) => {

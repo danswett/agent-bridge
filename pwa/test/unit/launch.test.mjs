@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import * as launch from '../../js/launch.js';
 import * as follow from '../../js/launch-follow.js';
+import * as memory from '../../js/launch-memory.js';
 import { ago } from '../../js/ui/time.js';
 import { LINGER_READ_MS } from '../../js/ui/receipt.js';
 import { LaunchService } from '../../js/launch-service.js';
@@ -310,7 +311,7 @@ function timerPanel(t, hidden = false) {
     return id;
   };
   const Panel = vm.runInNewContext(`${panelSource}\nLaunchPanel`, {
-    ...launch, ...follow, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder,
+    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder,
     Date: class extends Date { static now() { return now; } },
     setInterval: (fn, ms) => schedule(fn, ms, true),
     setTimeout: (fn, ms) => schedule(fn, ms, false),
