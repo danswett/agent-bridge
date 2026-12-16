@@ -106,8 +106,7 @@ test('demo mode shows every session from the worked example, with every field', 
   expect(await page.evaluate(() => window.__cspViolations)).toEqual([]);
 });
 
-// The shadow host beside agent-ha-bridge (docs/host-shadow.md), or any machine where it runs
-// (design G5): read-only, saying so and why, with nothing offered that would only be refused.
+// A machine where agent-ha-bridge runs (design G5): read-only, saying so and why, with nothing offered that would only be refused.
 test('a machine where agent-ha-bridge runs is shown read-only with its reason, and offers no actions', async ({ page }) => {
   await openDemo(page, '&ahb=1');
   const reason = 'agent-ha-bridge is running for this user (AgentBridgeDaemon); answer at the machine or through it';

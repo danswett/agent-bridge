@@ -55,9 +55,6 @@ using AgentBridge.Transport;
 //   agent-bridge-host config show|set|unset     the rest of the profile's config.json
 //                                               (docs/host-config.md, docs/host-launch.md)
 //   agent-bridge-host scripts add|revoke <name> refused: script credentials are managed in the Slipgates app (Settings)
-//   agent-bridge-host shadow run|once|summary   compare what this host shows with what
-//                                               agent-ha-bridge's daemon shows, read-only, and
-//                                               report the week (docs/host-shadow.md)
 //   agent-bridge-host hooks status              hook handling on this machine: whether this
 //                                               profile has taken over agent-ha-bridge's hook
 //                                               spool, its heartbeat, and the hooks' timings
@@ -398,8 +395,6 @@ switch (command)
             Environment.SetEnvironmentVariable(HostLauncherContract.CheckStopVariable, null);
             return await HostHandover.RunAsync(ServeAsync, RestartSelf, supervised, checkStop);
         }
-    case "shadow":
-        return await AgentBridge.Host.Shadow.ShadowCommand.RunAsync(arguments, options, HostVersion(), IsDevBuild(), Console.Out, Console.Error);
     case "workspace" or "config":
         {
             // At the machine only: this is how a person approves where sessions may be launched.
@@ -477,7 +472,6 @@ switch (command)
         Console.Error.WriteLine("       " + FleetListCommands.Usage);
         Console.Error.WriteLine("       " + StopCommands.Usage);
         Console.Error.WriteLine("       " + InboxCommands.Usage);
-        Console.Error.WriteLine("       " + AgentBridge.Host.Shadow.ShadowCommand.Usage);
         Console.Error.WriteLine("       agent-bridge-host hooks status | hooks install|remove <copilot|claude|codex> [...] [--dry-run]");
         Console.Error.WriteLine("       agent-bridge-host hooks cleanup [--profile <name>]");
         Console.Error.WriteLine("       agent-bridge-host migrate [--dry-run] [--bridge-home <dir>] [--hook <file>] | rollback [--dry-run] | migration status");
@@ -651,8 +645,7 @@ async Task<int> ServeAsync(HostHandover handover)
     using var attachmentsLifetime = attachments;
     // Notifications: the account's phones hear of questions and finished turns even with the
     // app closed. Subscriptions live in the profile's own folder, for this account only. None at
-    // all when push.enabled is off (the shadow host beside agent-ha-bridge, which already notifies
-    // the phones): no subscription is taken and nothing is sent.
+    // all when push.enabled is off: no subscription is taken and nothing is sent.
     var agentAudit = new AgentAuditLog(identity.Folder, log: Log) { DeviceKey = identity.Key };
     // A temporary fleet raise starts its 4 hours at the host's first read of it, and its lapse is recorded, with no launch needed (#2768).
     _ = LimitRaise.WatchAsync(identity.Folder, LimitRaise.ReadEvery, hostMeter.Time.For("LimitRaise"), agentAudit, Log, stop.Token);

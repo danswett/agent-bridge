@@ -537,8 +537,8 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   The serving launcher also records itself (`launcher.pid`: its pid and start time) in the
   profile's folder, held open so no second launcher can write over it and deleted as its handle
   closes, however it ends; an app opened after it started, with no logon task, finds it to wait
-  for or end, and a process since given its pid is told apart by its start time. A `shadow run`
-  launcher neither records itself nor touches the marker. The app writes the marker, and a
+  for or end, and a process since given its pid is told apart by its start time. Only a `serve`
+  launcher records itself or touches the marker. The app writes the marker, and a
   launcher looks at an earlier one's time and clears it, each under `host.stopped.lock` beside
   it (held open with no sharing, so a process that ends lets it go, and the empty file left
   blocks nothing): unlocked, a Stop's new marker written between a launcher's look and its

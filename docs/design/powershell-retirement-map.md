@@ -69,18 +69,17 @@ App-evidence group: `app-ci-self-test.ps1`, `app-self-test-desktop.ps1`,
 `app-self-test-join.ps1`, `app-self-test.ps1`, `stage-app-self-test.ps1`.
 
 Isolated rehearsal group: `rehearsal-azure-vmw.ps1`,
-`resolve-rehearsal-azure-user.ps1`, `shadow-soak-vm.ps1`, `shadow-week.ps1`.
+`resolve-rehearsal-azure-user.ps1`.
 
 Regression group: `test-app-ci-checks.ps1`, `test-app-full.ps1`,
 `test-app-installer-input.ps1`, `test-app-self-test-desktop.ps1`,
 `test-app-self-test-join.ps1`, `test-app-self-test-shard.ps1`,
-`test-publish-prerelease.ps1`, `test-select-release-commit.ps1`,
-`test-shadow-week.ps1`.
+`test-publish-prerelease.ps1`, `test-select-release-commit.ps1`.
 
 Owner: native build/release and lab parity, [4956][i4956]; rehearsal scheduler
 lifecycle also [4951][i4951]. Existing native primitives include
 `host-build-identity`, `release-notes`, `release-spacing`, `app-self-test-join`,
-`validate-halt-list` and `shadow-task-xml`; the inventory links their individual
+and `validate-halt-list`; the inventory links their individual
 implementation/caller cuts. [PR 5153][p5153] owns the release-spacing caller.
 Proposed replacements: native packaging/publishing and process/evidence
 orchestration, not a host fleet command that executes these scripts. Preserve
@@ -240,7 +239,6 @@ The [inventory's task/payload rows][tasks] are the canonical detailed evidence.
 
 | Source / task family | Replacement boundary or disposition |
 |---|---|
-| `build/shadow-week.ps1`: `AgentBridgeShadowHost_<sid>`, `AgentBridgeShadowRun_<sid>` | Native isolated job lifecycle; preserve backup, failure rollback and prior task state. |
 | `build/rehearsal-azure-vmw.ps1`: `Rehearsal job <id>`, `Rehearsal Hyperloop Server` | Native bounded rehearsal process/jobs, with expiry, outcomes and cleanup ownership. |
 | Same file: `Rehearsal WSL Docker` | Keep needed non-PS payload; replace PS registration orchestration, not blanket deletion. |
 | `tools/lab/forms-soak/README.md`: `FormsSoak` | Historical recipe; existing tasks are not inspected or removed and need separate authorized cleanup. |

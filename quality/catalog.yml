@@ -623,7 +623,7 @@ suites:
     platforms: [win-x64, win-arm64]
     runner: hosted
     triggers: [build/**, .github/workflows/publish-pending.yml]
-    command: pwsh build/test-shadow-week.ps1; pwsh build/test-publish-prerelease.ps1
+    command: pwsh build/test-publish-prerelease.ps1
     where: ci.yml product; publish-pending.yml
     status: exists
 

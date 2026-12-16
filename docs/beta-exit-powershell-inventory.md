@@ -125,7 +125,6 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `build/release-spacing.ps1` | Decide release age/window | `publish-prerelease.ps1` | `release-spacing` merged [PR 5008][p5008]; linked caller/removal slice | [4956][i4956] | in flight ([PR 5153][p5153]) |
 | `build/resolve-rehearsal-azure-user.ps1` | Resolve explicit override or existing Azure sign-in | Shadow-soak harness | QL native explicit identity resolution, no new sign-in authority | [4956][i4956] | not started |
 | `build/select-release-commit.ps1` | Select eligible FAST/FULL release candidate | Offline tests; documented release-train interface | QB native candidate policy; `release-full-run` is only a lookup primitive | [4956][i4956] | not started |
-| `build/shadow-week.ps1` | Install/update/status/uninstall shadow comparison | Shadow-soak; documented manual interface | `shadow-task-xml` [PR 5048][p5048] only generates XML; lifecycle remains | [4956][i4956], [4951][i4951] | not started |
 | `build/stage-app-self-test.ps1` | Stage selected self-test JSON/text files | Desktop offline fixtures | QB native staging; production staging also tracked below | [4956][i4956] | not started |
 | `build/test-app-ci-checks.ps1` | Offline self-test CI contracts | `CiAppJobTests` | QB native regression tests | [4956][i4956] | not started |
 | `build/test-app-full.ps1` | Offline FULL metadata guard fixtures | `CiAppJobTests` | QB native workflow/guard regression tests | [4956][i4956] | not started |
@@ -135,7 +134,6 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `build/test-app-self-test-shard.ps1` | Parse/forward/judge shard contract | Manual fixture interface; no external invocation found | QB native executor parity tests | [4956][i4956] | not started |
 | `build/test-publish-prerelease.ps1` | Fake publisher/pack/signing boundaries | CI and Quality catalog | QB native publisher regression tests | [4956][i4956] | not started |
 | `build/test-select-release-commit.ps1` | Offline release candidate selection cases | Documented manual fixture interface | QB native candidate-policy tests | [4956][i4956] | not started |
-| `build/test-shadow-week.ps1` | Failed install rollback preserves prior tasks | CI and Quality catalog | QL/HJ native lifecycle/rollback tests | [4956][i4956] | not started |
 | `build/validate-halt-list.ps1` | Strict release halt-policy validation | Publisher and `halts-upload.yml` | `validate-halt-list` [PR 5180][p5180]; caller cutover/removal remain | [4956][i4956] | not started |
 
 ### Infrastructure and ops (2)
@@ -351,7 +349,6 @@ These are separate from the 100 tracked script files.
 
 | Source path / task family | Behavior | Caller | Native replacement / disposition | Owner | State |
 |---|---|---|---|---|---|
-| `build/shadow-week.ps1`: `AgentBridgeShadowHost_<sid>`, `AgentBridgeShadowRun_<sid>` | Per-user shadow host/comparison logon tasks; backup/rollback/status | Shadow rehearsal setup | HJ lifecycle; `shadow-task-xml` [PR 5048][p5048] is XML-only, not task retirement | [4951][i4951], [4956][i4956] | not started |
 | `build/rehearsal-azure-vmw.ps1`: `Rehearsal job <id>`, `Rehearsal Hyperloop Server` | Temporary PS job and PS-launched rehearsal server tasks | Rehearsal management interface | HJ/QL native process/job lifecycle | [4951][i4951], [4956][i4956] | not started |
 | `build/rehearsal-azure-vmw.ps1`: `Rehearsal WSL Docker` | Conhost/WSL task, registered through PS | Disposable rehearsal setup | KEEP non-PS payload; port registration orchestration, not blanket task deletion | [4951][i4951], [4956][i4956] | not started |
 | `src/AgentBridge.App/SelfTest.UpdateCaptures.cs:282-303`: `Uia` | Inline Windows PowerShell reads raw UI Automation IDs from another process | `CaptureUpdating` at lines 236 and 256 checks the Updating screen and its restoration | QA/QB native out-of-process UI Automation reader and parity tests; preserve hidden rail/update controls, visible heading, restored rail and timeout/unreadable failure checks | [4956][i4956] | not started |

@@ -6,9 +6,8 @@ namespace AgentBridge.HostLauncher;
 // (HostLauncherContract): the app's stop marker, and the launcher's record of itself.
 public sealed class LauncherFiles(string profileFolder, Action<string> log) : IDisposable
 {
-    // Only a serving launcher's: `shadow run`, run by a launcher of its own beside the serving one
-    // on the same profile (docs/host-shadow.md), must neither clear the app's stop nor take the
-    // serving launcher's record (#420's review).
+    // Only a serving launcher's: a launcher running any other command on the same profile must
+    // neither clear the app's stop nor take the serving launcher's record (#420's review).
     public static LauncherFiles? ForServe(string[] args, string? profileFolder, Action<string> log) =>
         args.FirstOrDefault() == "serve" && profileFolder is not null ? new LauncherFiles(profileFolder, log) : null;
 
