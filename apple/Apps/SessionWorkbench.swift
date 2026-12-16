@@ -10,7 +10,7 @@ struct SessionWorkbench: View {
     @State private var showingActions = false
     @State private var showingLaunch = false
     @State private var renameDraft: RenameDraft?
-    @State private var needsOnly = false
+    @State private var attention = NeedsYouFilter()
     @FocusState private var searchFocused: Bool
     @Environment(\.openWindow) private var openWindow
 
@@ -19,6 +19,40 @@ struct SessionWorkbench: View {
         @Environment(SessionGlances.self) private var glances
         private var feed: SessionFeed { SessionFeed(store) }
     #endif
+
+    private var waiting: Set<String> {
+        Set(store.entries.compactMap { $0.needsYou ? $0.id : nil })
+    }
+
+    private var searching: Bool {
+        !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var canLaunch: Bool {
+        store.hosts.contains { $0.can("sessions.launch") || $0.can("launch.trust") || $0.attempts["launch"] != nil }
+    }
+
+    private var launchButton: some View {
+        Button("Launch or Resume", systemImage: "plus") { showingLaunch = true }
+            .disabled(!canLaunch)
+            .help("Launch or resume a session on a connected machine")
+    }
+
+    private var attentionToggle: some View {
+        Toggle(isOn: Binding(get: { attention.isOn }, set: { attention.set($0, waiting: waiting) })) {
+            Label("Needs you · \(waiting.count)", systemImage: "questionmark.bubble")
+                .monospacedDigit()
+        }
+    }
+
+    @ViewBuilder private var otherQuestions: some View {
+        if attention.isOn, store.selectedMachine != nil, !searching {
+            let count = store.entries.filter { $0.needsYou && !store.includesSelectedMachine($0.host) }.count
+            if count > 0 {
+                Button("\(count) more on other machines") { store.selectedMachine = nil }
+            }
+        }
+    }
 
     private var selected: SessionEntry? {
         (store.entries + store.endedEntries).first { $0.id == store.selectedSessionID }
@@ -37,7 +71,7 @@ struct SessionWorkbench: View {
                 let fields = [entry.session.title, entry.session.agent, entry.session.repository ?? "", entry.session.branch ?? "", entry.session.cwd ?? "", entry.machineName]
                 return terms.allSatisfy { term in fields.contains { $0.localizedCaseInsensitiveContains(term) } }
             }
-            return store.includesSelectedMachine(entry.host) && (!needsOnly || entry.session.question != nil)
+            return store.includesSelectedMachine(entry.host) && attention.includes(entry)
         }
         if !terms.isEmpty {
             let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -59,13 +93,13 @@ struct SessionWorkbench: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $store.selectedSessionID) {
-                if search.isEmpty, !needsOnly, !needsYou.isEmpty {
+                if search.isEmpty, !attention.isOn, !needsYou.isEmpty {
                     Section("Needs you · \(needsYou.count)") { ForEach(needsYou) { entry in row(entry) } }
                 }
-                Section(needsOnly ? "Needs you" : search.isEmpty ? "Sessions" : "Search results") {
+                Section(attention.isOn ? "Needs you" : search.isEmpty ? "Sessions" : "Search results") {
                     ForEach(filtered) { entry in row(entry) }
                 }
-                if search.isEmpty, !needsOnly, !store.endedEntries.isEmpty {
+                if search.isEmpty, !attention.isOn, !store.endedEntries.isEmpty {
                     Section("Recently ended") {
                         ForEach(store.endedEntries.filter { store.includesSelectedMachine($0.host) }) { entry in row(entry).opacity(0.6) }
                     }
@@ -90,7 +124,7 @@ struct SessionWorkbench: View {
                         Menu {
                             Button("Search Sessions", systemImage: "magnifyingglass") { searchFocused = true }
                                 .keyboardShortcut("k", modifiers: .command)
-                            Toggle("Needs you", isOn: $needsOnly)
+                            attentionToggle
                             Picker("Order", selection: $store.sortOrder) {
                                 Text("Your order").tag("manual"); Text("Most recent").tag("recent"); Text("Machine").tag("machine")
                             }
@@ -150,7 +184,11 @@ struct SessionWorkbench: View {
             await glances.refresh(feed)
         }
         #endif
-        .onChange(of: store.account?.accountId) { store.selectedSessionID = nil }
+        .onChange(of: waiting) { _, ids in attention.remember(ids) }
+        .onChange(of: store.activeOrigin) { previous, _ in
+            if previous != nil { attention = NeedsYouFilter() }
+        }
+        .onChange(of: store.account?.accountId) { store.selectedSessionID = nil; attention = NeedsYouFilter() }
     }
 
     private func row(_ entry: SessionEntry) -> some View {
@@ -256,21 +294,111 @@ struct SessionWorkbench: View {
         }
     }
 
-    private var emptyState: some View {
-        ContentUnavailableView {
-            Label(store.isConnecting ? "Connecting" : store.isLive ? "No active sessions" : "Connect to Agent Bridge", systemImage: "terminal")
-        } description: {
-            Text(store.isLive ? "Sessions appear when an agent starts on a connected machine." : "Follow your agents across your machines.")
-        } actions: {
-            Button("Connection Settings") { showingConnection = true }
-            if !store.isSample {
-                Button("Explore Sample Sessions", action: store.showSamples)
+    private var emptyMessage: (title: String, detail: String) {
+        if store.isLive {
+            return ("No active sessions", "Sessions appear when an agent starts on a connected machine.")
+        }
+        if store.isSigningIn {
+            return ("Signing in", "Open Connection Settings to finish signing in with GitHub.")
+        }
+        if store.account != nil {
+            return ("Waiting for machines", store.remoteStatus)
+        }
+        return (store.isConnecting ? "Connecting" : "Connect to Slipgates",
+                store.signInStatus ?? "Follow your agents across your machines.")
+    }
+
+    @ViewBuilder private var emptyState: some View {
+        if searching {
+            ContentUnavailableView.search(text: search)
+        } else if attention.isOn || store.selectedMachine != nil {
+            ContentUnavailableView {
+                Label(attention.isOn ? "No matching questions" : "No sessions on this machine", systemImage: "line.3.horizontal.decrease.circle")
+            } actions: {
+                otherQuestions
+                Button("Show All Sessions") {
+                    attention = NeedsYouFilter()
+                    store.selectedMachine = nil
+                }.buttonStyle(.glass)
+            }
+        } else {
+            ContentUnavailableView {
+                Label(emptyMessage.title, systemImage: "terminal")
+            } description: {
+                Text(emptyMessage.detail)
+            } actions: {
+                VStack(spacing: 12) {
+                    if canLaunch {
+                        Button("Launch or Resume") { showingLaunch = true }.buttonStyle(.glassProminent)
+                    } else {
+                        Button("Connection Settings") { showingConnection = true }.buttonStyle(.glassProminent)
+                    }
+                    if !store.isSample, !store.isFixture, !store.isLive {
+                        Button("Explore Sample Sessions", action: store.showSamples).buttonStyle(.glass)
+                    }
+                }
             }
         }
     }
 
     private var connectionFooter: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(spacing: 8) {
+            if store.notifications.actionStatus != nil || store.hosts.contains(where: { $0.discoveryHold != nil }) {
+                ViewThatFits(in: .vertical) {
+                    notices.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { notices }
+                }
+                .frame(maxWidth: 520, maxHeight: 120)
+                .padding(12)
+                .glassEffect(in: .rect(cornerRadius: 20))
+            }
+            HStack(spacing: 8) {
+                statusButton
+                #if os(iOS)
+                    activityButton.buttonStyle(.glass)
+                #endif
+            }
+        }
+        .font(.callout)
+        .padding([.horizontal, .bottom], 12)
+    }
+
+    #if os(iOS)
+        @ViewBuilder private var activityButton: some View {
+            if glances.following || (feed.counts?.total ?? 0) > 0 {
+                Button(glances.following ? "End Live Activity" : "Start Live Activity",
+                       systemImage: glances.following ? "waveform.circle.fill" : "waveform.circle")
+                {
+                    Task { await glances.toggle(feed) }
+                }
+                .labelStyle(.iconOnly)
+                .controlSize(.large)
+                .help(glances.following ? "End Live Activity" : "Start Live Activity")
+            }
+        }
+    #endif
+
+    private var statusButton: some View {
+        Button { showingConnection = true } label: {
+            HStack(spacing: 8) {
+                // AppKit probes the sidebar at near-zero width on launch. An
+                // unrestricted label then makes every character a line and
+                // sets that height as the minimum for both split columns.
+                Label(store.connectionStatus, systemImage: store.isLive ? "checkmark.circle" : "network")
+                    .lineLimit(2)
+                    .help(store.connectionStatus)
+                Spacer(minLength: 0)
+                Image(systemName: "gearshape").accessibilityHidden(true)
+            }.contentShape(.rect)
+                .padding(.horizontal, 4).padding(.vertical, 9)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .accessibilityHint("Open connection settings")
+    }
+
+    private var notices: some View {
+        VStack(alignment: .leading, spacing: 8) {
             if let actionStatus = store.notifications.actionStatus {
                 HStack(alignment: .top) {
                     Label(actionStatus, systemImage: "bubble.left")
@@ -279,13 +407,9 @@ struct SessionWorkbench: View {
                         .labelStyle(.iconOnly)
                 }
             }
-            Label(store.connectionStatus, systemImage: store.isLive ? "checkmark.circle" : "network")
             ForEach(store.hosts.filter { $0.discoveryHold != nil }) { host in
                 Label("\(host.name): \(host.discoveryHold ?? "")", systemImage: "exclamationmark.triangle")
             }
         }
-        .font(.caption).foregroundStyle(.secondary)
-        .frame(maxWidth: .infinity, alignment: .leading).padding(12).background(.bar)
-        .accessibilityElement(children: .combine)
     }
 }
