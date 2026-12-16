@@ -6,6 +6,10 @@
     actor PreviewHost {
         private let stream = AsyncThrowingStream<BridgeEnvelope, any Error>.makeStream()
         private var sequence = 0
+        /// A launch can recreate the same demo ID. Keep its override independent
+        /// of the agent's title, just as the host does across session updates.
+        private var displayTitles: [String: JSONValue] = [:]
+
         private let delegates: [JSONValue] = {
             let json = #"""
             [
@@ -37,7 +41,14 @@
 
         private func emit(_ event: String, _ data: JSONValue) throws {
             sequence += 1
-            try stream.continuation.yield(envelope(.object(["ev": .string(event), "seq": .number(Double(sequence)), "data": data])))
+            let payload = event == "session.upsert" ? withDisplayTitle(data) : data
+            try stream.continuation.yield(envelope(.object(["ev": .string(event), "seq": .number(Double(sequence)), "data": payload])))
+        }
+
+        private func withDisplayTitle(_ session: JSONValue) -> JSONValue {
+            guard let id = session["id"]?.string, let title = displayTitles[id], case var .object(fields) = session else { return session }
+            fields["displayTitle"] = title
+            return .object(fields)
         }
 
         private func envelope(_ json: JSONValue) throws -> BridgeEnvelope {
@@ -51,11 +62,20 @@
 
         private func respond(_ request: BridgeRequest) throws -> BridgeEnvelope {
             let result: JSONValue
+            var updatedSession: JSONValue?
             switch request.op {
             case "hello": result = .object(["protocol": .number(1), "machine": .object(["id": .string("preview"), "name": .string("Demo machine"), "instance": .string("preview-only")]),
                                             "capabilities": .array(["sessions.read", "sessions.answer", "sessions.reply", "sessions.stop", "sessions.launch", "usage"].map(JSONValue.string))])
             case "sessions.subscribe": result = .object([:])
             case "usage.get", "usage.subscribe": result = .object(["agents": .array([])])
+            case "session.title":
+                guard let id = request.data["id"]?.string, let text = request.data["title"]?.string,
+                      let session = sessions.first(where: { $0["id"]?.string == id }) else { throw RelayError.hostRefused }
+                let title = try SessionTitle.normalized(text)
+                let displayTitle: JSONValue = title.isEmpty ? .null : .string(title)
+                displayTitles[id] = displayTitle
+                updatedSession = session
+                result = .object(["id": .string(id), "displayTitle": displayTitle])
             case "session.get":
                 let base = sessions.first { $0["id"] == request.data["id"] } ?? .object([:])
                 if let agent = request.data["agent"]?.string {
@@ -66,7 +86,7 @@
                                                            "summary": .string("Protocol fixtures passed"), "startedAt": .string("2026-11-02T21:00:00Z"),
                                                            "endedAt": .string("2026-11-02T21:00:03Z")])])
                     fields["activity"] = .object(activity)
-                    result = .object(fields)
+                    result = withDisplayTitle(.object(fields))
                 } else {
                     result = base
                 }
@@ -96,6 +116,7 @@
                 }
                 try emit("sessions.synced", .object([:]))
             }
+            if let updatedSession { try emit("session.upsert", updatedSession) }
             if request.op == "session.answer", let index = sessions.firstIndex(where: { $0["id"] == request.data["id"] }), case var .object(fields) = sessions[index] {
                 fields["question"] = .null; fields["status"] = .string("working")
                 sessions[index] = .object(fields)
