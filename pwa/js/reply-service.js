@@ -31,6 +31,7 @@ export class ReplyService extends AnswerService {
   #state;
   #restoring = Promise.resolve();
   #expiry = new Map();
+  #moved = new Map();
 
   // blobs(): the blob store through the current relay connection (blobs.js RelayBlobs), or null.
   constructor(options) {
@@ -100,7 +101,7 @@ export class ReplyService extends AnswerService {
     if (state) {
       this.onAny((entry) => {
         if (entry.state === 'done' || entry.state === 'failed') { void state.settle(entry); }
-        if (entry.state === 'failed' || (entry.state === 'done' && entry.outcome !== 'unconfirmed')) { clearTimeout(this.#expiry.get(entry.key)); this.#expiry.delete(entry.key); }
+        if (entry.state === 'failed' || (entry.state === 'done' && !['unconfirmed', 'queued'].includes(entry.outcome))) { clearTimeout(this.#expiry.get(entry.key)); this.#expiry.delete(entry.key); }
       });
       for (const record of state.records()) { this.#recover(record); }
     }
@@ -123,7 +124,10 @@ export class ReplyService extends AnswerService {
     if (!entry) { return; }
     clearTimeout(this.#expiry.get(entry.key));
     this.#expiry.set(entry.key, setTimeout(() => {
-      if (this.get(record.hostId, record.sessionId)?.request === record.request) { this.#recover(record); }
+      const now = this.get(record.hostId, record.sessionId);
+      if (now?.request !== record.request) { return; }
+      // Past the memory, a queued one stays as the host last said it was; only its identity goes.
+      if (now.outcome === 'queued') { this.#expiry.delete(entry.key); void this.#state.settle(now, true); } else { this.#recover(record); }
     }, Math.max(0, record.firstSentAt + REPLY_MEMORY_MS - this.now()) + 1));
   }
 
@@ -139,6 +143,16 @@ export class ReplyService extends AnswerService {
   }
 
   get(hostId, sessionId) { return super.get(hostId, sessionId, REPLY); }
+
+  // A listed session changed. A queued reply to it is asked about again at its first update since, then only when its turn or status
+  // moved, the signs that the host typed it (or could not): the many activity updates of a working session in between ask nothing.
+  sessionSeen(hostId, session) {
+    if (!session?.id || this.get(hostId, session.id)?.outcome !== 'queued') { this.#moved.delete(`${hostId}\n${session?.id}`); return; }
+    const key = `${hostId}\n${session.id}`, sign = JSON.stringify([session.status, session.activity?.turnCount ?? null, session.activity?.userMessage ?? null]);
+    const was = this.#moved.get(key);
+    this.#moved.set(key, sign);
+    if (was !== sign) { this.recheck(hostId, session.id, REPLY); }
+  }
 
   // Calls fn(entry) whenever the session's reply changes.
   watch(hostId, sessionId, fn) { return super.watch(hostId, sessionId, REPLY, fn); }

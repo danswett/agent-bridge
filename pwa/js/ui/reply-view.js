@@ -126,6 +126,8 @@ export class ReplyBox {
   #turn;
   #statusSeen = null;
   #sent = null;
+  // The request of the reply shown queued: the host may still say it could not type it (#7843 G20).
+  #queued = null;
   // The hidden reply.md of the last long reply not yet accepted: a later send lets it go.
   #longFile = null;
   #composing = false;
@@ -647,6 +649,11 @@ export class ReplyBox {
       // compositionend finishes accepted text cleanup without interrupting the live editor.
       if (!accepted || !this.#composing) { this.#sent = null; }
     }
+    // A queued reply the host then says it did not type: its words come back into an empty box. Unconfirmed may yet be typed, so not that.
+    if (entry?.state === 'done' && entry.request === this.#queued && ['refused', 'stale'].includes(entry.outcome) && !e.input.value) {
+      e.input.value = entry.answer.text;
+    }
+    this.#queued = entry?.state === 'done' && entry.outcome === 'queued' ? entry.request : null;
     e.form.dataset.reply = entry ? (entry.state === 'done' ? (OUTCOME_TEXT[entry.outcome] ? entry.outcome : 'unconfirmed') : entry.state) : 'none';
     // Send acknowledged (ui.md §5.3): each new state of the reply rises into place (receipt.js).
     // Files still being read, with nothing on its way, say so instead.

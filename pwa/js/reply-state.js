@@ -111,7 +111,8 @@ export class ReplyState {
       if (!this.locks?.request) { throw new Error('Web Locks unavailable'); }
       await this.locks.request(LOCK, () => {
         const saved = this.read(entry);
-        if (saved?.request === entry.request && (discard || entry.outcome !== 'unconfirmed' || this.expired(saved))) {
+        // A queued reply keeps its identity too: asked about again, the host answers from its record of it.
+        if (saved?.request === entry.request && (discard || !['unconfirmed', 'queued'].includes(entry.outcome) || this.expired(saved))) {
           this.storage.removeItem(key(this.account, entry));
         }
       });

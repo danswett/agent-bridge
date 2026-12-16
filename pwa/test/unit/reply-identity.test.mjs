@@ -8,7 +8,7 @@ const key = 'agent-bridge.app.replies:"a":["h1","s1",""]';
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 beforeEach((t) => t.mock.timers.enable({ apis: ['setTimeout'] }));
 function fixture() {
-  const values = new Map(), copies = new Map(), calls = [];
+  const values = new Map(), copies = new Map(), calls = [], script = [];
   const storage = {
     get length() { return values.size; },
     key: (i) => [...values.keys()][i],
@@ -25,6 +25,7 @@ function fixture() {
       assert.equal(JSON.parse(storage.getItem(key.replace('"s1"', JSON.stringify(data.id)))).request, data.request, 'persist before sending');
       calls.push(data);
       if (!copies.has(data.request)) { copies.set(data.request, data); }
+      if (script.length) { return script.shift(); }
       if (lose) { client.closed = true; throw new Error('lost final response'); }
       return { outcome: 'delivered' };
     },
@@ -35,7 +36,7 @@ function fixture() {
     persistence: { storage, account: 'a', locks },
   });
   return {
-    storage, copies, calls, make,
+    storage, copies, calls, script, make,
     pending: () => JSON.parse(storage.getItem(key)),
     reconnect() { client.closed = false; lose = false; },
     offline() { online = false; },
@@ -197,4 +198,51 @@ test('a saved reply dated ahead of the clock is kept, counted from now, and rese
   await flush();
   assert.deepEqual(f.calls.map((c) => [c.request, c.text]), [['old', 'once']]);
   service.clear();
+});
+
+test('a queued reply keeps its identity, and the same UUID asked again settles it', async () => {
+  const f = fixture(), replies = f.make();
+  f.script.push({ outcome: 'queued' });
+  await replies.submit({ ...slot, text: 'later' });
+  await flush();
+  assert.equal(replies.get('h1', 's1').outcome, 'queued');
+  assert.equal(f.pending().request, 'request-1');
+  f.script.push({ outcome: 'queued' }, { outcome: 'delivered' });
+  replies.recheck('h1', 's1', '');
+  await flush();
+  assert.equal(replies.get('h1', 's1').outcome, 'queued');
+  replies.recheck('h1', 's1', '');
+  await flush();
+  assert.equal(replies.get('h1', 's1').outcome, 'delivered');
+  assert.deepEqual(f.calls.map((c) => c.request), ['request-1', 'request-1', 'request-1']);
+  assert.equal(f.pending(), null);
+});
+
+test('a queued reply is asked about when its session first updates and when its turn moves, not on other activity', async () => {
+  const f = fixture(), replies = f.make();
+  f.script.push({ outcome: 'queued' }, { outcome: 'queued' }, { outcome: 'refused', reason: 'session ended' });
+  await replies.submit({ ...slot, text: 'later' });
+  await flush();
+  const seen = (turnCount, detail) => replies.sessionSeen('h1', { id: 's1', status: 'working', activity: { turnCount, detail } });
+  seen(3, 'a'); await flush();
+  assert.equal(f.calls.length, 2);
+  seen(3, 'b'); await flush();
+  assert.equal(f.calls.length, 2);
+  seen(4, 'b'); await flush();
+  assert.equal(f.calls.length, 3);
+  assert.equal(replies.get('h1', 's1').outcome, 'refused');
+  assert.equal(f.pending(), null);
+  seen(5, 'b'); await flush();
+  assert.equal(f.calls.length, 3);
+});
+
+test('a queued reply past the reply memory lets its identity go and still reads queued', async (t) => {
+  const f = fixture(), replies = f.make();
+  f.script.push({ outcome: 'queued' });
+  await replies.submit({ ...slot, text: 'later' });
+  await flush();
+  t.mock.timers.tick(8 * 60 * 1000 + 2);
+  await flush();
+  assert.equal(replies.get('h1', 's1').outcome, 'queued');
+  assert.equal(f.pending(), null);
 });

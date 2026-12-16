@@ -228,9 +228,11 @@ test('a queued host reply reaches the service without becoming unconfirmed or a 
   assert.equal(service.get('h1', 's1').state, 'done');
   assert.equal(service.get('h1', 's1').stage, null);
   assert.equal(service.get('h1', 's1').request, entry.request);
+  // Queued is not final (#7843 G20): a reconnect asks the host again about the same request, never a new one.
   service.ready();
   await flush();
-  assert.equal(sent.length, 1);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].data.request, entry.request);
 });
 
 // ---- longReply (owner u69): text over the limit goes whole as reply.md ----

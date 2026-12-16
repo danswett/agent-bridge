@@ -301,6 +301,26 @@ test.describe('outcomes', () => {
     expect(await typed(page)).toEqual([]);
   });
 
+  test('a queued reply the session then could not take is asked about at its next turn, and its words come back', async ({ page }) => {
+    await openDemo(page);
+    await script(page, { outcome: 'queued' });
+    const reply = box(page, IDLE);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('later');
+    await reply.getByRole('button', { name: 'Send' }).click();
+    await expect(reply).toHaveAttribute('data-reply', 'queued');
+    await expect(input).toHaveValue('');
+    await page.evaluate((id) => {
+      const d = window.agentBridgeDemo, s = d.host.get(id);
+      d.host.settleQueued({ outcome: 'refused', reason: 'the session ended' });
+      d.upsert({ ...s, activity: { ...s.activity, turnCount: (s.activity?.turnCount ?? 0) + 1 } });
+    }, IDLE);
+    await expect(reply).toHaveAttribute('data-reply', 'refused');
+    await expect(input).toHaveValue('later');
+    const requests = (await log(page)).map((r) => r.request);
+    expect(new Set(requests).size).toBe(1);
+  });
+
   test('unconfirmed keeps the words and says to check the conversation before sending again', async ({ page }) => {
     await openDemo(page);
     await script(page, { outcome: 'unconfirmed', reason: 'the session did not record the reply within 60 seconds' });

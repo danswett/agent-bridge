@@ -24,6 +24,10 @@ direct path, without claiming queue acceptance; a saved UUID never falls through
 one already delivered whose payload was collected (its journal record answers `unconfirmed`;
 an unreadable journal fails closed).
 App/PWA queued wording and bounded redacted screen samples are the separate second slice.
+The PWA treats `queued` as accepted, not final (#7843): it keeps the request UUID across a reload
+for the reply memory's 8 minutes (then it stays as last said) and asks the host again with that UUID on reconnect and when the
+session's status or turn moves. Only `delivered`, `unconfirmed`, `refused` or `stale` moves it on;
+one refused or stale puts its words back into an empty reply box.
 Older clients conservatively render the new outcome as unconfirmed.
 
 If a transient redraw stops Enter after an owner-urgent paste, a complete, exact
