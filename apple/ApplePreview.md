@@ -51,3 +51,5 @@ The Mac UI tests use a debug fixture with simulated dictation. They check a comp
 ## iPhone and iPad fixture checks
 
 The simulator UI tests cover the widget destinations, a count-only Live Activity, renaming, dictation, and switching sessions with an unsent draft. Queue and dictation responses can be simulated. Permission checks are separate from simulated transcription.
+
+The queue fixture declines usage reports. The session must stay connected when the host refuses an optional report subscription.

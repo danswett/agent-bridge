@@ -514,11 +514,19 @@ final class HostStore: Identifiable {
                 var initialSnapshot = true
                 try await subscribe(&state, transport: current, generation: token)
                 if capabilities.contains("usage") {
-                    _ = try await send("usage.subscribe", data: ["shared": .bool(capabilities.contains("usage.shared"))], transport: current)
+                    do {
+                        _ = try await send("usage.subscribe", data: ["shared": .bool(capabilities.contains("usage.shared"))], transport: current)
+                    } catch RelayError.hostRefused {
+                        // The reports are optional. The host can still serve the session feed.
+                    }
                     guard token == generation else { await current.close(); return }
                 }
                 if capabilities.contains("update") {
-                    _ = try await send("update.subscribe", transport: current)
+                    do {
+                        _ = try await send("update.subscribe", transport: current)
+                    } catch RelayError.hostRefused {
+                        // The reports are optional. The host can still serve the session feed.
+                    }
                     guard token == generation else { await current.close(); return }
                 }
                 refreshTask = Task {
@@ -546,11 +554,19 @@ final class HostStore: Identifiable {
                         status = "Resynchronizing…"
                         try await subscribe(&state, transport: current, generation: token)
                         if capabilities.contains("usage") {
-                            _ = try await send("usage.subscribe", data: ["shared": .bool(capabilities.contains("usage.shared"))], transport: current)
+                            do {
+                                _ = try await send("usage.subscribe", data: ["shared": .bool(capabilities.contains("usage.shared"))], transport: current)
+                            } catch RelayError.hostRefused {
+                                // The reports are optional. The host can still serve the session feed.
+                            }
                             guard token == generation else { await current.close(); return }
                         }
                         if capabilities.contains("update") {
-                            _ = try await send("update.subscribe", transport: current)
+                            do {
+                                _ = try await send("update.subscribe", transport: current)
+                            } catch RelayError.hostRefused {
+                                // The reports are optional. The host can still serve the session feed.
+                            }
                             guard token == generation else { await current.close(); return }
                         }
                     } else {
