@@ -30,6 +30,22 @@ export const APPROVE_HINT = 'agent-bridge-host workspace add <folder>';
 export const RESUMABLE_INCOMPLETE_NOTE = "Some sessions weren't checked in time. Reload choices to try again.";
 const AGENT_DEFAULT = '';
 
+// Whether More options is open: this device's, for every machine (ui.md 6.15 rule 1). Closed the first time.
+export const MORE_KEY = 'agent-bridge.app.launchMoreOpen';
+const MORE_ROOM = 80;
+const storageOrNull = () => { try { return globalThis.localStorage ?? null; } catch { return null; } };
+
+// The choices in More options that differ from the defaults, on one line: too long for it, it ends "· and n more".
+export function shortenMore(parts, room = MORE_ROOM) {
+  const line = parts.join(' · ');
+  if (line.length <= room) { return line; }
+  for (let n = parts.length - 1; n >= 1; n--) {
+    const cut = `${parts.slice(0, n).join(' · ')} · and ${parts.length - n} more`;
+    if (cut.length <= room) { return cut; }
+  }
+  return `${parts.length} choices differ from the defaults`;
+}
+
 // After busy, a launch's line stays this long: the "Try again in a moment" it says is over then (ui.md §7).
 export const LAUNCH_BUSY_PAUSE_MS = 2000;
 
@@ -155,8 +171,8 @@ export class LaunchPanel {
   // no launches now, the only thing that brings the page to mind while it isn't open.
   // sessions(hostId): the ids of the sessions that machine lists now; session(hostId, id): one of
   // them, or null. Each session registered or changed is handed in (sessionSeen).
-  constructor(root, { service, jump = () => false, pick = () => {}, launched = () => {}, waiting = () => {}, sessions = () => [], session = () => null }) {
-    Object.assign(this, { root, service, jump, pick, launched, waiting, sessions, session });
+  constructor(root, { service, jump = () => false, pick = () => {}, launched = () => {}, waiting = () => {}, sessions = () => [], session = () => null, storage = storageOrNull() }) {
+    Object.assign(this, { root, service, jump, pick, launched, waiting, sessions, session, storage });
     // The busy listed again once it can have ended, and a launch reported unconfirmed followed
     // until its session registers (../launch-follow.js, #896).
     this.#follow = new LaunchFollow({
@@ -257,15 +273,26 @@ export class LaunchPanel {
     e.age = h('p', { class: 'note launch-age', hidden: true });
     e.trust = h('div', { class: 'launch-trust', hidden: true });
     e.incomplete = h('p', { class: 'note launch-incomplete', hidden: true }, RESUMABLE_INCOMPLETE_NOTE);
+    // The short form (ui.md 6.15 rule 1): the rest is in More options, and what in it differs from the defaults is named beside it while
+    // it is closed. Resume a session opens it at Resume.
+    e.resumeLink = h('button', { type: 'button', class: 'launch-resume-link', onclick: () => this.#resumeASession() }, 'Resume a session');
+    e.moreSummary = h('span', { class: 'launch-more-summary note', hidden: true });
+    e.moreDescription = h('span', { id: 'launch-more-description', hidden: true });
+    e.more = h('details', { class: 'launch-more', ontoggle: () => this.#moreToggled() },
+      h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
+      e.moreDescription,
+      h('div', { class: 'launch-more-body' },
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
+    e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
-      Object.entries(e.fields).flatMap(([name, control]) => name === 'resume' ? [control, e.incomplete] : [control]),
+      e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
       h('div', { class: 'row' },
         e.launch = h('button', { type: 'submit', class: 'button launch-button' }, 'Launch'),
         e.resend = h('button', { type: 'button', class: 'button secondary resend', hidden: true, onclick: () => this.#resend() }, 'Try again'),
         e.open = h('button', { type: 'button', class: 'button secondary launch-open', hidden: true, onclick: () => this.#openSession(true) }, 'Open session')));
     e.reload = h('button', { type: 'button', class: 'button secondary launch-reload', hidden: true, onclick: () => this.refresh() }, 'Reload choices');
     // The form's own complaint is about what was picked: a change of a setting ends it.
-    for (const type of ['change', 'input']) { e.form.addEventListener(type, () => this.#settingChanged()); }
+    for (const type of ['change', 'input']) { e.form.addEventListener(type, () => { this.#settingChanged(); this.#drawMore(); }); }
     e.status = h('p', { class: 'answer-status launch-status', role: 'status', 'aria-live': 'polite' });
     e.body.replaceChildren(e.machineField, e.note, e.age, e.busy, e.trust, e.form, e.status, h('div', { class: 'row' }, e.reload));
   }
@@ -534,6 +561,51 @@ export class LaunchPanel {
 
   #agent(id) { return this.#options?.agents.find((a) => a.id === id) ?? null; }
 
+  #readMoreOpen() { try { return this.storage?.getItem(MORE_KEY) === 'open'; } catch { return false; } }
+
+  #moreToggled() {
+    // Kept where the browser allows it; where it doesn't, it holds until this page closes.
+    try { this.storage?.setItem(MORE_KEY, this.els.more.open ? 'open' : 'closed'); } catch { /* storage blocked or full */ }
+    this.#drawMore();
+  }
+
+  #resumeASession() {
+    const e = this.els;
+    if (!e.more.open) { e.more.open = true; this.#moreToggled(); }
+    e.resume.focus();
+    e.resume.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  // What in More options differs from the machine's defaults for the agent, in its order; the defaults themselves are not named.
+  #moreDifferences() {
+    const e = this.els;
+    const o = this.#options;
+    if (!o) { return []; }
+    const agent = this.#agent(e.agent.value);
+    const label = (select) => select.selectedOptions[0]?.textContent ?? select.value;
+    const parts = [];
+    const resume = this.#resumable();
+    if (resume) { parts.push(`${resume.remote ? 'Bring over' : 'Resume'}: ${resume.title}`); }
+    if (!e.fields.profile.hidden && e.profile.value !== (agent?.defaults.profile ?? AGENT_DEFAULT)) { parts.push(`Profile ${label(e.profile)}`); }
+    for (const [axis, word] of [['model', 'Model'], ['effort', 'Effort'], ['context', 'Context']]) {
+      if (!e.fields[axis].hidden && e[axis].value !== (agent?.defaults[axis] ?? AGENT_DEFAULT)) { parts.push(`${word} ${label(e[axis])}`); }
+    }
+    if (e.permissions.value !== o.defaults.permissions) { parts.push(label(e.permissions)); }
+    if (!e.fields.headless.hidden && !e.headless.checked) { parts.push('Headless off'); }
+    return parts;
+  }
+
+  #drawMore() {
+    const e = this.els;
+    const parts = this.#moreDifferences();
+    const line = shortenMore(parts);
+    // Written only when it changes, as #busy: every listing redraws the panel.
+    if (e.moreSummary.textContent !== line) { e.moreSummary.textContent = line; }
+    const full = parts.join(' · ');
+    if (e.moreDescription.textContent !== full) { e.moreDescription.textContent = full; }
+    e.moreSummary.hidden = e.more.open || !line;
+  }
+
   #resumable() {
     const value = this.els.resume.value;
     if (!value) { return null; }
@@ -612,6 +684,7 @@ export class LaunchPanel {
     if (e.permissions.dataset.scope !== 'set') { e.permissions.value = o.defaults.permissions; e.permissions.dataset.scope = 'set'; }
 
     e.fields.resume.hidden = o.resumable.length === 0 && away.length === 0;
+    e.resumeLink.hidden = e.fields.resume.hidden;
     e.fields.agent.hidden = false;
     // A session from another machine has no folder here: it opens in the workspace picked.
     e.fields.workspace.hidden = (!!resume && !resume.remote) || o.workspaces.length === 0;
@@ -640,6 +713,7 @@ export class LaunchPanel {
       : `Choices as of ${ago(new Date(this.#optionsAt).toISOString())}.`);
     this.#drawTrust();
     this.#drawCount();
+    this.#drawMore();
     this.#show(this.#target ? this.service.get(this.#target.hostId) : null);
   }
 

@@ -1719,7 +1719,16 @@ summary {
 .launch-label { font-weight: 600; font-size: .92rem; }
 .launch-count { margin: 0; }
 .launch-count.warn { color: var(--ab-danger-text); }
-@media (max-width: 360px) { .launch-form { grid-template-columns: 1fr; } }
+/* The short form's More options (ui.md 6.15 rule 1): its fields keep the form's two columns. */
+.launch-more { grid-column: 1 / -1; margin: 0; }
+.launch-more > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; color: var(--ab-text); }
+.launch-more-summary { margin: 0; font-weight: 400; color: var(--ab-text2); overflow-wrap: anywhere; }
+.launch-more-summary[hidden] { display: none; }
+.launch-more-body { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; }
+.launch-more-body > .launch-incomplete, .launch-more-body > .launch-headless { grid-column: 1 / -1; }
+.launch-resume-link { grid-column: 1 / -1; justify-self: start; min-height: var(--tap); padding: 0; border: 0; background: none; color: var(--ab-bridge); font: inherit; text-decoration: underline; cursor: pointer; }
+.launch-resume-link[hidden] { display: none; }
+@media (max-width: 360px) { .launch-form, .launch-more-body { grid-template-columns: 1fr; } }
 /* A launched agent asking whether to trust its folder: the whole path, never cut short. */
 .launch-trust { display: grid; gap: 10px; margin: 8px 0 12px; }
 .trust-question { border: 1px solid var(--ab-needs); border-radius: 10px; padding: 10px 12px; display: grid; gap: 6px; }
