@@ -1436,23 +1436,32 @@ test.describe('a machine back from offline', () => {
     await expect(page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`)).toHaveCount(1);
   });
 
-  test('with every machine shown, a machine away stays in the launch picker, held, though another was picked since', async ({ page }) => {
+  test('with every machine shown, a machine away stays in the launch picker, disabled with why, and stays chosen if it was', async ({ page }) => {
     await openDemo(page, { machines: 2 });
     await go(page, 'launch');
     const which = page.locator('#launch select[name="machine"]');
-    await which.selectOption('demo');
+    await which.selectOption(LAPTOP);
     await expect(page.locator('#launch [name="agent"]')).toBeVisible();
     await setOnline(page, false);
     await expect(card(page, LAPTOP, IDLE)).toHaveAttribute('data-stale', 'offline');
     await page.evaluate(() => window.agentBridgeDemo.retarget());
-    await expect(which.locator(`option[value="${LAPTOP}"]`)).toHaveCount(1);
-    await which.selectOption(LAPTOP);
+    const away = which.locator(`option[value="${LAPTOP}"]`);
+    await expect(away).toHaveText(/^Laptop — Offline · last seen /);
+    await expect(away).toHaveJSProperty('disabled', true);
+    await expect(which).toHaveValue(LAPTOP);
     await expect(page.locator('#launch .launch-title')).toHaveText('Start a session on Laptop');
-    await expect(page.locator('#launch .launch-note')).toHaveText('Laptop is offline. Sessions can be started on it once it is back.');
-    await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeHidden();
+    await expect(page.locator('#launch .launch-busy')).toHaveText('Laptop is offline. Sessions can be started on it once it is back.');
+    await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeDisabled();
+    // Another can still be picked, and then the one away cannot be picked back while away.
+    await which.selectOption('demo');
+    await expect(page.locator('#launch .launch-title')).toHaveText('Start a session on Demo machine');
+    await expect(away).toHaveJSProperty('disabled', true);
+    await expect(which.locator('option')).toHaveCount(2);
 
-    // Back, and its list whole: its choices are asked for, and it launches again.
+    // Back, and its list whole: it can be picked, its choices are asked for, and it launches again.
     await setOnline(page, true);
+    await expect(away).toHaveJSProperty('disabled', false);
+    await which.selectOption(LAPTOP);
     await expect(page.locator('#launch [name="agent"]')).toBeVisible();
     await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeEnabled();
   });
@@ -1520,8 +1529,10 @@ test('with every machine shown, the launch panel asks which machine to launch on
   await go(page, 'launch');
   const which = panel.locator('select[name="machine"]');
   await expect(which).toBeVisible();
-  // The shadow machine takes no launches, so it is not offered.
-  await expect(which.locator('option')).toHaveText(['Demo machine', 'Laptop']);
+  // Every machine is listed: the shadow machine takes no launches, so it comes last, saying why,
+  // and can still be picked for a folder-trust question waiting there.
+  await expect(which.locator('option')).toHaveText(['Demo machine', 'Laptop', 'DEV-VM1 (shadow) — View only']);
+  await expect(which.locator('option').last()).toHaveJSProperty('disabled', false);
   await expect(which).toHaveValue('demo');
   await which.selectOption(LAPTOP);
   await expect(panel.locator('.launch-title')).toHaveText('Start a session on Laptop');
@@ -1541,12 +1552,23 @@ test('with every machine shown, the launch panel asks which machine to launch on
   await go(page, 'launch');
   await expect(page.locator('#launch select[name="machine"]')).toHaveValue(LAPTOP);
 
-  // One machine chosen: its panel asks nothing.
+  // One machine chosen: its panel still names it, the one entry, and asks nothing.
   await go(page, 'sessions');
   await tab(page, 'demo').click();
   await go(page, 'launch');
-  await expect(page.locator('#launch select[name="machine"]')).toBeHidden();
+  await expect(page.locator('#launch select[name="machine"] option')).toHaveText(['Demo machine']);
+  await expect(page.locator('#launch select[name="machine"]')).toHaveValue('demo');
   await expect(page.locator('#launch .launch-title')).toHaveText('Start a session on Demo machine');
+});
+
+test('with every machine shown, a machine only the roster keeps offline is listed last, disabled, saying when it was last seen', async ({ page }) => {
+  await page.goto('?demo=1&static=1&machines=2&offline=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  await go(page, 'launch');
+  const which = page.locator('#launch select[name="machine"]');
+  await expect(which.locator('option')).toHaveText(['Demo machine', 'Laptop', 'Travel laptop — Offline · last seen 3d ago']);
+  await expect(which.locator('option').last()).toHaveJSProperty('disabled', true);
+  await expect(which).toHaveValue('demo');
 });
 
 test('a session chosen is named by its machine and session, so a session of the same id elsewhere is not chosen with it', async ({ page }) => {

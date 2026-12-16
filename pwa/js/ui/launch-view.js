@@ -24,6 +24,7 @@ import { h } from './dom.js';
 import { ago } from './time.js';
 import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, checkLaunch } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
+import { choiceLabel } from '../launch-machines.js';
 import { LINGER_READ_MS } from './receipt.js';
 
 export const APPROVE_HINT = 'agent-bridge-host workspace add <folder>';
@@ -141,6 +142,8 @@ export class LaunchPanel {
   // reads them again while the page is in the foreground, as a question can begin or end there
   // with nothing else on this page changing.
   #others = [];
+  // Whether the picker offers a machine to pick other than the one shown.
+  #reach = false;
   #probeTimer = null;
   #probeVisibility = null;
   #target = null;
@@ -315,19 +318,21 @@ export class LaunchPanel {
     if (open && this.#target && !this.#loading) { this.refresh({ join: true }); }
   }
 
-  // The machines it can launch on, when there is a choice: [{ hostId, name }], or null; picked:
-  // the one whose choices are shown (setTarget). Outside the form, so another can be picked
-  // while one's choices are still coming, or could not be had.
+  // The machines to launch on, always shown, one too (ui.md §6.15 rule 2): [{ hostId, name, why,
+  // disabled }] (../launch-machines.js), or null; picked: the one whose choices are shown
+  // (setTarget), kept when it goes away. Outside the form, so another can be picked while one's
+  // choices are still coming, or could not be had.
   setMachines(list, picked) {
     const e = this.els;
-    const choices = list?.length > 1 ? list : [];
+    const choices = list ?? [];
     e.machineField.hidden = choices.length === 0;
-    const key = JSON.stringify(choices.map((m) => [m.hostId, m.name]));
+    const key = JSON.stringify(choices.map((m) => [m.hostId, m.name, m.why ?? null, !!m.disabled]));
     if (e.machine.dataset.list !== key) {
-      e.machine.replaceChildren(...choices.map((m) => h('option', { value: m.hostId }, m.name)));
+      e.machine.replaceChildren(...choices.map((m) => h('option', { value: m.hostId, disabled: !!m.disabled }, choiceLabel(m))));
       e.machine.dataset.list = key;
     }
-    if (choices.length) { e.machine.value = picked; }
+    if (choices.length) { e.machine.value = picked ?? ''; }
+    this.#reach = choices.some((m) => !m.disabled && m.hostId !== picked);
     // A machine no longer offered has nothing waiting here.
     const offered = new Set((list ?? []).map((m) => m.hostId));
     // Nor a reading of it still on its way, which may have nothing in #asks yet.
@@ -637,7 +642,7 @@ export class LaunchPanel {
     if (this.#target?.inspectOnly) {
       const questions = this.#trustQuestions();
       // Kept, with nothing waiting, while it offers other machines: one of them may have one.
-      this.root.hidden = questions.length === 0 && e.machineField.hidden;
+      this.root.hidden = questions.length === 0 && !this.#reach;
       this.#title();
       e.form.hidden = true;
       e.reload.hidden = questions.length > 0;
