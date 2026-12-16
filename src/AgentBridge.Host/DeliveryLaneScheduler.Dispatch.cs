@@ -95,11 +95,12 @@ internal sealed partial class DeliveryLaneScheduler
             { return new(DeliveryOfferState.Refused, $"Target {target}: a reply cannot start with / or !; type commands at the machine.", "commandText"); }
             var revokedProof = new RevocationLatch(revoked);
             bool Revoked() => revokedProof.Probe();
-            DeliveryOfferStatus Refuse(string reason, string code)
+            DeliveryOfferStatus Refuse(string reason, string code, bool mailbox = false)
             {
                 LatchJournalUncertainty();
                 if (uncertain) { throw new InvalidOperationException("The delivery journal is uncertain; no refusal can be saved."); }
-                try { journal.Write(target, header, body, DeliveryState.Refused, reason: code); }
+                try { journal.Write(target, header, body, DeliveryState.Refused, null, null, code,
+                    mailbox ? Core.Diagnostics.DeliveryLaneCode.Mailbox : null); }
                 finally { LatchJournalUncertainty(); }
                 return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.", code);
             }
@@ -126,7 +127,7 @@ internal sealed partial class DeliveryLaneScheduler
             var ownerUnfit = durable is { Owner: not null } && sender.Owner && Mailbox is not null && Unfit();
             var choice = durable is { Owner: null } || ownerUnfit ? Mailbox?.Choose(durable!) : null;
             var filed = (sender.Owner || priority?.Priority != "urgent") && choice?.Route == MessageRoute.Mailbox;
-            if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full); }
+            if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full, mailbox: true); }
             if (!filed && (ownerUnfit || Unfit()))
             {
                 return Refuse($"the message is too large to verify in the target's visible composer (about {Room(composerFit!, Sized, DeliveryEnvelope.NormalizeBody(body))} " +
@@ -160,7 +161,7 @@ internal sealed partial class DeliveryLaneScheduler
                 var sent = MailboxSenderClass.Of(sender);
                 MessageRoute route;
                 try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code, admissionCurrent: admission);
-                    if (route == MessageRoute.Refused) { return Refuse("the mailbox store refuses this offer", code!); } }
+                    if (route == MessageRoute.Refused) { return Refuse("the mailbox store refuses this offer", code!, mailbox: true); } }
                 finally { LatchJournalUncertainty(); }
                 if (route == MessageRoute.Mailbox) { return Query(request, target, sender); }
             }
