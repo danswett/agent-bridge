@@ -146,7 +146,7 @@ static partial class CiPlan
         foreach (var id in ShadowJobs.Where(jobs.ContainsKey))
         {
             if (id == "app-shards" && (!Needs(jobs[id]).ToHashSet().SetEquals(["plan", "app-pack"]) ||
-                Expression(Scalar(jobs[id], "if") ?? "") != "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true'"))
+                Expression(Scalar(jobs[id], "if") ?? "") != "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true' && github.event_name != 'workflow_dispatch'"))
                 Add("ci.yml app-shards must follow app-pack and run only when the plan selects app");
             if (Scalar(jobs[id], "continue-on-error") != "true")
                 Add($"ci.yml {id} must remain a nonblocking shadow until three main comparisons prove parity");
