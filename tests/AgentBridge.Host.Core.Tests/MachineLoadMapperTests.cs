@@ -32,6 +32,27 @@ public class MachineLoadMapperTests
         Assert.Equal(present ? MachineLoadState.Partial : age > 15 ? MachineLoadState.Stale : MachineLoadState.Unavailable, record.State);
     }
 
+    // The health band (ui.md §6.6.1; Chief S54 m226): Full under 10% available or commit over 95%, Tight under 20% available or CPU
+    // over 85%, Not measured when stale, unavailable or memory was not read; the committed figure is the sampler's.
+    [Theory]
+    [InlineData(25.5, 400L, null, 2, "healthy", "fresh")]
+    [InlineData(25.5, 99L, null, 2, "full", "fresh")]
+    [InlineData(25.5, 100L, 95.1, 2, "full", "fresh")]
+    [InlineData(25.5, 100L, 95.0, 2, "tight", "fresh")]
+    [InlineData(25.5, 199L, null, 2, "tight", "fresh")]
+    [InlineData(85.1, 400L, null, 2, "tight", "fresh")]
+    [InlineData(85.0, 200L, 50.0, 2, "healthy", "fresh")]
+    [InlineData(25.5, null, null, 2, "not-measured", "partial")]
+    [InlineData(25.5, 50L, 99.0, 16, "not-measured", "stale")]
+    public void The_health_band_follows_the_approved_thresholds(double cpu, long? available, double? committed, int age, string band, string state)
+    {
+        var report = Report(new(4, cpu, available, TotalMemoryBytes: 1000, CommittedPercent: committed)) with { SampledAt = Now.AddSeconds(-age) };
+        var record = MachineLoadMapper.Map(report, Now, Limit);
+        Assert.Equal((band, state), LoadBand.Of(record));
+        if (age <= 15) { Assert.Equal(committed, record.Memory?.CommittedPercent); }
+        Assert.Equal(("not-measured", "unavailable"), LoadBand.Of(MachineLoadMapper.Map(null, Now, Limit)));
+    }
+
     [Fact]
     public void The_mapper_preserves_measured_numbers_and_emits_only_approved_strings()
     {

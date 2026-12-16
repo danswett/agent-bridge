@@ -18,6 +18,7 @@ public static class MachineLoadMapper
         var percent = Percent(machine.CpuPercent);
         var total = Number(machine.TotalMemoryBytes);
         var available = Number(machine.AvailableMemoryBytes);
+        var committed = Percent(machine.CommittedPercent);
         var queue = machine.RunQueueAvg is >= 0 and <= int.MaxValue ? machine.RunQueueAvg : null;
         double? used = total is long totalBytes && totalBytes > 0
             && available is long availableBytes && availableBytes <= totalBytes
@@ -35,7 +36,7 @@ public static class MachineLoadMapper
             State = !any || age is null ? MachineLoadState.Unavailable : age > result.StaleAfterMs ? MachineLoadState.Stale
                 : complete ? MachineLoadState.Fresh : MachineLoadState.Partial,
             Cpu = percent is null ? null : new(percent, machine.Processors > 0 ? machine.Processors : null),
-            Memory = total is null && available is null ? null : new(total, available, UsedPercent: used),
+            Memory = total is null && available is null && committed is null ? null : new(total, available, committed, used),
             Sessions = sessions,
         };
         // Account for escaped UTF-8 bytes, not characters; trim the smallest working sets first.

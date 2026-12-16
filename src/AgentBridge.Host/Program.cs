@@ -959,6 +959,14 @@ async Task<int> ServeAsync(HostHandover handover)
     var fleetTrust = new AgentBridge.Host.Fleet.FleetTrust(hostRoster, identity.Folder, () => identity.Account?.AccountId);
     // This host's discovery hold and when it began, for the roster (MachineHealth.DiscoveryHeld).
     HeldSince? HeldNow(DateTimeOffset now) => source.HeldSince is { } since ? new("held", since, now) : null;
+    // This host's health band (ui.md §6.6.1), from the reading the load channel answers with (LoadService); none while load sharing is off.
+    HealthBand? LoadBandNow(DateTimeOffset now)
+    {
+        if (!settings.LoadEnabled) { return null; }
+        var record = AgentBridge.Host.Core.Load.MachineLoadMapper.Map(load.Current, now, TimeSpan.FromSeconds(15));
+        var (band, state) = AgentBridge.Host.Core.Load.LoadBand.Of(record);
+        return new(band, state, state == "unavailable" ? null : record.SampledAt, now);
+    }
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
@@ -972,6 +980,7 @@ async Task<int> ServeAsync(HostHandover handover)
             // The Fleet page (owner, Dec 15): why this host is view only, and since when its discovery is held, as fixed words.
             ViewOnly = ViewOnlyCode() is { } code ? new(code, now) : null,
             DiscoveryHeld = HeldNow(now),
+            Load = LoadBandNow(now),
         },
         // Cut 22: the lane's own fresh screen reads ride the row; each read that changes them wakes the publication.
         screen: (id, process) => laneComposition?.Screens.Proof(id, process),
@@ -1484,6 +1493,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 relaySupportsHostBuild: MachineHealth.PublishHostBuild && relay.Capabilities.Contains(MachineHealth.HostBuildCapability),
                 relaySupportsHostState: MachineHealth.PublishHostState && relay.Capabilities.Contains(MachineHealth.HostStateCapability),
+                relaySupportsLoadBand: MachineHealth.PublishLoadBand && relay.Capabilities.Contains(MachineHealth.LoadBandCapability),
                 // Eng flip (#6397): every online roster reader runs #6947 or later (v0.1.13043; host floors met per the owner, Dec 12), so widened stamps break none.
                 relaySupportsFieldObservedAtV2: relay.Capabilities.Contains(RosterFieldObservedAt.WidenedCapability),
                 // Owner flip (#6397 slice 7): every host reads the wait axis (v0.1.13138 or later; all hosts at or above 0.1.13155, Dec 12).
