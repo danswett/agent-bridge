@@ -90,7 +90,9 @@ public sealed class ClaudeSteerTests
         if (how == "an-ended-turn") { claude.Result("success", [Uuid(first!)]); await Admitted(Env("sync", cls: MessageClass.Normal), "sync", "later"); }
         var turn = how switch { "another-turn" => A, "no-turn-named" => "", _ => first is null ? B : Uuid(first) };
         var steer = Env("held", turn);
+        await adapter.QuiesceAsync(default); // it is answered at once, not left waiting for a write that will never be made
         Assert.Equal(Stale, Brief(await adapter.SteerAsync(steer, default).WaitAsync(Within)));
+        await adapter.ResumeAsync(adapter.RuntimeEpoch, default).WaitAsync(Within);
         Assert.Equal((null, true), (await State(steer), await claude.Silent()));
         // Forgotten, so the keeper may send it: an append with the same operation id and payload is taken and written once, "later".
         var sent = await Admitted(Env("held", op: steer.Fields.OperationId), "held", "later");
@@ -103,11 +105,13 @@ public sealed class ClaudeSteerTests
         var first = await Opened("first");
         // Not yet written (quiesced) when its turn ends: the fence is checked again at the moment of writing.
         await adapter.QuiesceAsync(default);
-        var late = adapter.SteerAsync(Env("late", Uuid(first)), default);
+        var lateSteer = Env("late", Uuid(first));
+        var late = adapter.SteerAsync(lateSteer, default);
         claude.Result("success", [Uuid(first)]);
         await claude.Handled();
         await adapter.ResumeAsync(adapter.RuntimeEpoch, default).WaitAsync(Within);
         Assert.Equal((Stale, true), (Brief(await late.WaitAsync(Within)), await claude.Silent()));
+        await Admitted(Env("late", op: lateSteer.Fields.OperationId), "late", "later"); // forgotten too, so it may be sent
         // Written while its turn was open, but the turn ends before the runtime reads it: the runtime starts a turn with it. Once, not lost.
         var second = await Opened("second");
         var steered = await Admitted(Env("steered", Uuid(second)), "steered", "next");
