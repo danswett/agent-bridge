@@ -75,6 +75,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           INPUT_PR: ${{ inputs.pr }}
+          FRESHNESS_RULE: ${{ vars.FRESHNESS_RULE }}
           FRESHNESS_MAX_AGE_HOURS: ${{ vars.FRESHNESS_MAX_AGE_HOURS }}
         run: |
           set -euo pipefail

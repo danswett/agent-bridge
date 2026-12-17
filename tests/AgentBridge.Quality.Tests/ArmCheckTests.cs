@@ -14,7 +14,7 @@ public sealed class ArmCheckTests : IDisposable
     // The main generation merge-rule last judged against (its merge-rule-generation checkpoint), and the success tagged with it.
     const string Generation = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    (int Exit, string Output) Run(Action<JsonNode> change, Action<JsonNode>? checkpoint = null)
+    (int Exit, string Output) Run(Action<JsonNode> change, Action<JsonNode>? checkpoint = null, string? freshnessRule = null, string? maxAgeHours = null)
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         Status(pr, "merge-rule")["targetUrl"] = "https://run/1?generation=" + Generation[..16];
@@ -34,7 +34,8 @@ public sealed class ArmCheckTests : IDisposable
         var path = Path.Combine(directory, "pr.json");
         File.WriteAllText(path, new JsonObject { ["data"] = new JsonObject { ["repository"] = new JsonObject { ["pullRequest"] = pr, ["main"] = main } } }.ToJsonString());
         using var output = new StringWriter();
-        return (Program.Run(["arm-check", "--pr-json", path, "--repo", Root], output), output.ToString());
+        string? Variable(string name) => name switch { "FRESHNESS_RULE" => freshnessRule, "FRESHNESS_MAX_AGE_HOURS" => maxAgeHours, _ => null };
+        return (ArmCheckCommand.Run(["--pr-json", path, "--repo", Root], output, Variable), output.ToString());
     }
 
     static JsonNode Status(JsonNode pr, string context) =>
@@ -70,10 +71,31 @@ public sealed class ArmCheckTests : IDisposable
         {
             if (hoursAgo is { } h)
                 pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!["nodes"]![0]!["workflowRun"]!["createdAt"] = DateTimeOffset.UtcNow.AddHours(-h).ToString("o");
-        });
+        }, freshnessRule: "shadow");
         Clear(result);
         Assert.Matches($@"freshness \(shadow\): pr=\d+ head=[0-9a-f]{{40}} arm=yes run=9 {(hoursAgo is null ? "unreadable" : "tested_at=")}", result.Output);
         Assert.Contains(expected, result.Output, StringComparison.Ordinal);
+    }
+
+    // FRESHNESS_RULE is off by default: absent, "off" or unknown logs nothing; "on" (enforcement, later) logs like "shadow".
+    // FRESHNESS_MAX_AGE_HOURS must be finite and positive, else 24.
+    [Theory]
+    [InlineData(null, null, null)]
+    [InlineData("off", null, null)]
+    [InlineData("yes", null, null)]
+    [InlineData("on", null, "would_refuse=yes (over 24h)")]
+    [InlineData("shadow", "Infinity", "would_refuse=yes (over 24h)")]
+    [InlineData("shadow", "1e999", "would_refuse=yes (over 24h)")]
+    [InlineData("shadow", "48", "would_refuse=no (over 48h)")]
+    public void The_freshness_shadow_logs_only_when_its_switch_says_so_with_a_finite_bound(string? rule, string? maxAge, string? expected)
+    {
+        var result = Run(pr => pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!["nodes"]![0]!["workflowRun"]!["createdAt"] = DateTimeOffset.UtcNow.AddHours(-30).ToString("o"),
+            freshnessRule: rule, maxAgeHours: maxAge);
+        Clear(result);
+        if (expected is null)
+            Assert.DoesNotContain("freshness", result.Output, StringComparison.Ordinal);
+        else
+            Assert.Contains(expected, result.Output, StringComparison.Ordinal);
     }
 
     [Theory]

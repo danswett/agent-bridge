@@ -1298,11 +1298,12 @@ public partial class MergeRuleTests
         var config = WriteConfig();
         try
         {
-            string Judge(FakeGitHub github)
+            string Judge(FakeGitHub github, string? rule = "shadow", string? maxAge = null)
             {
                 RecordMain(github, config);
                 var output = new StringWriter();
-                Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config], output, github, OnMain));
+                Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config], output, github, OnMain,
+                    variable: name => name switch { "FRESHNESS_RULE" => rule, "FRESHNESS_MAX_AGE_HOURS" => maxAge, _ => null }));
                 return output.ToString();
             }
             var read = Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci]), mainCommits: dated));
@@ -1315,6 +1316,18 @@ public partial class MergeRuleTests
             static string Verdict(string output) => output.Split('\n').First(line => line.StartsWith("#42 ", StringComparison.Ordinal));
             Assert.Equal(Verdict(none), Verdict(read));
             Assert.Equal(Verdict(none), Verdict(unreadable));
+
+            // Off by default: absent or "off" logs no line and never reads main's history; the verdict is the same.
+            foreach (var rule in new string?[] { null, "off" })
+            {
+                var github = new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci]), mainCommits: dated);
+                var off = Judge(github, rule);
+                Assert.DoesNotContain("freshness", off, StringComparison.Ordinal);
+                Assert.DoesNotContain(github.RestPaths, p => p.Contains("commits?sha=main", StringComparison.Ordinal));
+                Assert.Equal(Verdict(read), Verdict(off));
+            }
+            // A bound that is not a finite number falls back to 24.
+            Assert.Contains("would_refuse=yes (over 24h)", Judge(new FakeGitHub(GraphQLPullRequest(Head, extraSuites: [ci]), mainCommits: dated), maxAge: "Infinity"), StringComparison.Ordinal);
         }
         finally
         {

@@ -56,8 +56,9 @@ static class ArmCheckCommand
     [QualityCommand("arm-check", Usage, 12)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
 
-    public static int Run(IReadOnlyList<string> args, TextWriter output)
+    public static int Run(IReadOnlyList<string> args, TextWriter output, Func<string, string?>? variable = null)
     {
+        variable ??= Environment.GetEnvironmentVariable;
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i + 1 < args.Count && args[i] is "--pr-json" or "--repo"; i += 2)
             options.TryAdd(args[i], args[i + 1]);
@@ -104,17 +105,19 @@ static class ArmCheckCommand
             }
             if (warning.Length > 0)
                 output.WriteLine($"warning: {warning}");
-            // Freshness shadow (#8304 D3): logged beside the answer, never part of it; commits behind needs main's history, which arm-check doesn't read.
-            try
+            // Freshness shadow (#8304 D3), only with FRESHNESS_RULE=shadow: logged beside the answer, never part of it; commits behind needs main's history, which arm-check doesn't read.
+            if (MergeRuleCommand.FreshnessOn(variable("FRESHNESS_RULE")))
             {
-                var facts = MergeRuleCommand.ParseFacts(root, config);
-                var maxAge = double.TryParse(Environment.GetEnvironmentVariable("FRESHNESS_MAX_AGE_HOURS"), System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out var hours) && hours > 0 ? hours : 24;
-                output.WriteLine(MergeRuleCommand.FreshnessLine(facts, $"arm={(no.Count == 0 ? "yes" : "no")}", DateTimeOffset.UtcNow, maxAge, () => null));
-            }
-            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
-            {
-                output.WriteLine($"freshness (shadow): head={(head.Length > 0 ? head : "unknown")} arm={(no.Count == 0 ? "yes" : "no")} unreadable");
+                try
+                {
+                    var facts = MergeRuleCommand.ParseFacts(root, config);
+                    var maxAge = MergeRuleCommand.FreshnessMaxAge(variable("FRESHNESS_MAX_AGE_HOURS"));
+                    output.WriteLine(MergeRuleCommand.FreshnessLine(facts, $"arm={(no.Count == 0 ? "yes" : "no")}", DateTimeOffset.UtcNow, maxAge, () => null));
+                }
+                catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
+                {
+                    output.WriteLine($"freshness (shadow): head={(head.Length > 0 ? head : "unknown")} arm={(no.Count == 0 ? "yes" : "no")} unreadable");
+                }
             }
             if (no.Count == 0)
             {

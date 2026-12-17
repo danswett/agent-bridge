@@ -289,6 +289,8 @@ static partial class MergeRuleCommand
         public bool ReleaseTrain { get; init; }
         /// <summary>The FRESHNESS_MAX_AGE_HOURS variable (default 24): the bound the freshness shadow says it would refuse over; never enforced.</summary>
         public double FreshnessMaxAgeHours { get; init; } = 24;
+        /// <summary>The FRESHNESS_RULE variable is "shadow" (or "on"): log the freshness line. Unset, "off" or anything else: no line and no read of main's history.</summary>
+        public bool FreshnessShadow { get; init; }
         /// <summary>The time, for how long a main run has been unreadable.</summary>
         public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
         /// <summary>Starts one run's job-list read. A test passes one that has finished before the walk looks at it (#4704).</summary>
@@ -497,8 +499,8 @@ static partial class MergeRuleCommand
             PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
             // Case-insensitive, as ci.yml's vars.AB_CI_RELEASE_TRAIN == 'true' compares.
             ReleaseTrain = string.Equals((variable ?? Environment.GetEnvironmentVariable)("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
-            FreshnessMaxAgeHours = double.TryParse((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_MAX_AGE_HOURS"), NumberStyles.Float,
-                CultureInfo.InvariantCulture, out var maxAge) && maxAge > 0 ? maxAge : 24,
+            FreshnessMaxAgeHours = FreshnessMaxAge((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_MAX_AGE_HOURS")),
+            FreshnessShadow = FreshnessOn((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
         };
         var problems = 0;
 
@@ -771,7 +773,8 @@ static partial class MergeRuleCommand
                     output.WriteLine($"    reason: {MergeRule.Printable(reason)}");
                 foreach (var file in verdict.SensitiveFiles)
                     output.WriteLine($"    sensitive: {MergeRule.Printable(file)}");
-                output.WriteLine($"    {FreshnessLine(session, pr, verdict.State)}");
+                if (session.FreshnessShadow)
+                    output.WriteLine($"    {FreshnessLine(session, pr, verdict.State)}");
                 rows.Add($"| #{pr.Number} | `{MergeRule.Short(pr.HeadSha)}` | {verdict.State} | {MergeRule.Cell(verdict.Description)} | {string.Join("<br>", verdict.Reasons.Select(r => MergeRule.Cell(MergeRule.Printable(r))))} | {MergeRule.Cell(action)} |");
             }
             if (judged.Count > 1)
@@ -877,6 +880,13 @@ static partial class MergeRuleCommand
     // By kind, not exact type: JsonDocument.Parse throws JsonReaderException, a JsonException
     // that an exact match missed, so a garbled answer crashed the run instead of failing closed.
     const int FreshnessLookback = 100;
+
+    /// <summary>FRESHNESS_RULE: "shadow" logs the freshness line; "on" (enforcement, slice 2) logs it too. Default off.</summary>
+    internal static bool FreshnessOn(string? value) => value is "shadow" or "on";
+
+    /// <summary>FRESHNESS_MAX_AGE_HOURS: a finite positive number of hours, else 24.</summary>
+    internal static double FreshnessMaxAge(string? value) =>
+        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var hours) && double.IsFinite(hours) && hours > 0 ? hours : 24;
 
     /// <summary>
     /// Freshness shadow (#8304 D3, Chief S54 09:40): how old the tested base is, in hours and in main commits, for every judgement.
