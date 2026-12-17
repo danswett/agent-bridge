@@ -1658,7 +1658,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
 {
     foreach (var problem in settings.LaunchProblems) { Log($"config.json: {problem}"); }
     IAgentStarter starter = OperatingSystem.IsWindows()
-        ? new WindowsAgentStarter(settings.Launch.HiddenConsole, settings.Launch.SessionCaps)
+        ? new WindowsAgentStarter(settings.Launch.HiddenConsole, settings.Launch.SessionCaps, Log)
         : new UnsupportedPlatformStarter();
     IAgentHaBridgeProbe probe = new ReadOnlyGate(g5, ReadOnlyReason());
     IConsoleInjector injector = fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens());

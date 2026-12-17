@@ -129,6 +129,12 @@ internal static class SessionConsoleImage
         var staging = image.Folder + "." + Guid.NewGuid().ToString("N");
         try
         {
+            // A copy is named by its content but trusted only whole: a damaged one is moved aside (Prune deletes it
+            // once idle) and copied again; one in use cannot move, which throws and the caller falls back.
+            if (Directory.Exists(image.Folder) && !Intact(image))
+            {
+                Directory.Move(image.Folder, image.Folder + "." + Guid.NewGuid().ToString("N"));
+            }
             if (!Directory.Exists(image.Folder))
             {
                 Directory.CreateDirectory(staging);
@@ -146,6 +152,13 @@ internal static class SessionConsoleImage
         catch { held.Dispose(); throw; }
         finally { if (Directory.Exists(staging)) { Directory.Delete(staging, recursive: true); } }
     }
+
+    // Every file is present at its source's length, so a cache cut short or partly deleted is never started.
+    internal static bool Intact(Snapshot image) => image.Files.All(file =>
+    {
+        var copy = new FileInfo(Path.Combine(image.Folder, file));
+        return copy.Exists && copy.Length == new FileInfo(Path.Combine(image.Source, file)).Length;
+    });
 
     internal static void Prune(Snapshot image)
     {
