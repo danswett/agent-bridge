@@ -121,7 +121,7 @@ enum OrderRecord {
     }
 
     /// A group name: 1-40 code points, no controls, nothing trim would remove (Zs, tab, line terminators).
-    private static let space = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
+    static let space = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
     private static func name(_ text: String?) -> Bool {
         guard let text, (1 ... 40).contains(text.unicodeScalars.count), !badText(text) else { return false }
         return text.unicodeScalars.elementsEqual(text.trimmingCharacters(in: space).unicodeScalars)
