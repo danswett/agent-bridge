@@ -22,6 +22,9 @@ import { ReconnectBackoff } from './backoff.js';
 import { FleetRegistryView } from './fleet-registry-view.js';
 import { AppTimings } from './app-timings.js';
 
+// How long a registry get may go unanswered before it is asked again: a relay that drops it must not leave the view waiting.
+export const REGISTRY_BASELINE_MS = 30_000;
+
 // Long enough that switching to another app and back, to copy something, say, keeps everything
 // as it was; short enough that a phone put away stops talking within seconds.
 export const QUIET_AFTER_MS = 15000;
@@ -81,6 +84,9 @@ export class BridgeConnection {
   #registryBytes = 0;
   #registryRequest = null;
   #registryTimer = null;
+  #registryDeadline = null;
+  // The last connection was closed as a slow registry subscriber: the next one does not start the backoff over.
+  #slowDrop = false;
   // The account's machines that are offline (relay.js); null while the relay keeps no roster.
   known = null;
   // 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'resting' | 'replaced' | 'signed-out' | 'stopped'
@@ -177,7 +183,7 @@ export class BridgeConnection {
     this.known = null;
     this.channels.attach(null);
     r?.close();
-    this.#registryOffline();
+    this.#registryForget();
     this.#setState('stopped');
   }
 
@@ -283,6 +289,8 @@ export class BridgeConnection {
       this.#registryEarly = null;
       this.#registryBytes = 0;
       this.#registryTries = 0;
+      clearTimeout(this.#registryDeadline);
+      this.#registryDeadline = null;
     } else { return; }
     this.#emit('registry', this.registry);
   }
@@ -301,6 +309,10 @@ export class BridgeConnection {
     this.#registryOffline();
     this.#registryEarly = [];
     this.#registryRequest = r.watchRegistry(subscribe);
+    this.#registryDeadline = setTimeout(() => {
+      this.#registryDeadline = null;
+      if (this.relay === r) { this.#registryResync(r, `get unanswered after ${REGISTRY_BASELINE_MS} ms`); }
+    }, REGISTRY_BASELINE_MS);
   }
 
   #registryResync(r, reason) {
@@ -313,9 +325,17 @@ export class BridgeConnection {
     }, 1000 * 2 ** this.#registryTries++);
   }
 
+  // Another account may sign in next: nothing of this one's machines is kept, not even offline.
+  #registryForget() {
+    this.registry.clear();
+    this.#registryOffline();
+  }
+
   #registryOffline() {
     clearTimeout(this.#registryTimer);
     this.#registryTimer = null;
+    clearTimeout(this.#registryDeadline);
+    this.#registryDeadline = null;
     this.#registryBatch = [];
     this.#registryEarly = null;
     this.#registryMark = null;
@@ -349,7 +369,9 @@ export class BridgeConnection {
       if (this.#connecting !== r || this.state === 'resting') { r.close(1000, 'resting'); return; }
       this.#connecting = null;
       this.relay = r;
-      this.#backoff.reset();
+      // After a slow-subscriber close the backoff keeps growing, or a reader that cannot keep up reconnects every second.
+      if (!this.#slowDrop) { this.#backoff.reset(); }
+      this.#slowDrop = false;
       this.channels.attach(r);
       this.#registryTries = 0;
       if (r.capabilities?.includes('registryStreamV1') && r.watchRegistry) { this.#registryGet(r, true); }
@@ -405,7 +427,9 @@ export class BridgeConnection {
       this.#registryOffline();
     }
     if (this.state === 'stopped' || this.state === 'resting') { return; }
+    this.#slowDrop = e.code === CLOSE_CODES.slowSubscriber;
     if (e.code === CLOSE_CODES.authFailed || e.code === CLOSE_CODES.proofFailed) {
+      this.#registryForget();
       this.#setState('signed-out', 'The relay no longer accepts this sign-in.');
       this.#emit('signed-out', e);
       return;
