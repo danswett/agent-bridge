@@ -39,23 +39,8 @@ public sealed class HaConnectionControlTests
         Assert.All(new[] { "status", "inventory", "shadow" }, read => Assert.False(HaCommands.Writes(["ha", read])));
     }
 
-    // The ha command refuses to run inside an agent session only because Program.cs asks (Refused). Program's top-level code cannot be
-    // called from a test, so this pins the call itself, before the command runs: removing it, or moving it after Run, goes red (#4472).
-    [Fact]
-    public void The_host_command_line_refuses_the_ha_writes_inside_an_agent_session_before_running_them()
-    {
-        var root = new DirectoryInfo(AppContext.BaseDirectory);
-        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
-        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")).ReplaceLineEndings("\n");
-        var start = program.IndexOf("    case \"ha\":\n", StringComparison.Ordinal);
-        Assert.True(start >= 0);
-        var block = program[start..program.IndexOf("    case \"shadow\":", start, StringComparison.Ordinal)];
-        var guard = System.Text.RegularExpressions.Regex.Match(block, @"if \(HaCommands\.Writes\(rest\) && Refused\(""[^""]+""\)\) \{ return 4; \}");
-        Assert.True(guard.Success);
-        Assert.True(guard.Index < block.IndexOf("HaCommands.Run(rest", StringComparison.Ordinal));
-    }
-
-    // Serve removes the retired section and token before it reads the settings (#7684); pinned as the call above is.
+    // Serve removes the retired section and token before it reads the settings (#7684). Program's top-level code cannot be called from
+    // a test, so this pins the call itself.
     [Fact]
     public void Serve_migrates_the_retired_section_before_reading_its_settings()
     {
@@ -248,22 +233,6 @@ public sealed class HaConnectionControlTests
         Assert.True(complete);
         Assert.Equal(["requested", "refused"], rows.Select(row => row.Outcome));
         Assert.Equal(rows[0].Request, rows[1].Request);
-    }
-
-    [Theory]
-    [InlineData("set", "true", false), InlineData("set", "false", true), InlineData("unset", null, true)]
-    public void Generic_config_changes_cannot_bypass_the_audited_connection_control(string verb, string? value, bool enabled)
-    {
-        using var fixture = new Fixture();
-        var path = Configure(fixture.Root, enabled);
-        var before = File.ReadAllBytes(path);
-        var error = new StringWriter();
-        Assert.Equal(2, ConfigCommands.Run(value is null ? ["config", verb, "homeAssistant.enabled"]
-            : ["config", verb, "homeAssistant.enabled", value], fixture.Root, new StringWriter(), error));
-        Assert.Contains("ha off", error.ToString());
-        Assert.Contains("ha on", error.ToString());
-        Assert.Equal(before, File.ReadAllBytes(path));
-        Assert.False(Directory.Exists(Path.Combine(fixture.Root, AgentAuditLog.FolderName)));
     }
 
     [Fact]

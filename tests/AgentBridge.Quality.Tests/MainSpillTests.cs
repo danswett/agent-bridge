@@ -27,14 +27,20 @@ public sealed class MainSpillTests
 
     static string Jobs(params (string Name, string Status, string Label)[] jobs) => Jobs(false, jobs);
 
-    static string Jobs(bool spilled, params (string Name, string Status, string Label)[] jobs) => JsonSerializer.Serialize(new
+    static string Jobs(bool spilled, params (string Name, string Status, string Label)[] jobs) => Jobs(spilled, false, jobs);
+
+    static string Jobs(bool spilled, bool releasePool, params (string Name, string Status, string Label)[] jobs) => JsonSerializer.Serialize(new
     {
         total_count = jobs.Length,
         jobs = jobs.Select(j => new
         {
             name = j.Name, status = j.Status, labels = new[] { j.Label },
             steps = j.Name == "plan"
-                ? new[] { new { name = MainSpill.Marker, conclusion = spilled ? "success" : "skipped" } }
+                ? new[]
+                {
+                    new { name = MainSpill.Marker, conclusion = spilled ? "success" : "skipped" },
+                    new { name = MainSpill.ReleaseMarker, conclusion = releasePool ? "success" : "skipped" },
+                }
                 : [],
         }),
     });
@@ -60,7 +66,15 @@ public sealed class MainSpillTests
     {
         // product-complete isn't listed until every shard finishes; it runs on the pool even with no shard admitted there.
         Assert.True(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard7, "completed", Main), (Shard2, "in_progress", "windows-latest"))));
-        Assert.True(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard2, "queued", "windows-latest"))));
+        Assert.True(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard2, "in_progress", "windows-latest"),
+            ("product (ubuntu-latest, 2/4)", "in_progress", "ubuntu-latest"))));
+        // ... but not while a hosted shard still waits for a runner: that product-complete is far off.
+        Assert.False(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard2, "queued", "windows-latest"))));
+        Assert.False(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard7, "completed", Main), (Shard2, "in_progress", "windows-latest"),
+            ("product (ubuntu-latest, 2/4)", "queued", "ubuntu-latest"))));
+        Assert.False(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard2, "waiting", "windows-latest"))));
+        // A shard on the pool still holds it, started or not.
+        Assert.True(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard7, "queued", Main), (Shard2, "queued", "windows-latest"))));
         // Every shard done (a cancelled run's too) and product-complete done: only hosted always() jobs remain.
         Assert.False(MainSpill.HoldsPool(Jobs(("plan", "completed", Main), (Shard7, "completed", Main), (Shard2, "completed", "windows-latest"),
             ("product-complete", "completed", Main), ("quality-gate", "queued", Hosted))));
@@ -72,6 +86,16 @@ public sealed class MainSpillTests
         Assert.False(MainSpill.HoldsPool(Jobs(true, ("plan", "completed", Main), (Shard7, "in_progress", "windows-latest"),
             ("quality-gate", "queued", Hosted))));
         Assert.False(MainSpill.HoldsPool(Jobs(("plan", "in_progress", Hosted), (Shard7, "in_progress", "windows-latest"))));
+    }
+
+    [Fact]
+    public void A_run_whose_product_complete_takes_the_release_pool_holds_it_only_through_pool_jobs()
+    {
+        Assert.False(MainSpill.HoldsPool(Jobs(false, true, ("plan", "completed", Main), (Shard7, "completed", Main),
+            (Shard2, "in_progress", "windows-latest"))));
+        Assert.True(MainSpill.HoldsPool(Jobs(false, true, ("plan", "completed", Main), (Shard7, "in_progress", Main),
+            (Shard2, "in_progress", "windows-latest"))));
+        Assert.True(MainSpill.HoldsPool(Jobs(false, true, ("plan", "in_progress", Main))));
     }
 
     [Fact]
@@ -189,12 +213,16 @@ public sealed class MainSpillTests
         Assert.Equal("${{ steps.main-spill.outputs.main-spill }}", ((YamlMappingNode)plan["outputs"])["main-spill"].ToString());
         var step = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>()
             .Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "main-spill");
-        Assert.Equal("(github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != ''", step["if"].ToString());
+        Assert.Equal("github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != ''", step["if"].ToString());
         Assert.Equal("true", step["continue-on-error"].ToString());
         // A later run's main-spill reads the decision from this step's conclusion.
         var marker = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>()
             .Single(s => s.Children.TryGetValue("name", out var name) && name.ToString() == MainSpill.Marker);
         Assert.Equal("steps.main-spill.outputs.main-spill == 'true'", marker["if"].ToString());
+        var releaseMarker = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>()
+            .Single(s => s.Children.TryGetValue("name", out var name) && name.ToString() == MainSpill.ReleaseMarker);
+        // Exactly when product-complete's runs-on picks ab-ci-release on a push (RunnerRouting.CompletePools).
+        Assert.Equal("github.event_name == 'push' && steps.release-in-flight.outputs.release == 'false'", releaseMarker["if"].ToString());
         Assert.StartsWith("(needs.plan.outputs.main-spill != 'true' && (", RunnerRouting.ProductCapacity, StringComparison.Ordinal);
     }
 

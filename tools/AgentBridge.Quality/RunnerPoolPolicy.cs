@@ -14,17 +14,17 @@ static class RunnerPoolPolicy
     // The App token survives until post-job revocation. Pin the entire job, not command-name fragments:
     // another action, script, environment or dependency could otherwise execute repository code beside it.
     const string Contract = """
-        if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '')"
+        if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci)"
         runs-on: ubuntu-latest
         timeout-minutes: 5
         permissions:
           actions: read
         outputs:
-          shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
+          shards: ${{ steps.runner-pool.outcome == 'success' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && steps.runner-pool.outputs.shards || '[]' }}
           ubuntu-product: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}
         steps:
           - id: pool-credentials
-            if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) || vars.AB_CI_SELF_HOSTED == 'true' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci
+            if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
             shell: pwsh
             env:
               HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
@@ -69,7 +69,7 @@ static class RunnerPoolPolicy
                   try {
                     $env:GH_TOKEN = $env:RUN_TOKEN
                     $names = @(gh api "repos/$env:REPO/actions/runs/$env:RUN_ID/attempts/$env:RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "plan" and .status == "in_progress") | .runner_name')
-                    if ($LASTEXITCODE -eq 0) { $ownPlan = "$(@($names | Where-Object { "$_" -cmatch '^ab-ci-vm\d+-[A-Za-z0-9-]+$' }) | Select-Object -First 1)" }
+                    if ($LASTEXITCODE -eq 0) { $ownPlan = "$(@($names | Where-Object { "$_" -cmatch '^ab-ci-(?:rel-)?vm\d+-[A-Za-z0-9-]+$' }) | Select-Object -First 1)" }
                   } catch { $ownPlan = '' }
                 }
                 foreach ($pool in 'ab-ci-main', 'ab-ci-pr') {
@@ -87,14 +87,13 @@ static class RunnerPoolPolicy
                     @('self-hosted', 'linux', 'x64', 'ab-ci-linux').Where({ $_ -notin $labels }).Count -eq 0
                 }).Count
                 $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
-                # A release dispatch of main (use_ab_ci) is main's own code: main's pool, leaving the next main push's runner as a push does.
-                $pool = if ($env:EVENT -in 'push', 'workflow_dispatch') { 'ab-ci-main' } else { 'ab-ci-pr' }
+                $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
                 # Lightest Windows shards first, push and pull request alike: a self-hosted runner runs a shard slower than a hosted one, so
                 # shards 1-2 stay hosted longest. A pull request takes idle ab-ci-pr runners too (Dec 14: its hosted shards 4-9 waited 4-15 min).
                 $eligible = @(7, 5, 6, 8, 9, 3, 4, 1, 2)
-                $kept = if ($env:EVENT -in 'push', 'workflow_dispatch') { 1 } else { 0 }
+                $kept = if ($env:EVENT -eq 'push') { 1 } else { 0 }
                 # Over about 3 CI jobs on one VM, each shard takes about twice as long as hosted (Dec 14 measure, 683 shards): admit at
-                # most the cap minus the VM's busy runners, Windows (any pool) and Linux (ab-ci-linux-vmN-*) alike, of its idle Windows
+                # most the cap minus the VM's busy runners, Windows (any pool), Linux (ab-ci-linux-vmN-*) and release (ab-ci-rel-vmN-*, ab-ci-rel-linux-vmN-*) alike, of its idle Windows
                 # ones (ab-ci-vmN-*), and route the rest hosted. Linux shards then take only what the VM has left (#7594: one VM's Linux
                 # runners timed out Host.Tests while its Windows runners ran beside them). A main push with static shard lists skips
                 # this check (#7498), so a pull request's Linux shards cannot shut a push out. A runner whose name names no VM is not
@@ -107,7 +106,7 @@ static class RunnerPoolPolicy
                 })
                 $admitted = @($idle | Where-Object { "$($_.name)" -notmatch '^ab-ci-vm\d+-' }).Count
                 $used = @{}
-                function Busy($vm) { @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-(?:linux-)?$vm-" -and "$($_.name)" -ne $ownPlan }).Count }
+                function Busy($vm) { @($pages.runners | Where-Object { $_.status -eq 'online' -and $_.busy -eq $true -and "$($_.name)" -match "^ab-ci-(?:rel-)?(?:linux-)?$vm-" -and "$($_.name)" -ne $ownPlan }).Count }
                 foreach ($vm in @($idle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
                   $busy = Busy $vm
                   $free = @($idle | Where-Object { "$($_.name)" -match "^ab-ci-$vm-" }).Count
@@ -128,6 +127,31 @@ static class RunnerPoolPolicy
                 $ubuntu = @(2..4 | Select-Object -First $linux)
                 $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
                 $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
+                # While a release of main (a ci.yml dispatch run-named Release dev, train or critical) is queued or running, a pull
+                # request's Windows shards all wait for ab-ci-pr rather than take the hosted runners the release's own hosted jobs need.
+                # Only with at least 3 ab-ci-pr runners online, and only for a release started in the last 3 hours (a stuck one doesn't hold
+                # every PR); a failed read holds nothing. The 100 newest dispatches span days, far more than those 3 hours.
+                # Only when the cap admitted every idle ab-ci-pr runner: one it held back would take a waiting shard at once.
+                if ($env:EVENT -eq 'pull_request' -and $shards.Count -lt $eligible.Count -and $admitted -ge $counts[$pool]) {
+                  $online = @($pages.runners | Where-Object {
+                    $labels = @($_.labels.name)
+                    $_.status -eq 'online' -and @('self-hosted', 'windows', 'x64', 'ab-ci', 'ab-ci-pr').Where({ $_ -notin $labels }).Count -eq 0
+                  }).Count
+                  if ($online -ge 3) {
+                    try {
+                      $env:GH_TOKEN = $env:RUN_TOKEN
+                      $runs = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&per_page=100")
+                      if ($LASTEXITCODE -eq 0) {
+                        $since = [DateTimeOffset]::UtcNow.AddHours(-3)
+                        $releases = @((($runs -join "`n") | ConvertFrom-Json).workflow_runs | Where-Object {
+                          $_.status -ne 'completed' -and "$($_.display_title)" -match '^Release (dev|train|critical) ' -and
+                            [DateTimeOffset]$(if ($_.run_started_at) { $_.run_started_at } else { $_.created_at }) -gt $since
+                        })
+                        if ($releases.Count) { $shards = $eligible; $reason = 'none (a release is in flight: every Windows shard waits for ab-ci-pr)' }
+                      }
+                    } catch { }
+                  }
+                }
               } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
               "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
               "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT

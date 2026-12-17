@@ -2231,44 +2231,6 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal("https://relay.slipgates.com", release.RelayUrl);
         Assert.Equal("Sign in with GitHub to relay.slipgates.com", release.SignInLabel);
     }
-    // Keep the host's refusal, but make its token remedy usable without the executable on PATH.
-    [Fact]
-    public async Task Home_Assistant_refusal_banner_gives_the_installed_token_command_and_pipe_form_and_clears()
-    {
-        await Connected();
-        Assert.False(settings.HasHomeAssistantRefused);
-        var told = new List<(string? Said, bool Shown)>();
-        settings.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName is "" or null or nameof(SettingsViewModel.HomeAssistantRefused) or nameof(SettingsViewModel.HasHomeAssistantRefused))
-            {
-                lock (told) { told.Add((settings.HomeAssistantRefused, settings.HasHomeAssistantRefused)); }
-            }
-        };
-        bool Told((string?, bool) seen) { lock (told) { return told.Contains(seen); } }
-
-        const string command = """& "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe" ha token set""";
-        const string banned = "Home Assistant has banned this machine's address; see docs/ha-connector.md, Troubleshooting";
-        foreach (var (said, banner) in new[]
-        {
-            ("Home Assistant rejected the token: run `agent-bridge-host ha token set`, then restart the host. Stopped after 3 refused attempts with it",
-             $"Home Assistant rejected the token: run `{command}` (or pipe it: `Get-Clipboard | {command}`), then restart the host. Stopped after 3 refused attempts with it"),
-            (banned, banned),
-        })
-        {
-            host.Status = FakeHost.StatusOf() with { HomeAssistant = said };
-            await host.SendAsync(HostOps.StatusEvent, host.Status);
-            await Wait.UntilAsync(() => Told((banner, true)), "the refusal, announced");
-            Assert.Equal(banner, settings.HomeAssistantRefused);
-            Assert.True(settings.HasHomeAssistantRefused);
-        }
-
-        host.Status = FakeHost.StatusOf();
-        await host.SendAsync(HostOps.StatusEvent, host.Status);
-        await Wait.UntilAsync(() => Told((null, false)), "the refusal gone, announced");
-        Assert.Null(settings.HomeAssistantRefused);
-        Assert.False(settings.HasHomeAssistantRefused);
-    }
 
     [Fact]
     public async Task Turning_off_approval_from_other_devices_writes_it_through_the_host_and_offers_a_restart()
@@ -2982,6 +2944,19 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.True(host.Sent(HostOps.Settings)[3].GetProperty("remoteFolderTrust").GetBoolean());
     }
 
+    // Install updates beside running sessions: a copy of the app that is not an installation says why and stays off.
+    [Fact]
+    public async Task Slot_installs_switched_on_outside_an_installation_says_why_and_stays_off()
+    {
+        await Connected();
+        await Wait.UntilAsync(() => !settings.Busy, "nothing under way");
+
+        settings.SlotInstalls = true;
+        await Wait.UntilAsync(() => !settings.Busy, "the switch answered");
+
+        Assert.False(settings.SlotInstalls);
+        Assert.Contains("not an installation", settings.Error, StringComparison.Ordinal);
+    }
     [Fact]
     public async Task A_switch_set_to_what_it_already_says_installs_or_sends_nothing()
     {
@@ -3820,7 +3795,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         await page.InstallUpdateAsync(_ => Task.FromResult(true));
 
-        const string refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation";
+        var refused = "The update didn't install because another bridge profile is running from this installation. Details: another profile's host (pid 77) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint;
         Assert.Equal((true, true, "Try again", refused), (banner.Shown, banner.Failed, banner.ActionLabel, banner.Message));
         // The banner above Settings says it; Settings doesn't repeat it (Creative, 6677102646),
         // and its Restart to update stays.

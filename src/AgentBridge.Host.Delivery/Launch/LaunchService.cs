@@ -116,6 +116,9 @@ public sealed class LaunchServiceOptions
     // The coordinator roles the person listed in agents.resume.roles, read when a launch names one. Null or empty: not checked (the role is
     // recorded and has no authority until a person lists it). Listed: a person's launch naming another role is a typo, refused with the list.
     public Func<IReadOnlyList<string>>? CoordinatorRoles { get; init; }
+    // Whether the person excluded agents from a workspace label (agents.inbound.exclude.workspaces); read when an agent resumes a session,
+    // whose folder names no workspace in the request. Unset: none is excluded. A setting that cannot be read should answer true.
+    public Func<string, bool>? AgentExcludedWorkspace { get; init; }
     // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
     // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
     public Func<bool>? AgentLaunchOn { get; init; }
@@ -336,7 +339,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         this.agency = agency;
         this.options = options;
         this.log = log ?? (_ => { });
-        provenance = new LaunchProvenance(options.ProvenanceFile, this.log, () => RegistryMetadataCommitted?.Invoke());
+        provenance = new LaunchProvenance(options.ProvenanceFile, this.log, () => RegistryMetadataCommitted?.Invoke(), options.Time,
+            ended: (session, process) => process.StartedAt is { } at && source.ProcessOf(session) != process && !starter.Running(new Started(process.Id, at)));
         statusLedger = new LaunchStatusLedger(options.StatusFolder, this.log);
         this.attachments = attachments;
         resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.Time);
@@ -779,6 +783,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // approved resuming every session in every repository under it, which agent-ha-bridge
     // never offered (found by the shadow comparison, #40). A workspace's start folder is the
     // workspace's own: a session launched into a folder of repositories ran there.
+    // An agent's resume names no workspace, so Unsettled cannot hold it: its folder must still be in an approved workspace, one not excluded for agents.
+    string? AgentResumeUnsettled(Plan plan) => plan.Resume is null ? null
+        : Approved(plan.Directory) is not { } workspace ? "workspace"
+        : options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true ? "scope" : null;
+
     WorkspaceConfig? Approved(string folder, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -1058,7 +1067,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return new LaunchResult(LaunchOutcome.Busy, HeldReason(held));
             }
-            if (request.Resume is { } restoreId && (restoring || !fleet && !peer.StartsWith("agent:", StringComparison.Ordinal)))
+            // Any resume is looked up among every stored session (owner, Dec 15: an agent's fleet resume as a person's).
+            if (request.Resume is { } restoreId)
             {
                 // Found among every stored session, not only the newest resumeCount; Settle and
                 // StartAsync still check its folder and that it is not running.
@@ -1072,10 +1082,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             var (plan, problem) = Settle(request, resolved);
             if (plan is null) { return Refused(problem!); }
+            // An agent's resume (owner, Dec 15) is still held to an approved workspace the person has not excluded, now and at dispatch.
+            string? Excluded() => fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal) ? AgentResumeUnsettled(plan) : null;
+            if (Excluded() is { } excluded) { return Refused(excluded); }
             // Workspaces are read live (CurrentWorkspaces), so a checked launch is held to the one it was settled on: the dispatch checks
             // compare config.json with the launcher's list now, and a workspace moved or made isolated meanwhile must not start as planned.
-            if (dispatch is { } checks) { dispatch = () => checks() ?? Unsettled(plan); }
-            else if (fleet) { dispatch = () => Unsettled(plan); }
+            if (dispatch is { } checks) { dispatch = () => checks() ?? Unsettled(plan) ?? Excluded(); }
+            else if (fleet) { dispatch = () => Unsettled(plan) ?? Excluded(); }
             if (request.Headless == true) { return await HeadlessAsync(plan, request, key, peer, ct, prepare, fleet, dispatch, worker); }
 
             Claim? claim = null;
@@ -1243,7 +1256,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
-                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh }, ct);
+                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh,
+                Depth = agentPrincipal is not null ? 1 : 0 }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
@@ -1302,6 +1316,95 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // Once the local pipe is listening and the host serves: a resumed keeper connects to it at once.
+    public void ResumeSuspended(CancellationToken ct)
+    {
+        if (options.Headless is { } headless) { _ = Task.Run(() => ResumeSuspendedAsync(headless, ct)); }
+    }
+
+    // After an app update (inbox-contract §7.6): each headless launch whose keeper the update suspended between turns is resumed, one at a
+    // time, by a keeper that loads its session. The session's environment is made again as at its launch: the account checked now, and a new
+    // agent credential at the launch's depth, bound to the new keeper and named to the session once it is named again (it replaces the old
+    // keeper's). One that cannot be resumed is given up, and the account's devices told.
+    async Task ResumeSuspendedAsync(IHeadlessLauncher headless, CancellationToken ct)
+    {
+        try
+        {
+            foreach (var s in headless.Suspended())
+            {
+                try { await ResumeOneAsync(headless, s, "after an app update", ct); }
+                catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
+                { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
+    }
+
+    // Null once the keeper loaded the session; otherwise why not, and the launch was given up.
+    // held, when given, is the last fence before the keeper loads it (ACP's load takes no lock): read after every wait the host makes, so a
+    // runtime that resumed it since is left alone and the launch given up rather than loaded beside it. The keeper's own spawn and ACP
+    // initialize still come after it.
+    const string HeldPrefix = "held: ";
+    async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
+    {
+        var account = await CheckAccount(s.Key, ct);
+        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
+        var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
+            locator.ChildPath());
+        environment[Launchers.SessionVariable] = "launched";
+        environment[Launchers.TokenVariable] = null;
+        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
+        var provisional = Provisional(Guid.NewGuid());
+        if (credentials is not null && options.AgentsOn?.Invoke() == true)
+        {
+            try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(provisional, provisional, s.Depth); }
+            catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+            { log($"launch {Short(s.Key)}: no agent credential was issued for its resume: {e.GetType().Name}"); }
+        }
+        var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
+        {
+            Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
+        };
+        if (held?.Invoke() is { } holder)
+        {
+            DropCredential(s.Key, holder, provisional);
+            log($"launch {Short(s.Key)}: not resumed, {holder}");
+            headless.GiveUpResume(s.Key, s.Session, holder);
+            return HeldPrefix + holder;
+        }
+        log($"launch {Short(s.Key)}: resuming its headless session {why}");
+        string? failed = "its resume stopped";
+        try { failed = await headless.ResumeAsync(start, s.Session, ct); }
+        finally { if (failed is not null) { DropCredential(s.Key, failed, provisional); } }
+        return failed;
+    }
+
+    // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
+    // loads it, in the folder and with the model it ran with, Allow all only as allowAll says (what this host launched it with; a session
+    // started by hand asks), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
+    // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
+    // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
+    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised).
+    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct)
+    {
+        if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
+        // Checked before /exit, as a launch is: launching turned off leaves the console as it is.
+        if (!Config.Enabled) { return KillSwitchCode; }
+        if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
+        if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
+        var key = Guid.NewGuid();
+        if ((await CheckAccount(key, ct)).Refusal is { } refused) { return refused; }
+        var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
+        var exited = await exit(key, () => headless.Adopt(settings));
+        if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
+        if (exited.Refusal is { } notAdopted) { return $"its console exited but it was not adopted ({notAdopted}); resume it at the machine"; }
+        var console = new HashSet<SessionProcess>(exited.Console ?? new HashSet<SessionProcess>());
+        var resumed = await ResumeOneAsync(headless, settings, "converted from its console", ct, () => source.OtherHolder(sessionId, console));
+        return resumed is { } r && r.StartsWith(HeldPrefix, StringComparison.Ordinal)
+            ? $"its console exited but another process may hold it ({r[HeldPrefix.Length..]}); resume it at the machine" : resumed;
+    }
+
     bool KeeperAlive(IHeadlessLauncher headless, Guid key)
     {
         try { return headless.KeeperAlive(key); }
@@ -1338,9 +1441,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     internal static string Provisional(Guid key) => "h" + key.ToString("N");
 
     // H2: the credential answers only inside the keeper's tree from its spawn on, and only once the keeper has named its session.
-    void BindCredential(Guid key, int pid, DateTimeOffset startedAt)
+    void BindCredential(Guid key, int pid, DateTimeOffset startedAt, string? provisional = null)
     {
-        try { credentials?.Bind(Provisional(key), pid, startedAt); }
+        try { credentials?.Bind(provisional ?? Provisional(key), pid, startedAt); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: the agent credential could not be bound to the keeper: {e.GetType().Name}"); }
     }
@@ -1356,14 +1459,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     static readonly TimeSpan NamingWindow = TimeSpan.FromSeconds(110), NamingFirstRetry = TimeSpan.FromMilliseconds(100), NamingMaxRetry = TimeSpan.FromSeconds(5);
 
-    async Task NameWithRetryAsync(Guid key, string session)
+    async Task NameWithRetryAsync(Guid key, string session, string? provisional = null)
     {
         var (delay, left) = (NamingFirstRetry, NamingWindow);
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                if (credentials!.NameLaunched(Provisional(key), session) == false)
+                if (credentials!.NameLaunched(provisional ?? Provisional(key), session) == false)
                 { log($"launch {Short(key)}: headless session {Short(session)} has no agent credential to name (none issued, expired or named)"); }
                 return;
             }
@@ -1390,9 +1493,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // A headless launch given up: its credential (H2) is dead too, revoked by its launch whether it is named yet or not, in one step under the
     // store's lock. An unnamed-only drop would miss one named already (the keeper committed, then its session was never bound, or a naming
     // racing this give-up) and leave it valid for days; a naming after this finds nothing to name.
-    void DropCredential(Guid key, string why)
+    void DropCredential(Guid key, string why, string? provisional = null)
     {
-        try { credentials?.RevokeLaunch(Provisional(key), why); }
+        try { credentials?.RevokeLaunch(provisional ?? Provisional(key), why); }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
         { log($"launch {Short(key)}: the unnamed agent credential could not be given up: {e.GetType().Name}"); }
     }
@@ -1768,7 +1871,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Owner, Dec 13 16:24 (Phase 1): an ungranted fleet worker may start new in an approved plain workspace, as a person's launch does.
             // No worktree is made there, so none is checked; a grant's and every other agent launch still needs a fresh isolated worktree.
             var plainWorker = worker && plan.Isolated is null && plan.Resume is null && plan.Transfer is null;
-            if (agentPrincipal is not null && !fleetResume && !plainWorker && (plan.Isolated is null || plan.Resume is not null || plan.Transfer is not null))
+            // Owner (Dec 15, Phase 1): an ungranted fleet launch may also reopen a stored session in its own folder, which Settle has held to an
+            // approved workspace and the check above to one that is not live.
+            var workerResume = worker && plan.Resume is not null && plan.Isolated is null && plan.Transfer is null;
+            if (agentPrincipal is not null && !fleetResume && !plainWorker && !workerResume && (plan.Isolated is null || plan.Resume is not null || plan.Transfer is not null))
             {
                 return RefuseAgentWorktree(key, agentPrincipal, "Agent launches require a fresh isolated worktree; existing sessions and trees cannot be reused.");
             }
@@ -1976,7 +2082,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // The reservation and any staged attachments are released below.
             if (HeldFor(plan) is { } heldNow) { return new LaunchResult(LaunchOutcome.Busy, HeldReason(heldNow)); }
             // A checked launch's workspace once more after the waits above (account, worktree, slot proof): workspaces are read live.
-            if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
+            if (dispatch is not null && (Unsettled(plan) ?? (agentPrincipal is not null ? AgentResumeUnsettled(plan) : null)) is { } unsettled) { return Refused(unsettled); }
             var codexBefore = source.Snapshot().Where(s => s.Agent == AgentKind.Codex).Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var tuning = string.Join(" / ", new[] { plan.Model, plan.Effort, plan.Context, plan.AllowAll ? "allow all" : "" }.Where(x => x.Length > 0));
             log($"launch {Short(key)}: {(plan.Resume is null ? "new" : "resuming")} {plan.Launcher.Label} session in '{plan.Where}' ({directory}){(plan.Profile.Length > 0 ? $" profile '{plan.Profile}'" : "")}{(tuning.Length > 0 ? $" [{tuning}]" : "")}");
@@ -1985,7 +2091,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
             var launchId = Guid.NewGuid().ToString("N");
             Action<string>? auditRegistered = null;
-            if (prepare is not null && plan.Resume is null && plan.Transfer is null)
+            // An ungranted worker's resume (Dec 15) is audited and admitted again here like its new launch; a person's resume has no prepare.
+            if (prepare is not null && (plan.Resume is null || workerResume) && plan.Transfer is null)
             {
                 auditRegistered = prepare(Guid.Parse(launchId));
                 if (auditRegistered is null) { return Refused("the launch audit could not be written durably"); }
@@ -2008,7 +2115,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             else
             {
                 provenance.Preparing(key, sessionId, fleet || worker ? "fleet" : null,
-                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin);
+                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, supersedesFleet: workerResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;
@@ -3121,6 +3228,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // ready, or its process started but no session appeared in time. A receipt carries them in place of the free text.
     public const string NotReadyCode = "target-not-ready";
     public const string NotRegisteredCode = "target-not-registered";
+    // #7799: an unconfirmed answer for a request this host is still queueing or starting; a repeat of the same id is not launched again.
+    public const string StartingCode = "starting";
     // The fixed codes of a refusal whose text a fleet receipt cannot carry: the machine could not start the session, no worker
     // credential was issued, launching is off, the workspace or its worktree failed, or the prompt is too long. A busy result is "busy".
     public const string BusyCode = "busy";
