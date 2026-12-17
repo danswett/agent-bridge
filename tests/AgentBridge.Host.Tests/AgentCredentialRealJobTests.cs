@@ -25,6 +25,13 @@ public sealed class AgentCredentialRealJobTests : IDisposable
 
     static DateTimeOffset StartOf(Process p) => new(p.StartTime.ToUniversalTime());
 
+    static bool TryReadPid(string file, out int pid)
+    {
+        pid = 0;
+        try { return File.Exists(file) && int.TryParse(File.ReadAllText(file).Trim(), out pid) && pid > 0; }
+        catch (IOException) { return false; }
+    }
+
     Process Sleeper()
     {
         var p = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -Command Start-Sleep -Seconds 120") { CreateNoWindow = true, UseShellExecute = false })!;
@@ -49,9 +56,11 @@ public sealed class AgentCredentialRealJobTests : IDisposable
         started.Add(root);
         store.Bind("launch-1", root.Id, StartOf(root));
 
-        for (var i = 0; i < 300 && !File.Exists(pidFile); i++) { Thread.Sleep(100); }
-        Assert.True(File.Exists(pidFile), "the grandchild never started");
-        var child = int.Parse(File.ReadAllText(pidFile).Trim());
+        // Three cold PowerShell starts lie before the pid is written, and Set-Content can leave the file there but still empty, so wait for
+        // a whole pid with room for a loaded machine (https://github.com/danswett/agent-bridge/issues/8031).
+        var child = 0;
+        for (var i = 0; i < 900 && !TryReadPid(pidFile, out child); i++) { Thread.Sleep(100); }
+        Assert.True(child > 0, "the grandchild never started");
         // M writes the pid and then exits; the grandchild is an orphan only once M is gone (a busy machine can be slow to get there).
         for (var i = 0; i < 150 && ProcessChain.Read(child).Processes.Any(p => p.Id == root.Id); i++) { Thread.Sleep(200); }
         stray.Add(child);

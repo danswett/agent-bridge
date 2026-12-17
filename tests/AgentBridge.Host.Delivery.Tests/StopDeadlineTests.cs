@@ -72,7 +72,9 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
                     composer == "input-repaint" ? "\u276F person's draft" : composer == "mode-repaint" ? "Shell \u00B7 / commands" : composer == "footer-repaint" ? "/ commands \u00B7 ? help" : "Progress frame B";
             }
             var (gate, control, calls, voids) = (new DeliveryGate(), new Control(f), 0, 0);
-            var stopper = new StopService(gate, source, f.Processes, new NoBridge(), injector, control, new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound });
+            // The confirm window is measured on the wall clock between the two presses, which a loaded runner can stretch past the
+            // default 10 s and so ask again (https://github.com/danswett/agent-bridge/issues/8030); lapse is not what this test is about.
+            var stopper = new StopService(gate, source, f.Processes, new NoBridge(), injector, control, new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, ConfirmWindow = TimeSpan.FromMinutes(5) });
             string? confirm = null;
             Task<StopResult> Stop() => stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D"), Confirm = confirm }, (_, _) =>
             { if (++calls == (person ? 1 : 2) && composer == "late") { injector.Screen = StalledInjector.Draft; } return true; }, personConfirmation: person, voidDispatch: () => voids++);
