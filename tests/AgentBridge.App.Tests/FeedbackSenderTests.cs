@@ -167,7 +167,7 @@ public class FeedbackSenderTests
     {
         var (recipient, priv) = NewRecipient();
         var fake = new Fake();
-        var sources = new Sources { Wer = [FeedbackBundleTests.WerText(), FeedbackBundleTests.WerText("agent-bridge-host.exe", "AppHangB1")] };
+        var sources = new Sources { Wer = [FeedbackBundleTests.WerText(), FeedbackBundleTests.WerText("agent-bridge-host.exe", "AppHangB1"), FeedbackBundleSource.WerUnreadable] };
         var gathered = await new FeedbackBundleSource(sources).GatherAsync(new FeedbackRequest { Note = "It crashed.", IncludeAdditional = true }, null, default);
         var bundle = Assert.IsType<FeedbackGatherResult.Ready>(gathered).Bundle;
         Assert.Contains("werRecords", bundle.Text);

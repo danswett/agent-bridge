@@ -71,6 +71,26 @@ public sealed class AppFeedbackSourcesTests : IDisposable
     }
 
     [Fact]
+    public async Task A_report_of_ours_that_cannot_be_read_beside_one_that_can_marks_the_records_partial()
+    {
+        var archive = Directory.CreateDirectory(Path.Combine(dir, "ReportArchive")).FullName;
+        string Report(string folder) { var p = Path.Combine(Directory.CreateDirectory(Path.Combine(archive, folder)).FullName, "Report.wer"); File.WriteAllText(p, FeedbackBundleTests.WerText(), System.Text.Encoding.Unicode); return p; }
+        var locked = Report("AppCrash_AgentBridge.exe_locked");
+        Report("AppCrash_AgentBridge.exe_readable");
+        var sources = new AppFeedbackSources(() => AppFeedbackSources.Describe("1.2.3", "prerelease", []), dir, Settings,
+            _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null))
+            { WerFolders = [archive] };
+
+        using (new FileStream(locked, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var read = (await sources.WerRecordsAsync(10, default))!;
+            Assert.Equal(2, read.Count);
+            Assert.Equal(FeedbackBundleSource.WerUnreadable, read[^1]);
+        }
+        Assert.DoesNotContain(FeedbackBundleSource.WerUnreadable, (await sources.WerRecordsAsync(10, default))!);
+    }
+
+    [Fact]
     public async Task A_missing_journal_is_empty()
     {
         Assert.Empty(await Sources().JournalTailAsync(200, default));
