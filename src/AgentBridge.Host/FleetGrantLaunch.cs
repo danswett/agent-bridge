@@ -18,8 +18,12 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     // The catalog role whose seat the target opens for the session (RoleSeatLaunchHook); its kind travels as DisplayRole.
     // Omitted when null, so a launch without one binds and serializes exactly as before.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SeatRole = null,
-    // A headless Copilot worker (docs/design/session-adoption.md section 4): ungranted, plain workspace only. Omitted when null.
+    // A headless Copilot or Codex worker (docs/design/session-adoption.md section 4; Codex: X4): ungranted, plain workspace only.
+    // Omitted when null.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Headless = null,
+    // Plan mode for a headless Codex worker (owner-approved Dec 16: an explicit choice, shown in fleet launch as a flag). Only
+    // with Headless and agent codex. Omitted when null, so a launch without it binds and serializes exactly as before.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Plan = null,
     // A stored session to reopen in its own folder (owner, Dec 15, Phase 1): ungranted only; no workspace, fleet name, role or end-when-idle.
     // Refused only while it is live. Omitted when null, so a launch without one binds and serializes exactly as before.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Resume = null);
@@ -94,8 +98,9 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || input.LaunchProfile is not null && !Identity.IsValidProfile(input.LaunchProfile)
             || input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null
             || input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)
-            || input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
+            || input.Headless is not null && (input.Headless != true || input.Grant != Guid.Empty || input.Agent is not ("copilot" or "codex") || input.Isolated
                 || input.Effort is not null || input.Context is not null)
+            || input.Plan is not null && (input.Plan != true || input.Headless != true || input.Agent != "codex")
             || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
                 Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
         { throw new FleetLaunchDenied("bad-argument"); }
@@ -111,6 +116,18 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     // trust. It never reaches a local credential path; a local source host, another account or a malformed tuple refuses.
     internal Task<FleetLaunchContext> PrepareRemoteAsync(GrantSubject subject, FleetLaunchInput input) =>
         PrepareAsync(RemoteSubject(subject), subject.Session, input);
+
+    // What an ungranted fleet launch asks the launch service for: the input's own choices and nothing else.
+    internal static LaunchRequest UngrantedRequest(FleetLaunchInput input) => new()
+    {
+        Request = input.Request.ToString("D"), Agent = input.Agent,
+        Workspace = input.Resume is null ? input.Workspace : null, FleetName = input.Resume is null ? input.Name : null, Resume = input.Resume,
+        Model = input.Model, Effort = input.Effort, Context = input.Context,
+        Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
+        DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
+        FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole,
+        Headless = input.Headless, Plan = input.Plan,
+    };
 
     // The launch payload a request id is bound to; a grantless watch carries the same payload plus its deadline.
     internal static string Bind(FleetLaunchInput input) =>
@@ -135,13 +152,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 context = context with { Offered = await launcher.OptionsAsync() };
                 Admission(context, session);
             }
-            return context with { Request = new LaunchRequest { Request = input.Request.ToString("D"), Agent = input.Agent,
-                Workspace = input.Resume is null ? input.Workspace : null, FleetName = input.Resume is null ? input.Name : null, Resume = input.Resume,
-                Model = input.Model, Effort = input.Effort, Context = input.Context,
-                Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
-                DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
-                FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole,
-                Headless = input.Headless } };
+            return context with { Request = UngrantedRequest(input) };
         }
         var old = counters.Lookup(input.Grant, input.Request, subject, context.Binding);
         if (old.Problem == GrantCounterProblem.Duplicate) { return context with { Replay = Recorded(context, old) }; }

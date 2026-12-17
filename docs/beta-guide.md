@@ -243,9 +243,11 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    `launch_agent_session` uses the native Phase 1 grantless path in step 4 below; an
    optional `machine` (an exact 32-hex device id, never a name) sends it to another of
    your machines through the same route as `fleet launch --target`. An optional `headless: true`
-   starts a headless Copilot session, as `fleet launch --headless` (only Copilot, a workspace that
+   starts a headless Copilot session, as `fleet launch --headless` (only Copilot or Codex, a workspace that
    is not a new worktree, no effort or context, and only while that host's `agents.headless.copilot`
    is on, the default; another machine refuses it until it can honor the source's start-slot proof).
+   For Codex the host's `agents.headless.codex` must be stated on and the launch needs `Allow all`;
+   `plan: true` then asks for Plan mode, as `fleet launch --plan`.
    `end_agent_session` ends any session (optional `machine` and `force`), as `fleet end` below.
    Registration does not restore legacy reply or widen the end route.
 
