@@ -1434,7 +1434,7 @@ function machineHealth(health) {
 }
 
 // A session's place in the Running counts (ui.md §6.6.1 rule 5), as fleet-card.js read its roster state.
-const RUNNING_WORDS = [['working', 'working', 'Working'], ['idle', 'idle', 'Idle'], ['needs', 'needs you', 'Needs you'], ['ending', 'ending', 'Ending']];
+const RUNNING_WORDS = [['working', 'working', 'Working'], ['idle', 'idle', 'Idle'], ['needs', 'needs you', 'Needs you'], ['errored', 'error', 'Error'], ['ending', 'ending', 'Ending']];
 function runningState(session) {
   return RUNNING_WORDS.some(([s]) => s === session.running) ? session.running : 'idle';
 }
@@ -1450,11 +1450,12 @@ function runningCounts(sessions) {
 const RUNNING_SHOWN = 5;
 
 // One running session (the §5.1 row): its title and state, then "model · effort · context" as the
-// host sent them, the line left out when it sent none.
+// host sent them, the line left out when it sent none. Rows are text, never tab stops; tabindex -1
+// only lets Show all, and a redraw after it, put focus back on a row.
 function runningRow(session, hidden) {
   const detail = [session.model, session.effort, session.context].filter(Boolean).join(' \u00b7 ');
   const state = RUNNING_WORDS.find(([s]) => s === runningState(session))[2];
-  return h('li', { class: 'tile-running-row', hidden, tabindex: hidden ? '-1' : null },
+  return h('li', { class: 'tile-running-row', hidden, tabindex: '-1', dataset: { sessionId: String(session.id) } },
     h('span', { class: 'tile-running-head' },
       h('span', { class: 'tile-running-title' }, displayName(session)),
       h('span', { class: `tile-running-state ${runningState(session)}` }, state)),
@@ -1590,7 +1591,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // Every change redraws the list, so the button that had focus is replaced: Forget's first
   // press redraws it armed, and a keyboard's second press must land on the new one.
   const active = list.ownerDocument?.activeElement;
-  const had = active && list.contains(active) ? { id: active.closest('li')?.dataset.deviceId, cls: ['machine-forget', 'machine-button', 'machine-update-check', 'machine-update-install', 'machine-update-now', 'machine-update-all', 'machine-check-all', 'machine-diagnose', 'machine-diagnose-close', 'machine-diagnose-review', 'machine-diagnose-copy', 'machine-diagnostics', 'machine-launch', 'machine-view', 'tile-running-toggle', 'tile-running-all', 'machine-running-view', 'machine'].find((c) => active.classList.contains(c)) } : null;
+  const had = active && list.contains(active) ? { id: active.closest('[data-device-id]')?.dataset.deviceId, session: active.dataset.sessionId, cls: ['machine-forget', 'machine-button', 'machine-update-check', 'machine-update-install', 'machine-update-now', 'machine-update-all', 'machine-check-all', 'machine-diagnose', 'machine-diagnose-close', 'machine-diagnose-review', 'machine-diagnose-copy', 'machine-diagnostics', 'machine-launch', 'machine-view', 'tile-running-toggle', 'tile-running-all', 'tile-running-row', 'machine-running-view', 'machine'].find((c) => active.classList.contains(c)) } : null;
   const expanded = new Set([...list.querySelectorAll('.tile-running-toggle[aria-expanded="true"]')].map((el) => el.closest('li').dataset.deviceId));
   const showingAll = new Set([...list.querySelectorAll('.tile-running-list[data-all="true"]')].map((el) => el.closest('li.machine')?.dataset.deviceId));
   list.replaceChildren(...hosts.map((d) => {
@@ -1653,7 +1654,8 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
     }, updating.length > 1 ? 'Check all machines for updates' : 'Check for updates'))] : []));
   if (had?.id && had.cls) {
     const row = [...list.children].find((li) => li.dataset.deviceId === had.id);
-    const again = (had.cls === 'machine' ? row : row?.querySelector(`.${had.cls}`)) ?? row?.querySelector('.machine-update-now')
+    const ran = had.cls === 'tile-running-row' ? [...(row?.querySelectorAll('.tile-running-row') ?? [])].find((li) => li.dataset.sessionId === had.session) : null;
+    const again = ran ?? (had.cls === 'machine' ? row : row?.querySelector(`.${had.cls}`)) ?? row?.querySelector('.machine-update-now')
       ?? row?.querySelector('.machine-update-check') ?? row;
     if (again === row && row) { row.tabIndex = -1; }
     again?.focus();

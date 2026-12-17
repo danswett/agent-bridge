@@ -579,6 +579,7 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 .tile-running-title { min-width: 0; }
 .tile-running-state, .tile-running-detail { color: var(--ab-text2); }
 .tile-running-state.needs { color: var(--ab-text); font-weight: 600; }
+.tile-running-state.errored { color: var(--ab-danger-text); }
 .tile-running-all { margin-block-end: var(--ab-space-2); }
 .tile-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ab-space-2); }
 .tile-actions-note { grid-column: 1 / -1; }
