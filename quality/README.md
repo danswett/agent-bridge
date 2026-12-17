@@ -2108,7 +2108,8 @@ request falls back to the merge once), arming means "enqueue when ready", a queu
 top is enqueued, once every open member passes; a lower member is never enqueued on its own.
 Slice 4: `merge-rule` judges a stack's upper member too (GitHub runs it as if into main), on its own
 diff against the member below; it judges no other non-main base. The ruleset update the owner
-applies is [`rulesets/main-merge-queue.json`](rulesets/main-merge-queue.json): today's ruleset plus
+applies is [`rulesets/main-merge-queue.json`](rulesets/main-merge-queue.json): today's ruleset, keeping
+its admin `pull_request` bypass (owner decision, design §9; an exception to §4.9), plus
 the `merge_queue` rule. `merge-queue-report --pulls FILE --runs FILE --since TIMESTAMP` prints the
 design's §3.7 line offline from saved `gh api` output: hosted slots per PR (main's `ci.yml` push and
 `merge_group` jobs over PRs merged), receipts->green, enqueue->merged, merge->validated (squash

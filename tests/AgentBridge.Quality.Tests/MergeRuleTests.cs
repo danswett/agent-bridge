@@ -4595,7 +4595,8 @@ public partial class MergeRuleTests
     const long MergeRuleAppId = 5607979;
 
     // Merge queue slice 4: the update the owner applies to ruleset 26510567 is today's ruleset with
-    // only the merge_queue rule added (design §3.2), so both required checks and their apps stay.
+    // only the merge_queue rule added (design §3.2) and the owner's kept admin bypass (§9 item 4), so both
+    // required checks and their apps stay.
     [Fact]
     public void The_proposed_merge_queue_ruleset_is_main_s_ruleset_plus_only_the_designed_merge_queue_rule()
     {
@@ -4608,6 +4609,12 @@ public partial class MergeRuleTests
             """{"merge_method":"SQUASH","grouping_strategy":"HEADGREEN","max_entries_to_build":2,"max_entries_to_merge":5,"min_entries_to_merge":1,"min_entries_to_merge_wait_minutes":0,"check_response_timeout_minutes":15}"""),
             queue["parameters"]));
         rules.Remove(queue);
+        // Owner decision 4 (design §9): keep the live admin pull_request bypass, and nothing more.
+        Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(
+            """[{"actor_id":5,"actor_type":"RepositoryRole","bypass_mode":"pull_request"}]"""),
+            proposed["bypass_actors"]));
+        proposed.AsObject().Remove("bypass_actors");
+        live.AsObject().Remove("bypass_actors");
         Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(live, proposed));
         var checks = rules.Single(r => (string?)r!["type"] == "required_status_checks")!["parameters"]!["required_status_checks"]!.AsArray()
             .ToDictionary(c => (string)c!["context"]!, c => (long)c!["integration_id"]!);
