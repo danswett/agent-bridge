@@ -16,6 +16,8 @@ public enum RecordSeal {
         case tooLarge = "too-large", tooShort = "too-short", badFormat = "bad-format"
         case badContext = "bad-context", badHeader = "bad-header", badKey = "bad-key"
         case badTag = "bad-tag", backwardCounter = "backward-counter"
+        /// OrderSealer's: an authenticated object sealed under another epoch id than its key's.
+        case epoch
     }
 
     /// The record's relay name: a decimal account, a known kind and a `[a-z0-9-]` id of at most 32.
