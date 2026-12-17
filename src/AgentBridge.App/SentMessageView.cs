@@ -109,7 +109,7 @@ public sealed partial class SentMessageView : StackPanel
         catch (Exception e) when (Unavailable(e)) { return false; }
     }
 
-    static (double Width, double Height) BoxSize(int count) => count == 1 ? (242, 162) : (116, 116);
+    static (double Width, double Height) BoxSize(int count) => count == 1 ? (240, 160) : (116, 116);
 
     static Grid Layout(int count)
     {
@@ -212,6 +212,13 @@ public sealed partial class SentMessageView : StackPanel
             else
             {
                 var image = new Image { Source = p.Thumbnail, Stretch = read.Count == 1 ? Stretch.Uniform : Stretch.UniformToFill };
+                // Alone, an image is never drawn larger than its pixels, inside the box's border.
+                if (read.Count == 1)
+                {
+                    var scale = Math.Min(1, Math.Min((width - 2) / Math.Max(1u, p.Width), (height - 2) / Math.Max(1u, p.Height)));
+                    image.Width = p.Width * scale;
+                    image.Height = p.Height * scale;
+                }
                 AutomationProperties.SetAutomationId(image, "SentImage");
                 AutomationProperties.SetName(image, p.File.Name);
                 content = new Border { CornerRadius = new CornerRadius(8), Child = new Grid { Children = { image, busy } } };
