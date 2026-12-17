@@ -154,6 +154,20 @@ public class LaneTests
             FullLane(Good.Replace("if: always()", "if: always() && needs.trigger.result != 'skipped'")));
     }
 
+    // The one exception (#7477): the gate stands aside only for a trigger cancelled after it named the newer tip, never for a looser form.
+    [Theory]
+    [InlineData("always() && !(needs.trigger.result == 'cancelled' && needs.trigger.outputs.superseded != '')", true)]
+    [InlineData("${{ always() && !(needs.trigger.result == 'cancelled' &&  needs.trigger.outputs.superseded != '') }}", true)]
+    [InlineData("always() && needs.trigger.outputs.superseded == ''", false)]
+    [InlineData("always() && needs.trigger.result != 'cancelled'", false)]
+    [InlineData("always() && !(needs.trigger.result == 'cancelled' || needs.trigger.outputs.superseded != '')", false)]
+    public void The_gate_stands_aside_only_for_a_trigger_cancelled_after_naming_the_newer_tip(string condition, bool accepted)
+    {
+        var problems = FullLane(Good.Replace("if: always()", $"if: \"{condition}\""));
+        if (accepted) Assert.Empty(problems);
+        else Assert.Equal(["full-lane: full.yml full-gate's if: isn't always(), so a failed or skipped job would skip the gate instead of failing it"], problems);
+    }
+
     // The commit under test: the jobs run only for a run by hand or a push to main whose FAST run the trigger found, and check out the commit it verified.
     [Theory]
     [InlineData("github.event_name == 'push' && ", "event_name == 'push'")]

@@ -39,6 +39,8 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly HashSet<(string, string)> replayed = [];
     readonly HashSet<(string, string)> unverified = [];
     readonly HashSet<DeliveryJournalRecord> replayEvidence = [];
+    // UUIDs with a possible send in replayEvidence: their bodies reconcile it at every restart (DeliveryJournal.Spent).
+    readonly HashSet<(string, string)> sendEvidence = [];
     internal bool Uncertain { get; private set; }
     internal bool ScratchHistoryAvailable { get; private set; }
     bool scratchBlocked;
@@ -144,7 +146,7 @@ public sealed partial class DeliveryJournal : IDisposable
             // A MAC-valid zero-body record linked to refused priority evidence is still inert history, never Dropped.
             else if (refused) { unverified.Add(id); }
             else { unverified.Remove(id); }
-            if (r.Header.N != 0 && r.TerminalHmac is null && !ReplayIdentity(r) || refused) { replayEvidence.Add(r); }
+            if (r.Header.N != 0 && r.TerminalHmac is null && !ReplayIdentity(r) || refused) { Evidence(r); }
             SetLatest(r);
             replayed.Add(id);
             if (state != DeliveryState.Handoff || refused && r.Header.Seq is null) { continue; }
@@ -373,7 +375,12 @@ public sealed partial class DeliveryJournal : IDisposable
     }
 
     public DeliveryState Write(string session, DeliveryHeader header, string body, DeliveryState state,
-        int? injectorResult = null, bool? boxClear = null, string? reason = null)
+        int? injectorResult = null, bool? boxClear = null, string? reason = null) =>
+        Write(session, header, body, state, injectorResult, boxClear, reason, null);
+
+    // refusedBy: the lane whose store refused a Refused offer, for its diagnostics record only (#737 S3).
+    internal DeliveryState Write(string session, DeliveryHeader header, string body, DeliveryState state,
+        int? injectorResult, bool? boxClear, string? reason, Core.Diagnostics.DeliveryLaneCode? refusedBy)
     {
         lock (gate)
         {
@@ -421,8 +428,13 @@ public sealed partial class DeliveryJournal : IDisposable
             {
                 Uncertain = true;
                 log($"delivery journal write failed ({e.GetType().Name}); no success acknowledgement");
-                if (!handoffs.ContainsKey(id)) { throw; }
+                if (!handoffs.ContainsKey(id))
+                {
+                    DiagnoseFailed(record, state == DeliveryState.Refused ? refusedBy : null);
+                    throw;
+                }
                 SetLatest(record with { State = "unconfirmed" });
+                Diagnose(record with { State = "unconfirmed" }, Core.Diagnostics.DeliveryReasonCode.JournalUnavailable);
                 return DeliveryState.Unconfirmed;
             }
             RememberTerminal(record);
@@ -438,6 +450,7 @@ public sealed partial class DeliveryJournal : IDisposable
                 reserved[key] = Math.Max(reserved.GetValueOrDefault(key),
                     long.Parse(seq[1..], System.Globalization.CultureInfo.InvariantCulture));
             }
+            Diagnose(record, lane: refusedBy);
             return state;
         }
     }

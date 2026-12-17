@@ -169,13 +169,13 @@ public sealed partial class SessionView
         wheelLapse = DispatcherQueue.CreateTimer();
         wheelLapse.Interval = WheelStart;
         wheelLapse.IsRepeating = false;
-        wheelLapse.Tick += (_, _) =>
+        wheelLapse.Tick += UiCallbacks.Ticks((_, _) =>
         {
             if (input != wheelInputs) { return; }
             wheelStarting = false;
             wheelAtEnd = false;
             if (endLost) { FollowPinnedEnd(); }
-        };
+        });
         wheelLapse.Start();
     }
 

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "packageId": "Microsoft.Data.Sqlite",
+  "packageVersion": "10.0.2",
+  "licenseExpression": "MIT",
+  "packageSha512": "fed9f41c876d19f8b3e5f6ae015018ca5beb944e3c8123834054452fb92e659cdc822e143ebca525f191c82d77ea69d513b561b646559af35a7abd77b90202d0",
+  "repositoryUrl": "https://github.com/dotnet/dotnet",
+  "repositoryCommit": "44525024595742ebe09023abe709df51de65009b",
+  "noticeFile": "LICENSE.txt",
+  "noticeSourceUrl": "https://github.com/dotnet/dotnet/blob/44525024595742ebe09023abe709df51de65009b/src/efcore/LICENSE.txt",
+  "noticeSha256": "ae48df11a335dc1a615f4f938b69cba73bcf4485c4f97af49b38efb0f216353b"
+}
