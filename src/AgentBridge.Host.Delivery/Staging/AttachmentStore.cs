@@ -23,6 +23,12 @@ public sealed class AttachmentOptions
     // sent in chunks over a direct channel, are on disk.
     public int MaxHeld { get; init; } = 32;
 
+    // Of those, how many agents' files (peer "agent:...") may hold at once, together and per
+    // sending agent, so agents can never take the slots a person's uploads need.
+    public int MaxHeldByAgents { get; init; } = 16;
+
+    public int MaxHeldPerAgent { get; init; } = AttachmentLimits.PerReply;
+
     // Bytes of large attachments held at once on disk in the private folder: fetched or being
     // fetched from the blob store, or arriving in chunks over a direct channel.
     public long MaxHeldBlobBytes { get; init; } = 1024L * 1024 * 1024;
@@ -120,6 +126,7 @@ public sealed partial class AttachmentStore : IDisposable
     readonly AttachmentOptions options;
     readonly Action<string> log;
     readonly IBlobSource? blobs;
+    const string AgentPeer = "agent:";
     readonly Lock gate = new();
     readonly Dictionary<Guid, Held> held = [];
     // Attachments a typed reply has used: starting one again (a client resending after a lost
@@ -194,6 +201,17 @@ public sealed partial class AttachmentStore : IDisposable
             if (held.Count >= options.MaxHeld)
             {
                 throw new InvalidOperationException($"the host is already holding {options.MaxHeld} attachments; send or remove some first");
+            }
+            if (peer.StartsWith(AgentPeer, StringComparison.Ordinal))
+            {
+                if (held.Values.Count(x => x.Peer == peer) >= options.MaxHeldPerAgent)
+                {
+                    throw new InvalidOperationException($"the host is already holding {options.MaxHeldPerAgent} attachments from this agent; send or remove some first");
+                }
+                if (held.Values.Count(x => x.Peer.StartsWith(AgentPeer, StringComparison.Ordinal)) >= options.MaxHeldByAgents)
+                {
+                    throw new InvalidOperationException($"the host is already holding {options.MaxHeldByAgents} attachments from agents; send or remove some first");
+                }
             }
             var item = new Held(peer, start, Attachments.Sha256(start.Sha256)!) { Touched = Now };
             if (start.Blob is not null) { BeginFetch(item); }
