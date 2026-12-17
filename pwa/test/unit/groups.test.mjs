@@ -32,6 +32,13 @@ test('name validation trims without writing and shares typed errors with group e
     assert.throws(() => groups.validateName(name), { name: 'GroupNameError', code: 'length' });
   }
   assert.throws(() => groups.validateName(' leads '), { name: 'GroupNameError', code: 'duplicate' });
+  assert.equal(groups.validateName('\uFEFF\u00A0Ops\u3000'), 'Ops');
+  for (const name of ['a\nb', 'tab\there', 'x\u0000', 'nel\u0085', 'del\u007F', 'lone\uD800', '\uDC00x']) {
+    assert.throws(() => groups.validateName(name), { name: 'GroupNameError', code: 'character' });
+  }
+  for (const edit of [() => order.createGroup('a\u0007b'), () => order.renameGroup(other, 'b\u009Fc')]) {
+    assert.throws(edit, { name: 'GroupNameError', code: 'character' });
+  }
   assert.equal(storage.raw, before);
   assert.equal(storage.writes, writes);
   for (const edit of [() => order.createGroup('LEADS'), () => order.renameGroup(other, 'leads')]) {

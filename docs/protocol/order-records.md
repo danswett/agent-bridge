@@ -23,12 +23,14 @@ reopening records, and a socket tagged pending is always refused.
 
 | Kind | Id | Holds | Written |
 |---|---|---|---|
-| `order` | `yours` (Your order; `p1` under the Phase 1 key, [account-key.md §6](account-key.md#6-phase-1-grantless-profile-k2-owner-direction-dec-16-2026)); a named order is `o-` and 16 lowercase hex characters (later, at most 8) | the order record (§3) | rarely, coalesced |
+| `order` | Your order: **`p1` in Phase 1** (the grantless key, [account-key.md §6](account-key.md#6-phase-1-grantless-profile-k2-owner-direction-dec-16-2026)), which every client writes and reads today; `yours` only after the Phase 2 cutover. A named order (later, at most 8) is `o-` and 16 lowercase hex characters | the order record (§3) | rarely, coalesced |
 | `marker` | `all` | the marker record (§4) | in batches |
 
 A relay name is `records/<account>/<kind>/<id>`; the id is `[a-z0-9-]`, at most 32 characters. This
 device's order, the active order, a group's collapse and the active item never leave the device: no
 record. Each synced order is its own object, so Your order never shares its 64 KiB with another.
+The sealed vector's context uses `yours`; it is a known-answer test of the seal with a valid id,
+not the id to write. A client must take the id from its phase, never from the vector.
 
 ## 2. The sealed object
 
