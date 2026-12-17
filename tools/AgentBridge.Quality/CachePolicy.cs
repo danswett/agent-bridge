@@ -68,10 +68,11 @@ static partial class CachePolicy
         "E409D6CCAAD54502AB11D4B120C9366510D1DF239A67ED149F52F1B2E3F8A2E8", // Gate: draft notice
     ];
 
-    // Scripts that use no workspace (gh API calls on github.token only), for a job that may run self-hosted with no step but these.
-    // A change must re-review that it still checks out, restores, builds and caches nothing before updating a fingerprint.
+    // Whole steps (every key, env included: see Pin) that use no workspace (gh API calls on github.token only), for a job that may
+    // run self-hosted with no step but these. A change must re-review that it still checks out, restores, builds and caches nothing.
     static readonly HashSet<string> WorkspaceFree = [
-        "65BAF9B306E11B97907C394984730BA176C0B2AF1D16E411808C1BD780492957", // ci.yml coalesce: cancel the earlier main runs
+        "70BC8ADB86CC4121B3A3CD2692BC9843EE83D3C1771537811897081CEC39A78A", // ci.yml coalesce: Git's bash first on Windows
+        "AEC0067B52155FFD6E83109421DA1F89FEA0EE63D78A5436181C930BC7FF88DB", // ci.yml coalesce: cancel the earlier main runs
     ];
 
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
@@ -106,7 +107,9 @@ static partial class CachePolicy
             }
             if (!RunnerRouting.MayRunSelfHosted(job, name, "ci.yml")) { continue; }
             // No action at all and every script pinned here: no checkout, restore, build or cache, so none of the reuse rules apply.
-            if (top.Count > 0 && top.All(s => Scalar(s, "uses") is null && WorkspaceFree.Contains(Fingerprint(s)))) { continue; }
+            // The job and workflow may set nothing that runs before or around them (BASH_ENV, a default shell, a container).
+            if (top.Count > 0 && top.All(s => WorkspaceFree.Contains(Pin(s))) && new[] { "env", "defaults", "container", "services" }.All(k => Child(job, k) is null)
+                && Child(root, "defaults") is null && !(Child(root, "env") is YamlMappingNode re && re.Children.Keys.Any(k => k is YamlScalarNode { Value: "BASH_ENV" or "ENV" }))) { continue; }
             var caches = steps.Where(s => Action(s.Step).Contains("cache", StringComparison.Ordinal)).Select(s => s.Step).ToList();
             var first = top.FindIndex(s => caches.Contains(s) || Run(s).Contains("dotnet", StringComparison.Ordinal) || (Scalar(s, "uses") ?? "").StartsWith("./", StringComparison.Ordinal));
             var perJob = top.FindIndex(s => PerJob.All(p => Run(s).Contains(p, StringComparison.Ordinal)));
@@ -133,6 +136,24 @@ static partial class CachePolicy
     {
         var scripts = steps.Where(s => Scalar(s, "run") is not null).ToList();
         return scripts.Count > 0 && scripts.All(s => PlanningScripts.Contains(Fingerprint(s)));
+    }
+
+    // Every key of a step, sorted, with env's entries; a key whose value is neither a scalar nor env's map of scalars pins nothing.
+    static string Pin(YamlMappingNode step)
+    {
+        var lines = new List<string>();
+        foreach (var (k, v) in step.Children)
+        {
+            var key = (k as YamlScalarNode)?.Value ?? "";
+            if (v is YamlScalarNode s) { lines.Add(key + "=" + (s.Value ?? "").Replace("\r\n", "\n", StringComparison.Ordinal).Trim()); }
+            else if (key == "env" && v is YamlMappingNode env && env.Children.All(e => e.Key is YamlScalarNode && e.Value is YamlScalarNode))
+            {
+                lines.AddRange(env.Children.Select(e => "env." + ((YamlScalarNode)e.Key).Value + "=" + ((YamlScalarNode)e.Value).Value));
+            }
+            else { return ""; }
+        }
+        lines.Sort(StringComparer.Ordinal);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", lines))));
     }
 
     static string Fingerprint(YamlMappingNode step) => Convert.ToHexString(SHA256.HashData(

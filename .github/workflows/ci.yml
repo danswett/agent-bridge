@@ -598,6 +598,11 @@ jobs:
     permissions:
       actions: write # read the listed runs and their jobs, and cancel them; nothing else
     steps:
+      # On Windows, bash can resolve to WSL's launcher, which fails with no distro (product-complete's step): Git's bash goes first.
+      - name: Git's bash for the cancel step
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Join-Path $env:ProgramFiles 'Git\bin' | Add-Content $env:GITHUB_PATH
       - name: Cancel the earlier main runs this run covers
         shell: bash
         env:

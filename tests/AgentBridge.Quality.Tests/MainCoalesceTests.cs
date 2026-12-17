@@ -174,7 +174,7 @@ public sealed class MainCoalesceTests
         var list = steps.Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "main-coalesce");
         var coalesce = (YamlMappingNode)jobs["coalesce"];
         var permissions = (YamlMappingNode)coalesce["permissions"];
-        var script = ((YamlMappingNode)((YamlSequenceNode)coalesce["steps"]).Children.Single())["run"].ToString();
+        var script = ((YamlMappingNode)((YamlSequenceNode)coalesce["steps"]).Children[^1])["run"].ToString();
         var wholeRing = steps.Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "whole-ring")["run"].ToString();
 
         Assert.Equal("${{ steps.main-coalesce.outputs.coalesce }}", ((YamlMappingNode)plan["outputs"])["coalesce"].ToString());

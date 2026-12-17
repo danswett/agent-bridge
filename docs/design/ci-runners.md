@@ -209,7 +209,7 @@ reads each listed run again and cancels it only if it is still a first-attempt m
 started. It is outside `quality-gate`'s needs and only warns on failure. It runs where `product-complete` goes on a
 main push (below): the release pool while `plan` read no release of main in flight, otherwise hosted, never `ab-ci-main`,
 whose runners the runs it cancels hold (Dec 17: hosted, it queued 15+ minutes under pull-request load and collapsed nothing).
-Its one script, `gh` calls on its own token, is pinned in `CachePolicy` so it needs no checkout or cleanup there. A cancelled run is ignored by the merge rule,
+Its two steps (Git's bash first on Windows, then `gh` calls on its own token) are pinned whole, env included, in `CachePolicy`, so it needs no checkout or cleanup there. A cancelled run is ignored by the merge rule,
 and `main-red`, `full-red` and `revert-culprit` act only on failures. Unset is the kill switch. Pull requests,
 releases and re-runs are unchanged.
 
