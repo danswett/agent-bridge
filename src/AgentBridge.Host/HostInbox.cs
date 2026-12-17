@@ -75,6 +75,7 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
             open = null;
             if (string.IsNullOrEmpty(now)) { return null; }
             var store = InboxStore.Open(root, now, clock);
+            store.Alarm = m => log?.Invoke(m);
             open = (now, store);
             return store;
         }

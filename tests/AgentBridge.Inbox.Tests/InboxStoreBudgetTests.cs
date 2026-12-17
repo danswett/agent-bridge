@@ -125,6 +125,23 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    public void Settled_mail_growing_host_metadata_raises_one_alarm_before_the_cap_backpressures()
+    {
+        using var s = Open(limits: StoreLimits.Default with { Metadata = 40 * InboxStore.MetaPerOp });
+        var alarms = new List<string>();
+        s.Alarm = alarms.Add;
+        var (seq, refused) = (1L, "ok");
+        for (var e = E(seq); (refused = R(s, e)) == "ok"; e = E(++seq))
+        {
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+            Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+        }
+        Assert.Equal("backpressure: metadata", refused);
+        Assert.Single(alarms);
+        Assert.Contains("of its cap", alarms[0]);
+    }
+
+    [Fact]
     public void Metadata_reservations_cover_worst_case_rows_and_revisions_are_bounded()
     {
         var (name, reason, n) = (new string('n', InboxStore.MaxNameBytes), new string('r', InboxStore.MaxReasonBytes), 24);

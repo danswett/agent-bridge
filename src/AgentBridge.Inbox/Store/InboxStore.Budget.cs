@@ -160,6 +160,11 @@ public sealed partial class InboxStore
         var (beforeD, afterD) = (live == 0 ? 0 : Math.Max(0, ReserveDb - paged), Math.Max(0, ReserveDb - paged - (progress ? Paged(payload) + OpDb : 0)));
         var reserve = (MaxRevisions - 1) * Future + afterD - beforeD + afterM - beforeM;
         var (needP, needM) = (u.Payload + payload + u.ReservedPayload + afterP - beforeP, u.Metadata + MetaPerOp + u.ReservedMetadata + afterM - beforeM);
+        var high = needM > limits.Metadata / 4 * 3;
+        if (Interlocked.Exchange(ref alarmed, high ? 1 : 0) == 0 && high)
+        {
+            Alarm?.Invoke($"Inbox metadata is at {needM * 100 / limits.Metadata}% of its cap: settled mail stays charged until GC, and new mail backpressures at the cap");
+        }
         return needP > limits.Payload ? "backpressure: payload" : needM > limits.Metadata ? "backpressure: metadata"
             : u.Db - Charge(own.Used, own.Model, own.Free, own.Reserved) + Charge(own.Used, own.Model + Paged(payload) + OpModel + Future, own.Free,
                 own.Reserved + reserve) > limits.Db ? "backpressure: db"
