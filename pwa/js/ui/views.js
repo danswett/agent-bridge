@@ -9,8 +9,8 @@ import { SessionOrder } from '../session-order.js';
 import { RecentOrder } from '../recent-order.js';
 import { ReadDwell } from '../read-dwell.js';
 import { ago } from './time.js';
-import { whileVisible } from './ticker.js';
-import { enter, flip, leave, seen, select as showSelection, slide } from './motion.js';
+import { isPageHidden, whileVisible } from './ticker.js';
+import { ease, enter, flip, leave, seen, select as showSelection, slide } from './motion.js';
 import { updateLine, updateDetails, lastLine, checkHeld, canCheck, canInstall, canUpdateNow, updateNowReason, RESTARTING } from '../update.js';
 import { openUpdateNowSheet } from './update-now-sheet.js';
 import { signInDevicesLines } from '../signin-devices.js';
@@ -24,6 +24,8 @@ const LONG_PRESS_MS = 500;
 // A finger that moves further than this is scrolling, not pressing.
 const LONG_PRESS_SLOP = 10;
 const titleOf = (card) => displayName(card.session);
+// What the list draws besides rows, by names no session's key (machine, newline, id) can be.
+const HEAD = { pinned: '\0pinned', sessions: '\0sessions', editor: '\0editor', ended: '\0ended', group: '\0group\n' };
 
 // Keeps one row per session, from every machine shown, in the person's order (session-order.js):
 // Pinned, then the rest, then an Ended group (ui.md §6.1); and each session's view in the session
@@ -60,6 +62,15 @@ export class SessionListView {
   #recentFocus = null;
   #recentListeners = new AbortController();
   #needsSeen = new Set();
+  // What the list showed, in order, when last drawn: a redraw that shows the same (most of them,
+  // as a session streams) measures nothing (#7703 P12). A row that changed height in it is seen
+  // after layout, where nothing is laid out again to learn so: what is below it eases aside then.
+  #keys = null;
+  #heights = new WeakMap();
+  #rows = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => this.#resized(entries)) : null;
+  // A redraw that measured nothing waits for its frame; one that flipped owns its frame.
+  #quiet = false;
+  #owned = false;
 
   get drawn() { return this.#drawn; }
 
@@ -155,35 +166,94 @@ export class SessionListView {
   }
 
   #draw() {
-    if (!this.#drawn) { this.#layout(); return; }
-    const settled = !this.sessions.list().some(({ hostId }) => !this.settled(hostId));
+    const plan = this.#plan();
+    const still = this.#drawn && !this.#groupLeaving && plan.keys.join('\0') === this.#keys?.join('\0')
+      && [...this.#cards.keys()].every((key) => plan.live.has(key));
+    if (!this.#drawn || still) {
+      if (still) { this.#quiet = true; this.#afterFrame(() => { this.#quiet = false; }); }
+      if (isPageHidden(this.container.ownerDocument)) { this.#own(); }
+      this.#layout(plan);
+      return;
+    }
+    const settled = !plan.entries.some(({ hostId }) => !this.settled(hostId));
     const ownMove = this.#motionRow;
     let anchored = false;
-    flip(this.container, () => { anchored = this.#layout(); }, {
+    // A quiet redraw earlier in this frame changed heights not yet drawn: measured from where they were.
+    const unpainted = this.#quiet ? this.#unpainted() : null;
+    this.#quiet = false;
+    this.#own();
+    flip(this.container, () => { anchored = this.#layout(plan, unpainted ?? new Map()); }, {
       entry: (el) => !settled || el === ownMove ? null : this.#recent.moved.has(el.dataset.key) ? 'reorder' : 'shift',
       viewport: () => anchored,
+      drawn: unpainted && ((el, r) => ({ left: r.left, top: r.top - (unpainted.get(el) ?? 0) })),
     });
   }
 
-  #layout() {
+  #own() {
+    if (!this.#owned) { this.#owned = this.#afterFrame(() => { this.#owned = false; }); }
+  }
+
+  // Once the next frame has drawn, after its ResizeObserver callbacks.
+  #afterFrame(fn) {
+    const raf = this.container.ownerDocument.defaultView?.requestAnimationFrame;
+    if (typeof raf !== 'function') { return false; }
+    raf(() => setTimeout(fn));
+    return true;
+  }
+
+  // How far each item is below rows whose new heights no frame has drawn yet.
+  #unpainted() {
+    const by = new Map();
+    let acc = 0;
+    for (const el of this.container.children) {
+      if (acc) { by.set(el, acc); }
+      const was = this.#heights.get(el);
+      if (was !== undefined && el.getClientRects().length) { acc += el.getBoundingClientRect().height - was; }
+    }
+    return by;
+  }
+
+  #scroller() {
+    const pane = this.container.closest('#list-pane');
+    return pane && /auto|scroll/.test(getComputedStyle(pane).overflowY) ? pane : this.container.ownerDocument.scrollingElement;
+  }
+
+  // Rows that changed height in a quiet redraw, laid out now: what is below each eases from
+  // where it was drawn (ui.md �5.3, Easing aside), and a list scrolled down stays on its row.
+  #resized(entries) {
+    const grew = new Map();
+    for (const { target, borderBoxSize, contentRect } of entries) {
+      const now = borderBoxSize?.[0]?.blockSize ?? contentRect.height;
+      const was = this.#heights.get(target);
+      this.#heights.set(target, now);
+      if (was !== undefined && was !== now && target.parentNode === this.container) { grew.set(target, now - was); }
+    }
+    const quiet = this.#quiet;
+    this.#quiet = false;
+    if (!grew.size || !quiet || this.#owned || isPageHidden(this.container.ownerDocument)) { return; }
+    const scroller = this.#scroller();
+    const top = scroller?.scrollTop > 0 ? (scroller === this.container.ownerDocument.scrollingElement ? 0 : scroller.getBoundingClientRect().top) : null;
+    const moved = [];
+    let acc = 0;
+    let anchored = 0;
+    let anchor = top === null;
+    for (const el of this.container.children) {
+      if (!anchor && el.matches('.session') && el.getBoundingClientRect().bottom - acc > top) { anchor = true; anchored = acc; }
+      if (acc) { moved.push([el, acc]); }
+      acc += grew.get(el) ?? 0;
+    }
+    if (anchored) { this.onAnchor?.(); scroller.scrollTop += anchored; }
+    ease(moved.map(([el, dy]) => [el, dy - anchored]).filter(([, dy]) => dy));
+  }
+
+  // What the list shows, in order, worked out before anything on the page changes.
+  #plan() {
     const entries = this.sessions.list();
     const sort = this.order.sort;
     const held = this.needsOnly || this.#recentHolds.size > 0 || !!this.#recentFocus?.isConnected;
     const arranged = this.#recent.arrange(this.order.arrange(entries, { nameOf: (id) => this.machine(id).name, shows: this.shows, settled: this.settled }), { sort, held });
     clearTimeout(this.#recentTimer);
     if (this.#recent.wait !== null) { this.#recentTimer = setTimeout(() => this.schedule(), this.#recent.wait); }
-    const before = new Map();
-    if (this.#drawn) {
-      for (const el of this.container.querySelectorAll('.session')) {
-        if (!el.getClientRects().length) { continue; }
-        before.set(el, el.getBoundingClientRect());
-      }
-    }
-    if (this.#groupLeaving) { leave(this.#groupLeaving, 'listItem'); this.#groupLeaving = null; }
-    const pane = this.container.closest('#list-pane');
-    const scroller = !before.size ? null : pane && /auto|scroll/.test(getComputedStyle(pane).overflowY) ? pane : this.container.ownerDocument.scrollingElement;
-    const scrollTop = scroller?.scrollTop;
-    const anchor = scroller?.scrollTop > 0 ? [...before.keys()].find((el) => seen(el)) : null;
     const matches = (e) => this.matches(e.hostId, e.session);
     const current = (e) => { const stale = this.stale(e.hostId); return !stale || stale.grace === true; };
     const waiting = entries.filter((e) => e.session.question && current(e));
@@ -198,10 +268,39 @@ export class SessionListView {
       matches: keep, filtered: !!this.filter || this.needsOnly, showEmpty: this.showEmptyGroups() && !this.needsOnly,
     });
     const ended = this.needsOnly ? [] : arranged.ended.filter(keep);
+    const live = new Set([...arranged.pinned, ...arranged.sessions].map((e) => SessionListView.key(e.hostId, e.session.id)));
+    const key = (e) => SessionListView.key(e.hostId, e.session.id);
+    const pinnedShown = arranged.pinned.some(keep);
+    const sessionsShown = grouped.sessions.some(keep);
+    const keys = [
+      ...(pinnedShown ? [HEAD.pinned] : []), ...arranged.pinned.filter(keep).map(key),
+      ...grouped.groups.flatMap((g) => [HEAD.group + g.id, ...g.visible.map(key)]),
+      ...(this.#groupEditor?.form && live.has(this.#groupEditor.key) ? [HEAD.editor] : []),
+      ...((pinnedShown || grouped.groups.length) && sessionsShown ? [HEAD.sessions] : []),
+      ...grouped.sessions.filter(keep).map(key),
+      ...(ended.length ? [HEAD.ended] : []),
+    ];
+    return { entries, sort, arranged, grouped, ended, keep, live, keys };
+  }
+
+  // Draws the plan. measured: for a redraw that may move what is drawn, each item's place before,
+  // less how far rows not yet drawn at a new height put it down; absent, nothing is measured.
+  #layout({ entries, sort, arranged, grouped, ended, keep, live, keys }, measured = null) {
+    const before = new Map();
+    if (measured) {
+      for (const el of this.container.querySelectorAll('.session')) {
+        if (!el.getClientRects().length) { continue; }
+        const r = el.getBoundingClientRect();
+        before.set(el, { top: r.top - (measured.get(el) ?? 0) });
+      }
+    }
+    if (this.#groupLeaving) { leave(this.#groupLeaving, 'listItem'); this.#groupLeaving = null; }
+    const scroller = before.size ? this.#scroller() : null;
+    const scrollTop = scroller?.scrollTop;
+    const anchor = scroller?.scrollTop > 0 ? [...before.keys()].find((el) => seen(el)) : null;
     this.container.dataset.sort = this.order.sort;
     this.container.dataset.filtered = this.filter || this.needsOnly ? 'true' : 'false';
     this.onSorted?.();
-    const live = new Set([...arranged.pinned, ...arranged.sessions].map((e) => SessionListView.key(e.hostId, e.session.id)));
     if (this.#groupEditor && !live.has(this.#groupEditor.key)) { this.#groupEditor.close(); }
     // Moving a card takes focus out of it, and a card being answered moves when its
     // session updates in Most recent: the text box being typed in keeps focus and the caret.
@@ -224,7 +323,7 @@ export class SessionListView {
       if (!live.has(key) && this.#drawn && this.shows(card.hostId) && this.settled(card.hostId)) { leave(card.element, 'listItem'); }
     }
     let reading = false;
-    const cards = (list, isPinned, emit = true) => {
+    const cards = (list, isPinned) => {
       for (const entry of list) {
         const { hostId, session: s } = entry;
         const key = SessionListView.key(hostId, s.id);
@@ -251,6 +350,7 @@ export class SessionListView {
           card.handle = h('button', { type: 'button', class: 'drag-handle', title: 'Drag to move' });
           card.element.append(card.handle);
           this.views.append(card.view);
+          this.#rows?.observe(card.element);
           this.#cards.set(key, card);
         } else if (card.session !== s) {
           card.update(s);
@@ -263,34 +363,21 @@ export class SessionListView {
         const responseTurn = s.activity?.responseTurn;
         if (card.selected) { reading = true; this.dwell.watch(key, responseTurn, this.order.unread(key, responseTurn) && this.viewing() && this.awake()); }
         card.setUnread(this.order.unread(key, responseTurn));
-        if (!emit || !keep(entry)) { continue; }
-        want.push(card.element);
-        shown += 1;
       }
     };
-    const pinnedShown = arranged.pinned.some(keep);
-    const sessionsShown = grouped.sessions.some(keep);
-    if (pinnedShown) { want.push(this.#head('pinned', 'Pinned')); }
     cards(arranged.pinned, true);
-    cards(arranged.sessions, false, false);
-    for (const group of grouped.groups) {
-      want.push(this.#groupHead(group));
-      for (const entry of group.visible) {
-        want.push(this.#cards.get(SessionListView.key(entry.hostId, entry.session.id)).element);
-        shown++;
-      }
-    }
-    if (this.#groupEditor?.form) { want.push(this.#groupEditor.form); }
-    if ((pinnedShown || grouped.groups.length) && sessionsShown) { want.push(this.#head('sessions', 'Sessions')); }
-    for (const entry of grouped.sessions.filter(keep)) {
-      want.push(this.#cards.get(SessionListView.key(entry.hostId, entry.session.id)).element);
-      shown++;
+    cards(arranged.sessions, false);
+    const groups = new Map(grouped.groups.map((g) => [HEAD.group + g.id, g]));
+    for (const k of keys) {
+      const card = this.#cards.get(k);
+      if (card) { shown++; }
+      want.push(card ? card.element : k === HEAD.pinned ? this.#head('pinned', 'Pinned') : k === HEAD.sessions ? this.#head('sessions', 'Sessions')
+        : k === HEAD.editor ? this.#groupEditor.form : k === HEAD.ended ? this.#endedGroup(ended) : this.#groupHead(groups.get(k)));
     }
     if (!reading) { this.dwell.cancel(); }
     for (const id of this.#groups.keys()) {
       if (!this.order.groups.some((g) => g.id === id)) { this.#groups.delete(id); }
     }
-    if (ended.length) { want.push(this.#endedGroup(ended)); }
     // Move only what is out of place, so a card being read is not torn out and put back.
     let prev = null;
     for (const el of want) {
@@ -309,6 +396,7 @@ export class SessionListView {
       if (!live.has(key)) {
         if (active && (card.element.contains(active) || card.view.contains(active))) { goneAt = rowsWere.indexOf(card.element); }
         card.dispose();
+        this.#rows?.unobserve(card.element);
         this.history?.forget(card.hostId, card.id);
         card.element.remove();
         card.view.remove();
@@ -336,6 +424,7 @@ export class SessionListView {
       if (el?.isConnected) { enter(el, 'listItem'); }
     }
     this.#drawn = true;
+    this.#keys = keys;
     // An ended session that matches is a result too: Ended shows it.
     this.shownCount = shown + ended.length;
     this.onRender?.(entries.length);
@@ -1346,20 +1435,61 @@ function machineHealth(bars) {
     h('span', { class: 'tile-health-word' }, bars?.state === 'offline' ? 'Offline' : 'Not measured yet'));
 }
 
-// A machine's tile (#1147 S1), its sections in one order: Health, Can run, Running, Actions. Only
-// what a host reports is shown; freshness is not a health diagnosis.
-function machineTile({ name, raw, bars, sessions = [], onSelect, onLaunch, more, expanded = false }) {
+// A held session's place in the Running counts (ui.md §6.6.1 rule 5): one that waits on a person
+// first, as its row says, then what the host says it is doing.
+const RUNNING_WORDS = [['working', 'working', 'Working'], ['idle', 'idle', 'Idle'], ['needs', 'needs you', 'Needs you'], ['ending', 'ending', 'Ending']];
+function runningState(session) {
+  if (sessionStatus(session).tone === 'needs') { return 'needs'; }
+  return ['working', 'ending'].includes(session.status) ? session.status : 'idle';
+}
+
+// "3 working · 5 idle · 1 needs you", zero counts left out; null with nothing held.
+function runningCounts(sessions) {
+  if (!sessions.length) { return null; }
+  const states = sessions.map(runningState);
+  return RUNNING_WORDS.map(([state, word]) => [states.filter((s) => s === state).length, word])
+    .filter(([n]) => n).map(([n, word]) => `${n} ${word}`).join(' \u00b7 ');
+}
+
+const RUNNING_SHOWN = 5;
+
+// One running session (the §5.1 row): its title and state, then "model · effort · context" as the
+// host sent them, the line left out when it sent none.
+function runningRow(session, hidden) {
+  const detail = [session.model, session.effort, session.context].filter(Boolean).join(' \u00b7 ');
+  const state = RUNNING_WORDS.find(([s]) => s === runningState(session))[2];
+  return h('li', { class: 'tile-running-row', hidden, tabindex: hidden ? '-1' : null },
+    h('span', { class: 'tile-running-head' },
+      h('span', { class: 'tile-running-title' }, displayName(session)),
+      h('span', { class: `tile-running-state ${runningState(session)}` }, state)),
+    detail ? h('span', { class: 'tile-running-detail' }, detail) : null);
+}
+
+// A machine's tile (#1147 S1), its sections in one order: Header, Health, Can run, Running, Actions.
+// Only what a host reports is shown; freshness is not a health diagnosis. Can run is not reported to
+// this page yet, so it is hidden (rule 4).
+function machineTile({ name, header = null, raw, bars, sessions = [], onSelect, onLaunch, more, expanded = false, showAll = false }) {
   const why = raw?.held ? `Discovery is held: ${raw.held}` : raw?.readOnly ? `This machine is view only: ${raw.readOnly}` : null;
-  const running = !raw?.sessions ? 'Not reported yet' : raw.sessions.startsWith('0 ') ? 'No sessions running' : raw.sessions;
+  const running = runningCounts(sessions) ?? (!raw?.sessions ? 'Not reported yet' : raw.sessions.startsWith('0 ') ? 'No sessions running' : raw.sessions);
+  const folded = showAll ? 0 : Math.max(0, sessions.length - RUNNING_SHOWN);
+  const more5 = folded ? h('button', { type: 'button', class: 'button secondary small tile-running-all', 'aria-label': `Show all ${sessions.length} running sessions on ${name}`, onclick: (e) => {
+    const list = e.currentTarget.previousElementSibling;
+    list.dataset.all = 'true';
+    const rest = [...list.children].filter((li) => li.hidden);
+    rest.forEach((li) => { li.hidden = false; });
+    e.currentTarget.remove();
+    rest[0]?.focus();
+  } }, `Show all ${sessions.length}`) : null;
   const contents = h('div', { hidden: !expanded },
-    sessions.length ? h('ul', { class: 'tile-running-list', role: 'list', 'aria-label': `Running sessions on ${name}` },
-      sessions.map((session) => h('li', null, displayName(session)))) : null,
+    sessions.length ? h('ul', { class: 'tile-running-list', role: 'list', 'aria-label': `Running sessions on ${name}`, dataset: showAll ? { all: 'true' } : {} },
+      sessions.map((session, i) => runningRow(session, i >= sessions.length - folded))) : null,
+    more5,
     h('button', { type: 'button', class: 'button secondary small machine-running-view', 'aria-label': `View sessions on ${name}`, onclick: onSelect }, 'View sessions'));
   const toggle = h('button', { type: 'button', class: 'tile-running-toggle', 'aria-label': `Running, ${running} on ${name}`, 'aria-expanded': String(expanded), onclick: () => {
     contents.hidden = !contents.hidden;
     toggle.setAttribute('aria-expanded', String(!contents.hidden));
   } }, h('span', { class: 'tile-label' }, 'Running, '), h('span', null, running), icon('chevron'));
-  return h('section', { class: 'machine-tile', 'aria-label': name },
+  return h('section', { class: 'machine-tile', 'aria-label': name }, header, h('div', { class: 'tile-body' },
     machineHealth(bars),
     h('p', { class: 'tile-measured' }, measurementAge(bars)),
     machineLoadBar(bars?.cpu, 'CPU', bars), machineLoadBar(bars?.memory, 'Memory', bars),
@@ -1368,7 +1498,7 @@ function machineTile({ name, raw, bars, sessions = [], onSelect, onLaunch, more,
       why ? h('p', { class: 'tile-actions-note' }, why)
         : h('button', { type: 'button', class: 'button secondary small machine-launch', 'aria-label': `Launch here on ${name}`, onclick: onLaunch }, 'Launch here'),
       h('button', { type: 'button', class: 'button secondary small machine-view', 'aria-label': `Show sessions on ${name}`, onclick: onSelect }, 'Show sessions')),
-    h('div', { class: 'machine-more' }, more.filter(Boolean)));
+    h('div', { class: 'machine-more' }, more.filter(Boolean))));
 }
 
 // One row: the icon and the trailing state on line 1 with the name, the facts on line 2, and
@@ -1387,7 +1517,8 @@ function machineRow({ id, name, select = null, selected = false, facts, state, o
   const block = h('div', { class: 'machine-block' }, head, extra.length ? h('div', { class: 'machine-more' }, extra) : null);
   // A refusal line is drawn under the block, on the row's plain surface and not on a selected row's
   // tint (#858). It stays in the row, and the buttons that can cause it still point at it.
-  const within = [block, tile].filter(Boolean);
+  const drawn = typeof tile === 'function' ? tile(block) : null;
+  const within = [drawn ?? block];
   const errors = within.flatMap((el) => [...el.querySelectorAll('.machine-error')]);
   errors.forEach((p, i) => { p.id = `machine-error-${id}-${i}`; });
   if (errors.length) {
@@ -1395,8 +1526,9 @@ function machineRow({ id, name, select = null, selected = false, facts, state, o
     for (const b of within.flatMap((el) => [...el.querySelectorAll('.machine-more button')])) {
       b.setAttribute('aria-describedby', [b.getAttribute('aria-describedby'), ids].filter(Boolean).join(' '));
     }
+    if (drawn) { block.after(...errors); }
   }
-  return h('li', { class: `machine${offline ? ' offline' : ''}${selected ? ' selected' : ''}`, dataset: { deviceId: id, deviceName: name } }, block, errors, tile);
+  return h('li', { class: `machine${offline ? ' offline' : ''}${selected ? ' selected' : ''}`, dataset: { deviceId: id, deviceName: name } }, drawn ?? block, drawn ? null : errors);
 }
 
 export function renderMachines(list, { presence, me, current, onSelect, onLaunch = () => {}, status = () => '', facts = null, sessions = () => [], load = () => null, known = null, forget = null, updates = null, signInDevices = null, diagnose = null, now = Date.now() }) {
@@ -1448,7 +1580,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
   const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
-    runningSessions.get(d.id).map((session) => [session.id, displayName(session)])]),
+    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context])]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
   const loadKey = JSON.stringify([...loads].map(([id, bars]) => [id, bars?.state, bars?.cpu, bars?.memory, measurementAge(bars)]));
@@ -1472,16 +1604,17 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // Every change redraws the list, so the button that had focus is replaced: Forget's first
   // press redraws it armed, and a keyboard's second press must land on the new one.
   const active = list.ownerDocument?.activeElement;
-  const had = active && list.contains(active) ? { id: active.closest('li')?.dataset.deviceId, cls: ['machine-forget', 'machine-button', 'machine-update-check', 'machine-update-install', 'machine-update-now', 'machine-update-all', 'machine-check-all', 'machine-diagnose', 'machine-diagnose-close', 'machine-diagnose-review', 'machine-diagnose-copy', 'machine-diagnostics', 'machine-launch', 'machine-view', 'tile-running-toggle', 'machine-running-view', 'machine'].find((c) => active.classList.contains(c)) } : null;
+  const had = active && list.contains(active) ? { id: active.closest('li')?.dataset.deviceId, cls: ['machine-forget', 'machine-button', 'machine-update-check', 'machine-update-install', 'machine-update-now', 'machine-update-all', 'machine-check-all', 'machine-diagnose', 'machine-diagnose-close', 'machine-diagnose-review', 'machine-diagnose-copy', 'machine-diagnostics', 'machine-launch', 'machine-view', 'tile-running-toggle', 'tile-running-all', 'machine-running-view', 'machine'].find((c) => active.classList.contains(c)) } : null;
   const expanded = new Set([...list.querySelectorAll('.tile-running-toggle[aria-expanded="true"]')].map((el) => el.closest('li').dataset.deviceId));
+  const showingAll = new Set([...list.querySelectorAll('.tile-running-list[data-all="true"]')].map((el) => el.closest('li.machine')?.dataset.deviceId));
   list.replaceChildren(...hosts.map((d) => {
     const selected = d.id === current || (all && hosts.length === 1);
     return machineRow({
       id: d.id, name: d.name, select: () => onSelect(d.id), selected,
       facts: lines.get(d.id).el, state: selected ? 'Viewing' : 'Online',
-      tile: machineTile({
-        name: d.name, raw: facts?.(d.id) ?? null, bars: loads.get(d.id), sessions: runningSessions.get(d.id), onSelect: () => onSelect(d.id), onLaunch: () => onLaunch(d.id),
-        more: [rows.get(d.id).el, signInRows.get(d.id).el, diagnoses.get(d.id).el], expanded: expanded.has(d.id),
+      tile: (header) => machineTile({
+        name: d.name, header, raw: facts?.(d.id) ?? null, bars: loads.get(d.id), sessions: runningSessions.get(d.id), onSelect: () => onSelect(d.id), onLaunch: () => onLaunch(d.id),
+        more: [rows.get(d.id).el, signInRows.get(d.id).el, diagnoses.get(d.id).el], expanded: expanded.has(d.id), showAll: showingAll.has(d.id),
       }),
     });
   }), ...leftNow.map((id) => machineRow({

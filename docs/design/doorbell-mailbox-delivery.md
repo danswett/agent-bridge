@@ -195,6 +195,17 @@ Rules:
     landed: the exact one-row read of the ring's whole pointer gates the Enter, and the final-effect
     fence, whose paste anchor the restart also lost, takes the paste's fresh proof for it; at most twice
     per host process.
+  - Cleared own words (Chief S54 P0, Dec 16, 2026: leads sat idle for hours behind
+    `submit deferred reason=composerNotEmpty idle=true`): a ring cut short in the paste owns no words to
+    enter, and a ring past its re-entries keeps its words; either held the box, and so every typed
+    delivery behind it, for good. Past the bound, at a positively idle prompt, with no key this check,
+    the host clears the box with Ctrl+End then Ctrl+U (no Enter, no Esc), at most twice per ring, only
+    when a fresh read of the ring's own incarnation shows on one exact row a start of that ring's
+    pointer. Read empty afterward, the ring retires as `lane-clear` and the doorbell rings afresh; a
+    person's words, a longer line or more than one row get no key. A probe (section 5) is recovered the
+    same way: one cut short is cleared instead of submitted, and one whose Enter went but that still
+    sits in an idle box after its two-minute window gets at most two recoveries; a cleared probe ends
+    probing for that incarnation, so its held mail is typed.
   - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
     changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
     as `doorbell-parked` with the #5527 reason (an unknown transcript or composer, or no known binding, only until the bounded

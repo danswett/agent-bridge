@@ -19,6 +19,9 @@ namespace AgentBridge.Host;
 public static class KeeperCommand
 {
     static readonly TimeSpan DrainEvery = TimeSpan.FromSeconds(30);
+    // F25 #7807: a `copilot --acp` that never answers initialize or session/new ends this keeper (and its runtime) rather than living forever
+    // unnamed. Under the host's own give-up (HeadlessLauncher CommitWait + KeeperGiveUp), so the keeper's own exit is normally what the host sees.
+    internal static readonly TimeSpan NegotiateWithin = TimeSpan.FromMinutes(3);
     static KeeperRuntimeJob? Job;
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter error)
@@ -35,6 +38,8 @@ public static class KeeperCommand
         try { launch = KeeperArguments.Parse(rest); }
         catch (ArgumentException e) { error.WriteLine($"keeper: {e.Message}"); return 2; }
         if (!OperatingSystem.IsWindows()) { error.WriteLine("keeper: Windows only"); return 2; }
+        HostLog.OpenFile(Path.Combine(root, profile, "logs", "host.log"));
+        error = new KeeperLog(error, launch.RequestId);
 
         // Held for the life of the process, never disposed here: closing the keeper's own kill-on-close job ends the keeper itself.
         Job = KeeperRuntimeJob.Create();
@@ -68,11 +73,13 @@ public static class KeeperCommand
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
-                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume);
+                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume) { NegotiateWithin = NegotiateWithin };
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
+                    // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
+                    _ = KeeperWatch.RunAsync(() => adapter.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         (session, c) => link.NameAsync(async (over, c2) => Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed"), c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
