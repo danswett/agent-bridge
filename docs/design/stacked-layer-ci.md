@@ -127,18 +127,28 @@ reported base fa85a3d7 while main's head was b9cee9d5 (16:08Z), and the run on #
 reported head 93e2c8c0. The merge commit's own sha reaches only the run's own output, which is
 pull request output (B1).
 
-C3. Proposed rule (strict, per the Chief's 09:24 ruling that D3 closes the #6141/#6602 hole):
-- `freshness.max_behind: 3`: the head's CI ran on a main at most 3 commits behind main's head
-  as read when merge-rule or arm-check judges (not when CI ran); and
-- `freshness.max_age_hours: 24`: that run is at most 24 hours old at the moment of judgement.
+C3. Proposed rule (strict, per the Chief's 09:24 ruling that D3 closes the #6141/#6602 hole;
+the bound is time, per Fable's 09:37 counter):
+- `freshness.max_age_hours` (a repository variable, starting at 24): the head's CI was built on
+  a main no older than that, read when merge-rule or arm-check judges (not when CI ran). Today's
+  P0 (#6141, tested Dec 10, merged Dec 17) is refused by a factor of seven.
+- No commit-count bound. Measured: main takes a push every 3.8 min (median) and a green-first-time
+  run takes 37 min, so a typical head is about 10 commits behind when its CI finishes. "At most 3
+  behind" would make almost nothing mergeable: each refresh takes another 37 min while main moves
+  another 10 commits. That guarantee needs a queue (unavailable on this repository) or a serial
+  lane (section 7, D3).
+- Shadow mode logs both numbers for every head judged: hours and commits between the tested
+  base and main's head. After a day, the age limit is chosen from that distribution.
 - This is the general floor. Any carry-forward of a result (Eng Lead's 08:32 ruling for
   Fable's S-A) stays stricter: the exact base (0 behind) and an equal tree.
-- Both must hold. There is no file- or project-overlap exemption: #6141 and #6602 broke main through
+- There is no file- or project-overlap exemption: #6141 and #6602 broke main through
   tests written against behaviour main no longer had (#8291); a file-overlap check need not
   catch that. This replaces the Nov 15 policy's "more than 3 behind only with no overlap"
-  clause, so it is an owner-policy change if Fable and Eng Lead agree (section 7).
-- Otherwise merge-rule fails with "CI is stale: tested on main@<sha8>, <n> commits and <h> hours
-  behind; ask LANE-CI R4 for a refresh (section C6)". It never starts a run itself.
+  clause, so it is an owner-policy change (section 7).
+- The residual is a semantic clash between two heads, each tested within the limit. It is caught
+  by main's own CI and revert-culprit, with a small culprit set.
+- Otherwise merge-rule fails with "CI is stale: tested on a main <h> hours old (<n> commits
+  behind); ask LANE-CI R4 for a refresh (section C6)". It never starts a run itself.
 
 C4. Fail closed: an unreadable run, an unreadable compare or a missing `created_at` reads as
 stale. `fixes-main` pull requests get no exemption: a fix is judged on a fresh base like
@@ -173,8 +183,8 @@ once the new run is green.
 1. `ci.yml`: drop the `branches` filter; the plan job picks R0 for a ready stacked layer; tests in
    `CiWorkflowTests` pin the trigger and the ring choice. (Part A)
 2. Merge-rule: the `freshness` section, the evaluator check and arm-check's reuse of it, with
-   fixtures: 0, 3 and 4 behind; 4 behind with no overlap (still stale); older than the age
-   limit; an unreadable run; a run whose `pull_requests[].base.sha` disagrees with `created_at` (ignored); a re-run of a
+   fixtures: just under and just over the age limit; many commits behind but within the
+   limit (fresh, logged); over the limit with no overlap (still stale); the limit variable unset (24); an unreadable run; a run whose `pull_requests[].base.sha` disagrees with `created_at` (ignored); a re-run of a
    stale run (still stale); a `fixes-main` head; #6141's real shape (green, a week old). Ships OFF behind `FRESHNESS_RULE=on` with a
    shadow log line (would-refuse) for one day, then Quality decides. (Part C)
 3. Docs: quality/README.md section 4.9 and AGENTS.md "Pull requests" record the rule;
@@ -183,14 +193,19 @@ once the new run is green.
 
 ## 7. Decisions needed (Fable and Eng Lead, per the Chief; the owner only if they escalate)
 
-- D1: Option 1 of B3, ready stacked layers run R0 only, no reuse. Eng Lead: agreed, provided the
-  full ring runs on the layer's exact head once it is retargeted to main, before any read or arm
-  counts. Fable: proposed Option 2; B3 shows why Option 1 for now. Fable: pending.
-- D2: no full ring on the lowest layer before it is retargeted. Eng Lead: agreed. Fable: pending.
-- D3 (strict): at most 3 behind and at most 24 hours old, measured at judgement, no overlap
-  exemption, fail closed, a day in shadow mode. Eng Lead: agreed; replaces the Nov 15 clause,
-  so it goes to the owner once Fable also agrees. Fable: pending.
-- D4: no freshness exemption for `fixes-main`. Eng Lead: agreed. Fable: pending.
+- D1: Option 1 of B3, ready stacked layers run R0 only, no reuse; the full ring runs once, on the
+  layer's exact head, when its base is main, before any read or arm counts. Eng Lead: agreed.
+  Fable: agreed (Option 2 withdrawn).
+- D2: no full ring on the lowest layer before it is retargeted. Eng Lead and Fable: agreed.
+- D3 (strict): a time bound on the tested base (C3: 24 hours to start, a variable, chosen from a
+  day of shadow data), measured at judgement, no overlap exemption, fail closed, a day in shadow
+  mode; commits behind are logged, not enforced. Fable: proposed this form (09:37) in place of
+  "at most 3 behind". Eng Lead: agreed to the earlier form; pending on this one. It replaces the
+  Nov 15 clause, so it goes to the owner, with the trade stated: "tested on exactly the main it
+  lands on" needs either a serial lane (one pull request tested and merged at a time, about 37 min
+  each, some 40 merges a day against about 115 now) or an organization-owned repository with a
+  merge queue.
+- D4: no freshness exemption for `fixes-main`. Eng Lead and Fable: agreed.
 - D5: refresh by close and reopen (C6 R1), by LANE-CI R4 only. Eng Lead: agreed with C6's
   conditions (a) and (b). Fable and Quality: pending.
 - B2 reuse rule: Eng Lead agreed as written (equal tested trees, checked only through the API).
