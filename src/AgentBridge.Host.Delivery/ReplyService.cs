@@ -694,7 +694,7 @@ public sealed partial class ReplyService : ISessionReplier
             keys = new KeyPlan(
             [
                 line with { Submit = SubmitKey.None, EnterDelayMs = 0, PauseAfterMs = line.EnterDelayMs, Expect = box.Rows, Checks = [.. mode, .. idle] },
-                new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, .. heldIdle, new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
+                new KeySend("", request.QueueSubmit ? QueueSubmitPolicy.Inputs[session.Agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : line.Submit, 0, line.PauseAfterMs, [box.Rows[^1]], [.. mode, .. heldIdle, .. CopilotInputBoxReader.HintGone(box), new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)]),
             ]);
             if (stillCurrent is not null)
             {

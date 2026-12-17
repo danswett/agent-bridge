@@ -254,6 +254,8 @@ public sealed record HostStatus
     public string? PathWarning { get; init; }
     // Cross-machine sends held in the sender outbox (#6809): "Sender outbox: N held (X MB), M unreadable"; absent when empty or on older hosts.
     public string? SenderCustody { get; init; }
+    // An inbox store the host cannot open or read for input ownership (#7788); absent when every store reads, and on older hosts.
+    public string? InboxStore { get; init; }
     // The Dev Box keep-awake, absent when this machine is not a Dev Box.
     public DevBoxStatus? DevBox { get; init; }
     // Read-only setup evidence; absent on older hosts and until the first scan completes.

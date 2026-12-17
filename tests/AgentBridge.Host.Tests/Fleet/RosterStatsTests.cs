@@ -59,6 +59,30 @@ public sealed class RosterStatsTests
         var json = JsonSerializer.Serialize(view, ProtocolJson.Options);
         foreach (var leak in new[] { "0123456789abcdef0123456789abcdef", "private", "agent_bridge_" }) { Assert.DoesNotContain(leak, line + json); }
         Assert.Equal(line, RosterStats.Line(JsonSerializer.Deserialize<RosterStats.View>(json, ProtocolJson.Options)!));
+        // The end-to-end figures: sums of the keyed counts, so no cause or outcome key travels either.
+        var figures = RosterStats.Diagnostics(view);
+        Assert.Equal((3L, 1L, 2L, 1L, 1L, 3L, 1L, 1L, 1, 1, 30L), (figures.Reads, figures.ReadMisses, figures.ListCalls, figures.ListFailed, figures.ListSlow,
+            figures.FindCalls, figures.Refused, figures.Published, figures.Machines!.Value, figures.Online!.Value, figures.StaleMaxS!.Value));
+        var wire = JsonSerializer.Serialize(figures, ProtocolJson.Options);
+        foreach (var leak in new[] { "0123456789abcdef0123456789abcdef", "private", "agent_bridge_", "disconnected", "notFound", "roster-" }) { Assert.DoesNotContain(leak, wire); }    }
+
+    // The roster carries only the band word (owner, Dec 15): ok until a limit is crossed, and a miss rate only after MinReads reads.
+    [Theory]
+    [InlineData(0, 0, null, null, "ok")]
+    [InlineData(3, 0, null, null, "ok")]
+    [InlineData(100, 96, 40L, 10L, "ok")]
+    [InlineData(100, 94, 40L, 10L, "degraded")]
+    [InlineData(100, 100, 250L, 10L, "degraded")]
+    [InlineData(100, 100, 40L, 60L, "degraded")]
+    [InlineData(100, 75, 40L, 10L, "poor")]
+    [InlineData(100, 100, 2000L, 10L, "poor")]
+    [InlineData(100, 100, 40L, 300L, "poor")]
+    public void The_band_word_follows_the_miss_rate_latency_and_staleness(long reads, long ok, long? listP95, long? staleMax, string band)
+    {
+        var view = new RosterStats.View(Now, Now, new(reads, ok, new Dictionary<string, long>(), null, null), new(1, 1, 0, null, listP95),
+            new(0, new Dictionary<string, long>(), null, null), new Dictionary<string, long> { ["roster-publicationPending"] = 9 }, new(0, null, null),
+            staleMax is null ? null : new(1, 1, 1, staleMax, staleMax));
+        Assert.Equal(band, RosterStats.Band(view));
     }
 
     // A listing during a reconnect is served from retained history: that is a read too, counted once.
