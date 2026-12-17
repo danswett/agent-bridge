@@ -249,6 +249,15 @@ the same head, and so does every later push while it stays ready. A draft's gate
 ring 1's on the same head: nothing merges on the fast ring alone.
 A docs-only draft runs just `plan` and the gate.
 
+**Test after review** (owner order; off unless the repository variable `AB_CI_TEST_AFTER_REVIEW` is `true`, so it is
+switched without a PR). A ready same-repo PR also runs only the fast ring until both review receipts, the
+`independent-review` and `independent-review-2` statuses at `success`, are on its head. The plan's
+`Review receipts on the head` step reads them and sets the `fast-ring` output, and its gate reports as
+`quality-gate (fast ring)`, as a draft's does. If the step can't read the statuses, it fails open to the full ring.
+When the second receipt lands, `ci-after-review.yml` (main's copy, on that `status`) re-runs the head's fast-ring
+CI run in full. If the run is still going, it cancels it first. The re-run plans again, sees both receipts and runs
+ring 1, so the required `quality-gate` still only ever comes from a full run.
+
 Escalations within ring 1:
 
 - **Security-sensitive paths** (`security_sensitive: true` in the catalog: Transport, Local,

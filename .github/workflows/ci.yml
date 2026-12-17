@@ -9,7 +9,8 @@ on:
   pull_request:
     branches: [main]
     # ready_for_review on top of the defaults: a draft runs only the fast ring (the plan job), so
-    # marking it ready must run the PR gate on the same head without waiting for another push.
+    # marking it ready must run the PR gate on the same head without waiting for another push. With AB_CI_TEST_AFTER_REVIEW,
+    # a ready one is the fast ring too until both review receipts are on its head (ci-after-review.yml re-runs it then).
     types: [opened, synchronize, reopened, ready_for_review]
   # By hand, only as a release of main's head: Quality's critical fix (critical-release with a reason; docs/app-windows.md,
   # "Spacing"), or the release dispatch (release: dev or train; docs/design/validation-rings-and-release-train.md §3.10). The plan
@@ -82,7 +83,8 @@ jobs:
     # last passed CI and latest published release's common ancestor, so replaced, failed or
     # green-but-unpublished app changes reach this head; an unknown base runs the whole ring.
     # A draft pull request is the fast ring: ring 0 on Linux, so a work in progress holds one or
-    # two runners, not a dozen; ready for review runs ring 1 on the same head.
+    # two runners, not a dozen; ready for review runs ring 1 on the same head. With AB_CI_TEST_AFTER_REVIEW true, a ready one
+    # stays the fast ring until both review receipts are on its head (receipts step; quality/README.md §4.1).
     # A change to CI, the catalog, the selector or the build runs the whole ring, decided here
     # and not by the code it changes (#487). Packaging is narrowed only over a known range (#1910).
     # First, the catalog must be complete, or the selection could be silently wrong.
@@ -97,7 +99,10 @@ jobs:
       checks: read # the plan-base annotations of main's passed runs
       attestations: read # authenticate shadow-only PR-result records
       issues: read # main's open flaky issues, for the Linux product shards' known-flake retry
+      statuses: read # the head's review receipts (receipts step)
     outputs:
+      # 'true' for a draft, or a ready pull request still awaiting both review receipts: only the fast ring runs.
+      fast-ring: ${{ (github.event.pull_request.draft || steps.receipts.outputs.awaiting == 'true') && 'true' || 'false' }}
       # 'true' when gated jobs and steps run whatever the selector says, except app and installer:
       # a ready pull request or main's change touches what decides selection, main's base is
       # unknown, or a run is by hand (the whole-ring step below).
@@ -239,6 +244,34 @@ jobs:
           dotnet run --project tools/AgentBridge.QualityBootstrap -c Release --disable-build-servers -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
+      # Test after review (AB_CI_TEST_AFTER_REVIEW true): a ready same-repo pull request runs only the fast ring, like a draft,
+      # until both review receipts (independent-review and independent-review-2, success) are on its head, so hosted
+      # runners go to reviewed heads; ci-after-review.yml re-runs this run in full when the second lands. A read that fails
+      # fails open: the full ring runs, never a silent fast ring.
+      - name: Review receipts on the head
+        id: receipts
+        if: vars.AB_CI_TEST_AFTER_REVIEW == 'true' && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+        shell: bash
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ! n=$(gh api "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" --jq '[.statuses[] | select((.context == "independent-review" or .context == "independent-review-2") and .state == "success") | .context] | unique | length'); then
+            echo "::warning::Couldn't read the head's review receipts; running the full ring."
+            echo "awaiting=false" >> "$GITHUB_OUTPUT"
+          elif [ "$n" = "2" ]; then
+            echo "awaiting=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "awaiting=true" >> "$GITHUB_OUTPUT"
+          fi
+      # The marker ci-after-review.yml reads: this run's plan chose the fast ring for want of the receipts.
+      - name: Fast ring until both review receipts land
+        if: steps.receipts.outputs.awaiting == 'true'
+        shell: bash
+        run: echo "Both review receipts aren't on the head yet; the fast ring runs. CI re-runs in full when the second lands."
       # Before anything from the change runs. A selector, catalog or workflow under change must not
       # choose what tests it: one bug in ChangedFiles, or a line moving quality/** into
       # no_test_paths, once let a change pass a gate that ran nothing (#487). So the paths that
@@ -264,7 +297,8 @@ jobs:
         shell: pwsh
         env:
           EVENT: ${{ github.event_name }}
-          DRAFT: ${{ github.event.pull_request.draft }}
+          # A draft, or a ready one awaiting both review receipts: the fast ring.
+          DRAFT: ${{ github.event.pull_request.draft || steps.receipts.outputs.awaiting == 'true' }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
@@ -549,7 +583,7 @@ jobs:
         shell: pwsh
         env:
           EVENT: ${{ github.event_name }}
-          DRAFT: ${{ github.event.pull_request.draft }}
+          DRAFT: ${{ github.event.pull_request.draft || steps.receipts.outputs.awaiting == 'true' }}
           WHOLE_RING: ${{ steps.whole-ring.outputs.whole-ring }}
           # HEAD^1 on a pull request (its merge commit's base); on main, its last passed commit.
           BASE: ${{ steps.whole-ring.outputs.base }}
@@ -872,10 +906,11 @@ jobs:
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
       TEST_PROJECTS: ${{ needs.plan.outputs.test-projects }}
       WHOLE_SOLUTION: ${{ needs.plan.outputs.whole-solution }}
+      FAST_RING: ${{ needs.plan.outputs.fast-ring }}
       PRODUCT_OS: ${{ matrix.os }}
       PRODUCT_SHARD: ${{ matrix.shard }}
-      # Ring 0's filter on a draft's fast ring, and nothing anywhere else, whatever the plan said.
-      TEST_FILTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && needs.plan.outputs.test-filter || '' }}
+      # Ring 0's filter on the fast ring (a draft, or a ready one awaiting its review receipts), and nothing anywhere else.
+      TEST_FILTER: ${{ github.event_name == 'pull_request' && needs.plan.outputs.fast-ring == 'true' && needs.plan.outputs.test-filter || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -987,7 +1022,7 @@ jobs:
       # run as real processes in several tests), which a per-project collector would miss, and
       # needs no package in the test projects. Coverage and the TRX timings are only reported
       # (quality/README.md §5): nothing here fails the run but the tests themselves. TEST_FILTER is
-      # ring 0's in-process filter on a draft (the fast ring), and empty otherwise: every test runs.
+      # ring 0's in-process filter on the fast ring, and empty otherwise: every test runs.
       # On a push to main only, a shard whose failed tests are all known flakes (at most five, each
       # named in an open flaky issue the plan listed) retries just those once (quality/README.md §5).
       - name: dotnet test, with coverage and per-test times
@@ -1021,7 +1056,7 @@ jobs:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
       - name: Inspect reusable head tests
         id: reuse-proof
-        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && env.WHOLE_SOLUTION == 'true' && env.TEST_FILTER == ''
+        if: github.event_name == 'pull_request' && env.FAST_RING != 'true' && env.WHOLE_SOLUTION == 'true' && env.TEST_FILTER == ''
         continue-on-error: true
         shell: pwsh
         env:
@@ -2537,11 +2572,11 @@ jobs:
     # in needs, since when it fails every other job is skipped. App and installer are checked by
     # app-gate instead, so packaging doesn't delay main's required quality check. merge-rule
     # still requires all PR checks; publish-gate requires both gates before anything ships.
-    # A draft's gate has another name, so the required check, quality-gate, only ever comes from
-    # ring 1 or 2. Ready for review reruns this workflow on the same head, and GitHub creates the
-    # new gate's check only once every job it needs is done; under the same name, the draft's
-    # green gate would stand for the whole head until then, and a merge could go through on it.
-    name: ${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}
+    # A fast ring's gate (a draft, or a ready one awaiting both review receipts) has another name, so the required check,
+    # quality-gate, only ever comes from ring 1 or 2. Ready for review, or the second receipt, reruns this workflow on the
+    # same head, and GitHub creates the new gate's check only once every job it needs is done; under the same name, the
+    # fast ring's green gate would stand for the whole head until then, and a merge could go through on it.
+    name: ${{ (github.event.pull_request.draft || needs.plan.outputs.fast-ring == 'true') && 'quality-gate (fast ring)' || 'quality-gate' }}
     needs: [plan, runner-pool, product, product-complete, ha-integration, light-node, light-dotnet, light-pwa]
     if: always()
     # main_green waits on this seconds-long job, which queued behind every hosted job of a merge burst (Dec 14: the burst's
@@ -2673,11 +2708,19 @@ jobs:
             "::error title=quality-gate::selected but did not succeed: $missing"
             exit 1
           }
-      # A green draft is a green fast ring, not a green PR gate; its check is named apart (above).
+      # A green fast ring is not a green PR gate; its check is named apart (above).
       - name: A draft's result is partial
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft
+        # The plan's outputs reach a step's if: only through the catalog check's shape, so the script tests FAST_RING.
+        if: github.event_name == 'pull_request'
+        env:
+          DRAFT: ${{ github.event.pull_request.draft }}
+          FAST_RING: ${{ needs.plan.outputs.fast-ring }}
         run: |
+          [ "$DRAFT" = "true" ] || [ "$FAST_RING" = "true" ] || exit 0
           msg="Draft: only the fast ring ran (ring 0 on Linux, in-process tests). Ready for review runs ring 1, everything it selects."
+          if [ "$DRAFT" != "true" ]; then
+            msg="Only the fast ring ran (ring 0 on Linux, in-process tests), awaiting both review receipts; CI re-runs in full when the second lands."
+          fi
           echo "::notice title=$GITHUB_JOB (partial)::$msg"
           echo "### $GITHUB_JOB: partial. $msg" >> "$GITHUB_STEP_SUMMARY"
 

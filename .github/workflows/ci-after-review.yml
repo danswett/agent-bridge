@@ -1,0 +1,67 @@
+name: CI after review
+
+# Test after review (owner order; quality/README.md §4.1). With the repository variable AB_CI_TEST_AFTER_REVIEW
+# true, CI on a ready same-repo pull request runs only the fast ring until both review receipts
+# (independent-review and independent-review-2, success) are on its head (ci.yml, receipts step). When the second
+# lands, this re-runs that head's latest CI run whole: attempt 2 plans again, sees both receipts and runs the full
+# ring, whose quality-gate is the required check. A run still going is cancelled first (bounded wait).
+# Idempotent: a run whose plan didn't choose the fast ring for want of receipts is left alone.
+#
+# A status event runs main's copy of this workflow, never the pull request's; it reads the pull request only through
+# the API, never checks out or runs its code, and its token can only re-run or cancel workflow runs.
+
+on:
+  status:
+
+permissions: {}
+
+jobs:
+  rerun:
+    if: vars.AB_CI_TEST_AFTER_REVIEW == 'true' && github.event.state == 'success' && (github.event.context == 'independent-review' || github.event.context == 'independent-review-2')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # cancel and re-run the CI run
+      statuses: read # the head's review receipts
+      pull-requests: read # the open pull request whose head this is
+      contents: read
+    concurrency:
+      group: ci-after-review-${{ github.event.sha }}
+      cancel-in-progress: false
+    steps:
+      - name: Re-run the head's fast-ring CI whole once both receipts are on it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Not a commit sha: $SHA"; exit 1; }
+          n=$(gh api "repos/$REPO/commits/$SHA/status?per_page=100" --jq '[.statuses[] | select((.context == "independent-review" or .context == "independent-review-2") and .state == "success") | .context] | unique | length')
+          if [ "$n" != "2" ]; then echo "$n of the two review receipts are on $SHA; nothing to do."; exit 0; fi
+          pr=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq "[.[] | select(.state == \"open\" and .draft == false and .base.ref == \"main\" and .head.sha == \"$SHA\" and .head.repo.full_name == \"$REPO\") | .number] | first // empty")
+          if [ -z "$pr" ]; then echo "No open ready same-repo pull request into main has $SHA as its head; nothing to do."; exit 0; fi
+          run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$SHA&per_page=1" --jq '.workflow_runs[0].id // empty')
+          if ! [[ "$run" =~ ^[0-9]+$ ]]; then echo "No CI run of #$pr's head yet; its plan will see both receipts."; exit 0; fi
+          plan() {
+            gh api --paginate "repos/$REPO/actions/runs/$run/jobs?filter=latest&per_page=100" \
+              --jq '.jobs[] | select(.name == "plan") | "\(.status) \([.steps[]? | select(.name == "Fast ring until both review receipts land") | .conclusion] | first // "none")"'
+          }
+          state=$(plan)
+          for _ in $(seq 18); do
+            [[ "$state" == completed* ]] && break
+            sleep 10
+            state=$(plan)
+          done
+          [[ "$state" == completed* ]] || { echo "::error::Run $run's plan didn't finish within 3 minutes; re-run it by hand."; exit 1; }
+          if [ "$state" != "completed success" ]; then echo "Run $run of #$pr already plans the full ring ($state); nothing to do."; exit 0; fi
+          if [ "$(gh run view "$run" -R "$REPO" --json status --jq .status)" != "completed" ]; then
+            gh run cancel "$run" -R "$REPO" || true
+            for _ in $(seq 18); do
+              [ "$(gh run view "$run" -R "$REPO" --json status --jq .status)" = "completed" ] && break
+              sleep 10
+            done
+          fi
+          gh run rerun "$run" -R "$REPO"
+          echo "Re-ran CI run $run of #$pr in full: both review receipts are on $SHA."
