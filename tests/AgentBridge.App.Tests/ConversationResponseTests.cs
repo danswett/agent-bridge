@@ -61,6 +61,7 @@ public sealed class ConversationResponseTests
             public sealed class Rows { public object GetOrCreateElement(int index) => new FrameworkElement(); }
             public sealed class Probe {
                 ConversationItems blocks = [];
+                readonly MarkdownModel.Growing reply = new();
                 CardData? blocksOf;
                 string? blocksFrom;
                 readonly CardData Card = new();

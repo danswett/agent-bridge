@@ -140,6 +140,12 @@ per-command process-only token from the `gh` keyring (owner decision, Nov 15, 20
 expiry); other writes (issue creation and edits, public pulses) use the Fleet App token
 (mint, post, revoke). Never print, persist or share either credential.
 
+**Collaborators.** A collaborator's agents use the collaborator's own GitHub identity
+and login; the `danswett` and Fleet App credential rules above are for fleet sessions.
+An open issue assigned to the collaborator counts as its accepted scope. Quality
+reviews their PRs from GitHub comments, under the same exact-head receipt rules.
+Nothing else is relaxed.
+
 To have gitleaks check each commit for secrets before it is made, run `pre-commit install` once per clone (needs [pre-commit](https://pre-commit.com); see `.pre-commit-config.yaml`).
 
 ## Style

@@ -272,6 +272,35 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         foreach (var spec in starter.Specs) { await Unlocked(spec.WorkingDirectory); }
     }
 
+    // Live workspaces: a checked launch is held to the workspace it was settled on. One made isolated, or moved to another folder,
+    // between settling and dispatch, or while the launch prepares (its account check), is refused as "workspace" rather than started
+    // in the folder or isolation it no longer has.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_checked_launch_whose_workspace_changes_after_it_was_settled_is_refused_workspace(bool moved, bool preparing)
+    {
+        Repository();
+        IReadOnlyList<WorkspaceConfig> live = [new("App", app, false)];
+        void Change() => live = [moved ? new("App", api, false) : new("App", app, true)];
+        var service = Launcher(Config(c => c with { Workspaces = live }), currentWorkspaces: () => live,
+            account: new ChangingAccount(() => { if (preparing) { Change(); } }));
+
+        var result = await service.LaunchAsync(Copilot(), "person-device", () => { if (!preparing) { Change(); } return null; });
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Equal("workspace", result.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class ChangingAccount(Action change) : AgentBridge.Host.Delivery.ILaunchAccount
+    {
+        public Task<AgentBridge.Host.Delivery.LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken)
+        { change(); return Task.FromResult(AgentBridge.Host.Delivery.LaunchAccount.Allowed("fake-account")); }
+    }
+
     // #5551 S3: a dispatch check that throws just as the turn is granted refuses that launch as a no-start and hands the turn on.
     // A person's launch holds the slot and the agent launch ahead holds the turn; refused, it frees the turn.
     [Fact]

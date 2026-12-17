@@ -29,7 +29,11 @@ public sealed partial class DeliveryJournal
         {
             var record = Sealed(session, new("system", ring.Id, null, Now(), "normal", ring.N), state, "", fields, reason);
             if (Uncertain || !RingApplies(record)) { throw new InvalidOperationException("Doorbell transition lacks durable evidence."); }
-            ApplyRing(AppendMailbox(record));
+            // A stale retry (#737 S3): a ring for mail an earlier ring already announced and that is still unread. A ring
+            // retired not-typed announced nothing.
+            var retry = state == "ring" && rings.GetValueOrDefault(session)?.Any(x => x.Last >= ring.First && x.Reason != "not-typed") == true;
+            ApplyRing(record = AppendMailbox(record));
+            Diagnose(record, retry ? Core.Diagnostics.DeliveryReasonCode.StaleRetry : null);
             return rings[session].Single(r => r.Id == ring.Id);
         }
     }
