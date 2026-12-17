@@ -31,6 +31,8 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
     Func<CancellationToken, Task<string?>>? ready = null, Func<Task<IDisposable?>>? prepareStop = null, IFileDownloader? downloader = null,
     Func<string, string[], Task<int>>? runSwitch = null, string? image = null) : IHostUpdates
 {
+    // For tests: what a download does, in place of Velopack's.
+    internal Func<Found, Action<int>, CancellationToken, Task>? download;
     public const string Repository = "https://github.com/danswett/agent-bridge";
     readonly object gate = new();
     // Shared with the app and every other profile's host through the app's folder (#530).
@@ -41,7 +43,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
     // A release as a check found it, carried in the UpdateRelease the check returned: the install
     // downloads and applies exactly that, from the manager (and so the feed) that found it, never a
     // same-numbered release another check found since.
-    sealed class Found(UpdateManager manager, UpdateInfo info)
+    internal sealed class Found(UpdateManager manager, UpdateInfo info)
     {
         public UpdateManager Manager { get; } = manager;
         public UpdateInfo Info { get; } = info;
@@ -73,13 +75,15 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
     // the in-place install (no root launcher here, or slot activation off on a host run from legacy current). Throws why
     // not otherwise. The package is the one downloaded into the installation's packages, named by its SHA-256 (the
     // feed's, or the file's when the feed gave none: the download checked it).
+    // Unasked (HeadlessInstall, U7d): the window's trigger, and never in place: no root launcher, or activation off, is
+    // false with nothing installed.
     internal static async Task<bool> SwitchedAsync(string? root, string? packages, VelopackAsset target, string profile, bool fromSlot,
-        Func<string, string[], Task<int>> run, Action<string> log)
+        Func<string, string[], Task<int>> run, Action<string> log, bool unasked = false)
     {
         var launcher = root is { Length: > 0 } ? Path.Combine(root, "agent-bridge-hostw.exe") : null;
         if (launcher is null || !File.Exists(launcher))
         {
-            return fromSlot ? throw new InvalidOperationException("this host runs from an update slot, but its installation has no launcher to switch with") : false;
+            return fromSlot && !unasked ? throw new InvalidOperationException("this host runs from an update slot, but its installation has no launcher to switch with") : false;
         }
         if (packages is not { Length: > 0 } || target.FileName is not { Length: > 0 } name || Path.GetFileName(name) != name)
         {
@@ -87,12 +91,13 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
         }
         var package = Path.Combine(packages, name);
         var sha = target.SHA256 is { Length: 64 } given && given.All(Uri.IsHexDigit) ? given.ToLowerInvariant() : await HashAsync(package);
-        var code = await run(launcher, ["--update-switch-v1", "--profile", profile, "--package", package, "--version", target.Version.ToString(), "--sha256", sha, "--trigger", "explicit"]);
+        var code = await run(launcher, ["--update-switch-v1", "--profile", profile, "--package", package, "--version", target.Version.ToString(), "--sha256", sha, "--trigger", unasked ? "window" : "explicit"]);
         if (code == 0)
         {
             log($"updating to {target.Version}: the host-only switch published it; the update observer restarts this host into it");
             return true;
         }
+        if (code == SwitchOff && unasked) { return false; }
         if (code == SwitchOff && !fromSlot)
         {
             log($"updating to {target.Version}: slot activation is off, so it goes to the in-place install");
@@ -101,6 +106,16 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
         throw new InvalidOperationException(code == SwitchOff
             ? "this host runs from an update slot but slot activation is off; install from the app"
             : $"the host-only switch to {target.Version} did not publish it (exit {code}); the launcher's log says why");
+    }
+
+    // HeadlessInstall's switch: a release a check here found and downloaded, asked for unasked. True once published.
+    public async Task<bool> SwitchUnaskedAsync(UpdateRelease release)
+    {
+        var found = Of(release);
+        if (!found.Downloaded) { throw new InvalidOperationException($"{release.Version} has not been downloaded here"); }
+        var located = Locator();
+        return await SwitchedAsync(located.RootAppDir, located.PackagesDir, found.Info.TargetFullRelease, profile,
+            RunsFromSlot(image ?? Environment.ProcessPath), runSwitch ?? RunSwitchAsync, log, unasked: true);
     }
 
     static async Task<string> HashAsync(string package)
@@ -222,13 +237,19 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
         return new UpdateRelease(target.Version.ToString(), target.NotesMarkdown, ReleasesUrl) { Handle = new Found(m, info) };
     }
 
+    // One download at a time on this host (Home Assistant's Install and the unasked install, U7d, share it): Velopack takes
+    // the packages folder alone, so a second at once would fail rather than wait.
+    readonly SemaphoreSlim downloading = new(1, 1);
+
     public async Task DownloadAsync(UpdateRelease release, Action<int> progress, CancellationToken cancellationToken)
     {
         // Refused before the download, not only at the install it is for: Velopack's download deletes every other *.nupkg
         // in its folder, an active slot's cached package among them (Dec 18, 2026), and under slots the app does the installing.
         RefuseNativeApplyUnderSlots();
         var found = Of(release);
-        await found.Manager.DownloadUpdatesAsync(found.Info, progress, cancellationToken);
+        await downloading.WaitAsync(cancellationToken);
+        try { await (download ?? ((f, p, ct) => f.Manager.DownloadUpdatesAsync(f.Info, p, ct)))(found, progress, cancellationToken); }
+        finally { downloading.Release(); }
         found.Downloaded = true;
     }
 
