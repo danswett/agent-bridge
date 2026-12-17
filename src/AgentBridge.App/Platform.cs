@@ -236,6 +236,8 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         }
         // #67: the helper asks too, but this app's ancestry leaves the helper's once this app exits.
         if (LifecycleGuard.Refusal() is { } why) { throw new InvalidOperationException($"this is running {why}, so nothing was installed: updating is for a person"); }
+        // U7e: never over a host-only switch under way (it would end the hosts its health gate and recovery watch).
+        if (SwitchFence.Refusal(root) is { } switching) { throw new InvalidOperationException($"{switching}, so nothing was installed; try again once it has finished"); }
         handedOver?.Dispose();
         handedOver = null;
         var slots = SlotInstall.On(root);
