@@ -71,6 +71,24 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    // A host-admitted turn cancel (InboxReplies.Cancel) for an inbox-owned session, under the same read-only, account and custody checks as a reply.
+    public ReplyResult Cancel(string session, Guid key, string turn, Guid epoch, Origin origin)
+    {
+        if (readOnly() is { } off) { return new(AnswerOutcome.Refused, off); }
+        if (account() is not { Length: > 0 } owner) { return new(AnswerOutcome.Busy, Unavailable); }
+        try
+        {
+            if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
+            if (store.OwnerOf(session) != InputOwner.Inbox) { return new(AnswerOutcome.Busy, "inbox:not-owned"); }
+            return new InboxReplies(owner, () => store, s => _ = WakeAsync(s), clock).Cancel(session, key, turn, epoch, origin);
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        {
+            log($"inbox: a turn cancel for {session} did not complete ({e.GetType().Name})");
+            return new(AnswerOutcome.Busy, Unavailable);
+        }
+    }
+
     // A reply with attachments: its files staged and named in the append, or why not. One at a time, so a retry racing its first try never
     // claims the same attachments twice.
     async Task<ReplyResult> AttachedAsync(InboxReplies replies, ReplyRequest request, string? peer, CancellationToken ct)
@@ -172,14 +190,17 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
 
     const string AgentPeer = "agent:";
 
-    // Before the keeper is spawned, for a non-empty prompt. A request already held keeps its first prompt.
-    public void Hold(Guid launch, string prompt, string peer)
+    // Before the keeper is spawned, for a non-empty prompt. A request already held keeps its first prompt. False: nothing is held for this
+    // launch, and the launcher refuses it (#7803) instead of starting a session whose instructions can never arrive.
+    public bool Hold(Guid launch, string prompt, string peer)
     {
         var now = clock();
         foreach (var (key, old) in held) { if (now - old.At > HeldFor) { held.TryRemove(new(key, old)); } }
-        if (account() is not { Length: > 0 } owner) { log($"inbox: launch {launch:D}'s first prompt was not held: no account is signed in"); return; }
-        if (held.Count >= MaxHeld) { log($"inbox: launch {launch:D}'s first prompt was not held: {MaxHeld} launches are waiting for their keepers"); return; }
+        if (held.ContainsKey(launch)) { return true; } // a repeat is not refused for a prompt that is held
+        if (account() is not { Length: > 0 } owner) { log($"inbox: launch {launch:D}'s first prompt was not held: no account is signed in"); return false; }
+        if (held.Count >= MaxHeld) { log($"inbox: launch {launch:D}'s first prompt was not held: {MaxHeld} launches are waiting for their keepers"); return false; }
         held.TryAdd(launch, (prompt, peer, owner, now));
+        return true;
     }
 
     // After keeper.session commits the session, on each ack (a retry's too). Null when nothing is held for the launch. Busy is retried, then
